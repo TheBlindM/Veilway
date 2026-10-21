@@ -1,0 +1,286 @@
+//! Credential domain models and validation rules.
+//!
+//! Credentials represent reusable identity materials (passwords, keypairs, tokens, certificates)
+//! scoped to a workspace. Secret materials in memory are held in `CredentialData`, while
+//! persisted records and public representations use `Credential` and `CredentialSummary`.
+
+use crate::{
+    DomainError,
+    ids::{CredentialId, WorkspaceId},
+};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+/// The protocol-agnostic kind of a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    Password,
+    Keypair,
+    Token,
+    Certificate,
+}
+
+impl std::fmt::Display for CredentialKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password => write!(f, "password"),
+            Self::Keypair => write!(f, "keypair"),
+            Self::Token => write!(f, "token"),
+            Self::Certificate => write!(f, "certificate"),
+        }
+    }
+}
+
+/// In-memory cleartext data for a credential when creating, updating, or revealing.
+/// Never serialized to plain logs or returned to untrusted callers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CredentialData {
+    Password {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        password: String,
+    },
+    Keypair {
+        private_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_key: Option<String>,
+    },
+    Token {
+        secret: String,
+    },
+    Certificate {
+        client_cert: String,
+        private_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_cert: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for CredentialData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialData")
+            .field("kind", &self.kind())
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl CredentialData {
+    pub fn kind(&self) -> CredentialKind {
+        match self {
+            Self::Password { .. } => CredentialKind::Password,
+            Self::Keypair { .. } => CredentialKind::Keypair,
+            Self::Token { .. } => CredentialKind::Token,
+            Self::Certificate { .. } => CredentialKind::Certificate,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if serde_json::to_vec(self)
+            .map_err(|_| DomainError::internal())?
+            .len()
+            > 128 * 1024
+        {
+            return Err(DomainError::validation(
+                "credential material exceeds 128 KiB",
+            ));
+        }
+        match self {
+            Self::Password { username, password } => {
+                if password.is_empty() {
+                    return Err(DomainError::validation("password must not be empty"));
+                }
+                if let Some(user) = username
+                    && user.len() > 128
+                {
+                    return Err(DomainError::validation(
+                        "credential username must not exceed 128 characters",
+                    ));
+                }
+            }
+            Self::Keypair {
+                private_key,
+                passphrase,
+                public_key,
+            } => {
+                if private_key.trim().is_empty() {
+                    return Err(DomainError::validation("private key must not be empty"));
+                }
+                if let Some(p) = passphrase
+                    && p.len() > 512
+                {
+                    return Err(DomainError::validation(
+                        "passphrase must not exceed 512 characters",
+                    ));
+                }
+                if let Some(pub_k) = public_key
+                    && pub_k.len() > 8192
+                {
+                    return Err(DomainError::validation(
+                        "public key must not exceed 8192 characters",
+                    ));
+                }
+            }
+            Self::Token { secret } => {
+                if secret.trim().is_empty() {
+                    return Err(DomainError::validation("token secret must not be empty"));
+                }
+            }
+            Self::Certificate {
+                client_cert,
+                private_key,
+                ca_cert,
+            } => {
+                if client_cert.trim().is_empty() {
+                    return Err(DomainError::validation(
+                        "client certificate must not be empty",
+                    ));
+                }
+                if private_key.trim().is_empty() {
+                    return Err(DomainError::validation(
+                        "certificate private key must not be empty",
+                    ));
+                }
+                if let Some(ca) = ca_cert
+                    && ca.trim().is_empty()
+                {
+                    return Err(DomainError::validation(
+                        "CA certificate if provided must not be empty",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A workspace-scoped credential entity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credential {
+    pub id: CredentialId,
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub kind: CredentialKind,
+    pub description: Option<String>,
+    pub created_by: String,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+impl Credential {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_credential_name(&self.name)?;
+        if let Some(desc) = &self.description
+            && desc.len() > 256
+        {
+            return Err(DomainError::validation(
+                "credential description must not exceed 256 characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates that a credential name is non-empty, bounded, and contains no control characters.
+pub fn validate_credential_name(name: &str) -> Result<(), DomainError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || name.len() > 80 {
+        return Err(DomainError::validation(
+            "credential name must be between 1 and 80 characters",
+        ));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(DomainError::validation(
+            "credential name must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Public safe summary of a credential without secret materials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSummary {
+    pub material_owner_id: Option<crate::UserId>,
+    pub id: CredentialId,
+    pub workspace_id: WorkspaceId,
+    pub name: String,
+    pub kind: CredentialKind,
+    pub description: Option<String>,
+    pub referenced_count: usize,
+    pub created_by: String,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_name_validation() {
+        assert!(validate_credential_name("valid-name_123").is_ok());
+        assert!(validate_credential_name("   ").is_err());
+        assert!(validate_credential_name(&"a".repeat(81)).is_err());
+        assert!(validate_credential_name("has\nnewline").is_err());
+    }
+
+    #[test]
+    fn credential_data_validation() {
+        let pass = CredentialData::Password {
+            username: Some("admin".into()),
+            password: "secret".into(),
+        };
+        assert_eq!(pass.kind(), CredentialKind::Password);
+        assert!(pass.validate().is_ok());
+
+        let empty_pass = CredentialData::Password {
+            username: None,
+            password: "".into(),
+        };
+        assert!(empty_pass.validate().is_err());
+
+        let keypair = CredentialData::Keypair {
+            private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\n...".into(),
+            passphrase: None,
+            public_key: Some("ssh-ed25519 AAAAC3...".into()),
+        };
+        assert_eq!(keypair.kind(), CredentialKind::Keypair);
+        assert!(keypair.validate().is_ok());
+
+        let empty_key = CredentialData::Keypair {
+            private_key: "   ".into(),
+            passphrase: None,
+            public_key: None,
+        };
+        assert!(empty_key.validate().is_err());
+
+        let token = CredentialData::Token {
+            secret: "api-token-xyz".into(),
+        };
+        assert_eq!(token.kind(), CredentialKind::Token);
+        assert!(token.validate().is_ok());
+
+        let cert = CredentialData::Certificate {
+            client_cert: "-----BEGIN CERTIFICATE-----\n...".into(),
+            private_key: "-----BEGIN PRIVATE KEY-----\n...".into(),
+            ca_cert: None,
+        };
+        assert_eq!(cert.kind(), CredentialKind::Certificate);
+        assert!(cert.validate().is_ok());
+    }
+
+    #[test]
+    fn credential_data_serde_roundtrip() {
+        let pass = CredentialData::Password {
+            username: Some("user".into()),
+            password: "pwd".into(),
+        };
+        let json = serde_json::to_string(&pass).unwrap();
+        let decoded: CredentialData = serde_json::from_str(&json).unwrap();
+        assert_eq!(pass, decoded);
+    }
+}

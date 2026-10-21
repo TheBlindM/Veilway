@@ -1,0 +1,18 @@
+[package]
+name = "veilway-plugin-github"
+description = "Reference GitHub read-only plugin for Veilway."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veilway-plugin-sdk.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+tokio.workspace = true
+async-trait = "0.1"
+
+[dev-dependencies]
+veilway-plugin.workspace = true
+veilway-domain.workspace = true
+time.workspace = true

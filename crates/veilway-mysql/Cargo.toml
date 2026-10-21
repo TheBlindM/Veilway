@@ -1,0 +1,29 @@
+[package]
+name = "veilway-mysql"
+description = "Trusted bounded MySQL read-plan broker; no application actions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veilway-domain.workspace = true
+veilway-plugin.workspace = true
+veilway-connect.workspace = true
+veilway-credential.workspace = true
+tokio = { workspace = true, features = ["net"] }
+async-trait = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "mysql"] }
+tempfile = "3"
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+opensrv-mysql = "0.7"
+mysql_common = { version = "0.32", default-features = false }
+rustls_022 = { package = "rustls", version = "0.22", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.13"
+russh = "0.54"
+rand_core = { version = "0.6", features = ["getrandom"] }
+time.workspace = true

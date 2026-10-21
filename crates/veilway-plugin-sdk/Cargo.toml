@@ -1,0 +1,16 @@
+[package]
+name = "veilway-plugin-sdk"
+description = "Small Rust runtime SDK for Veilway out-of-process application plugins."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veilway-plugin.workspace = true
+async-trait = "0.1"
+serde_json.workspace = true
+tokio.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+veilway-domain.workspace = true

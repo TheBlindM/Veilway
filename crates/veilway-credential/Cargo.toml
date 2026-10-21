@@ -1,0 +1,24 @@
+[package]
+name = "veilway-credential"
+description = "Credential provider seam for Veilway. Callers can execute with a credential but can never read secret bytes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veilway-domain.workspace = true
+async-trait = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+base64.workspace = true
+tokio = { workspace = true, optional = true }
+memchr = { version = "2", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+http = ["reqwest", "dep:tokio", "dep:memchr"]

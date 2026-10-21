@@ -1,0 +1,25 @@
+[package]
+name = "veilway-identity"
+description = "Administrator OIDC and offline Agent JWT/DPoP identity verification"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veilway-domain.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jsonwebtoken.workspace = true
+base64.workspace = true
+subtle.workspace = true
+url = "2"
+sha2.workspace = true
+rsa = "0.9"
+p256 = "0.13"
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+futures-util = "0.3"

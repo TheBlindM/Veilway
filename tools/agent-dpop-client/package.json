@@ -1,0 +1,22 @@
+{
+  "name": "@veilway/agent",
+  "version": "0.3.0-dev.3",
+  "type": "module",
+  "description": "Veilway browser-paired device identity and MCP adapter",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "veilway": "agent.mjs"
+  },
+  "files": [
+    "agent.mjs",
+    "auth-manager.mjs",
+    "browser-login.mjs",
+    "local-identity.mjs",
+    "stdio.mjs",
+    "client.mjs",
+    "README.md"
+  ]
+}

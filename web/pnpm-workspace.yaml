@@ -1,0 +1,4 @@
+allowBuilds:
+  # Vite requires esbuild's platform-binary installation on clean Linux builds.
+  # Keep this allowlist specific; do not enable arbitrary dependency scripts.
+  esbuild: true

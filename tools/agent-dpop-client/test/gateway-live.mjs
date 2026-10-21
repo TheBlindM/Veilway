@@ -1,0 +1,235 @@
+// New CLI / npx MCP -> verified TLS -> actual Rust device pairing and authorization.
+// Owned SQLite/PostgreSQL fixtures only. No production credentials or disabled TLS checks.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { randomBytes, createPublicKey, verify } from 'node:crypto';
+import { mkdtemp, readFile, writeFile, copyFile, chmod, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { createProof, readAgentPrivateKey } from '../client.mjs';
+
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+const binary = process.env.VEILWAY_SERVER_BIN || join(root, 'target/debug/veilway-server');
+const cli = fileURLToPath(new URL('../agent.mjs', import.meta.url));
+const fixture = fileURLToPath(new URL('./fixtures/', import.meta.url));
+const directory = await mkdtemp(join(tmpdir(), 'veilway-agent-jwt-live-'));
+const children = [], servers = [];
+const usePostgres = process.env.VEILWAY_LIVE_POSTGRES === '1';
+const postgresImage = 'postgres@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24';
+let postgresFixture;
+let cleanupPromise;
+let stopping = false;
+let stage = 'fixture setup';
+let currentSse;
+
+function child(command, args, options = {}, cleanupOnly = false) {
+  if (stopping && !cleanupOnly) throw new Error('fixture is stopping');
+  const proc = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], ...options });
+  children.push(proc);
+  let stdout = '', stderr = '';
+  proc.stdout.on('data', (data) => { stdout = (stdout + data).slice(-1024 * 1024); });
+  proc.stderr.on('data', (data) => { stderr = (stderr + data).slice(-16 * 1024); });
+  const complete = new Promise((done) => {
+    proc.once('error', () => done({ code: -1, stdout: '', stderr: 'process failed' }));
+    proc.once('close', (code) => done({ code, stdout, stderr }));
+  });
+  return { proc, complete, diagnostic:()=>stderr };
+}
+async function cliRun(args) { return child(process.execPath, [cli, ...args]).complete; }
+async function listen(server) {
+  servers.push(server);
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  return server.address().port;
+}
+async function reservePort() {
+  const server = net.createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const port = server.address().port;
+  await new Promise((done) => server.close(done)); return port;
+}
+function request(url, { method = 'GET', headers = {}, body, ca } = {}) {
+  return new Promise((done, reject) => {
+    const transport = url.startsWith('https:') ? https : http;
+    if (body !== undefined) headers = {...headers, 'Content-Length':Buffer.byteLength(body)};
+    const req = transport.request(url, { method, headers, ca, rejectUnauthorized: true, timeout: 3000 }, async (res) => {
+      try {
+        const chunks = []; let bytes = 0;
+        for await (const chunk of res) { bytes += chunk.length; if (bytes > 1024 * 1024) throw new Error('oversized response'); chunks.push(chunk); }
+        done({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+      } catch { reject(new Error('gateway response failed')); }
+    });
+    req.on('error', () => reject(new Error('gateway connection failed')));
+    req.on('timeout', () => req.destroy()); req.end(body);
+  });
+}
+async function until(condition, duration = 15000) {
+  const deadline = Date.now() + duration;
+  while (Date.now() < deadline) { if (await condition()) return; await delay(100); }
+  throw new Error('bounded wait expired');
+}
+
+async function temporaryDatabase() {
+  if (!usePostgres) return `sqlite://${join(directory, 'gateway.db')}`;
+  const owner = randomBytes(16).toString('hex');
+  postgresFixture = { name: `veilway-agent-dpop-${owner}`, owner };
+  const password = randomBytes(32).toString('hex');
+  const envFile = join(directory, 'postgres.env');
+  await writeFile(envFile, `POSTGRES_USER=veilway_fixture\nPOSTGRES_DB=veilway_fixture\nPOSTGRES_PASSWORD=${password}\n`, { mode: 0o600 });
+  const started = await child('docker', ['run', '--detach', '--rm', '--pull=never', '--name', postgresFixture.name,
+    '--label', `dev.veilway.agent-live-owner=${owner}`, '--publish', '127.0.0.1::5432',
+    '--tmpfs', '/var/lib/postgresql/data:rw,nosuid,nodev,size=256m', '--env-file', envFile, postgresImage]).complete;
+  assert.equal(started.code, 0, 'owned PostgreSQL container could not start');
+  const port = await child('docker', ['port', postgresFixture.name, '5432/tcp']).complete;
+  assert.equal(port.code, 0);
+  const address = port.stdout.trim();
+  assert.ok(/^127\.0\.0\.1:\d+$/.test(address), 'PostgreSQL fixture must publish only literal loopback');
+  await until(async () => (await child('docker', ['exec', postgresFixture.name, 'pg_isready', '-h', '127.0.0.1', '-U', 'veilway_fixture', '-d', 'veilway_fixture']).complete).code === 0, 30000);
+  return `postgres://veilway_fixture:${password}@${address}/veilway_fixture?sslmode=disable`;
+}
+
+function cleanup() {
+  if (cleanupPromise) return cleanupPromise;
+  stopping = true;
+  cleanupPromise = (async () => {
+    for (const proc of children) if (proc.exitCode === null) proc.kill('SIGTERM');
+    await delay(100);
+    for (const proc of children) if (proc.exitCode === null) proc.kill('SIGKILL');
+    for (const server of servers) { server.closeAllConnections?.(); server.close(); }
+    if (postgresFixture) {
+      const label = await child('docker', ['inspect', '--format', '{{index .Config.Labels "dev.veilway.agent-live-owner"}}', postgresFixture.name], {}, true).complete;
+      if (label.code === 0 && label.stdout.trim() === postgresFixture.owner) {
+        await child('docker', ['rm', '--force', '--volumes', postgresFixture.name], {}, true).complete;
+      }
+    }
+    await rm(directory, { recursive: true, force: true });
+  })();
+  return cleanupPromise;
+}
+process.once('SIGINT', () => { void cleanup().finally(() => process.exit(130)); });
+process.once('SIGTERM', () => { void cleanup().finally(() => process.exit(143)); });
+
+
+function host(command,args,env) {
+  const processInfo=child(command,args,{env,stdio:['pipe','pipe','pipe']});
+  const pending=new Map();let counter=0,buffer='';const messages=[];
+  processInfo.proc.stdout.on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);if(!line.trim())continue;
+    const message=JSON.parse(line);messages.push(message);if(pending.has(message.id)){pending.get(message.id)(message);pending.delete(message.id);}}});
+  return {
+    ...processInfo,messages,
+    async rpc(method,params={}){const id=++counter;const response=new Promise((done,reject)=>{pending.set(id,done);const timer=setTimeout(()=>{pending.delete(id);reject(new Error('MCP response deadline exceeded'));},id===1 && command==='npx'?60000:15000);timer.unref();});
+      processInfo.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');return response;},
+    async initialize(){const response=await this.rpc('initialize',{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'codex',version:'fixture'}});assert.equal(response.result.protocolVersion,'2025-06-18');processInfo.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');},
+    async status(){const response=await this.rpc('tools/call',{name:'veilway.status',arguments:{}});assert.ok(response.result);return JSON.parse(response.result.content[0].text);},
+    async close(){processInfo.proc.stdin.end();const result=await processInfo.complete;assert.equal(result.code,0,'MCP process did not exit cleanly');return result;},
+  };
+}
+
+try {
+  const cert=await readFile(join(fixture,'localhost.crt')),tlsKey=await readFile(join(fixture,'localhost.key'));
+  const port=await reservePort(),capturedTokens=new Set();
+  const tls=https.createServer({key:tlsKey,cert},(req,res)=>{
+    if(req.url==='/mcp' && req.headers.authorization?.startsWith('DPoP '))capturedTokens.add(req.headers.authorization.slice(5));
+    const backend=http.request({hostname:'127.0.0.1',port,method:req.method,path:req.url,headers:{...req.headers,connection:'close'}},back=>{res.writeHead(back.statusCode,back.headers);back.pipe(res);});
+    backend.on('error',()=>{if(!res.headersSent)res.writeHead(502);res.end();});req.pipe(backend);res.on('close',()=>backend.destroy());
+  });
+  const tlsPort=await listen(tls),origin=`https://127.0.0.1:${tlsPort}`;
+  const adminToken=randomBytes(32).toString('hex'),databaseUrl=await temporaryDatabase();
+  const signerPath=join(directory,'issuer.pem'),publicPath=join(directory,'issuer-public.pem'),keyringPath=join(directory,'keyring.json');
+  await copyFile(join(root,'fixtures/agent-identity/rsa-private.pem'),signerPath);await chmod(signerPath,0o600);
+  await copyFile(join(root,'fixtures/agent-identity/rsa-public.pem'),publicPath);
+  await writeFile(keyringPath,JSON.stringify({active_kid:'fixture',signing_private_key_file:signerPath,verification_keys:[{kid:'fixture',public_key_pem_file:publicPath}]}),{mode:0o600});
+  const gatewayEnv={PATH:process.env.PATH,VEILWAY_LISTEN_ADDR:`127.0.0.1:${port}`,VEILWAY_DATABASE_URL:databaseUrl,
+    VEILWAY_MASTER_KEY:'2a'.repeat(32),VEILWAY_ADMIN_TOKEN:adminToken,VEILWAY_AGENT_ISSUER:'https://issuer.test',VEILWAY_AGENT_AUDIENCE:'https://gateway.test',VEILWAY_AGENT_PUBLIC_BASE_URL:origin,VEILWAY_AGENT_KEYRING_PATH:keyringPath,VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES:'1',RUST_LOG:'error'};
+  let gateway=child(binary,[],{cwd:directory,env:{...gatewayEnv,VEILWAY_ADMIN_AUTH_MODE:'bootstrap'}});
+  stage='gateway startup';await until(async()=>{if(gateway.proc.exitCode!==null)throw new Error('Gateway exited');try{return (await request(`http://127.0.0.1:${port}/readyz`)).status===200;}catch{return false;}},60000);
+  let cookie, csrf;
+  const admin=async(path,method='GET',data)=>{const response=await request(origin+'/api/v1'+path,{method,headers:cookie?{Cookie:cookie,Origin:origin,'X-CSRF-Token':csrf,'Content-Type':'application/json'}:{Authorization:`Bearer ${adminToken}`,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data),ca:cert});
+    assert.ok(response.status>=200 && response.status<300,`Admin fixture failed at ${path} (${response.status})`);return response.body.length?JSON.parse(response.body):null;};
+  await admin('/workspaces','POST',{slug:'pairing-live',display_name:'Disposable device pairing'});
+  // Discovery needs a configured application; this test never connects to this
+  // placeholder SSH endpoint. Real SSH execution is covered by server wire tests.
+  const app=await admin('/workspaces/pairing-live/ssh-targets','POST',{name:'directory-fixture',host:'127.0.0.1',port:9,user:'fixture',credential_ref:'fixture',authentication:'password',host_key_sha256:'SHA256:'+'A'.repeat(43)});
+  await admin(`/workspaces/pairing-live/applications/${app.id}/policy`,'PUT',{enabled:true,max_duration_seconds:30});
+  // Create an owned legacy fixture, then exercise real local-account upgrade.
+  gateway.proc.kill('SIGTERM');await gateway.complete;
+  gateway=child(binary,[],{cwd:directory,env:{...gatewayEnv,VEILWAY_ADMIN_AUTH_MODE:'local'}});
+  await until(async()=>{try{return (await request(`http://127.0.0.1:${port}/readyz`)).status===200;}catch{return false;}},60000);
+  const setup=await request(origin+'/api/v1/auth/setup',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:'owner@example.test',display_name:'Owner',password:'Public-owner-fixture-123'}),ca:cert});
+  assert.equal(setup.status,201);cookie=setup.headers['set-cookie'][0].split(';')[0];
+  const ownerAccount=JSON.parse(setup.body).user;
+  const ownerSession=JSON.parse((await request(origin+'/api/v1/auth/session',{headers:{Cookie:cookie},ca:cert})).body);csrf=ownerSession.csrf_token;
+  const invite=await admin('/workspaces/pairing-live/invitations','POST',{email:'editor@example.test',role:'editor'});
+  const registered=await request(origin+'/api/v1/auth/register',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({invitation_token:invite.token,email:'editor@example.test',display_name:'Editor',password:'Public-editor-fixture-123'}),ca:cert});
+  assert.equal(registered.status,201);const member=JSON.parse(registered.body).user;
+  const memberCookie=registered.headers['set-cookie'][0].split(';')[0];
+  const memberSession=JSON.parse((await request(origin+'/api/v1/auth/session',{headers:{Cookie:memberCookie},ca:cert})).body);
+  const memberAdmin=async(path,method='GET',data)=>{const result=await request(origin+'/api/v1'+path,{method,headers:{Cookie:memberCookie,Origin:origin,'X-CSRF-Token':memberSession.csrf_token,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data),ca:cert});assert.ok(result.status>=200&&result.status<300,`Member fixture failed at ${path}`);return result.body.length?JSON.parse(result.body):null;};
+  await admin(`/workspaces/pairing-live/members/${member.id}/applications/${app.id}`,'PUT',{operations:['ssh.exec']});
+  const runtime=JSON.parse((await request(origin+'/api/v1/agent-runtime/settings',{ca:cert})).body);
+  const shared={VEILWAY_OPEN_BROWSER:'0',PATH:process.env.PATH,NODE_EXTRA_CA_CERTS:join(fixture,'localhost.crt'),VEILWAY_URL:origin,VEILWAY_WORKSPACE:'pairing-live',VEILWAY_USER_ID:ownerAccount.id,VEILWAY_CLIENT_TYPE:'codex',VEILWAY_STATE_DIR:join(directory,'computer-a')};
+  stage='two concurrent new MCP hosts';
+  const first=host(process.execPath,[cli,'connect'],shared),second=host(process.execPath,[cli,'connect'],shared);
+  await Promise.all([first.initialize(),second.initialize()]);
+  let waiting;
+  await until(async()=>{waiting=await first.status();return waiting.status==='ENROLLMENT_PENDING';});
+  assert.equal((await second.status()).user_code,waiting.user_code,'concurrent hosts must share the same registration');
+  assert.deepEqual(await admin('/workspaces/pairing-live/installations'),[],'pending is not an installed device');
+  const preview=await admin('/device-enrollments/lookup','POST',{user_code:waiting.user_code});
+  await admin(`/device-enrollments/${preview.id}/approve`,'POST',{expected_version:preview.version,application_ids:[app.id]});
+  stage='sender activation and runtime isolation';
+  await until(async()=> (await first.status()).status==='ENROLLED' && (await second.status()).status==='ENROLLED',30000);
+  const firstStatus=await first.status(),secondStatus=await second.status();assert.equal(firstStatus.installation_id,secondStatus.installation_id);
+  for(const instance of [first,second]){
+    const tools=await instance.rpc('tools/list');assert.ok(tools.result.tools.some(t=>t.name==='applications.list'));
+    const response=await instance.rpc('tools/call',{name:'applications.list',arguments:{}});const directory=JSON.parse(response.result.content[0].text);assert.equal(directory.applications.length,1);assert.equal(directory.applications[0].id,app.id);
+  }
+  const sessions=await admin(`/workspaces/pairing-live/installations/${firstStatus.installation_id}/sessions`);assert.equal(sessions.length,2);assert.notEqual(sessions[0].id,sessions[1].id);
+  stage='short JWT renewal keeps both runtime sessions isolated';
+  await delay(47000);
+  for(const instance of [first,second])assert.ok((await instance.rpc('tools/list')).result);
+  const renewed=await admin(`/workspaces/pairing-live/installations/${firstStatus.installation_id}/sessions`);
+  assert.deepEqual(renewed.map(s=>s.id).sort(),sessions.map(s=>s.id).sort(),'JWT renewal must keep the original runtime identities');
+  stage='another account on the same computer using the actual npx package';
+  const otherEnv={...shared,VEILWAY_USER_ID:member.id,VEILWAY_CLIENT_TYPE:'workbuddy',npm_config_cache:join(directory,'npm-cache'),npm_config_cafile:join(fixture,'localhost.crt')};
+  const third=host('npx',['--yes','--package',runtime.runtime_package_url,'veilway','connect'],otherEnv);await third.initialize().catch(error=>{const lines=third.diagnostic().split('\n').filter(line=>/npm (?:ERR!|error) code|^Veilway could|^Set VEILWAY_|^VEILWAY_/.test(line));for(const line of lines)console.error(line);throw error;});
+  let otherWaiting;await until(async()=>{otherWaiting=await third.status();return otherWaiting.status==='ENROLLMENT_PENDING';},30000);
+  const otherPreview=await memberAdmin('/device-enrollments/lookup','POST',{user_code:otherWaiting.user_code});
+  await memberAdmin(`/device-enrollments/${otherPreview.id}/approve`,'POST',{expected_version:otherPreview.version,application_ids:[app.id]});
+  await until(async()=> (await third.status()).status==='ENROLLED',30000);const thirdStatus=await third.status();assert.notEqual(thirdStatus.installation_id,firstStatus.installation_id);
+  assert.notEqual(otherPreview.jkt,preview.jkt,'different computers must generate independent keys');
+  assert.ok((await third.rpc('tools/list')).result.tools.some(t=>t.name==='applications.invoke'));
+  stage='role and operation changes apply to already-issued member JWTs';
+  const listMember=async()=>{const result=await third.rpc('tools/call',{name:'applications.list',arguments:{}});assert.ok(!result.result.isError);return JSON.parse(result.result.content[0].text).applications;};
+  assert.equal((await listMember()).length,1);
+  await admin(`/workspaces/pairing-live/members/${member.id}`,'PUT',{version:1,role:'viewer'});
+  assert.equal((await listMember()).length,0,'Viewer must lose SSH on its existing session');
+  const denied=await third.rpc('tools/call',{name:'applications.invoke',arguments:{application_id:app.id,operation:'ssh.exec',input:{command:'never-dispatched-fixture'}}});
+  assert.ok(denied.error || denied.result.isError,'the removed operation must be denied before dispatch');
+  await admin(`/workspaces/pairing-live/members/${member.id}`,'PUT',{version:2,role:'editor'});
+  await admin(`/workspaces/pairing-live/members/${member.id}/applications/${app.id}`,'PUT',{operations:['ssh.exec']});
+  assert.equal((await listMember()).length,1);
+  stage='revocation rejects already-issued tokens without affecting another computer';
+  await admin(`/workspaces/pairing-live/installations/${firstStatus.installation_id}/revoke`,'POST',{});
+  assert.ok((await first.rpc('tools/list')).error);const secondRevoked=await second.rpc('tools/list');assert.ok(secondRevoked.error || secondRevoked.result.tools.every(t=>t.name.startsWith('veilway.')));
+  assert.ok((await third.rpc('tools/list')).result);
+  await admin(`/workspaces/pairing-live/members/${member.id}`,'DELETE',{version:3});
+  assert.ok((await third.rpc('tools/list')).error,'removed membership must reject an existing JWT');
+  const audit=await admin('/workspaces/pairing-live/audit-events?limit=50');
+  assert.ok(audit.events.some(event=>event.context?.user_id===member.id && event.context?.application_id===app.id),'audit must preserve user and application facts');
+  stage='clean host exit and no secret output';
+  const closed=await Promise.all([first.close(),second.close(),third.close()]);
+  for(const result of closed){assert.ok(!result.stdout.includes('PRIVATE KEY'));for(const token of capturedTokens)assert.ok(!result.stdout.includes(token));assert.ok(!result.stdout.includes(adminToken));}
+  await until(async()=> (await admin(`/workspaces/pairing-live/installations/${thirdStatus.installation_id}/sessions`)).every(s=>s.ended_at!==null));
+  const publicKey=createPublicKey(await readFile(publicPath));
+  for(const token of capturedTokens){const [header,payload,signature]=token.split('.');assert.equal(JSON.parse(Buffer.from(header,'base64url')).alg,'RS256');assert.ok(verify('RSA-SHA256',Buffer.from(header+'.'+payload),publicKey,Buffer.from(signature,'base64url')));}
+  assert.equal((await request(origin+'/api/v1/sessions',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',ca:cert})).status,404);
+  console.log(JSON.stringify({status:'passed',database:usePostgres?'postgres':'sqlite',installations:2,concurrent_runtime_sessions:2,local_accounts:true,user_profile_isolation:true,role_changes:true,npx:true,tls_verified:true,revocation:true,renewal:true,stdio_secret_check:true}));
+} catch (error) {
+  console.error(`Device pairing E2E failed during: ${stage}`);
+  console.error(error instanceof Error ? error.stack : 'Fixture assertion failed');process.exitCode=1;
+} finally {await cleanup();}

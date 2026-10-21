@@ -1,0 +1,11 @@
+{
+  "kty": "RSA",
+  "kid": "rotated",
+  "use": "sig",
+  "alg": "RS256",
+  "key_ops": [
+    "verify"
+  ],
+  "n": "xrZkJdWbn6MUdiPaQtRRSMlD0A4s5RPAon9tRHXUJtpv0uTOdscj-JICXtQpx3kBwO7fBN4rORp6DEAU5d6nr0M0Y8sDdhciIVc1UCCOta3YJbTG1YDwtTRW2cxr1SmxTw2MiORQx0q2HlphmAch6ZHnkPU_sul51kT3lgVdS3n0WwTjMEY7b9L0jzsTJC9yj7s03Q-bn6Z2AT61uvz2KJYPqwQ6UQsW5aLzk2oA5OGBSKu7crSxYoblkrl0ZtYwAjVtX-0lRHSAKgOi6nEHiNgqXqdngGfFXENbGoHIw5YcMa1MtnLZ4sdI5pke27huyQCSNWUMugBJwTByM1aK-w",
+  "e": "AQAB"
+}

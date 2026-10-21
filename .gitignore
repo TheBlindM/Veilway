@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+.env.local
+node_modules
+dist
+.DS_Store
+
+.veilway/
+.scratch/
+**/master.key
+**/.master-*.tmp

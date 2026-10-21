@@ -1,0 +1,349 @@
+import { readonly, shallowReactive } from 'vue'
+
+export type AuthMode = 'bootstrap' | 'oidc' | 'local'
+export interface AdminIdentity {
+  issuer: string
+  subject: string
+  id?: string
+  display_name: string | null
+  email?: string | null
+  role: 'platform_admin' | 'user'
+}
+interface Session {
+  authenticated: boolean
+  mode: AuthMode
+  user?: AdminIdentity
+  expires_at?: string
+  csrf_token?: string
+}
+const state = shallowReactive({
+  status: 'idle' as 'idle' | 'loading' | 'ready' | 'error',
+  mode: null as AuthMode | null,
+  needsSetup: false,
+  allowRegistration: false,
+  authenticated: false,
+  user: null as AdminIdentity | null,
+  expiresAt: null as string | null,
+  error: '',
+  expired: false,
+})
+export const authState = readonly(state)
+const TOKEN_KEY = 'veilway.admin_token'
+// Undefined means this page has not chosen a token yet. Once it has, memory
+// stays authoritative even if storage is readable but writes/removal fail.
+let memoryToken: string | null | undefined
+let csrfToken: string | null = null
+let generation = 0
+let pending: Promise<void> | null = null
+let authExpiredHandler: (() => void) | undefined
+
+export function setAuthExpiredHandler(handler: (() => void) | undefined) {
+  authExpiredHandler = handler
+}
+export function getToken(): string | null {
+  if (memoryToken !== undefined) return memoryToken
+  try {
+    return sessionStorage.getItem(TOKEN_KEY)
+  } catch {
+    return null
+  }
+}
+function removeToken() {
+  memoryToken = null
+  try {
+    sessionStorage.removeItem(TOKEN_KEY)
+  } catch {
+    /* Storage may be unavailable. */
+  }
+}
+export function setToken(token: string) {
+  memoryToken = token
+  try {
+    sessionStorage.setItem(TOKEN_KEY, token)
+  } catch {
+    /* Keep the bootstrap token in memory. */
+  }
+  generation += 1
+  csrfToken = null
+  Object.assign(state, {
+    mode: 'bootstrap',
+    authenticated: true,
+    user: null,
+    expiresAt: null,
+    expired: false,
+    status: 'ready',
+    error: '',
+  })
+}
+export function clearToken() {
+  generation += 1
+  removeToken()
+  csrfToken = null
+  Object.assign(state, { authenticated: false, user: null, expiresAt: null })
+}
+
+export function captureAuthentication(method: string) {
+  const token = state.mode === 'bootstrap' ? getToken() : null
+  const headers: Record<string, string> = {}
+  if (token) headers.authorization = `Bearer ${token}`
+  if (
+    (state.mode === 'oidc' || state.mode === 'local') &&
+    csrfToken &&
+    !['GET', 'HEAD', 'OPTIONS'].includes(method)
+  )
+    headers['X-CSRF-Token'] = csrfToken
+  return { generation, authenticated: state.authenticated || !!token, headers }
+}
+export function expireAuthentication(snapshot: ReturnType<typeof captureAuthentication>) {
+  if (snapshot.authenticated && snapshot.generation === generation) {
+    clearToken()
+    state.expired = true
+    authExpiredHandler?.()
+  }
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+function parseSession(value: unknown, mode: AuthMode): Session {
+  if (!record(value) || value.mode !== mode || typeof value.authenticated !== 'boolean')
+    throw new Error('Invalid authentication response')
+  if (value.authenticated && (mode === 'oidc' || mode === 'local')) {
+    const user = value.user
+    if (
+      !record(user) ||
+      typeof user.issuer !== 'string' ||
+      !user.issuer ||
+      typeof user.subject !== 'string' ||
+      !user.subject ||
+      (user.display_name !== null && typeof user.display_name !== 'string') ||
+      (user.role !== 'platform_admin' && user.role !== 'user') ||
+      typeof value.csrf_token !== 'string' ||
+      !/^[\x21-\x7e]{1,4096}$/.test(value.csrf_token) ||
+      typeof value.expires_at !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T/.test(value.expires_at) ||
+      !Number.isFinite(Date.parse(value.expires_at)) ||
+      Date.parse(value.expires_at) <= Date.now()
+    )
+      throw new Error('Invalid authentication response')
+  }
+  return value as unknown as Session
+}
+function applySession(session: Session) {
+  generation += 1
+  csrfToken =
+    (session.mode === 'oidc' || session.mode === 'local') && session.authenticated
+      ? session.csrf_token!
+      : null
+  if (!session.authenticated || session.mode === 'oidc' || session.mode === 'local') removeToken()
+  Object.assign(state, {
+    status: 'ready',
+    mode: session.mode,
+    authenticated: session.authenticated,
+    user:
+      session.authenticated && (session.mode === 'oidc' || session.mode === 'local')
+        ? session.user!
+        : null,
+    expiresAt: session.authenticated ? (session.expires_at ?? null) : null,
+    error: '',
+  })
+}
+async function authFetch(path: string, init: RequestInit = {}) {
+  const response = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!response.ok) throw new Error('Authentication service unavailable')
+  return response
+}
+
+export function discoverAuthentication(force = false): Promise<void> {
+  if (pending) return pending
+  if (!force && (state.status === 'ready' || state.status === 'error')) return Promise.resolve()
+  const started = ++generation
+  state.status = 'loading'
+  state.error = ''
+  pending = (async () => {
+    try {
+      const config: unknown = await (await authFetch('/api/v1/auth/config')).json()
+      if (
+        !record(config) ||
+        (config.mode !== 'bootstrap' && config.mode !== 'oidc' && config.mode !== 'local') ||
+        config.login_url !== (config.mode === 'oidc' ? '/api/v1/auth/login' : null) ||
+        (config.mode === 'local' && typeof config.needs_setup !== 'boolean')
+      )
+        throw new Error('Invalid authentication configuration')
+      if (started !== generation) return
+      const mode = config.mode
+      state.needsSetup = mode === 'local' ? (config.needs_setup as boolean) : false
+      state.allowRegistration =
+        typeof config.allow_registration === 'boolean' ? config.allow_registration : false
+      if (mode === 'oidc' || mode === 'local') removeToken()
+      const token = mode === 'bootstrap' ? getToken() : null
+      const session = parseSession(
+        await (
+          await authFetch('/api/v1/auth/session', {
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+          })
+        ).json(),
+        mode,
+      )
+      if (started !== generation) return
+      state.expired = !!token && !session.authenticated
+      applySession(session)
+    } catch {
+      if (started !== generation) return
+      csrfToken = null
+      Object.assign(state, {
+        status: 'error',
+        mode: null,
+        authenticated: false,
+        user: null,
+        expiresAt: null,
+        error: 'Cannot verify sign-in with the gateway. Try again.',
+      })
+    } finally {
+      pending = null
+    }
+  })()
+  return pending
+}
+
+export async function signInWithToken(token: string): Promise<boolean> {
+  if (state.status !== 'ready' || state.mode !== 'bootstrap')
+    throw new Error('Bootstrap sign-in unavailable')
+  const started = generation
+  const session = parseSession(
+    await (
+      await authFetch('/api/v1/auth/session', { headers: { authorization: `Bearer ${token}` } })
+    ).json(),
+    'bootstrap',
+  )
+  if (started !== generation || !session.authenticated) return false
+  setToken(token)
+  applySession(session)
+  return true
+}
+
+async function refreshLocalSession(): Promise<boolean> {
+  const started = generation
+  const res = await fetch('/api/v1/auth/session', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) return false
+  const session = parseSession(await res.json(), 'local')
+  if (started !== generation || !session.authenticated) return false
+  applySession(session)
+  return true
+}
+
+export async function setupFirstAdmin(payload: {
+  email: string
+  display_name: string
+  password: string
+}): Promise<void> {
+  if (state.status !== 'ready' || state.mode !== 'local')
+    throw new Error('Local account setup unavailable')
+  const res = await fetch('/api/v1/auth/setup', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err?.error?.message || 'Failed to setup administrator')
+  }
+  state.needsSetup = false
+  await refreshLocalSession()
+}
+
+export async function signInWithPassword(email: string, password: string): Promise<void> {
+  if (state.status !== 'ready' || state.mode !== 'local')
+    throw new Error('Local sign-in unavailable')
+  const res = await fetch('/api/v1/auth/sign-in', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err?.error?.message || 'Invalid email or password')
+  }
+  await refreshLocalSession()
+}
+
+export async function registerWithInvitation(payload: {
+  invitation_token: string
+  email: string
+  display_name: string
+  password: string
+}): Promise<void> {
+  if (state.status !== 'ready' || state.mode !== 'local')
+    throw new Error('Registration unavailable')
+  const res = await fetch('/api/v1/auth/register', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err?.error?.message || 'Failed to register invited account')
+  }
+  await refreshLocalSession()
+}
+
+export async function registerDirect(payload: {
+  email: string
+  display_name: string
+  password: string
+}): Promise<void> {
+  if (state.status !== 'ready' || state.mode !== 'local')
+    throw new Error('Registration unavailable')
+  const res = await fetch('/api/v1/auth/register', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15_000),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err?.error?.message || 'Failed to register account')
+  }
+  await refreshLocalSession()
+}
+
+export async function signOut(): Promise<void> {
+  const snapshot = captureAuthentication('POST')
+  if (state.mode === 'oidc' || state.mode === 'local') {
+    const response = await fetch('/api/v1/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: snapshot.headers,
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!response.ok && response.status !== 401)
+      throw new Error('Sign-out failed. Your session is still active. Try again.')
+  }
+  if (snapshot.generation === generation) {
+    clearToken()
+    state.expired = false
+  }
+}
