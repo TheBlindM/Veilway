@@ -376,6 +376,15 @@ impl Network {
                 });
             }
         });
+        let proxy_url = format!(
+            "{}://{}:{}",
+            match protocol {
+                ProxyProtocol::HttpConnect => "http",
+                ProxyProtocol::Socks5 => "socks5",
+            },
+            proxy_endpoint.host,
+            proxy_endpoint.port
+        );
         Self {
             target,
             target_pin,
@@ -383,8 +392,8 @@ impl Network {
             jump_observed,
             route: ConnectionRoute {
                 proxy: Some(ConnectionProxy {
-                    protocol,
-                    endpoint: proxy_endpoint,
+                    url: proxy_url,
+                    tls_ca_ref: None,
                     credential_ref: Some("route-proxy-e2e".into()),
                 }),
                 jump_hosts: vec![SshJumpHost {

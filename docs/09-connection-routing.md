@@ -9,7 +9,7 @@ Agent: 固定 action + 业务参数
   → session / capability / JSON Schema
   → 独立应用插件（仅持有 broker alias）
   → Core broker 选择 workspace 已绑定连接并解析凭据
-  → 可选 HTTP CONNECT / SOCKS5 → 0–4 个 SSH jump → 上游
+  → 可选 HTTP CONNECT / HTTPS CONNECT / SOCKS5 / SOCKS5 over TLS → 0–4 个 SSH jump → 上游
 ```
 
 SSH 部署当前是已有 Core 固定 action `deploy.image.pull`，不是 shell 工具；Redis 的
@@ -40,8 +40,8 @@ Content-Type: application/json
   "credential_ref": "ssh-target-key",
   "connection_route": {
     "proxy": {
-      "protocol": "socks5",
-      "endpoint": {"host": "proxy.internal", "port": 1080},
+      "url": "socks5s://proxy.internal:1080",
+      "tls_ca_ref": "proxy-ca",
       "credential_ref": "proxy-prod"
     },
     "jump_hosts": [{
@@ -61,10 +61,12 @@ Content-Type: application/json
 的指纹更新变成密码认证降级；两字段可在同一数据库更新中切换。创建时省略认证方式、旧目标
 迁移及旧跳板 JSON 均默认 `password`，未知认证值会被拒绝。
 
-- `proxy.protocol`：`http_connect` / `socks5`；无代理用 `null`。SOCKS5 域名由代理端解析。
+- `proxy.url`：一个代理 URL，scheme 决定协议和是否加密：`http://`（HTTP CONNECT 明文）、`https://`（HTTP CONNECT over TLS）、`socks5://` / `socks5h://`（SOCKS5 明文，域名由代理解析）、`socks5s://` 或 `socks5+tls://`（SOCKS over TLS）。无代理用 `null`。
+- URL 只接受 `scheme://host:port`，不能带 path、query、userinfo；IPv6 用方括号（`socks5s://[::1]:1080`）；省略端口时按 scheme 取 80/443/1080。
+- `proxy.tls_ca_ref`：可选私有 CA 引用，只作用于 `https://` / `socks5s://` 代理跳；未设置时使用系统信任根。证书校验始终开启，不提供跳过校验的开关。
 - `proxy.credential_ref` 可省略；若设置，对应 secret 为 `username:password`。拒绝认证降级。
 - `jump_hosts` 按顺序执行；最多 4 个，不允许重复 host:port。每跳有独立的 `authentication` 与 `credential_ref`。
-- 默认代理认证协议不加密 gateway→proxy 这一段，必须使用可信私网；当前不支持 HTTPS proxy / SOCKS-over-TLS。
+- 使用 `http://` / `socks5://` 时 gateway→proxy 是明文，必须使用可信私网；`https://` / `socks5s://` 由 TLS 保护，但代理之后到目标的网络段不会因此自动加密。
 - 整条建连链路最多 30 秒，部署最多 120 秒；执行中的命令取消后先发送 TERM，保留路由最多 3 秒等待目标退出，然后释放 SSH session。清理是 best-effort，不保证网络中断时远端退出，详见 [取消验收](13-invocation-cancellation-verification.md)。
 - registry password 经 SSH channel stdin 发送，绝不放进 shell command；Docker 配置使用每次调用独立的临时目录，退出清理。
 - registry authority 支持 hostname/IPv4 及可选端口（1–65535），例如 `registry.internal:5000`；不接受 scheme、userinfo 或 path。当前镜像引用字符集不支持 IPv6 registry authority。

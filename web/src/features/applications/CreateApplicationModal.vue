@@ -31,7 +31,7 @@ const emit = defineEmits<{
 const isEditMode = computed(() => !!props.targetToEdit)
 
 type SupportedAppType = 'ssh' | 'mysql' | 'redis' | 'http'
-type ConnectMode = 'direct' | 'http' | 'socket' | 'jumphost'
+type ConnectMode = 'direct' | 'proxy' | 'jumphost'
 type AuthTab = 'password' | 'private_key' | 'vault'
 
 const appType = ref<SupportedAppType>('ssh')
@@ -51,9 +51,9 @@ const hostKeySha256 = ref('')
 const connectMode = ref<ConnectMode>('direct')
 
 // Proxy fields (for http & socket)
-const proxyHost = ref('')
-const proxyPort = ref(8080)
+const proxyUrl = ref('')
 const proxyCredRef = ref('')
+const proxyCaRef = ref('')
 
 // JumpHost fields
 const jumpHost = ref('')
@@ -123,8 +123,7 @@ const workspaceOptions = computed<SelectOption[]>(() =>
 // Options for Connection Mode BaseSelect
 const connectModeOptions = computed<SelectOption[]>(() => [
   { value: 'direct', label: t('Direct'), description: t('Direct TCP connection') },
-  { value: 'http', label: 'Http', description: t('HTTP CONNECT proxy') },
-  { value: 'socket', label: 'Socket', description: t('SOCKS5 proxy') },
+  { value: 'proxy', label: t('Proxy'), description: t('HTTP or SOCKS proxy URL') },
   { value: 'jumphost', label: 'JumpHost', description: t('SSH jump host / bastion') },
 ])
 
@@ -209,9 +208,9 @@ watch(
       port.value = 22
       user.value = 'root'
       connectMode.value = 'direct'
-      proxyHost.value = ''
-      proxyPort.value = 8080
+      proxyUrl.value = ''
       proxyCredRef.value = ''
+      proxyCaRef.value = ''
       jumpHost.value = ''
       jumpPort.value = 22
       jumpUser.value = 'root'
@@ -239,10 +238,10 @@ watch(
 
         const route = props.targetToEdit.connection_route
         if (route?.proxy) {
-          connectMode.value = route.proxy.protocol === 'http_connect' ? 'http' : 'socket'
-          proxyHost.value = route.proxy.endpoint.host
-          proxyPort.value = route.proxy.endpoint.port
+          connectMode.value = 'proxy'
+          proxyUrl.value = route.proxy.url
           proxyCredRef.value = route.proxy.credential_ref || ''
+          proxyCaRef.value = route.proxy.tls_ca_ref || ''
         } else if (route?.jump_hosts?.length) {
           connectMode.value = 'jumphost'
           jumpHost.value = route.jump_hosts[0].endpoint.host
@@ -326,8 +325,9 @@ watch(
 )
 
 function onConnectModeChange(mode: string) {
-  if (mode === 'http') proxyPort.value = 8080
-  else if (mode === 'socket') proxyPort.value = 1080
+  if (mode === 'proxy' && !proxyUrl.value.trim()) {
+    proxyUrl.value = 'http://proxy.internal:8080'
+  }
 }
 
 async function submit() {
@@ -445,30 +445,16 @@ async function submit() {
 
     // Build ConnectionRoute based on connectMode
     let route: ConnectionRoute = { proxy: null, jump_hosts: [] }
-    if (connectMode.value === 'http') {
-      if (!proxyHost.value.trim()) {
-        formError.value = t('Proxy host is required.')
+    if (connectMode.value === 'proxy') {
+      if (!proxyUrl.value.trim()) {
+        formError.value = t('Proxy URL is required.')
         submitting.value = false
         return
       }
       route = {
         proxy: {
-          protocol: 'http_connect',
-          endpoint: { host: proxyHost.value.trim(), port: Number(proxyPort.value) || 8080 },
-          credential_ref: proxyCredRef.value.trim() || null,
-        },
-        jump_hosts: [],
-      }
-    } else if (connectMode.value === 'socket') {
-      if (!proxyHost.value.trim()) {
-        formError.value = t('Proxy host is required.')
-        submitting.value = false
-        return
-      }
-      route = {
-        proxy: {
-          protocol: 'socks5',
-          endpoint: { host: proxyHost.value.trim(), port: Number(proxyPort.value) || 1080 },
+          url: proxyUrl.value.trim(),
+          tls_ca_ref: proxyCaRef.value.trim() || null,
           credential_ref: proxyCredRef.value.trim() || null,
         },
         jump_hosts: [],
@@ -737,48 +723,45 @@ async function submit() {
           />
         </div>
 
-        <!-- Outbound Proxy Nested Panel (Http / Socket) -->
+        <!-- Outbound Proxy Nested Panel -->
         <transition
           enter-active-class="transition duration-150 ease-out"
           enter-from-class="transform -translate-y-2 opacity-0"
           enter-to-class="transform translate-y-0 opacity-100"
         >
           <div
-            v-if="connectMode === 'http' || connectMode === 'socket'"
+            v-if="connectMode === 'proxy'"
             class="grid gap-3 rounded-lg border border-line bg-surface-1 p-3.5 text-xs"
           >
             <div class="flex items-center justify-between">
-              <span class="font-semibold text-ink">
-                {{ connectMode === 'http' ? t('HTTP CONNECT proxy') : t('SOCKS5 proxy') }}
-              </span>
+              <span class="font-semibold text-ink">{{ t('Outbound proxy') }}</span>
               <span class="rounded bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent">
-                {{ connectMode.toUpperCase() }}
+                {{ t('URL') }}
               </span>
-            </div>
-            <div class="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_6rem]">
-              <BaseInput
-                id="create-app-proxy-host"
-                v-model="proxyHost"
-                :label="t('Proxy host')"
-                placeholder="proxy.internal or 10.0.0.1"
-                required
-              />
-              <BaseInput
-                id="create-app-proxy-port"
-                v-model="proxyPort"
-                type="number"
-                :label="t('Proxy port')"
-                placeholder="8080"
-                required
-              />
             </div>
             <BaseInput
-              id="create-app-proxy-cred"
-              v-model="proxyCredRef"
-              :label="t('Proxy credential (optional)')"
-              placeholder="e.g. user:password or cred_ref"
-              :hint="t('Stored secret for proxy authorization.')"
+              id="create-app-proxy-url"
+              v-model="proxyUrl"
+              :label="t('Proxy URL')"
+              placeholder="http://proxy.internal:8080 or https://proxy.internal:443"
+              :hint="t('http:// and socks5:// are plaintext; https:// and socks5s:// use TLS.')"
+              required
             />
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <BaseInput
+                id="create-app-proxy-cred"
+                v-model="proxyCredRef"
+                :label="t('Proxy credential (optional)')"
+                placeholder="e.g. user:password or cred_ref"
+                :hint="t('Stored secret for proxy authorization.')"
+              />
+              <BaseInput
+                id="create-app-proxy-ca"
+                v-model="proxyCaRef"
+                :label="t('Proxy CA ref (optional)')"
+                :hint="t('Private CA bundle for https:// or socks5s:// proxies.')"
+              />
+            </div>
           </div>
         </transition>
 

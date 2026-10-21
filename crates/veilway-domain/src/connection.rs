@@ -75,13 +75,94 @@ pub enum ProxyProtocol {
     Socks5,
 }
 
+/// A proxy URL: `http://host:port`, `https://host:port`, `socks5://host:port`
+/// or `socks5s://host:port`. The scheme alone decides whether this leg uses TLS.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionProxy {
+    pub url: String,
+    /// Optional private CA bundle for an `https`/`socks5s` proxy leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProxy {
     pub protocol: ProxyProtocol,
     pub endpoint: NetworkEndpoint,
-    #[serde(default)]
-    pub credential_ref: Option<String>,
+    pub tls: bool,
+}
+
+impl ConnectionProxy {
+    pub fn parse(&self) -> Result<ParsedProxy, DomainError> {
+        let url = self.url.trim();
+        if url.is_empty()
+            || url.len() > 512
+            || url
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(DomainError::validation("proxy URL is empty or invalid"));
+        }
+        let (scheme, authority) = url
+            .split_once("://")
+            .ok_or_else(|| DomainError::validation("proxy URL must start with a scheme"))?;
+        let (protocol, tls, default_port) = match scheme.to_ascii_lowercase().as_str() {
+            "http" => (ProxyProtocol::HttpConnect, false, 80),
+            "https" => (ProxyProtocol::HttpConnect, true, 443),
+            "socks" | "socks5" | "socks5h" => (ProxyProtocol::Socks5, false, 1080),
+            "socks5s" | "socks5+tls" => (ProxyProtocol::Socks5, true, 1080),
+            _ => {
+                return Err(DomainError::validation(
+                    "proxy scheme must be http, https, socks5 or socks5s",
+                ));
+            }
+        };
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+            return Err(DomainError::validation(
+                "proxy URL must be scheme://host:port without path or userinfo",
+            ));
+        }
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let (host, tail) = rest
+                .split_once(']')
+                .ok_or_else(|| DomainError::validation("proxy IPv6 host is not closed"))?;
+            let port = match tail.strip_prefix(':') {
+                Some(port) => port
+                    .parse::<u16>()
+                    .map_err(|_| DomainError::validation("proxy port is invalid"))?,
+                None if tail.is_empty() => default_port,
+                None => return Err(DomainError::validation("proxy port is invalid")),
+            };
+            (host.to_string(), port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) => {
+                    if host.contains(':') {
+                        return Err(DomainError::validation(
+                            "IPv6 proxy hosts must use brackets",
+                        ));
+                    }
+                    (
+                        host.to_string(),
+                        port.parse::<u16>()
+                            .map_err(|_| DomainError::validation("proxy port is invalid"))?,
+                    )
+                }
+                None => (authority.to_string(), default_port),
+            }
+        };
+        let endpoint = NetworkEndpoint { host, port };
+        endpoint.validate()?;
+        Ok(ParsedProxy {
+            protocol,
+            endpoint,
+            tls,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -112,9 +193,17 @@ impl ConnectionRoute {
             ));
         }
         if let Some(proxy) = &self.proxy {
-            proxy.endpoint.validate()?;
-            if let Some(reference) = &proxy.credential_ref {
+            let parsed = proxy.parse()?;
+            for reference in [proxy.credential_ref.as_ref(), proxy.tls_ca_ref.as_ref()]
+                .into_iter()
+                .flatten()
+            {
                 validate_credential_reference(reference)?;
+            }
+            if !parsed.tls && proxy.tls_ca_ref.is_some() {
+                return Err(DomainError::validation(
+                    "a proxy CA reference requires an https:// or socks5s:// URL",
+                ));
             }
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -165,4 +254,79 @@ pub fn validate_host_key_pin(pin: &str) -> Result<(), DomainError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy(url: &str) -> ConnectionProxy {
+        ConnectionProxy {
+            url: url.into(),
+            tls_ca_ref: None,
+            credential_ref: None,
+        }
+    }
+
+    #[test]
+    fn proxy_url_scheme_selects_protocol_and_tls() {
+        let http = proxy("http://proxy.internal:3128").parse().unwrap();
+        assert_eq!(http.protocol, ProxyProtocol::HttpConnect);
+        assert!(!http.tls);
+        assert_eq!(http.endpoint.port, 3128);
+
+        let https = proxy("https://proxy.internal").parse().unwrap();
+        assert_eq!(https.protocol, ProxyProtocol::HttpConnect);
+        assert!(https.tls);
+        assert_eq!(https.endpoint.port, 443);
+
+        let socks = proxy("socks5://proxy.internal").parse().unwrap();
+        assert_eq!(socks.protocol, ProxyProtocol::Socks5);
+        assert!(!socks.tls);
+        assert_eq!(socks.endpoint.port, 1080);
+
+        let socks_tls = proxy("socks5s://[::1]:1081").parse().unwrap();
+        assert!(socks_tls.tls);
+        assert_eq!(socks_tls.endpoint.host, "::1");
+        assert_eq!(socks_tls.endpoint.port, 1081);
+    }
+
+    #[test]
+    fn proxy_url_rejects_paths_unknown_schemes_and_bad_ports() {
+        for url in [
+            "",
+            "proxy.internal:3128",
+            "ftp://proxy.internal:3128",
+            "http://proxy.internal:3128/path",
+            "http://proxy.internal:0",
+            "http://proxy.internal:99999",
+            "http://:3128",
+            "http://::1:3128",
+        ] {
+            assert!(proxy(url).parse().is_err(), "accepted {url:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_ca_reference_requires_a_tls_scheme() {
+        let route = ConnectionRoute {
+            proxy: Some(ConnectionProxy {
+                url: "http://proxy.internal:3128".into(),
+                tls_ca_ref: Some("proxy-ca".into()),
+                credential_ref: None,
+            }),
+            jump_hosts: vec![],
+        };
+        assert!(route.validate().is_err());
+
+        let route = ConnectionRoute {
+            proxy: Some(ConnectionProxy {
+                url: "https://proxy.internal:3128".into(),
+                tls_ca_ref: Some("proxy-ca".into()),
+                credential_ref: None,
+            }),
+            jump_hosts: vec![],
+        };
+        assert!(route.validate().is_ok());
+    }
 }

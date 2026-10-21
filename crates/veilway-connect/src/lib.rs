@@ -11,6 +11,7 @@ use russh::{
         ssh_key::{Fingerprint, Kdf, certificate::CertType},
     },
 };
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
     collections::BTreeMap,
     pin::Pin,
@@ -22,8 +23,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use veilway_credential::{CredentialProvider, CredentialRef, OutboundRequest};
 use veilway_domain::{
-    ConnectionRoute, DomainError, ErrorCode, NetworkEndpoint, ProxyProtocol, SshAuthentication,
-    validate_credential_reference, validate_host_key_pin, validate_ssh_user,
+    ConnectionProxy, ConnectionRoute, DomainError, ErrorCode, NetworkEndpoint, ProxyProtocol,
+    SshAuthentication, validate_credential_reference, validate_host_key_pin, validate_ssh_user,
 };
 
 pub trait ConnectionStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -451,15 +452,32 @@ impl ConnectionDialer {
             .first()
             .map(|hop| &hop.endpoint)
             .unwrap_or(target);
-        let mut stream: BoxStream = if let Some(proxy) = &route.proxy {
-            let secret = match &proxy.credential_ref {
+        let mut stream: BoxStream = if let Some(configured) = &route.proxy {
+            // The URL scheme is authoritative: http/socks5 stay plaintext while
+            // https/socks5s wrap this leg in TLS.
+            let proxy = configured.parse()?;
+            let secret = match &configured.credential_ref {
                 Some(reference) => Some(self.read_secret(reference, false).await?),
                 None => None,
             };
-            let mut socket =
-                TcpStream::connect((proxy.endpoint.host.as_str(), proxy.endpoint.port))
-                    .await
-                    .map_err(|_| unavailable("proxy connection failed"))?;
+            let socket = TcpStream::connect((proxy.endpoint.host.as_str(), proxy.endpoint.port))
+                .await
+                .map_err(|_| unavailable("proxy connection failed"))?;
+            let mut socket: BoxStream = if proxy.tls {
+                let config = self.proxy_tls_config(configured).await?;
+                let name = ServerName::try_from(proxy.endpoint.host.clone())
+                    .map_err(|_| DomainError::validation("proxy TLS host is invalid"))?;
+                Box::new(
+                    tokio_rustls::TlsConnector::from(config)
+                        .connect(name, socket)
+                        .await
+                        .map_err(|_| {
+                            unavailable("proxy TLS handshake or certificate verification failed")
+                        })?,
+                )
+            } else {
+                Box::new(socket)
+            };
             match proxy.protocol {
                 ProxyProtocol::HttpConnect => {
                     http_connect(&mut socket, first, secret.as_deref()).await?
@@ -468,7 +486,7 @@ impl ConnectionDialer {
                     socks5_connect(&mut socket, first, secret.as_deref()).await?
                 }
             }
-            Box::new(socket)
+            socket
         } else {
             Box::new(
                 TcpStream::connect((first.host.as_str(), first.port))
@@ -499,6 +517,41 @@ impl ConnectionDialer {
             inner: stream,
             _jumps: jumps,
         })
+    }
+
+    async fn proxy_tls_config(
+        &self,
+        proxy: &ConnectionProxy,
+    ) -> Result<Arc<rustls::ClientConfig>, DomainError> {
+        let roots = if let Some(reference) = &proxy.tls_ca_ref {
+            let material = self.read_secret(reference, false).await?;
+            let certs = CertificateDer::pem_slice_iter(material.as_bytes())
+                .take(17)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| DomainError::validation("proxy TLS CA bundle is invalid"))?;
+            if certs.is_empty() || certs.len() > 16 {
+                return Err(DomainError::validation(
+                    "proxy TLS CA bundle requires one to sixteen certificates",
+                ));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in certs {
+                roots
+                    .add(cert)
+                    .map_err(|_| DomainError::validation("proxy TLS CA bundle is invalid"))?;
+            }
+            roots
+        } else {
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+        };
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| DomainError::internal())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Ok(Arc::new(config))
     }
 
     async fn read_secret(&self, reference: &str, ssh: bool) -> Result<String, DomainError> {
@@ -534,11 +587,14 @@ impl ConnectionDialer {
     }
 }
 
-async fn http_connect(
-    socket: &mut TcpStream,
+async fn http_connect<S>(
+    socket: &mut S,
     target: &NetworkEndpoint,
     secret: Option<&str>,
-) -> Result<(), DomainError> {
+) -> Result<(), DomainError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let auth = match secret {
         Some(value) if value.contains(':') => format!(
             "Proxy-Authorization: Basic {}\r\n",
@@ -579,11 +635,14 @@ async fn http_connect(
     Ok(())
 }
 
-async fn socks5_connect(
-    socket: &mut TcpStream,
+async fn socks5_connect<S>(
+    socket: &mut S,
     target: &NetworkEndpoint,
     secret: Option<&str>,
-) -> Result<(), DomainError> {
+) -> Result<(), DomainError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let method = if secret.is_some() { 2 } else { 0 };
     socket
         .write_all(&[5, 1, method])

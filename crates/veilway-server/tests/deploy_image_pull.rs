@@ -1206,7 +1206,7 @@ async fn administrator_can_persist_and_update_workspace_scoped_ssh_routes() {
     let fx = fixture().await;
     let pin = format!("SHA256:{}", "B".repeat(43));
     let route = json!({
-        "proxy": {"protocol": "socks5", "endpoint": {"host": "proxy.internal", "port": 1080}, "credential_ref": "proxy-prod"},
+        "proxy": {"url": "socks5://proxy.internal:1080", "credential_ref": "proxy-prod"},
         "jump_hosts": [{"endpoint": {"host": "bastion.internal", "port": 22}, "user": "deploy", "credential_ref": "bastion-prod", "host_key_sha256": pin, "authentication": "password"}]
     });
     let (status, created) = admin_request(

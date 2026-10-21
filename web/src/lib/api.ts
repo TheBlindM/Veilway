@@ -153,8 +153,8 @@ export type SshAuthentication = 'password' | 'private_key' | 'certificate'
 
 export interface ConnectionRoute {
   proxy: {
-    protocol: 'http_connect' | 'socks5'
-    endpoint: NetworkEndpoint
+    url: string
+    tls_ca_ref?: string | null
     credential_ref?: string | null
   } | null
   jump_hosts: {

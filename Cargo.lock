@@ -4406,12 +4406,16 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "rand_core 0.6.4",
+ "rcgen",
  "russh",
+ "rustls 0.23.45",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls 0.26.5",
  "veilway-credential",
  "veilway-domain",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

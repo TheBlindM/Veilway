@@ -4,24 +4,38 @@ import { computed } from 'vue'
 import type { ConnectionRoute } from '../../lib/api'
 import BaseInput from '../base/BaseInput.vue'
 import BaseButton from '../base/BaseButton.vue'
+import BaseSwitch from '../base/BaseSwitch.vue'
 
 const route = defineModel<ConnectionRoute>({ required: true })
-const proxyMode = computed({
-  get: () => route.value.proxy?.protocol ?? 'none',
-  set: (mode: string) => {
+const useProxy = computed({
+  get: () => route.value.proxy !== null,
+  set: (enabled: boolean) => {
     route.value = {
       ...route.value,
-      proxy:
-        mode === 'none'
-          ? null
-          : {
-              protocol: mode as 'http_connect' | 'socks5',
-              endpoint: route.value.proxy?.endpoint ?? {
-                host: '',
-                port: mode === 'socks5' ? 1080 : 8080,
-              },
-              credential_ref: route.value.proxy?.credential_ref ?? null,
-            },
+      proxy: enabled
+        ? {
+            url: route.value.proxy?.url ?? 'http://proxy.internal:8080',
+            tls_ca_ref: route.value.proxy?.tls_ca_ref ?? null,
+            credential_ref: route.value.proxy?.credential_ref ?? null,
+          }
+        : null,
+    }
+  },
+})
+const proxyUrl = computed({
+  get: () => route.value.proxy?.url ?? '',
+  set: (value: string) => {
+    if (!route.value.proxy) return
+    route.value = { ...route.value, proxy: { ...route.value.proxy, url: value } }
+  },
+})
+const proxyCaRef = computed({
+  get: () => route.value.proxy?.tls_ca_ref ?? '',
+  set: (value: string) => {
+    if (!route.value.proxy) return
+    route.value = {
+      ...route.value,
+      proxy: { ...route.value.proxy, tls_ca_ref: value.trim() || null },
     }
   },
 })
@@ -52,31 +66,27 @@ function moveUp(index: number) {
         )
       }}
     </p>
-    <label class="grid gap-1.5 text-xs text-muted">
-      {{ t('Outbound proxy') }}
-      <select
-        v-model="proxyMode"
-        class="rounded-md border border-line bg-surface-1 px-3 py-2 text-ink"
-      >
-        <option value="none">{{ t('No proxy') }}</option>
-        <option value="http_connect">HTTP CONNECT</option>
-        <option value="socks5">{{ t('SOCKS5 (proxy DNS)') }}</option>
-      </select>
-    </label>
-    <div v-if="route.proxy" class="grid gap-3 sm:grid-cols-3">
-      <BaseInput v-model="route.proxy.endpoint.host" :label="t('Proxy host')" required />
+    <BaseSwitch
+      v-model="useProxy"
+      :label="t('Outbound proxy')"
+      :hint="t('Scheme decides transport: http:// or socks5:// are plaintext, https:// or socks5s:// use TLS.')"
+    />
+    <div v-if="route.proxy" class="grid gap-3 sm:grid-cols-2">
       <BaseInput
-        v-model="route.proxy.endpoint.port"
-        :label="t('Proxy port')"
-        type="number"
-        min="1"
-        max="65535"
+        v-model="proxyUrl"
+        :label="t('Proxy URL')"
+        placeholder="http://proxy.internal:8080"
         required
       />
       <BaseInput
         v-model="route.proxy.credential_ref"
         :label="t('Proxy credential ref')"
         :hint="t('Optional; stored secret is user:password')"
+      />
+      <BaseInput
+        v-model="proxyCaRef"
+        :label="t('Proxy CA ref')"
+        :hint="t('Optional private CA bundle for https:// or socks5s:// proxies.')"
       />
     </div>
     <div

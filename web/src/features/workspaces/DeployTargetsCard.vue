@@ -51,11 +51,8 @@ function normalizeRoute(route: ConnectionRoute): ConnectionRoute {
   return {
     proxy: route.proxy
       ? {
-          ...route.proxy,
-          endpoint: {
-            host: route.proxy.endpoint.host.trim(),
-            port: Number(route.proxy.endpoint.port),
-          },
+          url: route.proxy.url.trim(),
+          tls_ca_ref: route.proxy.tls_ca_ref?.trim() || null,
           credential_ref: route.proxy.credential_ref?.trim() || null,
         }
       : null,
@@ -317,7 +314,7 @@ watch(
             :class="target.host_key_sha256 ? 'text-muted' : 'text-warn'"
           >
             {{ target.host_key_sha256 || t('Host key missing — connections blocked') }}
-            · {{ target.connection_route.proxy?.protocol || t('No proxy') }} ·
+            · {{ target.connection_route.proxy?.url || t('No proxy') }} ·
             {{ target.connection_route.jump_hosts.length }} {{ t('SSH jumps') }}
           </p>
           <div class="flex items-center gap-2">
