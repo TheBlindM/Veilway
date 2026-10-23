@@ -5,6 +5,8 @@ import { currentWorkspace, workspaceState } from '../../app/workspace'
 import {
   api,
   ApiError,
+  type MysqlTarget,
+  type RedisTarget,
   type SshConnectionProposal,
   type SshConsoleApplication,
   type SshConsoleState,
@@ -21,9 +23,13 @@ import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import SshApplicationModal from './SshApplicationModal.vue'
 import SshConnectionProposalModal from './SshConnectionProposalModal.vue'
+import DatabaseApplicationModal from './DatabaseApplicationModal.vue'
+import DatabaseApplicationDetailModal from './DatabaseApplicationDetailModal.vue'
 const router = useRouter(),
   route = useRoute()
 const applications = ref<SshConsoleApplication[]>([])
+const mysqlApps = ref<MysqlTarget[]>([])
+const redisApps = ref<RedisTarget[]>([])
 const credentials = ref<Record<string, string>>({})
 const proposals = ref<SshConnectionProposal[]>([])
 const memberNames = ref<Record<string, string>>({})
@@ -40,6 +46,10 @@ const checkFeedback = ref<{ tone: 'ok' | 'danger'; text: string } | null>(null)
 const editorOpen = ref(false),
   confirmOpen = ref(false),
   proposalOpen = ref(false)
+const dbEditorOpen = ref(false)
+const dbKind = ref<'mysql' | 'redis'>('mysql')
+const dbDetailOpen = ref(false)
+const dbDetail = ref<{ kind: 'mysql' | 'redis'; target: MysqlTarget | RedisTarget } | null>(null)
 const proposalTarget = ref<SshConsoleApplication | null>(null)
 const confirmAction = ref<'delete' | 'trust' | 'restore'>('delete')
 const selected = computed(() => applications.value.find((a) => a.id === selectedId.value))
@@ -70,6 +80,37 @@ const filtered = computed(() =>
       .includes(query.value.trim().toLowerCase()),
   ),
 )
+function matchesQuery(values: string[]) {
+  return values.join(' ').toLowerCase().includes(query.value.trim().toLowerCase())
+}
+const filteredMysql = computed(() =>
+  mysqlApps.value.filter((app) =>
+    matchesQuery([
+      app.name,
+      app.connection.endpoint.host,
+      String(app.connection.endpoint.port),
+      app.connection.database,
+      app.credential_ref,
+    ]),
+  ),
+)
+const filteredRedis = computed(() =>
+  redisApps.value.filter((app) =>
+    matchesQuery([
+      app.name,
+      app.connection.endpoint.host,
+      String(app.connection.endpoint.port),
+      app.connection.key_prefix,
+      app.credential_ref,
+    ]),
+  ),
+)
+const totalFiltered = computed(
+  () => filtered.value.length + filteredMysql.value.length + filteredRedis.value.length,
+)
+const totalApplications = computed(
+  () => applications.value.length + mysqlApps.value.length + redisApps.value.length,
+)
 let generation = 0
 let requestVersion = 0
 async function load() {
@@ -82,14 +123,18 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [apps, creds, pending, members] = await Promise.all([
+    const [apps, creds, pending, members, mysql, redis] = await Promise.all([
       api.listSshConsoleApplications(workspace.slug),
       api.listCredentials(workspace.slug),
       api.listSshConnectionProposals(workspace.slug),
       api.listWorkspaceMembers(workspace.slug),
+      api.listMysqlTargets(workspace.slug),
+      api.listRedisTargets(workspace.slug),
     ])
     if (version !== generation) return
     applications.value = apps
+    mysqlApps.value = mysql
+    redisApps.value = redis
     credentials.value = Object.fromEntries(
       creds.flatMap((c) => [
         [c.id, c.name],
@@ -116,6 +161,8 @@ watch(
     generation++
     requestVersion++
     applications.value = []
+    mysqlApps.value = []
+    redisApps.value = []
     credentials.value = {}
     proposals.value = []
     memberNames.value = {}
@@ -168,6 +215,18 @@ function checkLabel(app: SshConsoleApplication) {
             ? 'Check failed'
             : 'Not checked',
       )
+}
+function openDbCreate(kind: 'mysql' | 'redis') {
+  dbKind.value = kind
+  dbEditorOpen.value = true
+}
+function openDbDetail(kind: 'mysql' | 'redis', target: MysqlTarget | RedisTarget) {
+  dbDetail.value = { kind, target }
+  dbDetailOpen.value = true
+}
+async function dbSaved() {
+  notice.value = t('Application created and enabled.')
+  await load()
 }
 function create() {
   if (busyId.value) return
@@ -356,17 +415,31 @@ function routeSummary(proposal: SshConnectionProposal) {
   <div class="page-container">
     <BasePageHeader
       :title="t('Applications')"
-      :description="t('Manage SSH connections and the access granted to Agents.')"
+      :description="t('Manage SSH, MySQL and Redis applications and the access granted to Agents.')"
       :eyebrow="t('Your applications')"
       ><template #actions
         ><BaseButton variant="secondary" :loading="loading" :disabled="!!busyId" @click="load"
           ><BaseIcon name="refresh" :size="16" />{{ t('Refresh') }}</BaseButton
-        ><BaseButton
-          v-if="currentWorkspace && canEditWorkspace"
-          :disabled="!!busyId"
-          @click="create"
-          ><BaseIcon name="plus" :size="16" />{{ t('New SSH application') }}</BaseButton
-        ></template
+        ><div class="flex flex-wrap items-center gap-2">
+          <BaseButton
+            v-if="currentWorkspace && canEditWorkspace"
+            :disabled="!!busyId"
+            @click="create"
+            ><BaseIcon name="plus" :size="16" />{{ t('New SSH application') }}</BaseButton
+          ><BaseButton
+            v-if="currentWorkspace && canEditWorkspace"
+            variant="secondary"
+            :disabled="!!busyId"
+            @click="openDbCreate('mysql')"
+            ><BaseIcon name="plus" :size="16" />{{ t('New MySQL application') }}</BaseButton
+          ><BaseButton
+            v-if="currentWorkspace && canEditWorkspace"
+            variant="secondary"
+            :disabled="!!busyId"
+            @click="openDbCreate('redis')"
+            ><BaseIcon name="plus" :size="16" />{{ t('New Redis application') }}</BaseButton
+          >
+        </div></template
       ></BasePageHeader
     >
     <p
@@ -412,13 +485,24 @@ function routeSummary(proposal: SshConnectionProposal) {
       }}</RouterLink></EmptyState
     >
     <EmptyState
-      v-else-if="!filtered.length"
-      :title="t(applications.length ? 'No matching applications' : 'No applications yet')"
-      :hint="t('Add a SSH connection and verify it before granting access.')"
-      ><BaseButton v-if="canEditWorkspace" class="mt-4" @click="create">{{
-        t('New SSH application')
-      }}</BaseButton></EmptyState
+      v-else-if="!totalApplications"
+      :title="t('No applications yet')"
+      :hint="t('Add an SSH, MySQL or Redis connection and grant access.')"
+      ><div v-if="canEditWorkspace" class="mt-4 flex flex-wrap justify-center gap-2">
+        <BaseButton @click="create">{{ t('New SSH application') }}</BaseButton>
+        <BaseButton variant="secondary" @click="openDbCreate('mysql')">{{
+          t('New MySQL application')
+        }}</BaseButton>
+        <BaseButton variant="secondary" @click="openDbCreate('redis')">{{
+          t('New Redis application')
+        }}</BaseButton>
+      </div></EmptyState
     >
+    <EmptyState
+      v-else-if="!totalFiltered"
+      :title="t('No matching applications')"
+      :hint="t('Adjust the search to find another application.')"
+    />
     <ul
       v-else
       class="card-grid"
@@ -464,6 +548,60 @@ function routeSummary(proposal: SshConnectionProposal) {
           >
         </button>
       </li>
+      <li v-for="app in filteredMysql" :key="'mysql-' + app.id">
+        <button class="application-card" @click="openDbDetail('mysql', app)">
+          <span class="flex items-start justify-between gap-3">
+            <span
+              class="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-accent-dim font-mono text-[11px] font-semibold text-accent"
+              >DB</span
+            ><span
+              class="rounded-md px-2 py-1 text-[10px] font-semibold"
+              :class="app.policy.enabled ? 'bg-accent-dim text-accent' : 'bg-surface-2 text-muted'"
+              >{{ app.policy.enabled ? t('Enabled') : t('Disabled') }}</span
+            >
+          </span>
+          <h2 class="mt-4 break-words text-base font-semibold">{{ app.name }}</h2>
+          <p class="mt-3 break-all font-mono text-xs text-muted">
+            {{ app.connection.endpoint.host }}:{{ app.connection.endpoint.port }}
+          </p>
+          <p class="mt-2 break-words text-xs text-muted">
+            {{ app.connection.database }} ·
+            {{ credentials[app.credential_ref] || app.credential_ref }}
+          </p>
+          <span
+            class="mt-auto flex items-center justify-between gap-3 border-t border-line pt-4 text-xs"
+            ><span class="inline-flex items-center gap-1.5 text-muted">{{ t('MySQL') }}</span
+            ><span class="text-accent">{{ t('Manage application') }} ↗</span></span
+          >
+        </button>
+      </li>
+      <li v-for="app in filteredRedis" :key="'redis-' + app.id">
+        <button class="application-card" @click="openDbDetail('redis', app)">
+          <span class="flex items-start justify-between gap-3">
+            <span
+              class="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-accent-dim font-mono text-[11px] font-semibold text-accent"
+              >KV</span
+            ><span
+              class="rounded-md px-2 py-1 text-[10px] font-semibold"
+              :class="app.policy.enabled ? 'bg-accent-dim text-accent' : 'bg-surface-2 text-muted'"
+              >{{ app.policy.enabled ? t('Enabled') : t('Disabled') }}</span
+            >
+          </span>
+          <h2 class="mt-4 break-words text-base font-semibold">{{ app.name }}</h2>
+          <p class="mt-3 break-all font-mono text-xs text-muted">
+            {{ app.connection.endpoint.host }}:{{ app.connection.endpoint.port }}
+          </p>
+          <p class="mt-2 break-words text-xs text-muted">
+            {{ app.connection.key_prefix }} ·
+            {{ credentials[app.credential_ref] || app.credential_ref }}
+          </p>
+          <span
+            class="mt-auto flex items-center justify-between gap-3 border-t border-line pt-4 text-xs"
+            ><span class="inline-flex items-center gap-1.5 text-muted">{{ t('Redis') }}</span
+            ><span class="text-accent">{{ t('Manage application') }} ↗</span></span
+          >
+        </button>
+      </li>
     </ul>
     <SshApplicationModal
       v-if="currentWorkspace"
@@ -479,6 +617,21 @@ function routeSummary(proposal: SshConnectionProposal) {
       :workspace="currentWorkspace"
       :target="proposalTarget"
       @submitted="proposalSubmitted"
+    />
+    <DatabaseApplicationModal
+      v-if="currentWorkspace"
+      v-model="dbEditorOpen"
+      :workspace="currentWorkspace"
+      :kind="dbKind"
+      @saved="dbSaved"
+    />
+    <DatabaseApplicationDetailModal
+      v-if="currentWorkspace"
+      v-model="dbDetailOpen"
+      :workspace="currentWorkspace"
+      :kind="dbDetail?.kind || 'mysql'"
+      :target="dbDetail?.target || null"
+      @changed="load"
     />
     <BaseModal v-model="detailOpen" :title="selected?.name || t('SSH connection')" size="2xl"
       ><div v-if="selected" class="grid gap-5">

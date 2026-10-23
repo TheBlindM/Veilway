@@ -67,6 +67,11 @@ function fixture() {
       if (path.endsWith('/members')) return json([member(slug === 'second' ? 'two' : 'one')])
       if (path.endsWith('/credentials') && init?.method !== 'POST')
         return json([{ id: 'shared', name: 'shared SSH key', kind: 'keypair' }])
+      if (
+        (path.endsWith('/mysql-targets') || path.endsWith('/redis-targets')) &&
+        init?.method !== 'POST'
+      )
+        return json([])
       const body = JSON.parse(String(init?.body || '{}'))
       requests.push({ path, body })
       if (path.endsWith('/credentials') && init?.method === 'POST')

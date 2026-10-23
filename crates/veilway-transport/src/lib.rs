@@ -132,11 +132,19 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
         .route("/workspaces/{slug}/applications", get(applications::list))
         .route(
             "/workspaces/{slug}/mysql-targets",
-            post(applications::create_mysql),
+            post(applications::create_mysql).get(applications::list_mysql_targets),
+        )
+        .route(
+            "/workspaces/{slug}/mysql-targets/{id}",
+            axum::routing::delete(applications::delete_mysql_target),
         )
         .route(
             "/workspaces/{slug}/redis-targets",
-            post(applications::create_redis),
+            post(applications::create_redis).get(applications::list_redis_targets),
+        )
+        .route(
+            "/workspaces/{slug}/redis-targets/{id}",
+            axum::routing::delete(applications::delete_redis_target),
         )
         .route(
             "/workspaces/{slug}/applications/{id}/policy",

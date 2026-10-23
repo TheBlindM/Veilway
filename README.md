@@ -208,8 +208,8 @@ Agent JWT/DPoP 实现及当前验证范围见 [身份验收](docs/36-agent-jwt-d
 - [x] 独立 Redis 只读插件：`project.cache.get`、workspace 连接绑定、ACL 凭据、固定 key namespace、默认 TLS、复用代理/SSH 跳板；不提供任意 Redis command
 - [x] Redis 私有 CA / mTLS：仅 Core 解析证书与私钥引用；通过证书错误负例和 Agent → SOCKS5 → SSH → mTLS 测试；真实 Redis 8.0.5 另行验证 ACL 密码轮换和撤权
 - [x] 独立 MySQL 只读插件：`orders.recent.list`、管理员声明式 read plan、预编译参数、workspace 隔离与绑定恢复、两类代理 → SSH → mTLS；MySQL 8.4.11 实测包含视图 grants、密码轮换与账号撤权，见 `plugins/mysql/README.md`
-- [x] MySQL/Redis 应用直通：`mysql.exec` / `redis.exec`、应用级操作授权、SQL 与命令原样转发、单条/大小/结果上限、超时不重试、文本审计；MySQL/Redis 应用创建 API；执行器已在 Docker MySQL 8.4.11 / Redis 7.0.15 实测，见[契约](docs/65-database-passthrough-contract.md)与[验收](docs/66-live-database-passthrough-verification.md)
-- [ ] MySQL/Redis 应用控制台创建表单与连接检测、应用删除、HTTP/MCP 全链路真实实例验收
+- [x] MySQL/Redis 应用直通：`mysql.exec` / `redis.exec`、应用级操作授权、SQL 与命令原样转发、单条/大小/结果上限、超时不重试、文本审计；MySQL/Redis 应用创建、列出、启停与删除 API 及控制台入口；执行器已在 Docker MySQL 8.4.11 / Redis 7.0.15 实测，见[契约](docs/65-database-passthrough-contract.md)与[验收](docs/66-live-database-passthrough-verification.md)
+- [ ] MySQL/Redis 应用连接检测与编辑、HTTP/MCP 全链路真实实例验收
 - [x] 实际 Docker plugin sandbox：非 root/只读/断网/资源限制内核断言，正常停止/超时/取消/Host 释放的容器清理；范围及启动波动见 `docs/11-container-sandbox-verification.md`
 - [x] 容器持久 owner 与恢复：Core SIGKILL 重启回收、暂时不可达重试和延迟创建补偿，保留活动实例
 - [x] 可选 rootless 服务端预检：启动和插件重启时检查 Docker/Podman 报告，未知状态拒绝；真实 rootless 内核验收仍待完成

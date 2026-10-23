@@ -1170,6 +1170,51 @@ impl DatabaseStore {
         rows.into_iter().map(row_to_redis_target).collect()
     }
 
+    pub async fn delete_redis_target(
+        &self,
+        workspace_id: WorkspaceId,
+        id: ConnectorId,
+    ) -> Result<(), DomainError> {
+        let mut tx = self.begin_credential_change(workspace_id).await?;
+        let workspace = workspace_id.to_string();
+        let id = id.to_string();
+        sqlx::query(
+            "DELETE FROM redis_application_policies WHERE workspace_id = $1 AND target_id = $2",
+        )
+        .bind(&workspace)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM member_application_grants WHERE workspace_id = $1 AND application_id = $2",
+        )
+        .bind(&workspace)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM workspace_resource_creators WHERE workspace_id = $1 AND resource_id = $2",
+        )
+        .bind(&workspace)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let res = sqlx::query("DELETE FROM redis_targets WHERE workspace_id = $1 AND id = $2")
+            .bind(&workspace)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::not_found("application not found"));
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
     pub async fn get_redis_target(
         &self,
         workspace_id: WorkspaceId,
@@ -1230,6 +1275,51 @@ impl DatabaseStore {
         .await
         .map_err(db_err)?;
         rows.into_iter().map(row_to_mysql_target).collect()
+    }
+
+    pub async fn delete_mysql_target(
+        &self,
+        workspace_id: WorkspaceId,
+        id: ConnectorId,
+    ) -> Result<(), DomainError> {
+        let mut tx = self.begin_credential_change(workspace_id).await?;
+        let workspace = workspace_id.to_string();
+        let id = id.to_string();
+        sqlx::query(
+            "DELETE FROM mysql_application_policies WHERE workspace_id = $1 AND target_id = $2",
+        )
+        .bind(&workspace)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM member_application_grants WHERE workspace_id = $1 AND application_id = $2",
+        )
+        .bind(&workspace)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM workspace_resource_creators WHERE workspace_id = $1 AND resource_id = $2",
+        )
+        .bind(&workspace)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let res = sqlx::query("DELETE FROM mysql_targets WHERE workspace_id = $1 AND id = $2")
+            .bind(&workspace)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::not_found("application not found"));
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn get_mysql_target(

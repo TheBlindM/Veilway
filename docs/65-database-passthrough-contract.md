@@ -53,7 +53,7 @@ Redis 直通不重写 key：`key_prefix` 只用于插件固定动作 `redis.get`
 
 | 能力 | 位置 |
 | --- | --- |
-| MySQL/Redis 应用创建 API | [`applications.rs`](../crates/veilway-transport/src/applications.rs) |
+| MySQL/Redis 应用创建/列出/删除 API 与控制台入口 | [`applications.rs`](../crates/veilway-transport/src/applications.rs)、[`ApplicationsPage.vue`](../web/src/features/applications/ApplicationsPage.vue) |
 | `mysql.exec` 直通 | [`executor.rs`](../crates/veilway-mysql/src/executor.rs) |
 | `redis.exec` 直通 | [`redis_protocol.rs`](../crates/veilway-server/src/redis_protocol.rs) |
 | MCP 操作与审计 | [`veilway-mcp/applications.rs`](../crates/veilway-mcp/src/applications.rs) |
@@ -64,7 +64,7 @@ Redis 直通不重写 key：`key_prefix` 只用于插件固定动作 `redis.get`
 ## 7. 已知限制
 
 - 执行器已有真实实例验收；HTTP/MCP 全链路、TLS/代理/跳板矩阵仍未验收。
-- 控制台创建表单、连接检测、应用删除尚未实现；创建目前走管理 API。
+- 控制台已支持 MySQL/Redis 应用创建、列出、启停和删除；连接检测与编辑尚未实现。
 - SQL 文本进入审计正文，保留期与脱敏策略沿用现有执行日志。
 - 网关不解析 SQL；多语句在驱动层被拆开之前就被拒绝，但存储过程等单条多语句语义仍由上游决定。
 - Redis 未实现 `redis.get` 之外固定动作的新增；插件路径保持原有固定 action。

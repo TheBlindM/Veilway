@@ -320,6 +320,34 @@ export interface MysqlPluginConnection {
 
 export type PluginConnection = RedisPluginConnection | MysqlPluginConnection
 
+export interface MysqlTarget {
+  id: string
+  name: string
+  connection: MysqlPluginConnection
+  credential_ref: string
+  policy: ApplicationPolicy
+}
+
+export interface RedisTarget {
+  id: string
+  name: string
+  connection: RedisPluginConnection
+  credential_ref: string
+  policy: ApplicationPolicy
+}
+
+export interface CreateMysqlTargetInput {
+  name: string
+  credential_ref: string
+  connection: MysqlPluginConnection
+}
+
+export interface CreateRedisTargetInput {
+  name: string
+  credential_ref: string
+  connection: RedisPluginConnection
+}
+
 export interface CreateSshTargetInput {
   managed?: boolean
   expected_version?: number
@@ -703,6 +731,38 @@ export const api = {
     request<ApplicationSummary[]>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications`,
+    ),
+  listMysqlTargets: (slug: string) =>
+    request<MysqlTarget[]>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/mysql-targets`,
+    ),
+  createMysqlTarget: (slug: string, input: CreateMysqlTargetInput) =>
+    request<ApplicationSummary>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/mysql-targets`,
+      input,
+    ),
+  deleteMysqlTarget: (slug: string, id: string) =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/mysql-targets/${encodeURIComponent(id)}`,
+    ),
+  listRedisTargets: (slug: string) =>
+    request<RedisTarget[]>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/redis-targets`,
+    ),
+  createRedisTarget: (slug: string, input: CreateRedisTargetInput) =>
+    request<ApplicationSummary>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/redis-targets`,
+      input,
+    ),
+  deleteRedisTarget: (slug: string, id: string) =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/redis-targets/${encodeURIComponent(id)}`,
     ),
   setApplicationPolicy: (
     slug: string,
