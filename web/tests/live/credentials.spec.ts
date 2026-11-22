@@ -39,6 +39,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
         VEILWAY_DEV_MODE: 'yes', // Supported config alias must also enable the local vault key.
         VEILWAY_LISTEN_ADDR: `127.0.0.1:${address.port}`,
         VEILWAY_DATABASE_URL: `sqlite://${join(directory, 'gateway.db')}`,
+        VEILWAY_ADMIN_AUTH_MODE: 'bootstrap',
         VEILWAY_ADMIN_TOKEN: token,
         VEILWAY_AGENT_AUDIENCE: 'https://gateway.test',
         VEILWAY_WEB_DIST: join(repository, 'web/dist'),
@@ -81,7 +82,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     await page.getByRole('textbox', { name: 'Admin token', exact: true }).fill(token)
     await page.getByRole('button', { name: 'Sign in', exact: true }).click()
     await expect(page).toHaveURL(`${origin}/applications`)
-    await page.goto(`${origin}/workspaces/credentials-live`)
+    await page.goto(`${origin}/credentials`)
     const card = page.getByRole('region', { name: 'Credentials', exact: true })
     await card.getByRole('button', { name: 'New credential', exact: true }).click()
     let dialog = page.getByRole('dialog', { name: 'Create credential', exact: true })
@@ -101,13 +102,6 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     expect(JSON.stringify(summaries)).not.toContain(password)
     expect(await readFile(join(directory, 'gateway.db'), 'utf8')).not.toContain(password)
     expect((await stat(join(directory, '.veilway/master.key'))).mode & 0o777).toBe(0o600)
-    // A stored credential is immediately available in the sibling target selector.
-    await page.getByRole('button', { name: 'New target', exact: true }).click()
-    const picker = page.getByRole('combobox', {
-      name: 'Choose from workspace credentials',
-      exact: true,
-    })
-    await expect(picker.getByRole('option', { name: /shared-password/ })).toHaveCount(1)
     // Bind two distinct nodes to the same credential, then validate reference protection.
     for (const name of ['node-one', 'node-two']) {
       expect(
@@ -136,17 +130,14 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     await dialog.locator('input[type="password"]').fill(rotated)
     await dialog.getByRole('button', { name: 'Save changes', exact: true }).click()
     await expect(dialog).not.toBeVisible()
-    await card.getByRole('button', { name: 'Reveal', exact: true }).click()
-    dialog = page.getByRole('dialog', { name: 'Reveal credential: shared-password', exact: true })
-    await expect(dialog.getByText(/credential.reveal/)).toBeVisible()
-    await expect(dialog.locator('input[readonly]')).toHaveCount(0)
-    const reveal = page.waitForResponse((r) => r.url().endsWith(`/credentials/${id}/reveal`))
-    await dialog.getByRole('button', { name: 'Confirm and reveal', exact: true }).click()
-    const revealed = await reveal
-    expect(revealed.headers()['cache-control']).toContain('no-store')
-    await expect(dialog.locator('input[readonly]')).toHaveValue(rotated)
-    await dialog.getByRole('button', { name: 'Close', exact: true }).click()
-    await expect(page.locator('input[readonly]')).toHaveCount(0)
+    // V1 never exposes saved material, and the console has no reveal action.
+    await expect(card.getByRole('button', { name: 'Reveal', exact: true })).toHaveCount(0)
+    const reveal = await request.post(
+      `${origin}/api/v1/workspaces/credentials-live/credentials/${id}/reveal`,
+      { headers, data: {} },
+    )
+    expect(reveal.status()).toBe(403)
+    expect(await reveal.text()).not.toContain(rotated)
     const database = new DatabaseSync(join(directory, 'gateway.db'), { readOnly: true })
     try {
       const events = database
@@ -154,8 +145,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
           "SELECT action, subject, request_id FROM admin_auth_events WHERE action = 'credential.reveal'",
         )
         .all()
-      expect(events).toHaveLength(1)
-      expect(JSON.stringify(events)).not.toContain(rotated)
+      expect(events).toHaveLength(0)
     } finally {
       database.close()
     }

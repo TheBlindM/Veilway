@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../../lib/i18n'
 import LocaleSwitcher from '../../components/base/LocaleSwitcher.vue'
-import { computed, onMounted, ref, useId } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, useId } from 'vue'
 import BaseCard from '../../components/base/BaseCard.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
@@ -9,10 +9,13 @@ import BaseSwitch from '../../components/base/BaseSwitch.vue'
 import { useTheme } from '../../lib/theme'
 import { authState } from '../../lib/auth-session'
 import { api } from '../../lib/api'
-import ExecutionLogSettings from './ExecutionLogSettings.vue'
+import { RouterLink } from 'vue-router'
 
 const { preference, resolved, setTheme } = useTheme()
 const themeGroup = useId()
+const currentSection = ref('settings-account')
+let sectionObserver: IntersectionObserver | undefined
+const visibleSections = new Set<string>()
 const options = [
   { value: 'light', label: 'Light', icon: 'sun' },
   { value: 'dark', label: 'Dark', icon: 'moon' },
@@ -29,9 +32,9 @@ const settingsMessage = ref('')
 const settingsError = ref('')
 
 const sections = computed(() => [
+  { id: 'settings-account', label: 'Account security' },
   { id: 'settings-appearance', label: 'Appearance' },
   { id: 'settings-language', label: 'Language' },
-  { id: 'settings-logging', label: 'Workspace logs' },
   ...(isAdmin.value ? [{ id: 'settings-platform', label: 'Platform settings' }] : []),
 ])
 
@@ -70,42 +73,66 @@ async function toggleRegistration(val: boolean) {
 }
 
 onMounted(() => {
+  sectionObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) visibleSections.add(entry.target.id)
+        else visibleSections.delete(entry.target.id)
+      }
+      const nearest = sections.value.find((section) => visibleSections.has(section.id))
+      if (nearest) currentSection.value = nearest.id
+    },
+    { root: document.getElementById('main-content'), threshold: 0, rootMargin: '0px 0px -55% 0px' },
+  )
+  for (const section of sections.value) {
+    const element = document.getElementById(section.id)
+    if (element) sectionObserver.observe(element)
+  }
   if (isAdmin.value) {
     void fetchSettings()
   }
 })
+onBeforeUnmount(() => sectionObserver?.disconnect())
 </script>
 
 <template>
   <div class="page-container">
-    <BasePageHeader
-      :title="t('Settings')"
-      :description="t('Make this workspace comfortable to use.')"
-      :eyebrow="t('Your console')"
-    />
+    <BasePageHeader :title="t('Settings')" />
     <div class="grid items-start gap-6 xl:grid-cols-[200px_1fr]">
       <!-- Section index replaces duplicate left-hand headings, which repeated the
            card titles one column over. -->
-      <nav
-        :aria-label="t('Settings sections')"
-        class="xl:sticky xl:top-2 xl:-mt-1"
-      >
+      <nav :aria-label="t('Settings sections')" class="xl:sticky xl:top-2 xl:-mt-1">
         <ul class="flex flex-wrap gap-1.5 xl:flex-col xl:gap-1">
           <li v-for="section in sections" :key="section.id">
             <a
               :href="`#${section.id}`"
-              class="inline-flex min-h-11 w-full items-center rounded-lg px-3 text-xs font-medium text-muted transition hover:bg-surface-2 hover:text-ink xl:min-h-9"
+              class="inline-flex min-h-11 w-full items-center rounded-lg px-3 text-sm font-medium transition hover:bg-surface-2 xl:min-h-9"
+              :class="
+                currentSection === section.id
+                  ? 'bg-accent-dim text-accent'
+                  : 'text-muted hover:text-ink'
+              "
+              :aria-current="currentSection === section.id ? 'location' : undefined"
+              @click="currentSection = section.id"
               >{{ t(section.label) }}</a
             >
           </li>
         </ul>
       </nav>
       <div class="grid gap-6">
-        <BaseCard
-          id="settings-appearance"
-          :title="t('Color theme')"
-          :description="t('Choose how Veilway looks on this device.')"
-        >
+        <BaseCard id="settings-account" :title="t('Account security')">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <p class="max-w-xl text-sm leading-relaxed text-muted">
+              {{ t('Manage your password, passkeys, two-step verification and account deletion.') }}
+            </p>
+            <RouterLink
+              to="/settings/security"
+              class="inline-flex min-h-10 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-1 px-4 py-2 text-sm font-semibold text-ink shadow-sm transition hover:bg-surface-2"
+              >{{ t('Open security settings') }}</RouterLink
+            >
+          </div>
+        </BaseCard>
+        <BaseCard id="settings-appearance" :title="t('Color theme')">
           <fieldset>
             <legend class="sr-only">{{ t('Color theme') }}</legend>
             <div class="grid grid-cols-3 gap-2 sm:gap-4">
@@ -160,38 +187,17 @@ onMounted(() => {
                   )
                 }}
               </p>
-              <p class="mt-1 text-xs leading-relaxed text-muted">
-                {{ t('Your preference is saved in this browser.') }}
-              </p>
             </div>
           </div>
         </BaseCard>
-        <BaseCard
-          id="settings-language"
-          :title="t('Language')"
-          :description="t('Choose the language used throughout the console.')"
-        >
+        <BaseCard id="settings-language" :title="t('Language')">
           <LocaleSwitcher />
-          <p class="mt-3 text-xs leading-relaxed text-muted">
-            {{ t('Changes apply immediately and are saved in this browser.') }}
-          </p>
         </BaseCard>
-        <ExecutionLogSettings id="settings-logging" />
-        <BaseCard
-          v-if="isAdmin"
-          id="settings-platform"
-          :title="t('User registration')"
-          :description="t('Control whether new users can register on the login page.')"
-        >
+        <BaseCard v-if="isAdmin" id="settings-platform" :title="t('User registration')">
           <div class="space-y-4">
             <BaseSwitch
               :model-value="allowRegistration"
               :label="t('Allow user registration')"
-              :hint="
-                t(
-                  'When enabled, anyone can create an account and personal workspace on the sign-in page. When disabled, users can only join via workspace invitations or admin creation.',
-                )
-              "
               :disabled="loadingSettings || savingSettings"
               @update:model-value="toggleRegistration"
             />

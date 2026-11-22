@@ -18,7 +18,7 @@ const inputId = computed(() => props.id || generatedId)
 </script>
 <template>
   <div class="min-w-0" :class="$attrs.class">
-    <label :for="inputId" class="mb-2 block text-xs font-semibold text-ink"
+    <label :for="inputId" class="field-label"
       >{{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span></label
     >
     <textarea
@@ -39,7 +39,7 @@ const inputId = computed(() => props.id || generatedId)
     <p
       v-if="error || hint"
       :id="`${inputId}-help`"
-      class="mt-1 text-xs"
+      class="field-hint"
       :class="error ? 'text-danger' : 'text-muted'"
       :role="error ? 'alert' : undefined"
     >

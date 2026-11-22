@@ -6,22 +6,30 @@ import {
   ApiError,
   type CredentialSummary,
   type CredentialKind,
-  type CredentialData,
+  type CredentialUsage,
 } from '../../lib/api'
-import { canEditWorkspace, ownsWorkspace } from '../../app/workspace'
+import { canEditScope, ownsScope, workspaceState } from '../../app/workspace'
 import { authState } from '../../lib/auth-session'
 import { principalLabel } from '../../lib/principal'
+import BaseFeedback from '../../components/base/BaseFeedback.vue'
+import BaseIcon from '../../components/base/BaseIcon.vue'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseCard from '../../components/base/BaseCard.vue'
-import BaseInput from '../../components/base/BaseInput.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
-import BaseSegmented from '../../components/base/BaseSegmented.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
-import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
+import CredentialEditorModal from './CredentialEditorModal.vue'
 
-const props = defineProps<{ slug: string; referenceRevision?: number }>()
+const props = withDefaults(
+  defineProps<{ slug: string; referenceRevision?: number; heading?: boolean }>(),
+  { heading: true },
+)
+const workspace = computed(() =>
+  workspaceState.workspaces.find((scope) => scope.slug === props.slug),
+)
+const canEditWorkspace = computed(() => canEditScope(workspace.value))
+const ownsWorkspace = computed(() => ownsScope(workspace.value))
 const emit = defineEmits<{ error: [message: string]; changed: [] }>()
 
 const credentials = ref<CredentialSummary[]>([])
@@ -32,46 +40,25 @@ const actionNotice = ref('')
 
 // Create Modal State
 const showCreateModal = ref(false)
-const creating = ref(false)
-const createError = ref('')
 const editingCred = ref<CredentialSummary | null>(null)
-const rotateMaterial = ref(false)
 
-const formKind = ref<string>('password')
-const formName = ref('')
-const formDescription = ref('')
-
-// Password fields
-const formUsername = ref('')
-const formPassword = ref('')
-
-// Keypair fields
-const formPrivateKey = ref('')
-const formPassphrase = ref('')
-const formPublicKey = ref('')
-
-// Token fields
-const formSecret = ref('')
-
-// Certificate fields
-const formClientCert = ref('')
-const formCertPrivateKey = ref('')
-const formCaCert = ref('')
-
-const kindOptions = computed(() => [
-  { value: 'password', label: t('Password') },
-  { value: 'keypair', label: t('Keypair') },
-  { value: 'token', label: t('Token') },
-  { value: 'certificate', label: t('Certificate') },
-])
-
-// Reveal Modal State
-const showRevealModal = ref(false)
-const revealingCred = ref<CredentialSummary | null>(null)
-const revealedData = ref<CredentialData | null>(null)
-const revealing = ref(false)
-const revealError = ref('')
 const copiedField = ref('')
+// Credential status changes never remove a binding; they only stop new
+// authentications until the owner re-enables the credential.
+const statusTarget = ref<CredentialSummary | null>(null)
+const statusNext = ref(false)
+const statusBusy = ref(false)
+const statusError = ref('')
+const showStatusModal = ref(false)
+// Dependencies are fetched before deletion so the refusal is explainable.
+const deleteUsage = ref<CredentialUsage | null>(null)
+const deleteUsageLoading = ref(false)
+// Usage details show applications and the shared spaces they reached.
+const showUsageModal = ref(false)
+const usageCred = ref<CredentialSummary | null>(null)
+const usage = ref<CredentialUsage | null>(null)
+const usageLoading = ref(false)
+const usageError = ref('')
 
 // Delete Modal State
 const showDeleteModal = ref(false)
@@ -80,25 +67,28 @@ const deleting = ref(false)
 const deleteError = ref('')
 
 let loadVersion = 0
-let createVersion = 0
-let revealVersion = 0
+let statusVersion = 0
 let deleteVersion = 0
+let usageVersion = 0
 
 function clearSensitiveState() {
-  ++createVersion
-  ++revealVersion
+  ++statusVersion
   ++deleteVersion
+  ++usageVersion
   showCreateModal.value = false
-  showRevealModal.value = false
+  showStatusModal.value = false
   showDeleteModal.value = false
-  resetCreateForm()
+  showUsageModal.value = false
   editingCred.value = null
-  revealingCred.value = null
+  statusTarget.value = null
   deletingCred.value = null
-  revealedData.value = null
+  deleteUsage.value = null
+  usageCred.value = null
+  usage.value = null
+  usageLoading.value = false
+  usageError.value = ''
   copiedField.value = ''
-  creating.value = false
-  revealing.value = false
+  statusBusy.value = false
   deleting.value = false
 }
 onBeforeUnmount(() => {
@@ -106,25 +96,12 @@ onBeforeUnmount(() => {
   clearSensitiveState()
 })
 watch(
-  showCreateModal,
+  showStatusModal,
   (open) => {
     if (!open) {
-      ++createVersion
-      resetCreateForm()
-      editingCred.value = null
-      creating.value = false
-    }
-  },
-  { flush: 'sync' },
-)
-watch(
-  showRevealModal,
-  (open) => {
-    if (!open) {
-      ++revealVersion
-      revealedData.value = null
-      revealingCred.value = null
-      revealing.value = false
+      ++statusVersion
+      statusTarget.value = null
+      statusBusy.value = false
       copiedField.value = ''
     }
   },
@@ -136,6 +113,8 @@ watch(
     if (!open) {
       ++deleteVersion
       deletingCred.value = null
+      deleteUsage.value = null
+      deleteUsageLoading.value = false
       deleting.value = false
     }
   },
@@ -167,165 +146,107 @@ async function load() {
   }
 }
 
-function resetCreateForm() {
-  formKind.value = 'password'
-  formName.value = ''
-  formDescription.value = ''
-  formUsername.value = ''
-  formPassword.value = ''
-  formPrivateKey.value = ''
-  formPassphrase.value = ''
-  formPublicKey.value = ''
-  formSecret.value = ''
-  formClientCert.value = ''
-  formCertPrivateKey.value = ''
-  formCaCert.value = ''
-  createError.value = ''
-}
-
 function openCreateModal() {
-  resetCreateForm()
   editingCred.value = null
   showCreateModal.value = true
 }
 
 function openEditModal(cred: CredentialSummary) {
-  resetCreateForm()
   editingCred.value = cred
-  rotateMaterial.value = false
-  formName.value = cred.name
-  formDescription.value = cred.description ?? ''
-  formKind.value = cred.kind
   showCreateModal.value = true
 }
 
-async function handleCreate() {
-  if (creating.value) return
-  const version = ++createVersion
-  const slug = props.slug
+function handleCredentialSaved(created: CredentialSummary) {
   const editing = editingCred.value
-  const writeMaterial = !editing || rotateMaterial.value
-  createError.value = ''
-  const name = formName.value.trim()
-  if (!name) {
-    createError.value = t('Name is required.')
-    return
-  }
+  if (editing) credentials.value = credentials.value.map((c) => (c.id === created.id ? created : c))
+  else credentials.value.push(created)
+  actionNotice.value = t(
+    editing
+      ? 'Credential "{name}" updated successfully.'
+      : 'Credential "{name}" created successfully.',
+    { name: created.name },
+  )
+  emit('changed')
+}
 
-  let data: Record<string, unknown> = {}
-  if (writeMaterial && formKind.value === 'password') {
-    if (!formPassword.value) {
-      createError.value = t('Password is required.')
-      return
-    }
-    data = {
-      type: 'password',
-      username: formUsername.value.trim() || undefined,
-      password: formPassword.value,
-    }
-  } else if (writeMaterial && formKind.value === 'keypair') {
-    if (!formPrivateKey.value.trim()) {
-      createError.value = t('Private key is required.')
-      return
-    }
-    data = {
-      type: 'keypair',
-      private_key: formPrivateKey.value.trim(),
-      passphrase: formPassphrase.value || undefined,
-      public_key: formPublicKey.value.trim() || undefined,
-    }
-  } else if (writeMaterial && formKind.value === 'token') {
-    if (!formSecret.value.trim()) {
-      createError.value = t('Token secret is required.')
-      return
-    }
-    data = {
-      type: 'token',
-      secret: formSecret.value,
-    }
-  } else if (writeMaterial && formKind.value === 'certificate') {
-    if (!formClientCert.value.trim() || !formCertPrivateKey.value.trim()) {
-      createError.value = t('Client certificate and private key are required.')
-      return
-    }
-    data = {
-      type: 'certificate',
-      client_cert: formClientCert.value.trim(),
-      private_key: formCertPrivateKey.value.trim(),
-      ca_cert: formCaCert.value.trim() || undefined,
-    }
-  }
+function openStatusModal(cred: CredentialSummary) {
+  statusTarget.value = cred
+  statusNext.value = !cred.enabled
+  statusError.value = ''
+  showStatusModal.value = true
+}
 
-  creating.value = true
+async function handleStatusChange() {
+  if (!statusTarget.value || statusBusy.value) return
+  const version = ++statusVersion
+  const slug = props.slug
+  const credential = statusTarget.value
+  const enabled = statusNext.value
+  statusBusy.value = true
+  statusError.value = ''
   try {
-    const created = editing
-      ? await api.updateCredential(slug, editing.id, {
-          name,
-          description: formDescription.value.trim(),
-          data: writeMaterial ? data : undefined,
-        })
-      : await api.createCredential(slug, {
-          name,
-          kind: formKind.value as CredentialKind,
-          description: formDescription.value.trim() || undefined,
-          data,
-        })
-    if (version !== createVersion) return
-    if (editing)
-      credentials.value = credentials.value.map((c) => (c.id === created.id ? created : c))
-    else credentials.value.push(created)
-    showCreateModal.value = false
-    resetCreateForm()
+    const updated = await api.setCredentialEnabled(slug, credential.id, enabled)
+    if (version !== statusVersion) return
+    credentials.value = credentials.value.map((entry) =>
+      entry.id === updated.id ? updated : entry,
+    )
+    showStatusModal.value = false
     actionNotice.value = t(
-      editing
-        ? 'Credential "{name}" updated successfully.'
-        : 'Credential "{name}" created successfully.',
-      { name: created.name },
+      enabled
+        ? 'Credential "{name}" enabled. New authentications may use it again.'
+        : 'Credential "{name}" disabled. Existing bindings are kept; new authentications are rejected.',
+      { name: updated.name },
     )
     emit('changed')
   } catch (e) {
-    if (version !== createVersion) return
-    if (e instanceof ApiError && (e.status === 409 || e.code === 'CONFLICT')) {
-      createError.value = t('A credential with this name already exists in this workspace.')
-    } else {
-      createError.value = e instanceof ApiError ? e.message : t('Failed to create credential.')
-    }
+    if (version !== statusVersion) return
+    statusError.value = e instanceof ApiError ? e.message : t('Failed to change credential status.')
   } finally {
-    if (version === createVersion) creating.value = false
+    if (version === statusVersion) statusBusy.value = false
   }
 }
 
-function openRevealModal(cred: CredentialSummary) {
-  revealingCred.value = cred
-  revealedData.value = null
-  revealError.value = ''
-  copiedField.value = ''
-  showRevealModal.value = true
-}
-
-async function handleReveal() {
-  if (!revealingCred.value || revealing.value) return
-  const version = ++revealVersion
-  const slug = props.slug
-  const id = revealingCred.value.id
-  revealing.value = true
-  revealError.value = ''
-  try {
-    const data = await api.revealCredential(slug, id)
-    if (version !== revealVersion || !showRevealModal.value) return
-    revealedData.value = data
-  } catch (e) {
-    if (version !== revealVersion) return
-    revealError.value = e instanceof ApiError ? e.message : t('Failed to reveal credential.')
-  } finally {
-    if (version === revealVersion) revealing.value = false
-  }
+function openUsageModal(cred: CredentialSummary) {
+  usageCred.value = cred
+  usage.value = null
+  usageError.value = ''
+  showUsageModal.value = true
+  const version = ++usageVersion
+  usageLoading.value = true
+  api
+    .credentialUsage(props.slug, cred.id)
+    .then((result) => {
+      if (version === usageVersion) usage.value = result
+    })
+    .catch((cause) => {
+      if (version === usageVersion)
+        usageError.value =
+          cause instanceof ApiError ? cause.message : t('Failed to load credential usage.')
+    })
+    .finally(() => {
+      if (version === usageVersion) usageLoading.value = false
+    })
 }
 
 function openDeleteModal(cred: CredentialSummary) {
   deletingCred.value = cred
   deleteError.value = ''
+  deleteUsage.value = null
   showDeleteModal.value = true
+  const version = ++deleteVersion
+  deleteUsageLoading.value = true
+  api
+    .credentialUsage(props.slug, cred.id)
+    .then((usage) => {
+      if (version === deleteVersion) deleteUsage.value = usage
+    })
+    .catch(() => {
+      // The delete itself still refuses safely; the dialog just cannot list
+      // dependencies when this metadata read is unavailable.
+    })
+    .finally(() => {
+      if (version === deleteVersion) deleteUsageLoading.value = false
+    })
 }
 
 async function handleDelete() {
@@ -346,9 +267,19 @@ async function handleDelete() {
     emit('changed')
   } catch (e) {
     if (version !== deleteVersion) return
-    if (e instanceof ApiError && (e.status === 409 || e.code === 'CONFLICT')) {
+    if (e instanceof ApiError && e.code === 'CREDENTIAL_IN_USE') {
+      const details = e.details as Partial<CredentialUsage> | undefined
+      if (details && Array.isArray(details.applications)) {
+        deleteUsage.value = {
+          applications: details.applications,
+          other_reference_count: details.other_reference_count ?? 0,
+          total_references:
+            details.total_references ??
+            details.applications.length + (details.other_reference_count ?? 0),
+        }
+      }
       deleteError.value = t(
-        'Cannot delete credential: it is actively referenced by one or more targets or connections.',
+        'Cannot delete credential: it is still referenced. Rebind or remove every dependent application first.',
       )
     } else {
       deleteError.value = e instanceof ApiError ? e.message : t('Failed to delete credential.')
@@ -413,43 +344,43 @@ watch(
 </script>
 
 <template>
-  <BaseCard id="credentials" :title="t('Credentials')" :aria-label="t('Credentials')">
-    <template #actions>
-      <BaseButton size="sm" variant="ghost" v-if="canEditWorkspace" @click="openCreateModal">
-        {{ t('New credential') }}
+  <BaseCard
+    id="credentials"
+    :title="heading ? t('Credentials') : undefined"
+    :aria-label="t('Credentials')"
+  >
+    <template v-if="canEditWorkspace && (credentials.length || loadError)" #actions>
+      <BaseButton @click="openCreateModal">
+        <BaseIcon name="plus" :size="16" />{{ t('New credential') }}
       </BaseButton>
     </template>
 
-    <p class="mb-4 text-xs leading-relaxed text-muted">
-      {{
-        t(
-          'Save reusable passwords, SSH keys, tokens, and certificates for this workspace. Agents can use their references without reading stored secrets.',
-        )
-      }}
-    </p>
+    <BaseFeedback v-if="actionNotice" class="mb-4">{{ actionNotice }}</BaseFeedback>
+    <BaseFeedback v-if="loadError" class="mb-4" tone="danger" :diagnostic="loadError">
+      <template #actions>
+        <BaseButton size="sm" variant="secondary" @click="load">{{ t('Try again') }}</BaseButton>
+      </template>
+    </BaseFeedback>
 
-    <p v-if="actionNotice" role="status" class="mb-3 text-xs text-ok">
-      {{ actionNotice }}
-    </p>
-    <p v-if="loadError" role="alert" class="mb-3 text-xs text-danger">
-      {{ loadError }}
-    </p>
-
-    <div v-if="loading" class="py-4">
-      <BaseSkeleton :lines="3" :label="t('Loading credentials…')" />
-    </div>
+    <BaseSkeleton v-if="loading" class="py-4" :lines="3" :label="t('Loading credentials…')" />
 
     <EmptyState
-      v-else-if="credentials.length === 0"
+      v-else-if="!credentials.length && !loadError"
+      class="!border-0 !py-6"
+      icon="key"
       :title="t('No credentials')"
       :hint="
-        t(
-          'Store passwords, SSH keypairs, API tokens, or client certificates to securely authenticate targets.',
-        )
+        canEditWorkspace
+          ? t('Add credentials to reuse them when connecting an application.')
+          : undefined
       "
-    />
+    >
+      <BaseButton v-if="canEditWorkspace" class="mt-2" @click="openCreateModal">
+        <BaseIcon name="plus" :size="16" />{{ t('New credential') }}
+      </BaseButton>
+    </EmptyState>
 
-    <ul v-else class="mb-4 divide-y divide-line">
+    <ul v-else-if="credentials.length" class="divide-y divide-line">
       <li
         v-for="cred in credentials"
         :key="cred.id"
@@ -459,6 +390,9 @@ watch(
           <div class="flex flex-wrap items-center gap-2">
             <span class="font-mono text-sm font-semibold text-ink">{{ cred.name }}</span>
             <BaseTag :tone="kindTone(cred.kind)">{{ kindLabel(cred.kind) }}</BaseTag>
+            <BaseTag :tone="cred.enabled ? 'success' : 'warning'">
+              {{ t(cred.enabled ? 'Active' : 'Disabled') }}
+            </BaseTag>
             <button
               type="button"
               class="inline-flex max-w-full min-w-0 items-center gap-1 truncate rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:text-ink"
@@ -475,9 +409,7 @@ watch(
             {{ cred.description }}
           </p>
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
-            <span
-              >{{ t('Created by:') }} {{ principalLabel(cred.created_by, memberNames) }}</span
-            >
+            <span>{{ t('Created by:') }} {{ principalLabel(cred.created_by, memberNames) }}</span>
             <span>·</span>
             <span>{{ t('Created:') }} {{ formatDateTime(cred.created_at) }}</span>
             <span>·</span>
@@ -491,7 +423,10 @@ watch(
           </div>
         </div>
 
-        <div class="flex shrink-0 items-center gap-2 sm:mt-0">
+        <div class="flex shrink-0 flex-wrap items-center gap-2 sm:mt-0">
+          <BaseButton size="sm" variant="ghost" @click="openUsageModal(cred)">{{
+            t('Usage')
+          }}</BaseButton>
           <BaseButton
             size="sm"
             variant="ghost"
@@ -504,8 +439,8 @@ watch(
             @click="openEditModal(cred)"
             >{{ t('Edit / rotate') }}</BaseButton
           >
-          <BaseButton size="sm" variant="ghost" v-if="ownsWorkspace" @click="openRevealModal(cred)">
-            {{ t('Reveal') }}
+          <BaseButton size="sm" variant="ghost" v-if="ownsWorkspace" @click="openStatusModal(cred)">
+            {{ t(cred.enabled ? 'Disable' : 'Enable') }}
           </BaseButton>
           <BaseButton
             size="sm"
@@ -524,382 +459,98 @@ watch(
       </li>
     </ul>
 
-    <!-- Create Credential Modal -->
-    <BaseModal
+    <CredentialEditorModal
       v-model="showCreateModal"
-      :title="t(editingCred ? 'Edit credential' : 'Create credential')"
+      :slug="slug"
+      :editing="editingCred"
+      @saved="handleCredentialSaved"
+    />
+
+    <!-- Credential status confirmation -->
+    <BaseModal
+      v-model="showStatusModal"
+      :title="
+        statusTarget
+          ? t(statusNext ? 'Enable credential: {name}' : 'Disable credential: {name}', {
+              name: statusTarget.name,
+            })
+          : t('Change credential status')
+      "
     >
-      <form class="space-y-4" @submit.prevent="handleCreate">
-        <BaseSegmented
-          v-if="!editingCred"
-          v-model="formKind"
-          :label="t('Credential type')"
-          :options="kindOptions"
-        />
-
-        <div class="grid gap-3 sm:grid-cols-2">
-          <BaseInput
-            v-model="formName"
-            :label="t('Credential name')"
-            placeholder="deploy-key"
-            :maxlength="80"
-            required
-          />
-          <BaseInput
-            v-model="formDescription"
-            :label="t('Description')"
-            placeholder="Production deploy key"
-            :maxlength="256"
-            :hint="
-              t(
-                'Names and descriptions are visible to authorized agents. Keep secrets in the secret fields.',
-              )
-            "
-          />
-        </div>
-
-        <label v-if="editingCred" class="flex items-center gap-2 text-sm text-ink">
-          <input v-model="rotateMaterial" type="checkbox" />
-          {{ t('Replace secret material') }}
-        </label>
-        <p v-if="editingCred" class="text-xs text-muted">
+      <div v-if="statusTarget" class="space-y-3">
+        <p class="text-sm text-ink">
           {{
             t(
-              'Keep the reference unchanged; every linked target uses the new material on its next connection.',
+              statusNext
+                ? 'New authentications may use this credential again.'
+                : 'Existing bindings are kept, but every new authentication that resolves this credential is rejected. Established SSH or database sessions are not terminated automatically.',
             )
           }}
         </p>
-        <template v-if="!editingCred || rotateMaterial">
-          <!-- Password Type Fields -->
-          <template v-if="formKind === 'password'">
-            <BaseInput
-              v-model="formUsername"
-              :label="t('Username (optional)')"
-              placeholder="deploy"
-            />
-            <BaseInput
-              v-model="formPassword"
-              :label="t('Password')"
-              type="password"
-              placeholder="••••••••••••"
-              required
-            />
-          </template>
-
-          <!-- Keypair Type Fields -->
-          <template v-else-if="formKind === 'keypair'">
-            <BaseTextarea
-              v-model="formPrivateKey"
-              :label="t('Private key')"
-              placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;..."
-              :rows="5"
-              required
-            />
-            <BaseInput
-              v-model="formPassphrase"
-              :label="t('Passphrase (optional)')"
-              type="password"
-              placeholder="Key passphrase if encrypted"
-            />
-            <BaseTextarea
-              v-model="formPublicKey"
-              :label="t('Public key (optional)')"
-              placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
-              :rows="2"
-            />
-          </template>
-
-          <!-- Token Type Fields -->
-          <template v-else-if="formKind === 'token'">
-            <BaseInput
-              v-model="formSecret"
-              :label="t('Token secret')"
-              type="password"
-              placeholder="ghp_xxxxxxxxxxxx"
-              required
-            />
-          </template>
-
-          <!-- Certificate Type Fields -->
-          <template v-else-if="formKind === 'certificate'">
-            <BaseTextarea
-              v-model="formClientCert"
-              :label="t('Client certificate (PEM)')"
-              placeholder="-----BEGIN CERTIFICATE-----&#10;..."
-              :rows="4"
-              required
-            />
-            <BaseTextarea
-              v-model="formCertPrivateKey"
-              :label="t('Private key (PEM)')"
-              placeholder="-----BEGIN RSA PRIVATE KEY-----&#10;..."
-              :rows="4"
-              required
-            />
-            <BaseTextarea
-              v-model="formCaCert"
-              :label="t('CA certificate (optional)')"
-              placeholder="-----BEGIN CERTIFICATE-----&#10;..."
-              :rows="3"
-            />
-          </template>
-        </template>
-        <p v-if="createError" role="alert" class="text-xs text-danger">
-          {{ createError }}
+        <p class="text-xs text-muted">
+          {{
+            t('This credential is currently referenced by {count} binding(s).', {
+              count: statusTarget.referenced_count,
+            })
+          }}
         </p>
-
+        <p v-if="statusError" role="alert" class="text-xs text-danger">{{ t(statusError) }}</p>
         <div class="flex justify-end gap-2 pt-2">
-          <BaseButton type="button" variant="ghost" @click="showCreateModal = false">
-            {{ t('Cancel') }}
+          <BaseButton variant="ghost" @click="showStatusModal = false">{{
+            t('Cancel')
+          }}</BaseButton>
+          <BaseButton
+            :variant="statusNext ? 'primary' : 'danger'"
+            :loading="statusBusy"
+            @click="handleStatusChange"
+          >
+            {{ t(statusNext ? 'Enable' : 'Disable') }}
           </BaseButton>
-          <BaseButton type="submit" variant="primary" :loading="creating">
-            {{ t(editingCred ? 'Save changes' : 'Create') }}
-          </BaseButton>
-        </div>
-      </form>
-    </BaseModal>
-
-    <!-- Reveal & Decrypt Modal -->
-    <BaseModal
-      v-model="showRevealModal"
-      :title="
-        revealingCred
-          ? t('Reveal credential: {name}', { name: revealingCred.name })
-          : t('Reveal credential')
-      "
-    >
-      <div v-if="revealingCred" class="space-y-4">
-        <!-- Security Audit Warning Banner -->
-        <div class="rounded-lg border border-warn/30 bg-warn/10 p-3.5 text-xs text-warn">
-          <div class="flex items-start gap-2">
-            <span class="text-base" aria-hidden="true">⚠️</span>
-            <div class="space-y-1">
-              <p class="font-semibold">{{ t('Security Audit Notice') }}</p>
-              <p class="leading-relaxed">
-                {{
-                  t(
-                    'Viewing this credential records a "credential.reveal" audit event with your administrator identity and timestamp.',
-                  )
-                }}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <!-- Before Reveal: Confirmation -->
-        <div v-if="!revealedData" class="space-y-4 pt-1">
-          <div class="rounded-md border border-line bg-surface-2 p-3 text-xs">
-            <p>
-              <span class="text-muted">{{ t('Credential:') }}</span>
-              <span class="font-semibold text-ink">{{ revealingCred.name }}</span>
-            </p>
-            <p class="mt-1">
-              <span class="text-muted">{{ t('Type:') }}</span>
-              <span class="font-semibold text-ink">{{ kindLabel(revealingCred.kind) }}</span>
-            </p>
-            <p class="mt-1">
-              <span class="text-muted">{{ t('Reference:') }}</span>
-              <code class="font-mono text-ink">cred_{{ revealingCred.id }}</code>
-            </p>
-          </div>
-
-          <p v-if="revealError" role="alert" class="text-xs text-danger">
-            {{ revealError }}
-          </p>
-
-          <div class="flex justify-end gap-2">
-            <BaseButton variant="ghost" @click="showRevealModal = false">
-              {{ t('Cancel') }}
-            </BaseButton>
-            <BaseButton variant="danger" :loading="revealing" @click="handleReveal">
-              {{ t('Confirm and reveal') }}
-            </BaseButton>
-          </div>
-        </div>
-
-        <!-- After Reveal: Decrypted Content -->
-        <div v-else class="space-y-4 pt-1">
-          <!-- Password -->
-          <template v-if="revealedData.type === 'password'">
-            <div v-if="revealedData.username" class="space-y-1">
-              <span class="text-xs font-semibold text-ink">{{ t('Username') }}</span>
-              <div class="flex items-center gap-2">
-                <input
-                  readonly
-                  :value="revealedData.username"
-                  class="base-input flex-1 font-mono text-xs"
-                />
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.username!, 'username')"
-                >
-                  {{ copiedField === 'username' ? t('Copied!') : t('Copy') }}
-                </BaseButton>
-              </div>
-            </div>
-            <div class="space-y-1">
-              <span class="text-xs font-semibold text-ink">{{ t('Password') }}</span>
-              <div class="flex items-center gap-2">
-                <input
-                  readonly
-                  :value="revealedData.password"
-                  class="base-input flex-1 font-mono text-xs"
-                />
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.password, 'password')"
-                >
-                  {{ copiedField === 'password' ? t('Copied!') : t('Copy') }}
-                </BaseButton>
-              </div>
-            </div>
-          </template>
-
-          <!-- Keypair -->
-          <template v-else-if="revealedData.type === 'keypair'">
-            <div class="space-y-1">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-ink">{{ t('Private key') }}</span>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.private_key, 'private_key')"
-                >
-                  {{ copiedField === 'private_key' ? t('Copied!') : t('Copy private key') }}
-                </BaseButton>
-              </div>
-              <textarea
-                readonly
-                :value="revealedData.private_key"
-                rows="6"
-                class="base-input w-full resize-y font-mono text-xs"
-              />
-            </div>
-            <div v-if="revealedData.passphrase" class="space-y-1">
-              <span class="text-xs font-semibold text-ink">{{ t('Passphrase') }}</span>
-              <div class="flex items-center gap-2">
-                <input
-                  readonly
-                  :value="revealedData.passphrase"
-                  class="base-input flex-1 font-mono text-xs"
-                />
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.passphrase!, 'passphrase')"
-                >
-                  {{ copiedField === 'passphrase' ? t('Copied!') : t('Copy') }}
-                </BaseButton>
-              </div>
-            </div>
-            <div v-if="revealedData.public_key" class="space-y-1">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-ink">{{ t('Public key') }}</span>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.public_key!, 'public_key')"
-                >
-                  {{ copiedField === 'public_key' ? t('Copied!') : t('Copy public key') }}
-                </BaseButton>
-              </div>
-              <textarea
-                readonly
-                :value="revealedData.public_key"
-                rows="3"
-                class="base-input w-full resize-y font-mono text-xs"
-              />
-            </div>
-          </template>
-
-          <!-- Token -->
-          <template v-else-if="revealedData.type === 'token'">
-            <div class="space-y-1">
-              <span class="text-xs font-semibold text-ink">{{ t('Token secret') }}</span>
-              <div class="flex items-center gap-2">
-                <input
-                  readonly
-                  :value="revealedData.secret"
-                  class="base-input flex-1 font-mono text-xs"
-                />
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.secret, 'token')"
-                >
-                  {{ copiedField === 'token' ? t('Copied!') : t('Copy') }}
-                </BaseButton>
-              </div>
-            </div>
-          </template>
-
-          <!-- Certificate -->
-          <template v-else-if="revealedData.type === 'certificate'">
-            <div class="space-y-1">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-ink">{{ t('Client certificate') }}</span>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.client_cert, 'client_cert')"
-                >
-                  {{ copiedField === 'client_cert' ? t('Copied!') : t('Copy certificate') }}
-                </BaseButton>
-              </div>
-              <textarea
-                readonly
-                :value="revealedData.client_cert"
-                rows="4"
-                class="base-input w-full resize-y font-mono text-xs"
-              />
-            </div>
-            <div class="space-y-1">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-ink">{{ t('Private key') }}</span>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.private_key, 'cert_private_key')"
-                >
-                  {{ copiedField === 'cert_private_key' ? t('Copied!') : t('Copy private key') }}
-                </BaseButton>
-              </div>
-              <textarea
-                readonly
-                :value="revealedData.private_key"
-                rows="4"
-                class="base-input w-full resize-y font-mono text-xs"
-              />
-            </div>
-            <div v-if="revealedData.ca_cert" class="space-y-1">
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-semibold text-ink">{{ t('CA certificate') }}</span>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  @click="copyText(revealedData.ca_cert!, 'ca_cert')"
-                >
-                  {{ copiedField === 'ca_cert' ? t('Copied!') : t('Copy CA') }}
-                </BaseButton>
-              </div>
-              <textarea
-                readonly
-                :value="revealedData.ca_cert"
-                rows="3"
-                class="base-input w-full resize-y font-mono text-xs"
-              />
-            </div>
-          </template>
-
-          <div class="flex justify-end pt-2">
-            <BaseButton variant="secondary" @click="showRevealModal = false">
-              {{ t('Close') }}
-            </BaseButton>
-          </div>
         </div>
       </div>
+    </BaseModal>
+
+    <!-- Credential usage -->
+    <BaseModal v-model="showUsageModal" :title="t('Credential usage')" size="lg">
+      <div v-if="usageCred" class="space-y-3">
+        <p class="font-mono text-sm font-semibold text-ink">{{ usageCred.name }}</p>
+        <p v-if="usageLoading" class="text-sm text-muted">{{ t('Loading…') }}</p>
+        <p v-else-if="usageError" role="alert" class="text-sm text-danger">{{ t(usageError) }}</p>
+        <template v-else-if="usage">
+          <p
+            v-if="!usage.applications.length && !usage.other_reference_count"
+            class="text-sm text-muted"
+          >
+            {{ t('This credential is not referenced by an application.') }}
+          </p>
+          <ul v-if="usage.applications.length" class="space-y-2">
+            <li
+              v-for="dependent in usage.applications"
+              :key="dependent.id"
+              class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm"
+            >
+              <p class="text-ink">{{ dependent.name }}</p>
+              <p class="mt-0.5 font-mono text-[11px] text-muted">{{ dependent.type_id }}</p>
+              <p v-if="dependent.shared_spaces?.length" class="mt-1 text-xs text-muted">
+                {{ t('Shared into') }}: {{ dependent.shared_spaces.join(', ') }}
+              </p>
+            </li>
+          </ul>
+          <p v-if="usage.other_reference_count" class="text-xs text-muted">
+            {{
+              t('{count} other server-side binding(s)', {
+                count: usage.other_reference_count,
+              })
+            }}
+          </p>
+          <p class="text-xs text-muted">
+            {{ t('{count} total reference(s)', { count: usage.total_references }) }}
+          </p>
+        </template>
+      </div>
+      <template #footer>
+        <BaseButton variant="ghost" @click="showUsageModal = false">{{ t('Close') }}</BaseButton>
+      </template>
     </BaseModal>
 
     <!-- Delete Confirmation Modal -->
@@ -914,21 +565,45 @@ watch(
       <div v-if="deletingCred" class="space-y-3">
         <div
           v-if="deletingCred.referenced_count > 0"
-          class="rounded-lg border border-danger/30 bg-danger/10 p-3 text-xs text-danger"
+          class="space-y-2 rounded-lg border border-danger/30 bg-danger/10 p-3 text-xs text-danger"
         >
-          {{
-            t(
-              'Warning: This credential is actively referenced by {count} target(s) or connection(s). Deletion will be rejected until all references are unlinked.',
-              { count: deletingCred.referenced_count },
-            )
-          }}
+          <p>
+            {{
+              t(
+                'This credential is still referenced. Deletion is refused until every dependency is rebound or removed.',
+              )
+            }}
+          </p>
+          <p v-if="deleteUsageLoading" class="text-muted">{{ t('Loading dependencies…') }}</p>
+          <template v-else-if="deleteUsage">
+            <p v-if="deleteUsage.applications.length" class="font-semibold text-ink">
+              {{ t('Dependent applications') }}
+            </p>
+            <ul class="space-y-1">
+              <li
+                v-for="dependent in deleteUsage.applications"
+                :key="dependent.id"
+                class="text-ink"
+              >
+                {{ dependent.name }}
+                <span class="text-muted">({{ dependent.type_id }})</span>
+              </li>
+            </ul>
+            <p v-if="deleteUsage.other_reference_count" class="text-ink">
+              {{
+                t('{count} additional server-side binding(s) also reference this credential.', {
+                  count: deleteUsage.other_reference_count,
+                })
+              }}
+            </p>
+          </template>
         </div>
         <p v-else class="text-sm text-ink">
           {{ t('Are you sure you want to delete this credential? This action cannot be undone.') }}
         </p>
 
         <p v-if="deleteError" role="alert" class="text-xs text-danger">
-          {{ deleteError }}
+          {{ t(deleteError) }}
         </p>
 
         <div class="flex justify-end gap-2 pt-2">

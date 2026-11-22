@@ -156,55 +156,16 @@ impl DatabaseStore {
             .map_err(database_error)
             .map_err(unselected)?;
         if initialized > 0 {
-            let check = async {
-                match intent.tool_name.as_str() {
-                    "applications.list" => Ok(()),
-                    "applications.invoke" => {
-                        let application = intent
-                            .input
-                            .get("application_id")
-                            .and_then(serde_json::Value::as_str)
-                            .and_then(|v| v.parse().ok())
-                            .ok_or_else(|| {
-                                DomainError::capability_denied(
-                                    "Application operation is not authorized",
-                                )
-                            })?;
-                        let operation = intent
-                            .input
-                            .get("operation")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| {
-                                DomainError::capability_denied(
-                                    "Application operation is not authorized",
-                                )
-                            })?;
-                        let operations = crate::workspace_authority::installation_operations_tx(
-                            &mut tx,
-                            principal,
-                            application,
-                        )
-                        .await?;
-                        if !operations.iter().any(|v| v == operation) {
-                            return Err(DomainError::capability_denied(
-                                "Application operation is not authorized",
-                            ));
-                        }
-                        crate::applications::checked_applications(
-                            &mut tx,
-                            principal.workspace_id,
-                            &[application],
-                        )
-                        .await
-                    }
-                    _ => Err(DomainError::capability_denied(
-                        "This device has no grant for this action",
-                    )),
-                }
-            }
-            .await;
-            if let Err(error) = check {
-                return committed_denial(tx, error, None).await;
+            if !matches!(
+                intent.tool_name.as_str(),
+                "applications.list" | "applications.describe"
+            ) {
+                return committed_denial(
+                    tx,
+                    DomainError::capability_denied("This device has no grant for this action"),
+                    None,
+                )
+                .await;
             }
         }
         let initial = evaluate(principal, intent, context, &candidates, now);

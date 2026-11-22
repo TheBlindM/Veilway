@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import CredentialsCard from '../../src/features/workspaces/CredentialsCard.vue'
-import DeployTargetsCard from '../../src/features/workspaces/DeployTargetsCard.vue'
 import { setToken, clearToken } from '../../src/lib/api'
+
+enableAutoUnmount(afterEach)
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 
@@ -12,6 +13,7 @@ const sampleCredentials = [
     name: 'prod-ssh-key',
     kind: 'keypair',
     description: 'Production deploy key',
+    enabled: true,
     referenced_count: 2,
     created_by: 'user:admin',
     created_at: '2026-10-10T10:00:00Z',
@@ -22,6 +24,7 @@ const sampleCredentials = [
     name: 'db-password',
     kind: 'password',
     description: null,
+    enabled: true,
     referenced_count: 0,
     created_by: 'agent:setup-bot',
     created_at: '2026-10-10T11:00:00Z',
@@ -135,8 +138,8 @@ it('creates a new password credential successfully', async () => {
   await newBtn!.trigger('click')
   await flushPromises()
 
-  await wrapper.find('input[placeholder="deploy-key"]').setValue('redis-auth')
-  await wrapper.find('input[placeholder="Production deploy key"]').setValue('Redis password')
+  await wrapper.find('input[placeholder="For example, production login"]').setValue('redis-auth')
+  await wrapper.find('input[placeholder="Optional description"]').setValue('Redis password')
   await wrapper.find('input[type="password"]').setValue('super-secret-redis')
 
   // Submit form
@@ -201,7 +204,7 @@ it('creates a keypair credential with private key and passphrase', async () => {
   await keypairRadio!.setValue(true)
   await flushPromises()
 
-  await wrapper.find('input[placeholder="deploy-key"]').setValue('staging-ssh')
+  await wrapper.find('input[placeholder="For example, production login"]').setValue('staging-ssh')
   await wrapper
     .find('textarea')
     .setValue('-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----')
@@ -254,7 +257,7 @@ it('handles duplicate name conflict (409) with informative error message', async
   await newBtn!.trigger('click')
   await flushPromises()
 
-  await wrapper.find('input[placeholder="deploy-key"]').setValue('existing-name')
+  await wrapper.find('input[placeholder="For example, production login"]').setValue('existing-name')
   await wrapper.find('input[type="password"]').setValue('pass')
 
   const form = wrapper.find('form')
@@ -264,23 +267,17 @@ it('handles duplicate name conflict (409) with informative error message', async
   expect(wrapper.text()).toContain('already exists in this workspace')
 })
 
-it('reveal flow displays security audit notice before decryption, and reveals plaintext on confirmation', async () => {
-  let revealed = false
+it('owner can disable a credential without deleting its bindings', async () => {
+  const calls: string[] = []
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string, init?: RequestInit) => {
+      calls.push(`${init?.method ?? 'GET'} ${path}`)
       if (path === '/api/v1/workspaces/test-space/credentials') {
         return json(sampleCredentials)
       }
-      if (path === `/api/v1/workspaces/test-space/credentials/${sampleCredentials[1].id}/reveal`) {
-        if (init?.method === 'POST') {
-          revealed = true
-          return json({
-            type: 'password',
-            username: 'db_admin',
-            password: 'cleartext-password-123',
-          })
-        }
+      if (path.endsWith(`/credentials/${sampleCredentials[0].id}/disable`)) {
+        return json({ ...sampleCredentials[0], enabled: false })
       }
       return json([], 404)
     }),
@@ -288,50 +285,60 @@ it('reveal flow displays security audit notice before decryption, and reveals pl
 
   const wrapper = mountCredentials('test-space')
   await flushPromises()
+  expect(wrapper.findAll('button').filter((b) => b.text() === 'Reveal')).toHaveLength(0)
 
-  // Find Reveal button for the second credential (db-password)
-  const revealButtons = wrapper.findAll('button').filter((b) => b.text() === 'Reveal')
-  expect(revealButtons.length).toBe(2)
-  await revealButtons[1].trigger('click')
+  await wrapper
+    .findAll('button')
+    .filter((b) => b.text() === 'Disable')[0]
+    .trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('Disable credential: prod-ssh-key')
+  expect(wrapper.text()).toContain('Existing bindings are kept')
+
+  const confirm = wrapper
+    .findAll('button')
+    .filter((b) => b.text() === 'Disable')
+    .at(-1)!
+  await confirm.trigger('click')
   await flushPromises()
 
-  // Check that security audit notice is displayed
-  expect(wrapper.text()).toContain('Security Audit Notice')
-  expect(wrapper.text()).toContain('credential.reveal')
-
-  // Confirm reveal
-  const confirmBtn = wrapper.findAll('button').find((b) => b.text().includes('Confirm and reveal'))
-  expect(confirmBtn).toBeDefined()
-  await confirmBtn!.trigger('click')
-  await flushPromises()
-
-  expect(revealed).toBe(true)
-  const readonlyInputs = wrapper.findAll('input[readonly]')
-  const values = readonlyInputs.map((i) => (i.element as HTMLInputElement).value)
-  expect(values).toContain('cleartext-password-123')
-  expect(values).toContain('db_admin')
-
-  // Test copy button
-  const copyBtn = wrapper.findAll('button').find((b) => b.text() === 'Copy')
-  expect(copyBtn).toBeDefined()
-  await copyBtn!.trigger('click')
-  expect(navigator.clipboard.writeText).toHaveBeenCalledWith('db_admin')
+  expect(calls).toContain(
+    `POST /api/v1/workspaces/test-space/credentials/${sampleCredentials[0].id}/disable`,
+  )
+  expect(wrapper.text()).toContain('Credential "prod-ssh-key" disabled')
+  expect(wrapper.text()).toContain('Disabled')
+  expect(wrapper.text()).toContain('2 references')
 })
 
-it('delete credential warns on referenced credentials and handles 409 conflict gracefully', async () => {
+it('delete flow lists visible dependencies and explains a server refusal', async () => {
+  const calls: string[] = []
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string, init?: RequestInit) => {
+      calls.push(`${init?.method ?? 'GET'} ${path}`)
       if (path === '/api/v1/workspaces/test-space/credentials') {
         return json(sampleCredentials)
+      }
+      if (path.endsWith(`/credentials/${sampleCredentials[0].id}/usage`)) {
+        return json({
+          applications: [{ id: 'app-1', name: 'deploy-host', type_id: 'org.veilway.ssh/app' }],
+          other_reference_count: 0,
+          total_references: 2,
+        })
       }
       if (path === `/api/v1/workspaces/test-space/credentials/${sampleCredentials[0].id}`) {
         if (init?.method === 'DELETE') {
           return json(
             {
               error: {
-                code: 'CONFLICT',
-                message: 'cannot delete credential: actively referenced by targets',
+                code: 'CREDENTIAL_IN_USE',
+                message: 'the credential is still referenced by 2 application or binding',
+                details: {
+                  applications: [
+                    { id: 'app-1', name: 'deploy-host', type_id: 'org.veilway.ssh/app' },
+                  ],
+                  other_reference_count: 0,
+                },
               },
             },
             409,
@@ -345,60 +352,25 @@ it('delete credential warns on referenced credentials and handles 409 conflict g
   const wrapper = mountCredentials('test-space')
   await flushPromises()
 
-  // Delete the first credential which has referenced_count: 2
-  const deleteButtons = wrapper.findAll('button').filter((b) => b.text() === 'Delete')
-  await deleteButtons[0].trigger('click')
-  await flushPromises()
-
-  expect(wrapper.text()).toContain('actively referenced by 2 target(s)')
-
-  // Click Delete confirmation inside modal
-  const confirmDeleteBtn = wrapper
+  await wrapper
     .findAll('button')
-    .filter((b) => b.text() === 'Delete' && b.classes().includes('bg-danger/10'))
-    .at(-1)
+    .filter((b) => b.text() === 'Delete')[0]
+    .trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('still referenced')
+  expect(wrapper.text()).toContain('deploy-host')
 
-  expect(confirmDeleteBtn).toBeDefined()
-  await confirmDeleteBtn!.trigger('click')
+  const confirmDelete = wrapper
+    .findAll('button')
+    .filter((b) => b.text() === 'Delete')
+    .at(-1)!
+  await confirmDelete.trigger('click')
   await flushPromises()
 
-  expect(wrapper.text()).toContain('actively referenced by one or more targets')
-})
-
-it('DeployTargetsCard loads workspace credentials and updates credential_ref when selected', async () => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (path: string) => {
-      if (path === '/api/v1/workspaces/test-space/ssh-targets') return json([])
-      if (path === '/api/v1/workspaces/test-space/acr-credentials') return json([])
-      if (path === '/api/v1/workspaces/test-space/credentials') return json(sampleCredentials)
-      return json([], 404)
-    }),
+  expect(calls).toContain(
+    `DELETE /api/v1/workspaces/test-space/credentials/${sampleCredentials[0].id}`,
   )
-
-  const wrapper = mount(DeployTargetsCard, { props: { slug: 'test-space' } })
-  await flushPromises()
-
-  // Open New target form
-  const newTargetBtn = wrapper.findAll('button').find((b) => b.text().includes('New target'))
-  expect(newTargetBtn).toBeDefined()
-  await newTargetBtn!.trigger('click')
-
-  // Find the credentials select
-  const selects = wrapper.findAll('select')
-  const credSelect = selects.find((s) => s.text().includes('prod-ssh-key'))
-  expect(credSelect).toBeDefined()
-
-  // Select prod-ssh-key
-  await credSelect!.setValue(sampleCredentials[0].id)
-  await flushPromises()
-
-  // Verify the SSH credential ref input now contains the cred_ reference
-  const credRefInput = wrapper
-    .findAll('input')
-    .find((i) => i.attributes('placeholder') === 'ssh-prod-gpu-1')
-  expect(credRefInput).toBeDefined()
-  expect((credRefInput!.element as HTMLInputElement).value).toBe(`cred_${sampleCredentials[0].id}`)
+  expect(wrapper.text()).toContain('Rebind or remove every dependent application first.')
 })
 
 it('edits metadata and rotates a referenced password without revealing or changing its ID', async () => {
@@ -418,7 +390,7 @@ it('edits metadata and rotates a referenced password without revealing or changi
     .findAll('button')
     .filter((b) => b.text() === 'Edit / rotate')[1]
     .trigger('click')
-  await wrapper.get('input[placeholder="deploy-key"]').setValue('rotated-db')
+  await wrapper.get('input[placeholder="For example, production login"]').setValue('rotated-db')
   expect(wrapper.find('input[type="password"]').exists()).toBe(false)
   await wrapper.get('form').trigger('submit.prevent')
   await flushPromises()
@@ -437,55 +409,47 @@ it('edits metadata and rotates a referenced password without revealing or changi
       .filter(([, init]) => init?.method === 'PUT')
       .every(([path]) => path.endsWith(sampleCredentials[1].id)),
   ).toBe(true)
-  expect(wrapper.find('input[type="password"]').element?.getAttribute('value')).toBeFalsy()
+  expect(
+    wrapper
+      .findAll('input[type="password"]')
+      .every((input) => !(input.element as HTMLInputElement).value),
+  ).toBe(true)
 })
 
-it('clears revealed material when closing and discards late responses after workspace changes', async () => {
+it('discards a late status response after switching workspace', async () => {
   let finish!: (response: Response) => void
   let pending = false
   vi.stubGlobal(
     'fetch',
     vi.fn((path: string) => {
-      if (path.endsWith('/reveal')) {
-        if (!pending)
-          return Promise.resolve(json({ type: 'password', password: 'cleartext-canary' }))
+      if (path.endsWith('/disable')) {
+        if (!pending) return Promise.resolve(json({ ...sampleCredentials[0], enabled: false }))
         return new Promise<Response>((done) => {
           finish = done
         })
       }
-      return Promise.resolve(json(path.includes('second-space') ? [] : sampleCredentials))
+      if (path.includes('second-space')) return Promise.resolve(json([]))
+      return Promise.resolve(json(sampleCredentials))
     }),
   )
   const wrapper = mountCredentials()
   await flushPromises()
-  const open = async () => {
-    await wrapper
-      .findAll('button')
-      .filter((b) => b.text() === 'Reveal')[1]
-      .trigger('click')
-    await wrapper
-      .findAll('button')
-      .find((b) => b.text() === 'Confirm and reveal')!
-      .trigger('click')
-    await flushPromises()
-  }
-  await open()
-  expect(
-    wrapper
-      .findAll('input[readonly]')
-      .some((i) => (i.element as HTMLInputElement).value === 'cleartext-canary'),
-  ).toBe(true)
-  await wrapper.get('button[aria-label="Close Reveal credential: db-password"]').trigger('click')
-  await flushPromises()
-  expect(wrapper.find('input[readonly]').exists()).toBe(false)
   pending = true
-  await open()
+  await wrapper
+    .findAll('button')
+    .filter((b) => b.text() === 'Disable')[0]
+    .trigger('click')
+  await flushPromises()
+  const confirm = wrapper
+    .findAll('button')
+    .filter((b) => b.text() === 'Disable')
+    .at(-1)!
+  await confirm.trigger('click')
   await wrapper.setProps({ slug: 'second-space' })
   await flushPromises()
-  finish(json({ type: 'password', password: 'late-secret-canary' }))
+  finish(json({ ...sampleCredentials[0], enabled: false }))
   await flushPromises()
-  expect(wrapper.find('input[readonly]').exists()).toBe(false)
-  expect(wrapper.text()).not.toContain('db-password')
+  expect(wrapper.text()).not.toContain('Credential "prod-ssh-key" disabled')
   expect(wrapper.findAll('dialog[open]')).toHaveLength(0)
   wrapper.unmount()
 })
@@ -508,7 +472,7 @@ it('clears an abandoned secret form and ignores a late create response after swi
     .findAll('button')
     .find((b) => b.text() === 'New credential')!
     .trigger('click')
-  await wrapper.get('input[placeholder="deploy-key"]').setValue('abandoned')
+  await wrapper.get('input[placeholder="For example, production login"]').setValue('abandoned')
   await wrapper.get('input[type="password"]').setValue('abandoned-secret')
   await wrapper.get('form').trigger('submit.prevent')
   await wrapper.setProps({ slug: 'second-space' })

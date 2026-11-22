@@ -1,6 +1,7 @@
 // Authentication is discovered before protected routes load. Bootstrap tokens are
 // tab-scoped; OIDC uses an HttpOnly cookie and an in-memory CSRF token.
 import { captureAuthentication, expireAuthentication } from './auth-session'
+import type { RegistrationOptions } from './webauthn'
 export { clearToken, getToken, setAuthExpiredHandler, setToken } from './auth-session'
 
 export class ApiError extends Error {
@@ -9,17 +10,31 @@ export class ApiError extends Error {
     message: string,
     public status: number,
     public requestId?: string,
+    public details?: unknown,
   ) {
     super(message)
     this.name = 'ApiError'
   }
 }
 
-export type WorkspaceRole = 'owner' | 'editor' | 'viewer'
+export type WorkspaceRole = 'owner' | 'editor' | 'member'
+
+/**
+ * Gateways older than the console answer new routes with a plain-text 404,
+ * which would otherwise surface as "request failed with status 404".
+ */
+export function describeApiError(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    if (error.code === 'INTERNAL' && error.status === 404)
+      return 'This console is newer than the running gateway. Rebuild and restart the gateway, then refresh this page.'
+    return error.message || fallback
+  }
+  return error instanceof Error ? error.message : fallback
+}
 
 export interface UserSummary {
   id: string
-  email: string
+  username: string
   display_name: string
   active: boolean
   platform_admin: boolean
@@ -30,25 +45,109 @@ export interface SystemSettings {
   allow_registration: boolean
 }
 
+export interface AccountPasskey {
+  id: string
+  name: string
+  created_at: number
+  last_used_at: number | null
+}
+
+export interface AccountSecurity {
+  username: string
+  display_name: string
+  totp: {
+    enabled: boolean
+    confirmed_at: number | null
+    recovery_codes_remaining: number
+  }
+  passkeys: AccountPasskey[]
+  passkey_available: boolean
+  passkey_unavailable_reason: string | null
+  can_delete: boolean
+  delete_blocked_reason: string | null
+  delete_blockers?: {
+    code: 'workspace_owner' | 'last_platform_admin'
+    count?: number
+    workspaces?: string[]
+  }[]
+}
+
+export interface TotpSetup {
+  secret: string
+  otpauth_uri: string
+}
+
+export interface PasskeyRegistrationOptions {
+  ceremony_id: string
+  publicKey: RegistrationOptions
+}
+
 export interface WorkspaceMember {
   workspace_id: string
   user: UserSummary
   role: WorkspaceRole
   active: boolean
   version: number
+  created_at: number
 }
 
-export interface WorkspaceInvitation {
+export interface WorkspaceProfile {
+  slug: string
+  display_name: string
+  description: string
+  member_count: number
+}
+
+export interface WorkspaceJoinSettings {
+  workspace_id: string
+  invite_code: string | null
+  invite_created_at: number | null
+  invite_expires_at: number | null
+  invite_role: WorkspaceRole
+  link_ttl_seconds: number
+  require_approval: boolean
+  discoverable: boolean
+  member_limit: number
+  member_count: number
+  version: number
+}
+
+export interface JoinPreview {
+  workspace_slug: string
+  display_name: string
+  member_count: number
+  member_limit: number
+  require_approval: boolean
+  role: WorkspaceRole
+  expires_at: number | null
+}
+
+export interface JoinOutcome {
+  status: 'member' | 'pending'
+  workspace_slug: string
+  role: WorkspaceRole
+}
+
+export interface WorkspaceJoinRequest {
   id: string
   workspace_id: string
   workspace_slug: string
-  email: string
+  user: UserSummary
   role: WorkspaceRole
-  invited_by: string
+  source: 'code' | 'search'
   status: string
   created_at: number
-  expires_at: number
-  accepted_by?: string | null
+}
+
+export interface WorkspaceDiscovery {
+  slug: string
+  display_name: string
+  description: string
+  member_count: number
+  member_limit: number
+  require_approval: boolean
+  requested: boolean
+  joined: boolean
 }
 
 export interface Workspace {
@@ -61,14 +160,6 @@ export interface Workspace {
   last_activity_at?: string | null
 }
 
-export interface Capability {
-  id: string
-  revoked_at: string | null
-  rate_limit_per_minute: number | null
-  tool_patterns: string[]
-  expires_at: string
-}
-
 export interface AuditContext {
   user_id: string | null
   user_name: string | null
@@ -77,13 +168,29 @@ export interface AuditContext {
   client_type: string | null
   application_id: string | null
   application_name: string | null
+  application_type?: string | null
   operation: string | null
+  connection?: NativeConnectionAuditContext | null
+}
+
+export interface NativeConnectionAuditContext {
+  id: string
+  config_version: number
+  resource_owner_user_id: string
+  source: ConnectionSource
+  budget_scope?: 'gateway' | 'user' | 'device' | 'application'
+  http_request?: {
+    route_id: string
+    authentication: string
+    status: number | null
+    outcome: string
+  }
 }
 export interface ExecutionLogPolicy {
   enabled: boolean
   retention_days: number
   max_body_bytes: number
-  minimum_role: 'owner' | 'editor' | 'viewer'
+  minimum_role: 'owner' | 'editor' | 'member'
 }
 export interface ExecutionLogContent {
   input: { text: string; truncated: boolean }
@@ -91,6 +198,21 @@ export interface ExecutionLogContent {
   redacted: boolean
   expires_at: number
 }
+export interface ConnectionAuditRecord {
+  context: AuditContext & {
+    connection: NativeConnectionAuditContext
+  }
+  device_id: string
+  started_at: string
+  established_at: string | null
+  ended_at: string | null
+  close_reason: string | null
+  duration_ms: number | null
+  bytes_in: number | null
+  bytes_out: number | null
+  status: 'closed' | 'failed' | 'end_unknown'
+}
+
 export interface AuditEvent {
   capability_id?: string | null
   agent_id?: string
@@ -115,33 +237,6 @@ export interface AuditEvent {
   bytes_in: number
   bytes_out: number
   occurred_at: string
-}
-
-export interface ProxyRule {
-  id: string
-  slug: string
-  upstream_base_url: string
-  allowed_methods: string[]
-  allowed_path_prefix: string
-  allowed_headers: string[]
-  credential_ref: string
-  injection_mode: string
-  injection_name: string | null
-  timeout_ms: number
-  max_response_bytes: number
-}
-
-export interface CreateProxyRuleInput {
-  slug: string
-  upstream_base_url: string
-  allowed_methods: string[]
-  allowed_path_prefix: string
-  allowed_headers: string[]
-  credential_ref: string
-  injection_mode: string
-  injection_name?: string
-  timeout_ms: number
-  max_response_bytes: number
 }
 
 export interface NetworkEndpoint {
@@ -200,21 +295,7 @@ export interface SshConnectionChange {
   authentication: SshAuthentication
   connection_route: ConnectionRoute
 }
-export interface SshConnectionProposal {
-  id: string
-  workspace_id: string
-  target_id: string
-  target_name: string
-  base: SshConnectionChange
-  proposed: SshConnectionChange
-  note?: string | null
-  status: 'pending' | 'approved' | 'rejected' | 'cancelled'
-  created_by: string
-  created_at: number
-  decided_by?: string | null
-  decided_at?: number | null
-  decision_note?: string | null
-}
+
 export interface ConfigurationEvent {
   id: string
   action: string
@@ -228,13 +309,161 @@ export interface ApplicationPolicy {
   max_duration_seconds: number
 }
 
+export type ConnectionSource =
+  | { kind: 'personal'; workspace_id: string }
+  | {
+      kind: 'shared'
+      share_id: string
+      workspace_id: string
+      workspace_slug: string
+      workspace_name: string
+    }
+
 export interface ApplicationSummary {
+  connection_sources?: ConnectionSource[]
   console_state?: SshConsoleState
   id: string
   name: string
   type_id: string
   operations: string[]
   policy: ApplicationPolicy
+  config_version?: number
+  connection_state?: string
+  /// Owner of the application; used to gate share controls.
+  owner_user_id?: string
+  owner_display_name?: string
+  /// Group the application is organized into; absent when ungrouped.
+  group_id?: string
+  shared?: boolean
+}
+
+/// A workspace-scoped folder that organizes applications in the console.
+export interface ApplicationGroupSummary {
+  id: string
+  name: string
+  application_count: number
+  created_at: string
+  updated_at: string
+}
+
+/// Configuration fields supported by the application form.
+export interface ApplicationFieldSchema {
+  type: 'object' | 'string' | 'number' | 'integer' | 'boolean' | 'array'
+  title?: string
+  description?: string
+  properties?: Record<string, ApplicationFieldSchema>
+  required?: string[]
+  additionalProperties?: boolean
+  items?: ApplicationFieldSchema
+  enum?: Array<string | number | boolean>
+  default?: unknown
+  minimum?: number
+  maximum?: number
+  minLength?: number
+  maxLength?: number
+  minItems?: number
+  maxItems?: number
+  pattern?: string
+  format?: string
+  'x-veilway-group'?: string
+  'x-veilway-placeholder'?: string
+  'x-veilway-unit'?: string
+}
+
+export interface ApplicationCredentialSlot {
+  alias: string
+  accepted_kinds: string[]
+  required: boolean
+  display_name?: string
+  description?: string
+}
+
+export interface ApplicationNetworkSlot {
+  alias: string
+  transport: 'tcp'
+  host_pointer: string
+  port_pointer: string
+}
+
+export interface ApplicationTypeView {
+  type_id: string
+  display_name: string
+  declaration: {
+    id: string
+    display_name: string
+    description?: string
+    config_schema_version: number
+    config_schema: ApplicationFieldSchema
+    credential_slots: ApplicationCredentialSlot[]
+    network_slots: ApplicationNetworkSlot[]
+    connection_check?: { action: string; timeout_ms: number }
+    operations: Array<{
+      id: string
+      action: string
+      contract_version: number
+      title?: string
+      description?: string
+    }>
+    ui: { icon?: string; field_order: string[] }
+  }
+}
+
+export type ApplicationConnectionState =
+  | { state: 'draft' }
+  | { state: 'connected'; checked_config_version: number; checked_at: string; message?: string }
+  | {
+      state: 'failed'
+      checked_config_version: number
+      checked_at: string
+      message: string
+      connection?: { stage: string; jump?: number }
+    }
+  | { state: 'migrated'; migrated_at: string; message?: string }
+  | { state: 'unavailable'; since: string; reason: string }
+
+export interface ApplicationDetail {
+  application_type?: ApplicationTypeView | null
+  id: string
+  name: string
+  type_id: string
+  config_schema_version: number
+  config: Record<string, unknown>
+  credential_bindings: Record<string, { credential_ref: string; kind?: string | null }>
+  network_bindings: Record<string, { transport: 'tcp'; host: string; port: number }>
+  operations: string[]
+  policy: ApplicationPolicy
+  config_version: number
+  connection_state: ApplicationConnectionState
+  legacy_kind?: string | null
+  owner_user_id?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ApplicationShare {
+  id: string
+  application_id: string
+  workspace_id: string
+  shared_by_user_id: string
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateApplicationInput {
+  name: string
+  type_id: string
+  config: Record<string, unknown>
+  credential_bindings: Record<string, string>
+  policy?: ApplicationPolicy
+  save_as_draft?: boolean
+}
+
+export interface UpdateApplicationInput {
+  name?: string
+  config?: Record<string, unknown>
+  credential_bindings?: Record<string, string>
+  policy?: ApplicationPolicy
+  expected_config_version?: number
 }
 
 export interface AgentRuntimeSettings {
@@ -249,6 +478,7 @@ export interface DeviceApprover {
   subject: string
 }
 export interface Installation {
+  owner_user_id?: string | null
   id: string
   version: number
   workspace_id: string
@@ -258,7 +488,6 @@ export interface Installation {
   jkt: string
   status: 'active' | 'revoked'
   approved_by: DeviceApprover
-  application_ids: string[]
   created_at: number
   last_seen_at: number | null
   expires_at: number | null
@@ -267,7 +496,6 @@ export interface Installation {
 export interface DeviceEnrollment {
   requested_user_id?: string | null
   owner_user_id?: string | null
-  reviewer_role?: WorkspaceRole | null
   id: string
   workspace_id: string
   workspace_slug: string
@@ -278,7 +506,6 @@ export interface DeviceEnrollment {
   version: number
   created_at: number
   expires_at: number
-  application_ids: string[]
 }
 export interface DeviceRuntimeSession {
   id: string
@@ -286,66 +513,6 @@ export interface DeviceRuntimeSession {
   started_at: number
   last_seen_at: number
   ended_at: number | null
-}
-
-export interface RedisPluginConnection {
-  protocol: 'redis'
-  endpoint: NetworkEndpoint
-  key_prefix: string
-  database?: number
-  tls?: boolean
-  tls_ca_ref?: string | null
-  tls_client_identity_ref?: string | null
-  route?: ConnectionRoute
-}
-
-export interface MysqlReadQuery {
-  view: string
-  columns: string[]
-  filters: Record<string, string>
-  order_by?: Array<{ column: string; direction: 'asc' | 'desc' }>
-  max_rows: number
-}
-
-export interface MysqlPluginConnection {
-  protocol: 'mysql'
-  endpoint: NetworkEndpoint
-  database: string
-  queries: Record<string, MysqlReadQuery>
-  tls?: boolean
-  tls_ca_ref?: string | null
-  tls_client_identity_ref?: string | null
-  route?: ConnectionRoute
-}
-
-export type PluginConnection = RedisPluginConnection | MysqlPluginConnection
-
-export interface MysqlTarget {
-  id: string
-  name: string
-  connection: MysqlPluginConnection
-  credential_ref: string
-  policy: ApplicationPolicy
-}
-
-export interface RedisTarget {
-  id: string
-  name: string
-  connection: RedisPluginConnection
-  credential_ref: string
-  policy: ApplicationPolicy
-}
-
-export interface CreateMysqlTargetInput {
-  name: string
-  credential_ref: string
-  connection: MysqlPluginConnection
-}
-
-export interface CreateRedisTargetInput {
-  name: string
-  credential_ref: string
-  connection: RedisPluginConnection
 }
 
 export interface CreateSshTargetInput {
@@ -363,19 +530,6 @@ export interface CreateSshTargetInput {
   description?: string
 }
 
-export interface AcrCredential {
-  id: string
-  name: string
-  registry: string
-  credential_ref: string
-}
-
-export interface CreateAcrCredentialInput {
-  name: string
-  registry: string
-  credential_ref: string
-}
-
 export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate'
 
 export interface CredentialSummary {
@@ -384,10 +538,25 @@ export interface CredentialSummary {
   name: string
   kind: CredentialKind
   description: string | null
+  enabled: boolean
   referenced_count: number
   created_by: string
   created_at: string
   updated_at: string
+}
+
+export interface CredentialUsageApplication {
+  id: string
+  name: string
+  type_id: string
+  /// Shared spaces this application is currently shared into.
+  shared_spaces?: string[]
+}
+
+export interface CredentialUsage {
+  applications: CredentialUsageApplication[]
+  other_reference_count: number
+  total_references: number
 }
 
 export type CredentialData =
@@ -426,116 +595,6 @@ export interface UpdateCredentialInput {
   data?: Record<string, unknown>
 }
 
-export type PluginLifecycle = 'installed' | 'enabled' | 'bound' | 'disabled'
-export type PluginSurface = 'direct' | 'discovery'
-
-export interface PluginPack {
-  id: string
-  surface: PluginSurface
-  tools: string[]
-}
-
-export interface PluginPermissions {
-  network_hosts: string[]
-  network_path_prefixes?: string[]
-  network_methods?: string[]
-  credential_types: string[]
-  broker_operations?: string[]
-  max_concurrency: number | null
-}
-
-export type PluginSecurityStatus = 'unverified' | 'verified' | 'quarantined'
-
-export interface PluginPackageProvenance {
-  artifact_ref: string
-  artifact_digest: string
-  manifest_digest: string
-  runtime_digest: string
-  sbom_digest: string
-  signer_key_id: string
-  verified_at: string
-}
-
-export interface PluginSecurity {
-  status: PluginSecurityStatus
-  provenance?: PluginPackageProvenance
-  quarantine_reason?: string
-}
-
-export interface PluginSummary {
-  id: string
-  version: string
-  namespace: string
-  display_name: string
-  publisher: string
-  lifecycle: PluginLifecycle
-  permissions: PluginPermissions
-  packs: PluginPack[]
-  action_count: number
-  security: PluginSecurity
-}
-
-export interface PluginCatalogEntry {
-  id: string
-  version: string
-  namespace: string
-  display_name: string
-  publisher: string
-  description: string
-  categories: string[]
-  artifact_digest: string
-  permissions: PluginPermissions
-  packs: PluginPack[]
-  action_count: number
-  installed: PluginSummary | null
-}
-
-export interface PluginHealth {
-  status: 'healthy' | 'unhealthy' | 'starting' | 'stopped'
-  detail: string | null
-}
-
-export interface PluginActionDiff {
-  id: string
-  old_contract_version: number
-  new_contract_version: number
-  schema_changed: boolean
-  risk_changed: boolean
-  side_effect_changed: boolean
-  idempotency_changed: boolean
-  resource_binding_changed: boolean
-  connector_changed: boolean
-}
-
-export interface PluginPermissionDiff {
-  field: string
-  added: string[]
-  removed: string[]
-  old_max_concurrency: number | null
-  new_max_concurrency: number | null
-}
-
-export interface PluginManifestDiff {
-  from_version: string
-  to_version: string
-  added_actions: string[]
-  removed_actions: string[]
-  changed_actions: PluginActionDiff[]
-  added_packs: string[]
-  removed_packs: string[]
-  changed_packs: string[]
-  permission_changes: PluginPermissionDiff[]
-}
-
-export interface PluginUpgradePreview {
-  plugin_id: string
-  current_version: string
-  candidate_version: string
-  artifact_digest: string
-  security: PluginSecurity
-  diff: PluginManifestDiff
-}
-
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const authentication = captureAuthentication(method)
   const res = await fetch(path, {
@@ -553,17 +612,19 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     let code = 'INTERNAL'
     let message = `request failed with status ${res.status}`
     let requestId: string | undefined
+    let details: unknown
     try {
       const err = await res.json()
       code = err?.error?.code ?? code
       message = err?.error?.message ?? message
       requestId = err?.error?.request_id
+      details = err?.error?.details
     } catch {
       // non-JSON error body; keep defaults
     }
     // A delayed request from an earlier sign-in must not expire its replacement.
     if (res.status === 401) expireAuthentication(authentication)
-    throw new ApiError(code, message, res.status, requestId)
+    throw new ApiError(code, message, res.status, requestId, details)
   }
 
   if (res.status === 204) return undefined as T
@@ -582,61 +643,22 @@ export const api = {
       owner_version: ownerVersion,
       target_version: targetVersion,
     }),
-  listMemberApplications: (slug: string, user: string) =>
-    request<
-      {
-        application_id: string
-        name: string
-        operations: string[]
-        available_operations: string[]
-      }[]
-    >(
+  listConnectionSessions: (slug: string, filter: Record<string, string | number>) =>
+    request<ConnectionAuditRecord[]>(
       'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/members/${encodeURIComponent(user)}/applications`,
-    ),
-  grantMemberOperations: (slug: string, user: string, app: string, operations: string[]) =>
-    request<void>(
-      'PUT',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/members/${encodeURIComponent(user)}/applications/${encodeURIComponent(app)}`,
-      { operations },
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))}`,
     ),
   listFilteredAuditEvents: (slug: string, filter: Record<string, string | number>) =>
-    request<{ events: AuditEvent[] }>(
+    request<{ events: AuditEvent[]; total: number }>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/audit-events?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)])).toString()}`,
     ),
-  lookupWorkspaceInvitation: (token: string) =>
-    request<WorkspaceInvitation>('POST', '/api/v1/auth/invitation', { invitation_token: token }),
   listWorkspaces: () => request<Workspace[]>('GET', '/api/v1/workspaces'),
   createWorkspace: (slug: string, displayName: string) =>
     request<Workspace>('POST', '/api/v1/workspaces', {
       slug,
       display_name: displayName,
     }),
-
-  listCapabilities: (slug: string) =>
-    request<Capability[]>('GET', `/api/v1/workspaces/${slug}/capabilities`),
-  createCapability: (
-    slug: string,
-    input: {
-      tool_patterns: string[]
-      ttl_minutes: number
-      rate_limit_per_minute: number | null
-      agent_id?: string
-      resource_constraints?: Record<string, string[]>
-    },
-  ) => request<Capability>('POST', `/api/v1/workspaces/${slug}/capabilities`, input),
-  revokeCapability: (slug: string, id: string) =>
-    request<void>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/capabilities/${encodeURIComponent(id)}/revoke`,
-    ),
-
-  listAuditEvents: (slug: string, limit = 50) =>
-    request<{ events: AuditEvent[] }>(
-      'GET',
-      `/api/v1/workspaces/${slug}/audit-events?limit=${limit}`,
-    ),
 
   getExecutionLogContent: (slug: string, id: string) =>
     request<{ content: ExecutionLogContent | null }>(
@@ -655,55 +677,12 @@ export const api = {
       policy,
     ),
 
-  listProxyRules: (slug: string) =>
-    request<ProxyRule[]>('GET', `/api/v1/workspaces/${slug}/proxy-rules`),
-  createProxyRule: (slug: string, input: CreateProxyRuleInput) =>
-    request<ProxyRule>('POST', `/api/v1/workspaces/${slug}/proxy-rules`, input),
-
   listSshTargets: (slug: string) =>
     request<SshTarget[]>('GET', `/api/v1/workspaces/${slug}/ssh-targets`),
   listSshConsoleApplications: (slug: string) =>
     request<SshConsoleApplication[]>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-console`,
-    ),
-  listSshConnectionProposals: (slug: string, status?: SshConnectionProposal['status']) =>
-    request<{ proposals: SshConnectionProposal[] }>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-connection-proposals${
-        status ? `?status=${encodeURIComponent(status)}` : ''
-      }`,
-    ),
-  createSshConnectionProposal: (
-    slug: string,
-    input: { target_id: string; proposed: SshConnectionChange; note?: string },
-  ) =>
-    request<{ proposal: SshConnectionProposal }>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-connection-proposals`,
-      input,
-    ),
-  approveSshConnectionProposal: (slug: string, id: string, note?: string) =>
-    request<{
-      proposal: SshConnectionProposal
-      application: SshTarget
-      console_state: SshConsoleState
-    }>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-connection-proposals/${encodeURIComponent(id)}/approve`,
-      { note },
-    ),
-  rejectSshConnectionProposal: (slug: string, id: string, note?: string) =>
-    request<{ proposal: SshConnectionProposal }>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-connection-proposals/${encodeURIComponent(id)}/reject`,
-      { note },
-    ),
-  cancelSshConnectionProposal: (slug: string, id: string, note?: string) =>
-    request<{ proposal: SshConnectionProposal }>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-connection-proposals/${encodeURIComponent(id)}/cancel`,
-      { note },
     ),
   checkSshApplication: (
     slug: string,
@@ -716,72 +695,115 @@ export const api = {
       `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets/${encodeURIComponent(name)}/check`,
       { expected_version, replace_host_trust },
     ),
-  restoreSshAccess: (slug: string, name: string, expected_version: number) =>
-    request<SshConsoleState>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets/${encodeURIComponent(name)}/restore-access`,
-      { expected_version },
-    ),
-  listConfigurationEvents: (slug: string) =>
-    request<{ events: ConfigurationEvent[] }>(
+  listConfigurationEvents: (slug: string, limit = 20, offset = 0) =>
+    request<{ events: ConfigurationEvent[]; total: number }>(
       'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/configuration-events`,
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/configuration-events?limit=${limit}&offset=${offset}`,
     ),
   listApplications: (slug: string) =>
     request<ApplicationSummary[]>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications`,
     ),
-  listMysqlTargets: (slug: string) =>
-    request<MysqlTarget[]>(
+  listApplicationGroups: (slug: string) =>
+    request<ApplicationGroupSummary[]>(
       'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/mysql-targets`,
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups`,
     ),
-  createMysqlTarget: (slug: string, input: CreateMysqlTargetInput) =>
-    request<ApplicationSummary>(
+  createApplicationGroup: (slug: string, name: string) =>
+    request<ApplicationGroupSummary>(
       'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/mysql-targets`,
-      input,
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups`,
+      { name },
     ),
-  deleteMysqlTarget: (slug: string, id: string) =>
+  renameApplicationGroup: (slug: string, id: string, name: string) =>
+    request<ApplicationGroupSummary>(
+      'PATCH',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}`,
+      { name },
+    ),
+  deleteApplicationGroup: (slug: string, id: string) =>
     request<void>(
       'DELETE',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/mysql-targets/${encodeURIComponent(id)}`,
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}`,
     ),
-  listRedisTargets: (slug: string) =>
-    request<RedisTarget[]>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/redis-targets`,
-    ),
-  createRedisTarget: (slug: string, input: CreateRedisTargetInput) =>
-    request<ApplicationSummary>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/redis-targets`,
-      input,
-    ),
-  deleteRedisTarget: (slug: string, id: string) =>
+  setApplicationGroup: (slug: string, id: string, groupId: string | null) =>
     request<void>(
-      'DELETE',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/redis-targets/${encodeURIComponent(id)}`,
+      'PUT',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/group`,
+      { group_id: groupId },
     ),
-  setApplicationPolicy: (
-    slug: string,
-    id: string,
-    policy: ApplicationPolicy,
-  ) =>
+  setApplicationPolicy: (slug: string, id: string, policy: ApplicationPolicy) =>
     request<void>(
       'PUT',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/policy`,
       policy,
     ),
+  listApplicationTypes: () => request<ApplicationTypeView[]>('GET', '/api/v1/application-types'),
+  getApplicationType: (typeId: string) =>
+    request<ApplicationTypeView>('GET', `/api/v1/application-types/${encodeURIComponent(typeId)}`),
+  discoverApplicationSshHostKey: (
+    slug: string,
+    endpoint: NetworkEndpoint & {
+      route?: ConnectionRoute
+      credential_bindings?: Record<string, string>
+      host_key_sha256?: string
+    },
+  ) =>
+    request<{ fingerprint: string; route?: ConnectionRoute }>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/ssh-host-key`,
+      endpoint,
+    ),
+  getApplication: (slug: string, id: string) =>
+    request<ApplicationDetail>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}`,
+    ),
+  createApplication: (slug: string, input: CreateApplicationInput) =>
+    request<ApplicationDetail>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications`,
+      input,
+    ),
+  updateApplication: (slug: string, id: string, input: UpdateApplicationInput) =>
+    request<ApplicationDetail>(
+      'PATCH',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}`,
+      input,
+    ),
+  deleteApplication: (slug: string, id: string) =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}`,
+    ),
+  listApplicationShares: (slug: string, id: string) =>
+    request<ApplicationShare[]>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/shares`,
+    ),
+  createApplicationShare: (slug: string, id: string) =>
+    request<ApplicationShare>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/shares`,
+      {},
+    ),
+  deleteApplicationShare: (slug: string, id: string, shareId: string) =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/shares/${encodeURIComponent(shareId)}`,
+    ),
+  checkApplication: (slug: string, id: string) =>
+    request<ApplicationDetail>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/check`,
+      {},
+    ),
   getAgentRuntimeSettings: () =>
     request<AgentRuntimeSettings>('GET', '/api/v1/agent-runtime/settings'),
   lookupDeviceEnrollment: (user_code: string) =>
     request<DeviceEnrollment>('POST', '/api/v1/device-enrollments/lookup', { user_code }),
-  approveDeviceEnrollment: (
-    id: string,
-    input: { expected_version: number; application_ids: string[]; ttl_days?: number },
-  ) =>
+  approveDeviceEnrollment: (id: string, input: { expected_version: number; ttl_days?: number }) =>
     request<DeviceEnrollment>(
       'POST',
       `/api/v1/device-enrollments/${encodeURIComponent(id)}/approve`,
@@ -800,17 +822,6 @@ export const api = {
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/installations/${encodeURIComponent(id)}/revoke`,
       {},
-    ),
-  updateInstallationApplications: (
-    slug: string,
-    id: string,
-    expected_version: number,
-    application_ids: string[],
-  ) =>
-    request<Installation>(
-      'PUT',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/installations/${encodeURIComponent(id)}/applications`,
-      { expected_version, application_ids },
     ),
   listInstallationSessions: (slug: string, id: string) =>
     request<DeviceRuntimeSession[]>(
@@ -851,11 +862,6 @@ export const api = {
       input,
     ),
 
-  listAcrCredentials: (slug: string) =>
-    request<AcrCredential[]>('GET', `/api/v1/workspaces/${slug}/acr-credentials`),
-  createAcrCredential: (slug: string, input: CreateAcrCredentialInput) =>
-    request<AcrCredential>('POST', `/api/v1/workspaces/${slug}/acr-credentials`, input),
-
   listCredentials: (slug: string) =>
     request<CredentialSummary[]>(
       'GET',
@@ -883,66 +889,15 @@ export const api = {
       'DELETE',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}`,
     ),
-  revealCredential: (slug: string, id: string) =>
-    request<CredentialData>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/reveal`,
-      {},
-    ),
-
-  listPlugins: () => request<PluginSummary[]>('GET', '/api/v1/plugins'),
-  listPluginCatalog: (query = '') =>
-    request<PluginCatalogEntry[]>(
+  credentialUsage: (slug: string, id: string) =>
+    request<CredentialUsage>(
       'GET',
-      `/api/v1/plugin-catalog${query.trim() ? `?q=${encodeURIComponent(query.trim())}` : ''}`,
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/usage`,
     ),
-  installCatalogPlugin: (pluginId: string, artifactDigest: string) =>
-    request<PluginSummary>(
+  setCredentialEnabled: (slug: string, id: string, enabled: boolean) =>
+    request<CredentialSummary>(
       'POST',
-      `/api/v1/plugin-catalog/${encodeURIComponent(pluginId)}/install`,
-      { artifact_digest: artifactDigest },
-    ),
-  installPlugin: (manifest: unknown) => request<PluginSummary>('POST', '/api/v1/plugins', manifest),
-  admitPluginPackage: (pluginId: string, artifactDigest: string) =>
-    request<PluginSummary>('POST', '/api/v1/plugins/packages/admit', {
-      plugin_id: pluginId,
-      artifact_digest: artifactDigest,
-    }),
-  previewPluginUpgrade: (pluginId: string, artifactDigest: string) =>
-    request<PluginUpgradePreview>(
-      'POST',
-      `/api/v1/plugins/${encodeURIComponent(pluginId)}/upgrade/preview`,
-      { artifact_digest: artifactDigest },
-    ),
-  upgradePlugin: (pluginId: string, artifactDigest: string, acknowledgeManifestChanges = false) =>
-    request<PluginSummary>('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/upgrade`, {
-      artifact_digest: artifactDigest,
-      acknowledge_manifest_changes: acknowledgeManifestChanges,
-    }),
-  rollbackPlugin: (pluginId: string) =>
-    request<PluginSummary>('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/rollback`, {}),
-  enablePlugin: (pluginId: string) =>
-    request<void>('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`, {}),
-  disablePlugin: (pluginId: string) =>
-    request<void>('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`, {}),
-  pluginHealth: (pluginId: string) =>
-    request<PluginHealth>('GET', `/api/v1/plugins/${encodeURIComponent(pluginId)}/health`),
-  bindPlugin: (
-    workspaceSlug: string,
-    pluginId: string,
-    packs: string[],
-    credentialRefs: Record<string, string> = {},
-    connections: Record<string, PluginConnection> = {},
-  ) =>
-    request<void>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(workspaceSlug)}/plugin-bindings/${encodeURIComponent(pluginId)}`,
-      { packs, credential_refs: credentialRefs, connections },
-    ),
-  unbindPlugin: (workspaceSlug: string, pluginId: string) =>
-    request<void>(
-      'DELETE',
-      `/api/v1/workspaces/${encodeURIComponent(workspaceSlug)}/plugin-bindings/${encodeURIComponent(pluginId)}`,
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/${enabled ? 'enable' : 'disable'}`,
     ),
   listWorkspaceMembers: (slug: string) =>
     request<WorkspaceMember[]>('GET', `/api/v1/workspaces/${encodeURIComponent(slug)}/members`),
@@ -958,29 +913,69 @@ export const api = {
       `/api/v1/workspaces/${encodeURIComponent(slug)}/members/${encodeURIComponent(userId)}`,
       { version },
     ),
-  listWorkspaceInvitations: (slug: string) =>
-    request<WorkspaceInvitation[]>(
+  getWorkspaceProfile: (slug: string) =>
+    request<WorkspaceProfile>('GET', `/api/v1/workspaces/${encodeURIComponent(slug)}/profile`),
+  updateWorkspaceProfile: (slug: string, data: { display_name: string; description: string }) =>
+    request<WorkspaceProfile>(
+      'PUT',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/profile`,
+      data,
+    ),
+  getJoinSettings: (slug: string) =>
+    request<WorkspaceJoinSettings>(
       'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/invitations`,
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/join-settings`,
     ),
-  createWorkspaceInvitation: (slug: string, email: string, role: WorkspaceRole) =>
-    request<{ invitation: WorkspaceInvitation; token: string }>(
+  updateJoinSettings: (
+    slug: string,
+    data: {
+      require_approval: boolean
+      discoverable: boolean
+      member_limit: number
+      link_ttl_seconds: number
+      invite_role: WorkspaceRole
+      version: number
+    },
+  ) =>
+    request<WorkspaceJoinSettings>(
+      'PUT',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/join-settings`,
+      data,
+    ),
+  rotateInviteCode: (slug: string) =>
+    request<WorkspaceJoinSettings>(
       'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/invitations`,
-      { email, role },
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/invite-code`,
     ),
-  cancelWorkspaceInvitation: (slug: string, invitationId: string) =>
-    request<void>(
-      'DELETE',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/invitations/${encodeURIComponent(invitationId)}`,
-    ),
-  acceptWorkspaceInvitation: (invitationToken: string) =>
-    request<WorkspaceMember>('POST', '/api/v1/workspaces/invitations/accept', {
-      invitation_token: invitationToken,
+  joinWorkspace: (slug: string, code?: string) =>
+    request<JoinOutcome>('POST', `/api/v1/workspaces/${encodeURIComponent(slug)}/join`, {
+      code: code ?? null,
     }),
+  listJoinRequests: (slug: string) =>
+    request<WorkspaceJoinRequest[]>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/join-requests`,
+    ),
+  approveJoinRequest: (slug: string, id: string) =>
+    request<void>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/join-requests/${encodeURIComponent(id)}/approve`,
+    ),
+  rejectJoinRequest: (slug: string, id: string) =>
+    request<void>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/join-requests/${encodeURIComponent(id)}/reject`,
+    ),
+  discoverWorkspaces: (query = '') =>
+    request<WorkspaceDiscovery[]>(
+      'GET',
+      `/api/v1/workspace-discovery${query.trim() ? `?q=${encodeURIComponent(query.trim())}` : ''}`,
+    ),
+  joinPreview: (code: string) =>
+    request<JoinPreview>('POST', '/api/v1/auth/join-preview', { code }),
   listUsers: () => request<UserSummary[]>('GET', '/api/v1/users'),
   createUser: (data: {
-    email: string
+    username: string
     display_name: string
     password: string
     platform_admin?: boolean
@@ -992,6 +987,42 @@ export const api = {
   resetUserPassword: (id: string, password: string) =>
     request<void>('POST', `/api/v1/users/${encodeURIComponent(id)}/password`, { password }),
   deleteUser: (id: string) => request<void>('DELETE', `/api/v1/users/${encodeURIComponent(id)}`),
+  getAccountSecurity: () => request<AccountSecurity>('GET', '/api/v1/account/security'),
+  changePassword: (current: string, next: string, code?: string) =>
+    request<void>('POST', '/api/v1/account/password', {
+      current_password: current,
+      new_password: next,
+      ...(code ? { code } : {}),
+    }),
+  setupTotp: (password: string) =>
+    request<TotpSetup>('POST', '/api/v1/account/totp/setup', { password }),
+  enableTotp: (code: string) =>
+    request<{ recovery_codes: string[] }>('POST', '/api/v1/account/totp/enable', { code }),
+  disableTotp: (password: string, code?: string) =>
+    request<void>('POST', '/api/v1/account/totp/disable', { password, code }),
+  regenerateRecoveryCodes: (password: string, code: string) =>
+    request<{ recovery_codes: string[] }>('POST', '/api/v1/account/totp/recovery-codes', {
+      password,
+      code,
+    }),
+  beginPasskeyRegistration: (password: string, code?: string) =>
+    request<PasskeyRegistrationOptions>('POST', '/api/v1/account/passkeys/options', {
+      password,
+      ...(code ? { code } : {}),
+    }),
+  finishPasskeyRegistration: (ceremony_id: string, name: string, response: unknown) =>
+    request<AccountPasskey>('POST', '/api/v1/account/passkeys', {
+      ceremony_id,
+      name,
+      response,
+    }),
+  deletePasskey: (id: string, password: string, code?: string) =>
+    request<void>('DELETE', `/api/v1/account/passkeys/${encodeURIComponent(id)}`, {
+      password,
+      ...(code ? { code } : {}),
+    }),
+  deleteAccount: (password: string, code?: string) =>
+    request<void>('DELETE', '/api/v1/account', { password, ...(code ? { code } : {}) }),
   getSystemSettings: () => request<SystemSettings>('GET', '/api/v1/settings'),
   updateSystemSettings: (data: SystemSettings) =>
     request<SystemSettings>('PUT', '/api/v1/settings', data),

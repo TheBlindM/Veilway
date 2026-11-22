@@ -774,7 +774,7 @@ const prototypeState = computed(() =>
             <details class="sc-panel">
               <summary>高级管理</summary>
               <p class="sc-muted">
-                插件、代理、身份诊断与底层授权管理在这里按需进入。原型不提供真实配置操作。
+                代理、身份诊断与底层授权管理在这里按需进入。原型不提供真实配置操作。
               </p>
             </details></template
           >

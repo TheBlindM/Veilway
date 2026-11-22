@@ -138,7 +138,7 @@ pub fn validate_cache_key(key: &str) -> Result<(), DomainError> {
 pub struct MysqlConnection {
     pub endpoint: NetworkEndpoint,
     pub database: String,
-    /// Legacy plugin read plans. Empty for application targets, which execute
+    /// Saved database read plans. Empty for application targets, which execute
     /// administrator-authorized SQL directly instead of bound templates.
     #[serde(default)]
     pub queries: BTreeMap<String, MysqlReadQuery>,

@@ -3,73 +3,18 @@
 #[path = "../../veilway-transport/tests/support/agent_identity.rs"]
 mod agent_identity;
 
-use async_trait::async_trait;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 use time::OffsetDateTime;
 use veilway_domain::*;
 use veilway_mcp::{
-    ActionExecutor, FixedActionExecutor, McpGateway, MysqlRunner, RedisRunner,
+    ActionExecutor, FixedActionExecutor, McpGateway,
     applications::{ApplicationExecutor, application_contracts},
 };
 use veilway_persistence::{
     AdminMutationContext, DatabaseStore, device_enrollments::StartEnrollment,
 };
 use veilway_policy::CapabilityAuthorizer;
-
-struct TestRedisRunner;
-#[async_trait]
-impl RedisRunner for TestRedisRunner {
-    async fn exec_command(
-        &self,
-        _principal: &Principal,
-        target: &RedisTarget,
-        args: &[String],
-    ) -> Result<serde_json::Value, DomainError> {
-        assert_eq!(target.name, "orders-cache");
-        assert_eq!(args, &["GET", "order:456"]);
-        Ok(json!({
-            "command": "GET",
-            "result": "{\"order_id\": 456, \"status\": \"shipped\"}"
-        }))
-    }
-}
-
-struct TestMysqlRunner;
-#[async_trait]
-impl MysqlRunner for TestMysqlRunner {
-    async fn exec_sql(
-        &self,
-        _principal: &Principal,
-        target: &MysqlTarget,
-        sql: &str,
-    ) -> Result<serde_json::Value, DomainError> {
-        assert_eq!(target.name, "analytics-db");
-        assert_eq!(sql, "SELECT order_id, amount FROM orders");
-        Ok(json!({
-            "rows": [
-                {"order_id": 456, "amount": 99.50}
-            ],
-            "row_count": 1,
-            "affected_rows": 0
-        }))
-    }
-}
-
-struct DummySsh;
-#[async_trait]
-impl veilway_mcp::SshRunner for DummySsh {
-    async fn pull_image(
-        &self,
-        _target: &SshTarget,
-        _ssh_secret: &str,
-        _registry: &str,
-        _acr_secret: &str,
-        _image: &str,
-    ) -> Result<serde_json::Value, DomainError> {
-        Ok(json!({}))
-    }
-}
 
 fn proof(nonce: Option<String>) -> DpopProofReceipt {
     DpopProofReceipt {
@@ -81,7 +26,7 @@ fn proof(nonce: Option<String>) -> DpopProofReceipt {
 }
 
 #[tokio::test]
-async fn unified_redis_and_mysql_applications_mcp_flow() {
+async fn retired_apps_cannot_be_discovered_or_invoked() {
     let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
         .await
         .unwrap();
@@ -123,35 +68,38 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
     };
     store.create_redis_target(&redis_target).await.unwrap();
 
-    let mysql_target = MysqlTarget {
+    let retired_mysql = Application {
         id: ConnectorId::new(),
         workspace_id: ws.id,
         name: "analytics-db".into(),
-        connection: MysqlConnection {
-            endpoint: NetworkEndpoint {
-                host: "mysql.internal".into(),
-                port: 3306,
-            },
-            database: "analytics".into(),
-            queries: BTreeMap::from([(
-                "customer.orders".into(),
-                MysqlReadQuery {
-                    view: "orders".into(),
-                    columns: vec!["order_id".into(), "amount".into()],
-                    filters: BTreeMap::from([("customer_id".into(), "customer_id".into())]),
-                    order_by: vec![],
-                    max_rows: 50,
-                },
-            )]),
-            tls: false,
-            tls_ca_ref: None,
-            tls_client_identity_ref: None,
-            route: ConnectionRoute::default(),
+
+        type_id: "mysql".into(),
+
+        config_schema_version: 1,
+        config: json!({}),
+        credential_bindings: BTreeMap::new(),
+        network_bindings: BTreeMap::new(),
+        operations: vec!["mysql.exec".into()],
+        policy: ApplicationPolicy {
+            enabled: true,
+            max_duration_seconds: 15,
         },
-        credential_ref: "mysql-cred".into(),
+        config_version: 1,
+        connection_state: ApplicationConnectionState::Connected {
+            checked_config_version: 1,
+            checked_at: OffsetDateTime::now_utc(),
+            message: None,
+        },
+        legacy_kind: None,
+        owner_user_id: None,
+        created_by: None,
         created_at: OffsetDateTime::now_utc(),
+        updated_at: OffsetDateTime::now_utc(),
     };
-    store.create_mysql_target(&mysql_target).await.unwrap();
+    store
+        .create_application(&retired_mysql, None, None)
+        .await
+        .unwrap();
 
     store
         .set_application_policy(
@@ -161,18 +109,7 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
                 enabled: true,
                 max_duration_seconds: 10,
             },
-        )
-        .await
-        .unwrap();
-
-    store
-        .set_application_policy(
-            ws.id,
-            mysql_target.id,
-            &ApplicationPolicy {
-                enabled: true,
-                max_duration_seconds: 15,
-            },
+            None,
         )
         .await
         .unwrap();
@@ -212,13 +149,7 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
         _ => panic!("registered request expected"),
     };
     store
-        .decide_device_enrollment(
-            &request.id,
-            request.version,
-            Some(vec![redis_target.id, mysql_target.id]),
-            None,
-            &actor,
-        )
+        .decide_device_enrollment(&request.id, request.version, true, None, &actor)
         .await
         .unwrap();
     let policy = ClientKeySessionPolicy {
@@ -273,11 +204,7 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
     let provider = Arc::new(veilway_credential::MockCredentialProvider::new());
     let core_executor: Arc<dyn ActionExecutor> =
         Arc::new(FixedActionExecutor::new(provider.clone()));
-    let executor = Arc::new(
-        ApplicationExecutor::new(core_executor, store.clone(), provider, Arc::new(DummySsh))
-            .with_redis_runner(Arc::new(TestRedisRunner))
-            .with_mysql_runner(Arc::new(TestMysqlRunner)),
-    );
+    let executor = Arc::new(ApplicationExecutor::new(core_executor, store.clone()));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
     let gateway = Arc::new(McpGateway::new(catalog, authorizer, executor, audit));
 
@@ -301,15 +228,9 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
     let content = val["content"][0]["text"].as_str().unwrap();
     let apps_res: serde_json::Value = serde_json::from_str(content).unwrap();
     let apps = apps_res["applications"].as_array().unwrap();
-    assert_eq!(apps.len(), 2);
-    assert_eq!(apps[0]["name"], "orders-cache");
-    assert_eq!(apps[0]["type_id"], "redis");
-    assert_eq!(apps[0]["operations"], json!(["redis.exec"]));
-    assert_eq!(apps[1]["name"], "analytics-db");
-    assert_eq!(apps[1]["type_id"], "mysql");
-    assert_eq!(apps[1]["operations"], json!(["mysql.exec"]));
+    assert!(apps.is_empty());
 
-    // 2. applications.invoke -> redis.exec
+    // A retired Redis operation is denied even when a row still exists.
     let res = gateway
         .handle(
             &principal,
@@ -328,15 +249,9 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
         .await
         .unwrap();
     let val = res.result.unwrap();
-    assert_eq!(val["isError"], false);
-    let redis_out: serde_json::Value =
-        serde_json::from_str(val["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(redis_out["application_id"], redis_target.id.to_string());
-    assert_eq!(redis_out["command"], "GET");
-    assert!(redis_out["result"].as_str().unwrap().contains("order_id"));
-    assert!(redis_out["config_version"].is_string());
+    assert_eq!(val["isError"], true);
 
-    // 3. applications.invoke -> mysql.exec
+    // 3. The retired MySQL SQL operation cannot be invoked.
     let res = gateway
         .handle(
             &principal,
@@ -344,7 +259,7 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
                 3,
                 "applications.invoke",
                 json!({
-                    "application_id": mysql_target.id.to_string(),
+                    "application_id": retired_mysql.id.to_string(),
                     "operation": "mysql.exec",
                     "input": {
                         "sql": "SELECT order_id, amount FROM orders"
@@ -355,36 +270,7 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
         .await
         .unwrap();
     let val = res.result.unwrap();
-    assert_eq!(val["isError"], false);
-    let mysql_out: serde_json::Value =
-        serde_json::from_str(val["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(mysql_out["application_id"], mysql_target.id.to_string());
-    let rows = mysql_out["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["order_id"], 456);
-    assert!(mysql_out["config_version"].is_string());
-
-    let events = store.list_audit_events(ws.id, 10).await.unwrap();
-    let execution = events
-        .iter()
-        .find(|e| e.mcp_request_id.as_deref() == Some("3"))
-        .unwrap();
-    let content = store
-        .execution_log(ws.id, execution.id, None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        content
-            .input
-            .text
-            .contains("SELECT order_id, amount FROM orders")
-    );
-    assert!(content.output.unwrap().text.contains("99.5"));
-    assert!(
-        mysql_out.get("sql").is_none(),
-        "audit detail must not expand Agent output"
-    );
+    assert_eq!(val["isError"], true);
 
     // 4. applications.invoke -> unauthorized application id
     let unknown_id = ConnectorId::new();
@@ -407,4 +293,19 @@ async fn unified_redis_and_mysql_applications_mcp_flow() {
         .unwrap();
     let val = res.result.unwrap();
     assert_eq!(val["isError"], true);
+    let events = store.list_audit_events(ws.id, 10).await.unwrap();
+    let retired_calls: Vec<_> = events
+        .iter()
+        .filter(|event| event.tool_name == "applications.invoke")
+        .collect();
+    assert_eq!(retired_calls.len(), 3);
+    for event in retired_calls {
+        assert!(
+            store
+                .execution_log(ws.id, event.id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

@@ -1,3 +1,5 @@
+//! Obsolete PostgreSQL control-plane test support, retained as history (ADR-0023).
+#![allow(dead_code)]
 //! Disposable database owned by this test; never accepts an external DB URL.
 use std::process::Command;
 

@@ -1,11 +1,13 @@
 # Agent Session audience 与入口 scope 实施合同
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。状态：**本地实现与验收完成**。本文记录本切片的接口与迁移合同；
 数据库、HTTP、服务端配置与前端已接线，仓库矩阵及冻结源码的统一出口已通过。
 实际证据见[仓库](31-agent-session-persistence-verification.md)、
 [浏览器](32-agent-session-web-verification.md)与[传输层](33-agent-session-transport-verification.md)。
-原始范围与完成状态仍以[完整账本](18-completion-ledger.md)和
-[任务计划](04-task-plan.md)检查点 27 为准，不由本合同缩小。首次全量的预检超时
+原始范围与完成状态仍以[原生连接运行说明](84-native-connection-operations.md)和
+[原生连接运行说明](84-native-connection-operations.md)检查点 27 为准，不由本合同缩小。首次全量的预检超时
 仍按原始证据保留，重跑通过不代表其根因已经修复。
 
 本切片为现有 opaque Agent Session 增加固定 audience、封闭入口 scope、

@@ -12,8 +12,6 @@ import { t } from '../../lib/i18n'
 import BaseModal from '../../components/base/BaseModal.vue'
 import BaseInput from '../../components/base/BaseInput.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
-import { ownsWorkspace } from '../../app/workspace'
-import { authState } from '../../lib/auth-session'
 import BaseButton from '../../components/base/BaseButton.vue'
 import ConnectionRouteEditor from '../../components/domain/ConnectionRouteEditor.vue'
 const props = defineProps<{
@@ -43,13 +41,8 @@ const busy = ref(false),
   notice = ref('')
 let generation = 0
 const options = computed(() =>
-  credentials.value.filter(
-    (c) =>
-      (c.kind === 'password' || c.kind === 'keypair') &&
-      (ownsWorkspace.value || c.material_owner_id === authState.user?.subject),
-  ),
+  credentials.value.filter((c) => c.kind === 'password' || c.kind === 'keypair'),
 )
-const editableConnection = computed(() => ownsWorkspace.value || !props.target)
 const external = computed(
   () =>
     props.target?.credential_ref &&
@@ -97,7 +90,7 @@ watch(
       if (generation === version) loading.value = false
     }
   },
-  { flush: 'sync' },
+  { immediate: true, flush: 'sync' },
 )
 watch(
   () => props.workspace.slug,
@@ -166,9 +159,7 @@ async function save() {
     }
     const target = previous
       ? await api.updateSshTarget(workspace.slug, previous.name, {
-          ...(editableConnection.value
-            ? input
-            : { name: input.name, description: input.description }),
+          ...input,
           expected_version: props.expectedVersion,
         })
       : await api.createSshTarget(workspace.slug, {
@@ -193,23 +184,12 @@ async function save() {
     :title="target ? t('Edit application') : t('New SSH application')"
     size="2xl"
     ><form id="ssh-application-form" class="grid gap-5" @submit.prevent="save">
-      <p class="text-xs text-muted">
-        {{ workspace.display_name }} ·
-        {{ t('Save the configuration, then verify the actual SSH connection.') }}
-      </p>
       <p v-if="error" role="alert" class="rounded-lg bg-danger/10 p-3 text-sm text-danger">
         {{ error }}
       </p>
       <p v-if="notice" role="status" class="text-xs text-muted">{{ notice }}</p>
       <BaseInput v-model="name" :label="t('Application name')" required />
-      <p v-if="!editableConnection" class="rounded-lg bg-surface-2 p-3 text-sm">
-        {{
-          t(
-            'Protected connection changes require the workspace owner. You can edit the name and description.',
-          )
-        }}
-      </p>
-      <div v-if="editableConnection" class="grid gap-4 sm:grid-cols-2">
+      <div class="grid gap-4 sm:grid-cols-2">
         <BaseInput
           v-model="host"
           :label="t('Host')"
@@ -217,7 +197,7 @@ async function save() {
           placeholder="dev.internal"
         /><BaseInput v-model="user" :label="t('SSH Account')" required />
       </div>
-      <fieldset v-if="editableConnection" class="grid gap-4 rounded-lg border border-line p-4">
+      <fieldset class="grid gap-4 rounded-lg border border-line p-4">
         <legend class="px-2 text-sm font-semibold">{{ t('Credentials') }}</legend>
         <div class="flex gap-2">
           <BaseButton
@@ -257,8 +237,7 @@ async function save() {
           ><BaseInput
             v-model="credentialName"
             :label="t('Credential name')"
-            :placeholder="`${name || t('Application')}登录凭证`"
-          /><label class="grid gap-2 text-sm"
+            :placeholder="`${name || t('Application')}登录凭证`" /><label class="grid gap-2 text-sm"
             ><span>{{ t('Type') }}</span
             ><select
               v-model="kind"
@@ -273,8 +252,7 @@ async function save() {
             type="password"
             :label="t('Password')"
             autocomplete="new-password"
-            required
-          /><template v-else
+            required /><template v-else
             ><BaseTextarea
               v-model="material"
               :label="t('Private key')"
@@ -283,12 +261,8 @@ async function save() {
               v-model="passphrase"
               type="password"
               :label="t('Passphrase (optional)')"
-              autocomplete="new-password"
-          /></template>
-          <p class="text-xs text-muted">
-            {{ t('Saved credentials can be reused and rotated in the credential library.') }}
-          </p></template
-        >
+              autocomplete="new-password" /></template
+        ></template>
       </fieldset>
       <details class="rounded-lg border border-line p-4">
         <summary class="cursor-pointer text-sm text-muted">{{ t('Advanced settings') }}</summary>
@@ -305,7 +279,7 @@ async function save() {
             v-model="pin"
             :label="t('Known host fingerprint (optional)')"
             :hint="t('Leave blank to automatically record the first SSH host key.')"
-          /><ConnectionRouteEditor v-if="editableConnection" v-model="route" />
+          /><ConnectionRouteEditor v-model="route" />
         </div>
       </details>
     </form>

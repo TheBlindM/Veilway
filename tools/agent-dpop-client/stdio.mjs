@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // MCP stdio -> Veilway HTTPS/DPoP. No upstream or administrator credentials.
 import { readFile, stat } from "node:fs/promises";
-import { createSessionClient, loadConfig } from "./client.mjs";
+import { createSessionClient, gatewayFailure, loadConfig } from "./client.mjs";
+import { isTunnelId, manageTunnels } from "./tunnel.mjs";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -186,12 +187,31 @@ export async function runDeviceStdio(auth) {
     {
       name: "veilway.login",
       description:
-        "Open the browser for this device approval, with the pairing code already filled in. Sign in if needed and approve only the request you initiated. If no browser is available, use the returned URL or the terminal login command on the Veilway connection page.",
+        "Open the browser for device approval, or request a new device if the previous one was revoked or expired. Sign in if needed and approve only the request you initiated. If no browser is available, use the returned URL or the terminal login command on the Veilway connection page.",
       inputSchema: {
         type: "object",
         properties: {},
         additionalProperties: false,
       },
+    },
+  ];
+  const tunnels = manageTunnels(auth);
+  const tunnelTools = [
+    {
+      name: "veilway.tunnel.open",
+      description: "Open a local loopback listener for a native application from applications.list. Pass share_id for a shared source.",
+      inputSchema: { type: "object", additionalProperties: false, required: ["application_id"],
+        properties: { application_id: { type: "string" }, share_id: { type: "string" } } },
+    },
+    {
+      name: "veilway.tunnel.list",
+      description: "List this MCP process's open tunnels, local client counts, and the last connection failure observed for each tunnel, when available.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "veilway.tunnel.close",
+      description: "Close a tunnel owned by this MCP process and disconnect its clients.",
+      inputSchema: { type: "object", additionalProperties: false, required: ["handle"], properties: { handle: { type: "string" } } },
     },
   ];
   let initialized = false,
@@ -203,7 +223,7 @@ export async function runDeviceStdio(auth) {
     expiresAt = 0,
     closed = false,
     background,
-    lastStatus;
+    lastInstallation;
   const stop = new AbortController();
   const pause = () =>
     delay(1000, undefined, { signal: stop.signal }).catch(() => {});
@@ -221,9 +241,9 @@ export async function runDeviceStdio(auth) {
         await pause();
         if (!closed) status = await auth.poll();
       }
-      if (!closed && status.status === "ENROLLED" && lastStatus !== "ENROLLED")
+      if (!closed && status.status === "ENROLLED" && lastInstallation !== status.installation_id)
         send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
-      lastStatus = status.status;
+      lastInstallation = status.installation_id;
     })()
       .catch(() => {
         if (!closed)
@@ -378,6 +398,43 @@ export async function runDeviceStdio(auth) {
         });
         return;
       }
+      const tunnelTool = m.method === "tools/call" && tunnelTools.find(tool => tool.name === m.params?.name);
+      if (tunnelTool) {
+        const args = m.params.arguments ?? {};
+        let result;
+        try {
+          if (!args || typeof args !== "object" || Array.isArray(args)
+              || Object.keys(args).some(key => !Object.hasOwn(tunnelTool.inputSchema.properties, key))
+              || (tunnelTool.inputSchema.required ?? []).some(key => !isTunnelId(args[key]))
+              || (args.share_id !== undefined && !isTunnelId(args.share_id))) {
+            result = { isError: true, message: "Pass only the IDs declared by this tool." };
+          } else if (tunnelTool.name === "veilway.tunnel.list") {
+            result = { tunnels: tunnels.list() };
+          } else if (tunnelTool.name === "veilway.tunnel.close") {
+            await tunnels.close(args.handle);
+            result = { handle: args.handle, closed: true };
+          } else {
+            result = await tunnels.open(args.application_id, args.share_id);
+            if (call?.cancelled) {
+              await tunnels.close(result.handle);
+              if (cancelled()) return;
+            }
+          }
+        } catch (error) {
+          const failure = gatewayFailure(error);
+          const message = error.message === "This MCP process does not own that tunnel handle."
+            || error.message === "Close an existing tunnel before opening another."
+            || error.message === "Pair this device with veilway login first."
+            ? error.message
+            : failure?.message ?? "Could not open the local listener. Check Veilway gateway connectivity and local port availability.";
+          result = { ...failure, isError: true, message };
+        }
+        send({ jsonrpc: "2.0", id: m.id, result: {
+          isError: result.isError === true,
+          content: [{ type: "text", text: JSON.stringify(result) }],
+        } });
+        return;
+      }
       if (m.method === "tools/list") {
         const ready = await ensureRemote();
         if (cancelled()) return;
@@ -399,7 +456,7 @@ export async function runDeviceStdio(auth) {
         send({
           jsonrpc: "2.0",
           id: m.id,
-          result: { tools: [...localTools, ...tools] },
+          result: { tools: [...localTools, ...(ready ? tunnelTools : []), ...tools] },
         });
         return;
       }
@@ -449,9 +506,9 @@ export async function runDeviceStdio(auth) {
             m.id,
             -32001,
             error.code === "INSTALLATION_REVOKED"
-              ? "INSTALLATION_REVOKED: This device was revoked. Run veilway login --force and approve a new device."
+              ? "INSTALLATION_REVOKED: This device was revoked. Call veilway.login or run veilway login, then approve a new device."
               : error.code === "INSTALLATION_EXPIRED"
-                ? "INSTALLATION_EXPIRED: Device access expired. Run veilway login --force and approve a new device."
+                ? "INSTALLATION_EXPIRED: Device access expired. Call veilway.login or run veilway login, then approve a new device."
                 : error.status === 401
                   ? "AUTH_REQUIRED: Device access is unavailable. Check device authorization in Veilway."
                   : "Veilway connection failed. The operation was not retried; execution status may be unknown.",
@@ -474,7 +531,10 @@ export async function runDeviceStdio(auth) {
       !Object.hasOwn(message, "id")
     ) {
       const call = calls.get(message.params?.requestId);
-      if (call) call.cancelled = true;
+      if (call) {
+        call.cancelled = true;
+        call.abort?.();
+      }
       if (call?.forwarded) {
         const job = handle(line);
         notifications.add(job);
@@ -527,6 +587,7 @@ export async function runDeviceStdio(auth) {
   } finally {
     closed = true;
     stop.abort();
+    await tunnels.closeAll();
     await remote?.close().catch(() => {});
     auth.close();
     await background;

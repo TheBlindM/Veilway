@@ -110,6 +110,11 @@ impl CredentialData {
                 if private_key.trim().is_empty() {
                     return Err(DomainError::validation("private key must not be empty"));
                 }
+                if looks_like_openssh_public_key(private_key) {
+                    return Err(DomainError::validation(
+                        "SSH public key was provided instead of a private key",
+                    ));
+                }
                 if let Some(p) = passphrase
                     && p.len() > 512
                 {
@@ -158,6 +163,21 @@ impl CredentialData {
     }
 }
 
+/// Recognize a single OpenSSH public key line without parsing private material.
+pub fn looks_like_openssh_public_key(material: &str) -> bool {
+    let material = material.trim();
+    if material.contains(['\n', '\r']) {
+        return false;
+    }
+    let Some((algorithm, _)) = material.split_once(char::is_whitespace) else {
+        return false;
+    };
+    matches!(algorithm, "ssh-ed25519" | "ssh-rsa")
+        || ["ecdsa-sha2-", "sk-ssh-", "sk-ecdsa-"]
+            .iter()
+            .any(|prefix| algorithm.starts_with(prefix))
+}
+
 /// A workspace-scoped credential entity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credential {
@@ -165,10 +185,18 @@ pub struct Credential {
     pub workspace_id: WorkspaceId,
     pub name: String,
     pub kind: CredentialKind,
+    /// Disabled credentials stay bound to their applications but may not be
+    /// used for a new authentication. They are never silently deleted.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub description: Option<String>,
     pub created_by: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 impl Credential {
@@ -210,10 +238,36 @@ pub struct CredentialSummary {
     pub name: String,
     pub kind: CredentialKind,
     pub description: Option<String>,
+    /// New authentication attempts with a disabled credential are rejected;
+    /// existing bindings and references are retained.
+    pub enabled: bool,
     pub referenced_count: usize,
     pub created_by: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
+}
+
+/// One application that currently binds a credential. Only safe metadata is
+/// included; it never contains configuration or secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialUsage {
+    pub applications: Vec<CredentialUsageApplication>,
+    /// References that are not application bindings (deploy credentials,
+    /// or proxy rules). They keep the credential in use even
+    /// when no application is listed.
+    pub other_reference_count: usize,
+    pub total_references: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialUsageApplication {
+    pub id: crate::ConnectorId,
+    pub name: String,
+    pub type_id: String,
+    /// Shared spaces this application is currently shared into. Empty for an
+    /// application that is only used personally.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_spaces: Vec<String>,
 }
 
 #[cfg(test)]
@@ -271,6 +325,26 @@ mod tests {
         };
         assert_eq!(cert.kind(), CredentialKind::Certificate);
         assert!(cert.validate().is_ok());
+    }
+
+    #[test]
+    fn keypair_rejects_a_public_key_in_the_private_key_field() {
+        let keypair = CredentialData::Keypair {
+            private_key: "  ssh-ed25519 AAAAC3... fixture".into(),
+            passphrase: None,
+            public_key: None,
+        };
+        assert_eq!(
+            keypair.validate().unwrap_err().message,
+            "SSH public key was provided instead of a private key"
+        );
+        let key_with_public_prefix = CredentialData::Keypair {
+            private_key: "ssh-ed25519 AAAAC3... fixture\n-----BEGIN OPENSSH PRIVATE KEY-----\n..."
+                .into(),
+            passphrase: None,
+            public_key: None,
+        };
+        assert!(key_with_public_prefix.validate().is_ok());
     }
 
     #[test]

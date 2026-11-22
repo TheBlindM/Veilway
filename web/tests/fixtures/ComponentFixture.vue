@@ -31,7 +31,9 @@ const page = ref(1)
     <div>
       <BasePopover label="Connection help"
         ><p class="mb-3 text-sm text-muted">Use a named connection.</p>
-        <BaseButton variant="ghost">Read connection guide</BaseButton></BasePopover
+        <BaseButton variant="ghost" @click="notification = true"
+          >Read connection guide</BaseButton
+        ></BasePopover
       >
     </div>
     <BaseSwitch v-model="notification" label="Notifications" />

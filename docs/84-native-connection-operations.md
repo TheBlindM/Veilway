@@ -1,0 +1,94 @@
+# 原生连接代理运行说明
+
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
+## 本机 Docker 启动
+
+在 Docker 主机执行 `docker compose up --build -d`，打开 `http://127.0.0.1:8080` 完成首个账号的初始化。Compose 使用单一持久卷保存 SQLite、凭据主密钥、Agent 签名密钥和 SSH 网关主机密钥。通过 `docker compose up -d --force-recreate` 可重建容器并沿用卷。断开的客户端通过新连接恢复访问。
+
+创建个人应用，绑定上游凭据，执行连接检查。需要共享时，从所有者的个人应用卡选择共享空间。配对时使用控制台提供的账户身份和网关地址。客户端参数和本地复验入口见 [Agent 指引](../tools/agent-dpop-client/README.md#原生应用连接)。
+
+## 经可信 HTTPS 接入
+
+**跨机器接入默认使用客户端信任的 HTTPS，局域网也一样。** 本机开发可以用回环 HTTP。Veilway 的 Compose 将后端发布在 `127.0.0.1:8080`，由同一台网关主机的反向代理提供 HTTPS。
+
+已有企业 HTTPS 入口时可以直接复用。将 `VEILWAY_PUBLIC_ORIGIN` 设置为用户实际访问的 HTTPS 地址，包括非默认端口。代理转发整个站点，保留原始 `Host`、`Origin` 和路径，支持 WebSocket Upgrade，空闲超时设为超过 45 秒。网关以配置的 origin 为 DPoP 校验依据。
+
+### 无公网域名的内网部署
+
+用网关主机的固定内网 IP 或内网 DNS 名称作为访问地址。Caddy 可以用内置私有 CA 为这个地址签发和续期证书。下面以固定 IP `192.168.1.20` 为例。部署时替换成网关的实际内网 IP。 [Caddy 私有 CA](https://caddyserver.com/docs/automatic-https#local-https)
+
+1. 在仓库的 Compose `.env` 中设置 `VEILWAY_PUBLIC_ORIGIN=https://192.168.1.20`，再执行 `docker compose up -d`。如果配置了 `VEILWAY_HOST_PORT`，反向代理的回环上游端口也用该值。
+2. 在网关主机运行 Caddy。把下面的配置保存成 `Caddyfile`，用 `caddy validate --config ./Caddyfile --adapter caddyfile` 检查，再应用到独立的 Caddy 实例。防火墙上的 TCP 443 只允许需要接入的内网网段。Caddy 的 `reverse_proxy` 会处理 WebSocket 升级。 [Caddy 服务启动](https://caddyserver.com/docs/running) · [反向代理](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+
+   ```caddyfile
+   {
+       auto_https disable_redirects
+   }
+
+   https://192.168.1.20 {
+       bind 192.168.1.20
+       tls internal
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+   使用内网 DNS 名称时，将该名称解析到网关的固定 IP，并同步替换 `VEILWAY_PUBLIC_ORIGIN` 和 Caddy 站点地址中的 IP。`bind` 使用网关内网接口的 IP。
+
+3. 从 Caddy 数据目录的 `pki/authorities/local/root.crt` 取得公开根证书，经可信渠道分发给客户端。保留 Caddy 数据目录并保护 CA 私钥，重启后可继续使用同一 CA。客户端将根证书加入浏览器使用的信任库，并在启动 Agent 前设置 `NODE_EXTRA_CA_CERTS=/absolute/path/to/veilway-root.crt`。通过 MCP 配对时，把同一个变量加入 MCP 启动环境。 [Caddy 根证书](https://caddyserver.com/docs/running#local-https-with-systemd) · [Node.js 私有 CA 设置](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+4. 在客户端执行 `curl --fail --cacert /absolute/path/to/veilway-root.crt https://192.168.1.20/readyz`。通过后，从同一 HTTPS 地址打开控制台，复制 Agent 配置并完成设备配对，再用已配对的 Agent 打开隧道，运行一次真实应用请求。
+
+部署 Agent 可以生成 Caddyfile、配置 Compose 的 origin，并从客户端做证书和连接检查。管理员负责确认实际地址和证书来源，在需要接入的设备上建立根证书信任。
+
+固定 IP 和内网 DNS 名称均在隔离 Docker 网络中实测。独立客户端容器通过可信 HTTPS 登录并完成真实 Agent 配对，经 Caddy WSS 和本地端口查询 MySQL 8.4.11。撤回共享后，活跃连接断开，新连接被拒绝，连接记录显示撤权。缺少私有根证书时客户端拒绝连接。第二台独立机器上的浏览器登录、Agent 配对、WSS 原生连接和撤权断开仍待验收。其他项目的部署做法见 [内网 HTTPS 调研](81-connection-proxy-open-source-research.md#7-内网跨机器-https)。
+
+## 请求目标与限额
+
+- 内网 SSH、数据库和 HTTP 服务可直接填写 IP 或域名。网关解析应用配置中的目标、代理和跳板，固定本次连接使用的 IP，并保留原逻辑主机名供 TLS 验证。连接可达性由网关的部署网络决定。
+- 网关保护云元数据、链路本地地址以及已识别的自身管理、数据库和凭据服务端点。
+- 同一网关默认允许 256 条并发连接，单用户 32 条，单设备 16 条，单应用默认 8 条。应用配置可设置认证期限、空闲期限和最大会话寿命，默认分别为 10、120 和 900 秒。设备会话到期也会断开连接。
+- 原生 SSH 应用的执行时限可显式设置到 28,800 秒。网关取执行时限与会话寿命配置中的较小值，并独立应用空闲超时、撤权和设备会话到期。运行时 SSH 目标和跳板共用网关的截止时间与空闲监管。
+- 每条连接与应用配置版本、已绑定凭据版本和选定访问来源关联。已提交管理变更会唤醒活跃会话，网关也每秒复核当前授权。断线后由客户端建立新连接。
+- PostgreSQL 启动和取消请求先使用独立的有界额度。已建立连接占满应用额度时，当前设备仍能向原后端发出取消请求。
+- MySQL、PostgreSQL 和 Redis 应用默认启用并校验上游 TLS。关闭「使用 TLS」时，上游必须允许该账号使用非 TLS 连接，SSH 路由照常生效。MySQL 使用 `caching_sha2_password` 完整认证时，在应用中填入已确认的 MySQL 服务端 RSA 公钥（PEM）。
+- HTTP 应用通过上游地址的 `http://` 或 `https://` 选择是否使用 TLS。私有 CA 和客户端证书适用于 HTTPS 上游。
+
+## SSH 主机身份
+
+网关在 `VEILWAY_DATA_DIR`（默认 `.veilway`）自动创建并读取 Ed25519 主机密钥 `ssh-host-key`。
+运行用户需能读取该文件，首次启动时还需能写入目录。部署重启时沿用此目录。替换网关主机密钥后，关闭并重新打开 SSH 隧道，从经过认证的网关取得新公钥。
+目标和跳板使用各自配置的主机指纹。已有 SSH 应用通过迁移切换为 `ssh-tunnel`，并沿用应用 ID 和共享绑定。
+
+## 访问记录
+
+控制台日志页提供原生连接会话、结束状态和字节计数，按个人或共享空间授权显示。结束事件缺失时显示结束未记录。SQL、命令、响应正文及认证数据不写入会话记录。 旧版本已经保存的加密正文仍按原有角色和保留期限管理。
+
+并发预算拒绝在活动记录中显示限额范围。已建立的会话在连接列表中显示空闲超时、达到会话寿命或网络异常等结束原因。
+
+HTTP 请求另外记录配置路由标识、认证方式、上游状态码、完成或中断结果、时间和字节数。记录上限和写入失败有计数。后续若需要正文审计，可在认证后的协议转发处加入独立的观察器，并通过连接 ID 关联会话。正文的访问权限、脱敏和保留期限需要单独定义。
+
+## 实测范围
+
+| 入口 | 真实网关上的实测组合 |
+| --- | --- |
+| MySQL 8.4.11 | mysql CLI、mysql2 3.24.6、Connector/Python 9.7.0、SQLAlchemy 2.0.49 / PyMySQL 1.1.2。验证类型和会话、共享和成员撤回、设备与运行时撤销、轮换、并发、空闲、最长寿命及日志失败。 |
+| 出站路由 | MySQL 经 HTTP CONNECT、HTTPS CONNECT、SOCKS5、SOCKS5 over TLS、单跳和双跳 SSH、HTTP CONNECT 后双跳 SSH。验证代理证书和主机名、第二跳认证、两跳超时清理及解析变化后重拨固定地址。 |
+| HTTP/1.1 | Node.js 26.3.1 fetch。HTTPS 上游的 Header、Bearer、Query、Basic 与 mTLS，Basic+mTLS 经 HTTPS CONNECT，1 MiB 上传下载，返回状态、重定向、提前截断、凭据回显及等待响应头时撤权。共享访问由真实 MCP stdio 本地端口发起。 |
+| Redis 7.0.15 | redis-cli RESP2/RESP3、AUTH、HELLO AUTH、SELECT、pipeline、1 MiB 响应、上游 TLS、命名 ACL、HTTP CONNECT、错误握手、TLS/认证超时、凭据轮换、共享撤回及设备撤销。 |
+| PostgreSQL 17.4 | psql 及 Node.js pg 8.16.3，SCRAM 与上游 TLS，事务、NULL、预编译、COPY 和大结果。应用限额为一条时仍可取消。验证两个集群上的并发取消、跨应用隔离和切换目标后旧键失效。 |
+| SSH | 系统 OpenSSH 通过 MCP 隧道执行无 PTY 的命令。验证入口覆盖临时客户端密钥、固定网关公钥、上游密码和私钥、代理和双跳、stdin EOF、stdout/stderr、退出状态及运行中撤权。 |
+| 网关 TLS | 同机独立 HTTPS 入口转发到真实网关，验证证书、DPoP 目标、Host、WSS、断网和新连接恢复。 |
+
+真实协议测试入口为 [Agent 原生连接 fixture](../tools/agent-dpop-client/test/mysql-tunnel-fixture-live.mjs)。共享 HTTP 验收可执行 `make shared-space-live-check`。按需要单独开启 `VEILWAY_TEST_MYSQL_ROUTES`、`VEILWAY_TEST_MYSQL_JUMPS`、`VEILWAY_TEST_MYSQL_JUMP_BOUNDARIES`、`VEILWAY_TEST_MYSQL_BUDGETS`、`VEILWAY_TEST_HTTP_NATIVE`、`VEILWAY_TEST_HTTP_ROUTED`、`VEILWAY_TEST_NATIVE_SSH` 或 `VEILWAY_TEST_REMOTE_EDGE`。与 `VEILWAY_TEST_NATIVE_SSH=1` 同时设置 `VEILWAY_TEST_LONG_IDLE_SSH=1` 可验证真实 OpenSSH 经 CONNECT 和两跳静默 121 秒后仍能返回结果。设置 `VEILWAY_TEST_SSHD` 为本机 `sshd` 的绝对路径，可在 SSH 验收中加入真实 OpenSSH 服务端。Redis 和 PostgreSQL 分别通过 `VEILWAY_REDIS_BASEDIR` 和 `VEILWAY_POSTGRES_BASEDIR` 指向本地隔离测试二进制。PostgreSQL 双集群回归单独开启 `VEILWAY_TEST_POSTGRES_CUTOVER`。拨号层的解析变化回归可执行 `cargo test -p veilway-connect --locked prepared_route_dials_original_address_after_dns_changes`。
+
+Linux arm64 镜像及 Compose 均已用独立空卷验证首次建号和重建后登录。签名密钥和凭据主密钥在重建前后保持一致。镜像上的真实 HTTP 共享测试验证配对、撤权，以及重建后账号、凭据、应用、共享、设备和连接记录可用。Docker Desktop 可通过 `VEILWAY_TEST_CONTAINER_IMAGE=veilway:local node tools/agent-dpop-client/test/shared-space-live.mjs` 复验。另有 `scripts/container-smoke.sh` 和 `scripts/postgres-container-smoke.sh` 验证镜像、持久卷和 PostgreSQL 存储路径。
+
+独立机器实测及完整交付门禁仍待完成。其余结果见 [任务计划](83-connection-proxy-task-plan.md)。
+
+内建协议重构通过工作区 Rust 所有目标编译检查、前端 118 项单测及生产构建。SQLite 已在现有数据副本上验证迁移，保留应用配置、凭据引用、分组与设备身份。PostgreSQL 已验证空库迁移。
+
+## 接入数据库协议
+
+在 `native_connection/` 新增协议模块并实现 [TCP 协议 trait](../crates/veilway-transport/src/native_connection/tcp.rs)。协议模块负责连接检查、上游认证、本地握手响应和协议错误。共享会话处理限额、撤权、字节转发和访问记录。
+
+在 trait 实现中提供应用类型和凭据字段，再登记内建类型和 TCP 实现。用真实原生客户端验证连接检查、认证、业务请求和断线行为。

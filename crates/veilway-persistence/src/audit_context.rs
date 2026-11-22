@@ -16,17 +16,28 @@ impl DatabaseStore {
         let record: InstallationRecord = serde_json::from_str(&row.get::<String, _>("record"))
             .map_err(|_| DomainError::internal())?;
         let runtime=sqlx::query("SELECT r.id,r.client_type FROM agent_runtime_tokens t JOIN agent_runtime_sessions r ON r.id=t.runtime_session_id WHERE t.jwt_session_id=$1 AND r.installation_id=$2 AND r.workspace_id=$3").bind(principal.session_id.to_string()).bind(principal.agent_id.to_string()).bind(principal.workspace_id.to_string()).fetch_optional(&self.pool).await.map_err(database_error)?;
-        let resource = resource.filter(|r| {
-            matches!(
-                r.operation.as_str(),
-                "ssh.exec" | "redis.exec" | "mysql.exec"
-            )
-        });
-        let application_name = if let Some(resource) = resource {
-            sqlx::query_scalar::<_,String>("SELECT name FROM ssh_targets WHERE workspace_id=$1 AND id=$2 UNION ALL SELECT name FROM redis_targets WHERE workspace_id=$1 AND id=$2 UNION ALL SELECT name FROM mysql_targets WHERE workspace_id=$1 AND id=$2").bind(principal.workspace_id.to_string()).bind(resource.application_id.to_string()).fetch_optional(&self.pool).await.map_err(database_error)?
+        // Any bounded operation id belongs in the audit context; the unified
+        // application table is the single attribution source.
+        let resource = resource.filter(|r| !r.operation.is_empty() && r.operation.len() <= 64);
+        let application = if let Some(resource) = resource {
+            let visible = crate::applications::DEVICE_VISIBLE_APPLICATION;
+            let account = record
+                .installation
+                .owner_user_id
+                .filter(|user| record.installation.workspace_slug == format!("ws-{user}"));
+            sqlx::query(&format!(
+                "SELECT a.name, a.type_id FROM applications a WHERE a.id = $3 AND {visible}"
+            ))
+            .bind(principal.workspace_id.to_string())
+            .bind(account.map(|user| user.to_string()))
+            .bind(resource.application_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?
         } else {
             None
         };
+        let application_name = application.as_ref().map(|row| row.get::<String, _>("name"));
         let client = runtime
             .as_ref()
             .map(|r| r.get::<String, _>("client_type"))
@@ -51,7 +62,9 @@ impl DatabaseStore {
             client_type: Some(client.into()),
             application_id: resource.map(|r| r.application_id),
             application_name,
+            application_type: application.as_ref().map(|row| row.get("type_id")),
             operation: resource.map(|r| r.operation.clone()),
+            connection: None,
         }))
     }
 }
@@ -65,6 +78,9 @@ pub struct AuditFilter {
     pub application_id: Option<ConnectorId>,
     pub client_type: Option<String>,
     pub since: Option<time::OffsetDateTime>,
+    /// Free-text match against the tool name, error code or connector ref. The
+    /// repository escapes LIKE wildcards, so users search for literal text.
+    pub query: Option<String>,
 }
 impl Default for AuditFilter {
     fn default() -> Self {
@@ -76,6 +92,7 @@ impl Default for AuditFilter {
             application_id: None,
             client_type: None,
             since: None,
+            query: None,
         }
     }
 }

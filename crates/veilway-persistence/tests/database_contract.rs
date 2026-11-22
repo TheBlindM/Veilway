@@ -5,7 +5,25 @@ use veilway_domain::{Workspace, WorkspaceId};
 use veilway_persistence::{SqliteStore, connect_and_migrate};
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+async fn control_plane_storage_rejects_non_sqlite_urls_without_exposing_them() {
+    for url in [
+        "postgres://retired-user:must-not-appear@127.0.0.1:1/retired",
+        "postgresql://retired-user:must-not-appear@127.0.0.1:1/retired",
+        "mysql://retired-user:must-not-appear@127.0.0.1:1/retired",
+    ] {
+        let error = connect_and_migrate(url).await.unwrap_err();
+        assert_eq!(error.code, veilway_domain::ErrorCode::ValidationFailed);
+        assert_eq!(
+            error.message,
+            "control-plane storage requires a SQLite database URL"
+        );
+    }
+}
+
+#[tokio::test]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_persists_workspace_across_connections_and_migration_restart() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();
@@ -70,6 +88,119 @@ async fn sqlite_pool_connections_share_migrated_schema_and_enforce_foreign_keys(
         assert!(sqlx::query("INSERT INTO agents (id, workspace_id, name, created_at) VALUES ('invalid', 'missing', 'invalid', '2026-10-09T00:00:00Z')").execute(&mut **connection).await.is_err());
     }
     drop(connections);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_application_groups_are_unique_and_deletion_keeps_applications() {
+    use veilway_domain::*;
+    use veilway_persistence::{DatabaseStore, MasterKey};
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    // The master key is unused here; the store still requires one.
+    let store = DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([7; 32]));
+    let workspace = Workspace {
+        id: WorkspaceId::new(),
+        slug: "grouped".into(),
+        display_name: "Grouped".into(),
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.create_workspace(&workspace).await.unwrap();
+    let group = store
+        .create_application_group(workspace.id, "  fev  ")
+        .await
+        .unwrap();
+    assert_eq!(group.name, "fev");
+    assert_eq!(group.application_count, 0);
+    // Surrounding whitespace is trimmed, so the same name collides.
+    let conflict = store
+        .create_application_group(workspace.id, "fev")
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    assert!(!conflict.message.contains("UNIQUE"));
+    assert_eq!(
+        store
+            .create_application_group(workspace.id, "   ")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationFailed
+    );
+    let renamed = store
+        .rename_application_group(workspace.id, group.id, " pro ")
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "pro");
+    assert_eq!(
+        store
+            .list_application_groups(workspace.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A minimal directory row satisfies the membership foreign key.
+    let application = ConnectorId::new();
+    sqlx::query(
+        "INSERT INTO applications (id, workspace_id, name, type_id, config_schema_version, config, operations, policy, config_version, connection_state, created_at, updated_at) VALUES ($1,$2,'fixture-app','ssh-tunnel',1,'{}','[\"ssh.connect\"]','{\"enabled\":true,\"max_duration_seconds\":30}',1,'{\"state\":\"draft\"}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    )
+    .bind(application.to_string())
+    .bind(workspace.id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    store
+        .set_application_group(workspace.id, application, Some(group.id))
+        .await
+        .unwrap();
+    let listed = store.list_applications(workspace.id).await.unwrap();
+    let expected_group = group.id.to_string();
+    assert_eq!(listed[0].group_id.as_deref(), Some(expected_group.as_str()));
+    assert_eq!(
+        store.list_application_groups(workspace.id).await.unwrap()[0].application_count,
+        1
+    );
+    // A group from another workspace cannot receive the application.
+    let other = Workspace {
+        id: WorkspaceId::new(),
+        slug: "other".into(),
+        display_name: "Other".into(),
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.create_workspace(&other).await.unwrap();
+    let foreign = store
+        .create_application_group(other.id, "pro")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .set_application_group(workspace.id, application, Some(foreign.id))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ResourceNotFound
+    );
+    // Deleting the group drops membership but keeps the application.
+    store
+        .delete_application_group(workspace.id, group.id)
+        .await
+        .unwrap();
+    let listed = store.list_applications(workspace.id).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].group_id.is_none());
+    // The membership row is gone, so the application itself can be deleted.
+    store
+        .delete_application(workspace.id, application, None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .list_applications(workspace.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     pool.close().await;
 }
 
@@ -234,6 +365,186 @@ async fn sqlite_processes_serialize_initial_and_repeated_migrations() {
             .unwrap()
             .len(),
         24
+    );
+    pool.close().await;
+}
+
+/// PostgreSQL parity for the generic application directory: the schema is
+/// created by the PostgreSQL migration chain, the legacy backfill is
+/// idempotent and the generic CRUD round-trips.
+#[tokio::test]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
+async fn postgres_generic_application_directory_and_legacy_backfill() {
+    use std::collections::BTreeMap;
+    use veilway_domain::*;
+    use veilway_persistence::{DatabaseStore, MasterKey};
+
+    let postgres = postgres::Postgres::start().await;
+    let pool = connect_and_migrate(&postgres.url).await.unwrap();
+    let store = DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([61; 32]));
+    let workspace = Workspace {
+        id: WorkspaceId::new(),
+        slug: "generic".into(),
+        display_name: "Generic".into(),
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.create_workspace(&workspace).await.unwrap();
+    let target = SshTarget {
+        id: ConnectorId::new(),
+        workspace_id: workspace.id,
+        name: "pg-host".into(),
+        description: None,
+        host: "127.0.0.1".into(),
+        port: 22,
+        user: "deploy".into(),
+        credential_ref: "fixture-ref".into(),
+        authentication: SshAuthentication::Password,
+        host_key_sha256: String::new(),
+        connection_route: ConnectionRoute::default(),
+        image_repo_allowlist: vec![],
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.create_ssh_target(&target).await.unwrap();
+    let redis = RedisTarget {
+        id: ConnectorId::new(),
+        workspace_id: workspace.id,
+        name: "pg-cache".into(),
+        connection: RedisConnection {
+            endpoint: NetworkEndpoint {
+                host: "redis.internal".into(),
+                port: 6379,
+            },
+            key_prefix: "cache:".into(),
+            database: 0,
+            tls: false,
+            tls_ca_ref: None,
+            tls_client_identity_ref: None,
+            route: ConnectionRoute::default(),
+        },
+        credential_ref: "redis-ref".into(),
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.create_redis_target(&redis).await.unwrap();
+    let mysql = MysqlTarget {
+        id: ConnectorId::new(),
+        workspace_id: workspace.id,
+        name: "pg-db".into(),
+        connection: MysqlConnection {
+            endpoint: NetworkEndpoint {
+                host: "mysql.internal".into(),
+                port: 3306,
+            },
+            database: "ops".into(),
+            queries: BTreeMap::new(),
+            tls: false,
+            tls_ca_ref: None,
+            tls_client_identity_ref: None,
+            route: ConnectionRoute::default(),
+        },
+        credential_ref: "mysql-ref".into(),
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.create_mysql_target(&mysql).await.unwrap();
+    let application = store
+        .get_application(workspace.id, target.id)
+        .await
+        .unwrap()
+        .expect("legacy target projected into the generic directory");
+    assert_eq!(application.name, "pg-host");
+    assert_eq!(application.legacy_kind.as_deref(), Some("ssh"));
+    assert_eq!(
+        store.list_applications(workspace.id).await.unwrap().len(),
+        3
+    );
+
+    // Simulate a database created before the generic model, then rerun the
+    // backfill twice and verify one row with stable identity.
+    sqlx::query("DELETE FROM applications")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM application_migrations")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        veilway_persistence::applications::backfill_legacy_applications(&pool)
+            .await
+            .unwrap();
+    }
+    let applications = store.list_applications(workspace.id).await.unwrap();
+    assert_eq!(applications.len(), 3);
+    let ids: std::collections::BTreeSet<_> = applications.iter().map(|app| app.id).collect();
+    assert_eq!(
+        ids,
+        [target.id, redis.id, mysql.id]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    assert_eq!(
+        applications
+            .iter()
+            .find(|app| app.id == target.id)
+            .unwrap()
+            .operations,
+        vec!["ssh.connect".to_string()]
+    );
+
+    // Application records round-trip on PostgreSQL.
+    let generic = Application {
+        id: ConnectorId::new(),
+        workspace_id: workspace.id,
+        name: "generic-kv".into(),
+
+        type_id: "org.example.kv/service".into(),
+
+        config_schema_version: 1,
+        config: serde_json::json!({"host": "kv.internal", "port": 9000}),
+        credential_bindings: BTreeMap::new(),
+        network_bindings: BTreeMap::from([(
+            "primary".into(),
+            NetworkBinding {
+                transport: NetworkTransport::Tcp,
+                host: "kv.internal".into(),
+                port: 9000,
+            },
+        )]),
+        operations: vec!["kv.read".into()],
+        policy: ApplicationPolicy {
+            enabled: true,
+            max_duration_seconds: 10,
+        },
+        config_version: 1,
+        connection_state: ApplicationConnectionState::Draft,
+        legacy_kind: None,
+        owner_user_id: None,
+        created_by: None,
+        created_at: time::OffsetDateTime::now_utc(),
+        updated_at: time::OffsetDateTime::now_utc(),
+    };
+    store
+        .create_application(&generic, None, None)
+        .await
+        .unwrap();
+    let loaded = store
+        .get_application(workspace.id, generic.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.config_version, 1);
+    assert_eq!(loaded.network_bindings, generic.network_bindings);
+    store
+        .delete_application(workspace.id, generic.id, None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_application(workspace.id, generic.id)
+            .await
+            .unwrap()
+            .is_none()
     );
     pool.close().await;
 }

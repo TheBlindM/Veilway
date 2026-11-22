@@ -1,43 +1,14 @@
-# Bootstrap deployment example. For OIDC use docs/29-admin-oidc-transport-verification.md
-# and omit VEILWAY_ADMIN_TOKEN entirely from the server environment.
-# Supply VEILWAY_ADMIN_TOKEN and VEILWAY_DATABASE_URL via the deployment secret store.
-# PostgreSQL is external to this stack; never check production credentials into .env.
 services:
-  migrate:
-    image: ${VEILWAY_IMAGE:-veilway:local}
-    build: .
-    command: ["--migrate"]
-    environment:
-      VEILWAY_DATABASE_URL: ${VEILWAY_DATABASE_URL:?set VEILWAY_DATABASE_URL}
-    user: "10001:10001"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    restart: "no"
   server:
     image: ${VEILWAY_IMAGE:-veilway:local}
     build: .
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
     environment:
-      VEILWAY_DATABASE_URL: ${VEILWAY_DATABASE_URL:?set VEILWAY_DATABASE_URL}
-      VEILWAY_ADMIN_TOKEN: ${VEILWAY_ADMIN_TOKEN:?set VEILWAY_ADMIN_TOKEN}
-      VEILWAY_MASTER_KEY: ${VEILWAY_MASTER_KEY:?set a stable 32-byte master key in hex or base64}
-      VEILWAY_AGENT_ISSUER: ${VEILWAY_AGENT_ISSUER:?set VEILWAY_AGENT_ISSUER}
-      VEILWAY_AGENT_AUDIENCE: ${VEILWAY_AGENT_AUDIENCE:?set VEILWAY_AGENT_AUDIENCE}
-      VEILWAY_AGENT_PUBLIC_BASE_URL: ${VEILWAY_AGENT_PUBLIC_BASE_URL:?set VEILWAY_AGENT_PUBLIC_BASE_URL}
-      VEILWAY_AGENT_KEYRING_PATH: /run/secrets/agent-jwt/keyring.json
-      VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES: ${VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES:-30}
-    # Operator-provisioned keys, never repository fixtures. The private PEM is
-    # owned/readable by UID 10001 and mode 0600; keyring PEM paths are absolute
-    # container paths under /run/secrets/agent-jwt. Mount through your secret store.
+      VEILWAY_PUBLIC_ORIGIN: ${VEILWAY_PUBLIC_ORIGIN:-http://127.0.0.1:8080}
+      VEILWAY_AGENT_PUBLIC_BASE_URL: ${VEILWAY_PUBLIC_ORIGIN:-http://127.0.0.1:8080}
+      VEILWAY_ADMIN_AUTH_MODE: local
     volumes:
-      - type: bind
-        source: ${VEILWAY_AGENT_KEY_DIR:?set an absolute operator secret directory}
-        target: /run/secrets/agent-jwt
-        read_only: true
-    ports: ["127.0.0.1:8080:8080"]
+      - veilway-data:/data
+    ports: ["127.0.0.1:${VEILWAY_HOST_PORT:-8080}:8080"]
     user: "10001:10001"
     read_only: true
     cap_drop: [ALL]
@@ -45,3 +16,6 @@ services:
     tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
     restart: unless-stopped
     stop_grace_period: 30s
+
+volumes:
+  veilway-data:

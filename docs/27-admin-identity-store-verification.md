@@ -1,5 +1,7 @@
 # 管理身份持久化验证
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite，旧 PostgreSQL 迁移与实库验收记录仅作历史参考。上游 PostgreSQL 应用代理不受影响。
+
 本记录覆盖 `veilway-persistence` 的管理登录事务、管理会话和身份审计公共 API；OIDC 签名验证、浏览器 cookie 与 CSRF 策略由各自上层实现并独立验证。
 
 ## 仓储行为

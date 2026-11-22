@@ -106,7 +106,9 @@ macro_rules! paired_contract {
             $contract(&url).await;
         }
         #[tokio::test]
-        #[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+        // Obsolete PostgreSQL control-plane contract; see ADR-0023.
+        #[cfg(any())]
+        #[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
         async fn $pg() {
             let pg = postgres::Postgres::start().await;
             $contract(&pg.url).await;
@@ -893,6 +895,8 @@ async fn workspace_wait_contract(url: &str) {
     }
 }
 
+// Obsolete PostgreSQL-only fixture helper (ADR-0023).
+#[cfg(any())]
 async fn wait_for_postgres_lock(pool: &sqlx::AnyPool, fragment: &str) {
     for _ in 0..100 {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1")
@@ -906,7 +910,9 @@ async fn wait_for_postgres_lock(pool: &sqlx::AnyPool, fragment: &str) {
 }
 
 #[tokio::test]
-#[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_capability_lock_orders_revocation_and_admission_and_rechecks_time() {
     let pg = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&pg.url).await.unwrap();
@@ -1036,7 +1042,9 @@ async fn postgres_capability_lock_orders_revocation_and_admission_and_rechecks_t
 }
 
 #[tokio::test]
-#[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_cancellation_while_audit_insert_waits_rolls_back_staged_revocation() {
     let pg = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&pg.url).await.unwrap();

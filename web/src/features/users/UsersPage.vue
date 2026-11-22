@@ -20,11 +20,14 @@ const error = ref('')
 const notice = ref('')
 const search = ref('')
 
-const isSelf = (user: UserSummary) => {
+const handle = (username: string) => (username.includes('@') ? username : `@${username}`)
+
+const isSelf = (user?: UserSummary | null) => {
+  if (!user) return false
   return (
     authState.user?.id === user.id ||
     authState.user?.subject === user.id ||
-    authState.user?.email === user.email
+    authState.user?.username === user.username
   )
 }
 
@@ -32,7 +35,7 @@ const filteredUsers = computed(() => {
   const q = search.value.trim().toLowerCase()
   if (!q) return users.value
   return users.value.filter(
-    (u) => u.email.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q),
+    (u) => u.username.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q),
   )
 })
 
@@ -50,7 +53,7 @@ async function loadUsers() {
 
 // Create modal
 const showCreateModal = ref(false)
-const createEmail = ref('')
+const createUsername = ref('')
 const createName = ref('')
 const createPassword = ref('')
 const createIsAdmin = ref(false)
@@ -58,7 +61,7 @@ const createLoading = ref(false)
 const createError = ref('')
 
 function openCreateModal() {
-  createEmail.value = ''
+  createUsername.value = ''
   createName.value = ''
   createPassword.value = ''
   createIsAdmin.value = false
@@ -69,21 +72,21 @@ function openCreateModal() {
 async function handleCreateUser() {
   if (createLoading.value) return
   createError.value = ''
-  const email = createEmail.value.trim()
+  const username = createUsername.value.trim()
   const name = createName.value.trim()
   const password = createPassword.value
-  if (!email || !name || !password) {
+  if (!username || !name || !password) {
     createError.value = 'All fields are required.'
     return
   }
-  if (password.length < 12) {
-    createError.value = 'Password must be at least 12 characters.'
+  if (password.length < 8) {
+    createError.value = 'Password must be at least 8 characters.'
     return
   }
   createLoading.value = true
   try {
     const newUser = await api.createUser({
-      email,
+      username,
       display_name: name,
       password,
       platform_admin: createIsAdmin.value,
@@ -159,8 +162,8 @@ async function toggleActive(user: UserSummary) {
     const index = users.value.findIndex((u) => u.id === updated.id)
     if (index !== -1) users.value[index] = updated
     notice.value = updated.active
-      ? `User ${user.email} enabled.`
-      : `User ${user.email} deactivated.`
+      ? `User ${user.username} enabled.`
+      : `User ${user.username} deactivated.`
     setTimeout(() => {
       notice.value = ''
     }, 4000)
@@ -189,15 +192,17 @@ async function handleResetPassword() {
   if (!passwordUser.value || passwordLoading.value) return
   passwordError.value = ''
   const pwd = newPassword.value
-  if (!pwd || pwd.length < 12) {
-    passwordError.value = 'Password must be at least 12 characters.'
+  if (!pwd || pwd.length < 8) {
+    passwordError.value = 'Password must be at least 8 characters.'
     return
   }
   passwordLoading.value = true
   try {
     await api.resetUserPassword(passwordUser.value.id, pwd)
     showPasswordModal.value = false
-    notice.value = `Password reset for ${passwordUser.value.email}.`
+    notice.value = t('Password and second factors reset for {username}.', {
+      username: passwordUser.value.username,
+    })
     setTimeout(() => {
       notice.value = ''
     }, 4000)
@@ -228,7 +233,7 @@ async function handleDeleteUser() {
     await api.deleteUser(deletingUser.value.id)
     users.value = users.value.filter((u) => u.id !== deletingUser.value!.id)
     showDeleteModal.value = false
-    notice.value = `User ${deletingUser.value.email} deleted.`
+    notice.value = `User ${deletingUser.value.username} deleted.`
     setTimeout(() => {
       notice.value = ''
     }, 4000)
@@ -246,11 +251,7 @@ onMounted(() => {
 
 <template>
   <div class="page-container">
-    <BasePageHeader
-      :title="t('User management')"
-      :description="t('Manage platform users, roles, and administrator access.')"
-      :eyebrow="t('Platform administration')"
-    >
+    <BasePageHeader :title="t('User management')">
       <template #actions>
         <BaseButton variant="secondary" :disabled="loading" @click="loadUsers">
           <BaseIcon name="refresh" :size="16" />{{ t('Refresh') }}
@@ -271,7 +272,7 @@ onMounted(() => {
     <!-- Search input -->
     <div class="mb-6 flex items-center justify-between gap-4">
       <div class="relative w-full max-w-sm">
-        <BaseInput v-model="search" :placeholder="t('Search by email or name…')" type="search" />
+        <BaseInput v-model="search" :placeholder="t('Search by username or name…')" type="search" />
       </div>
       <p class="text-xs text-muted">
         {{ t('{count} total users', { count: users.length }) }}
@@ -287,11 +288,6 @@ onMounted(() => {
     <EmptyState
       v-else-if="!filteredUsers.length"
       :title="search ? t('No matching users') : t('No users found')"
-      :description="
-        search
-          ? t('Try adjusting your search criteria.')
-          : t('Add your first user to grant access to the platform.')
-      "
       icon="users"
     >
       <template v-if="!search" #action>
@@ -312,7 +308,7 @@ onMounted(() => {
             :class="user.platform_admin ? 'bg-accent-dim text-accent' : 'bg-surface-3 text-ink'"
             aria-hidden="true"
           >
-            {{ (user.display_name || user.email).slice(0, 2).toUpperCase() }}
+            {{ (user.display_name || user.username).slice(0, 2).toUpperCase() }}
           </span>
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
@@ -333,8 +329,8 @@ onMounted(() => {
                 :label="t(user.active ? 'Active' : 'Disabled')"
               />
             </div>
-            <p class="mt-0.5 truncate text-xs text-muted" :title="user.email">
-              {{ user.email }} · {{ t('Joined') }} {{ formatDateTime(user.created_at) }}
+            <p class="mt-0.5 truncate text-xs text-muted" :title="user.username">
+              {{ handle(user.username) }} · {{ t('Joined') }} {{ formatDateTime(user.created_at) }}
             </p>
           </div>
         </div>
@@ -350,6 +346,7 @@ onMounted(() => {
             {{ t('Edit') }}
           </BaseButton>
           <BaseButton
+            v-if="!isSelf(user)"
             size="sm"
             variant="ghost"
             :title="t('Reset password')"
@@ -384,10 +381,10 @@ onMounted(() => {
     <BaseModal v-model="showCreateModal" :title="t('Add new user')">
       <form class="space-y-4" @submit.prevent="handleCreateUser">
         <BaseInput
-          v-model="createEmail"
-          :label="t('Email address')"
-          type="email"
-          placeholder="user@example.com"
+          v-model="createUsername"
+          :label="t('Username')"
+          placeholder="jane.doe"
+          :hint="t('3-32 characters: letters, digits, dot, dash or underscore.')"
           required
         />
         <BaseInput
@@ -401,17 +398,11 @@ onMounted(() => {
           :label="t('Initial password')"
           type="password"
           placeholder="••••••••••••"
-          :hint="t('Minimum 12 characters.')"
+          :hint="t('Minimum 8 characters.')"
           required
         />
         <div class="pt-2">
-          <BaseSwitch
-            v-model="createIsAdmin"
-            :label="t('Grant platform administrator role')"
-            :hint="
-              t('Platform administrators have full access to users, settings, and workspaces.')
-            "
-          />
+          <BaseSwitch v-model="createIsAdmin" :label="t('Grant platform administrator role')" />
         </div>
         <p v-if="createError" role="alert" class="text-xs text-danger">{{ t(createError) }}</p>
         <div class="mt-6 flex justify-end gap-3">
@@ -433,16 +424,14 @@ onMounted(() => {
     <!-- Edit User Modal -->
     <BaseModal v-model="showEditModal" :title="t('Edit user')">
       <form class="space-y-4" @submit.prevent="handleEditUser">
-        <BaseInput :model-value="editingUser?.email" :label="t('Email address')" disabled />
+        <BaseInput :model-value="editingUser?.username" :label="t('Username')" disabled />
         <BaseInput v-model="editName" :label="t('Display name')" required />
         <div class="pt-2">
           <BaseSwitch
             v-model="editIsAdmin"
             :label="t('Platform administrator')"
             :hint="
-              isSelf(editingUser!)
-                ? t('You cannot revoke your own administrator role.')
-                : t('Grant or revoke platform administrative privileges.')
+              isSelf(editingUser!) ? t('You cannot revoke your own administrator role.') : undefined
             "
             :disabled="isSelf(editingUser!)"
           />
@@ -470,9 +459,9 @@ onMounted(() => {
         <p class="text-sm text-muted">
           {{
             t(
-              'Set a new password for {email}. The user can immediately use this password to sign in.',
+              'Set a new password for {username}. This also removes their passkeys and two-step verification and signs out every active session.',
               {
-                email: passwordUser?.email ?? '',
+                username: passwordUser?.username ?? '',
               },
             )
           }}
@@ -482,7 +471,7 @@ onMounted(() => {
           :label="t('New password')"
           type="password"
           placeholder="••••••••••••"
-          :hint="t('Minimum 12 characters.')"
+          :hint="t('Minimum 8 characters.')"
           required
         />
         <p v-if="passwordError" role="alert" class="text-xs text-danger">{{ t(passwordError) }}</p>
@@ -508,15 +497,15 @@ onMounted(() => {
         <p class="text-sm text-ink leading-relaxed">
           {{
             t(
-              'Are you sure you want to permanently delete the account for {email}? This action cannot be undone.',
-              { email: deletingUser?.email ?? '' },
+              'Are you sure you want to permanently delete the account for {username}? This action cannot be undone.',
+              { username: deletingUser?.username ?? '' },
             )
           }}
         </p>
         <p class="text-xs text-muted">
           {{
             t(
-              'Note: If this user is an active owner of any workspace, you must transfer ownership of those workspaces first.',
+              'If this user is an active owner of any workspace, you must transfer ownership of those workspaces first.',
             )
           }}
         </p>

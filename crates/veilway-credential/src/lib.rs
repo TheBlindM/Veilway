@@ -2,11 +2,8 @@
 //!
 //! The ONLY interface the rest of the system sees is
 //! `execute_with_credential(credential_ref, request, context) -> response`.
-//! There is deliberately no public Agent/plugin `get_secret()` action. HTTP
-//! providers inject credentials internally. Trusted Core protocol executors
-//! (SSH/Redis/TLS) may request the privileged `resolve_secret` operation; its
-//! raw response must remain inside Core, never cross Plugin RPC, and never be
-//! returned to MCP or an audit event. The plugin host denies that operation.
+//! HTTP providers inject credentials internally. Trusted protocol adapters can
+//! resolve a secret inside the gateway. The raw response stays out of MCP and audit.
 
 #[cfg(feature = "http")]
 pub mod http_provider;
@@ -73,7 +70,7 @@ pub struct OutboundRequest {
 
 /// Outcome of an outbound operation. Public execution responses must be
 /// sanitized. `resolve_secret` is an explicit Core-only exception: callers
-/// consume it locally and must not forward it to plugins, MCP or audit.
+/// consume it locally and must keep it out of MCP and audit.
 #[derive(Debug, Clone)]
 pub struct OutboundResponse {
     pub status: u16,
@@ -399,8 +396,7 @@ impl CredentialProvider for CompositeCredentialProvider {
         {
             match request.operation.as_str() {
                 // Protocol adapters may resolve a secret inside the gateway
-                // trust domain. Application plugins are limited to `http` by
-                // the PluginCredentialBroker and never receive this body.
+                // trust domain.
                 "resolve_secret" | "http" => {
                     if let Some(infisical) = &self.infisical {
                         infisical.execute_with_credential(cred_ref, request).await

@@ -286,6 +286,55 @@ function makeRequest(url, options, body, { ca, stream }) {
   });
 }
 
+const GATEWAY_FAILURES = Object.freeze({
+  AUTH_REQUIRED: "Gateway authentication required",
+  SESSION_EXPIRED: "Device session expired",
+  SESSION_REVOKED: "Device session revoked",
+  INSTALLATION_REVOKED: "Device access revoked",
+  INSTALLATION_EXPIRED: "Device access expired",
+  CAPABILITY_DENIED: "Access to the application or source was denied",
+  RESOURCE_NOT_FOUND: "Application or source was not found",
+  VALIDATION_FAILED: "Gateway rejected the connection parameters",
+  UPSTREAM_UNAVAILABLE: "Upstream connection unavailable",
+  RATE_LIMITED: "Connection limit reached",
+  RETRY_LATER: "Gateway temporarily unavailable",
+  CREDENTIAL_DISABLED: "Application credential disabled",
+  INTERNAL: "Gateway could not complete the request",
+  invalid_token: "Device session token was rejected",
+  invalid_dpop_proof: "Gateway rejected the device proof",
+  use_dpop_nonce: "Gateway did not accept the device proof after retry",
+});
+
+export function diagnosticId(value) {
+  return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
+    ? value : undefined;
+}
+
+export function gatewayError(status, body) {
+  const error = new Error(`Gateway request failed (HTTP ${status}); no business retry was attempted.`);
+  error.status = status;
+  if (typeof body?.error?.code === "string") error.code = body.error.code;
+  else if (typeof body?.error === "string" && Object.hasOwn(GATEWAY_FAILURES, body.error)) {
+    error.code = body.error;
+  }
+  error.requestId = diagnosticId(body?.error?.request_id ?? body?.request_id);
+  return error;
+}
+
+export function gatewayFailure(error) {
+  if (!Number.isInteger(error?.status) || error.status < 100 || error.status > 599) return undefined;
+  const code = typeof error.code === "string" && Object.hasOwn(GATEWAY_FAILURES, error.code)
+    ? error.code : undefined;
+  const request_id = diagnosticId(error.requestId);
+  const labels = [`HTTP ${error.status}`, code, request_id && `request ${request_id}`].filter(Boolean);
+  return {
+    message: `${code ? GATEWAY_FAILURES[code] : "Gateway request failed"} (${labels.join(", ")}).`,
+    status: error.status,
+    ...(code && { code }),
+    ...(request_id && { request_id }),
+  };
+}
+
 /// A new proof is generated for every attempt; only an explicit nonce challenge is retried once.
 export async function requestWithDpop(
   config,
@@ -383,15 +432,15 @@ export async function requestWithDpop(
     );
     if (response.status >= 300 && response.status < 400)
       fail("Gateway redirect refused; credentials were not forwarded.");
-    let challenge;
+    let envelope;
     try {
-      challenge = JSON.parse(response.body.toString("utf8")).error;
+      envelope = JSON.parse(response.body.toString("utf8"));
     } catch {
       /* resource challenge may have no JSON body */
     }
     const nonceChallenge =
       accessToken === undefined
-        ? response.status === 400 && challenge === "use_dpop_nonce"
+        ? response.status === 400 && envelope?.error === "use_dpop_nonce"
         : response.status === 401 &&
           /\bDPoP\b.*\berror="use_dpop_nonce"/.test(
             response.headers["www-authenticate"] ?? "",
@@ -405,16 +454,7 @@ export async function requestWithDpop(
       continue;
     }
     if (response.status < 200 || response.status >= 300) {
-      const error = new Error(
-        `Gateway request failed (HTTP ${response.status}); no business retry was attempted.`,
-      );
-      error.status = response.status;
-      try {
-        const value = JSON.parse(response.body.toString("utf8"));
-        if (typeof value.error?.code === "string")
-          error.code = value.error.code;
-      } catch {}
-      throw error;
+      throw gatewayError(response.status, envelope);
     }
     if (typeof response.headers["dpop-nonce"] === "string")
       await remember(response.headers["dpop-nonce"]);
@@ -423,7 +463,7 @@ export async function requestWithDpop(
   fail("Nonce challenge retry limit reached.");
 }
 
-async function requestSession(config, request) {
+export async function requestSession(config, request) {
   if (config.installationId) {
     const response = await requestWithDpop(config, {
       method: "POST",

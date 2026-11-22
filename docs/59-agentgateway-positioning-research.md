@@ -49,17 +49,15 @@ Agentgateway 是面向 agent-to-LLM、agent-to-tool、agent-to-agent 的统一�
 
 ## Veilway 当前源码与产品方向
 
-README 的定位是 **Secretless access gateway for AI agents**；已确认产品方向是开发者先创建应用、配置连接与权限，再让自己的 coding agent 使用，首批围绕 SSH、MySQL、Redis，团队治理按需展开。[README](../README.md)、[开发者优先设计](49-developer-first-access-design.md)
+README 的定位是 **Secretless access gateway for AI agents**；已确认产品方向是开发者先创建应用、配置连接与权限，再让自己的 coding agent 使用，首批围绕 SSH、MySQL、Redis，团队治理按需展开。[README](../README.md)
 
-当前 `applications.list` 返回主体可访问的应用摘要，`applications.invoke` 用应用 ID、operation 与 input 发起调用；公开 operation 为 `ssh.exec`、`mysql.exec`、`redis.exec`，调用输入不能选择新的连接或凭据。[应用工具合同与执行器](../crates/veilway-mcp/src/applications.rs)
-
-SSH 已有常规命令执行路径，由固定目标、远端账号、主机信任与执行时限约束；命令可能修改远端状态，不能把它称作固定动作白名单或只读 shell 沙箱。MySQL 仍按管理员定义的 action/read plan 和参数执行只读事务，Redis 仍是受命名空间限制的 GET；不能宣称通用 SQL、完整写入或任意 Redis 命令已完成。[应用执行器](../crates/veilway-mcp/src/applications.rs)、[MySQL 执行器](../crates/veilway-mysql/src/executor.rs)、[Redis 执行器](../crates/veilway-server/src/redis_protocol.rs)、[MySQL 权限目标](adr/0011-application-configured-mysql-access.md)
+当前 `applications.list` 和 `applications.describe` 返回主体可访问的应用与来源。HTTP 和数据库使用原生客户端，SSH 通过受控命令入口访问。网关依据应用配置选择上游和凭据。 [应用发现](../crates/veilway-mcp/src/applications.rs) · [原生连接运行说明](84-native-connection-operations.md)
 
 工作区已有 password/keypair/token/certificate 凭证实体、复用引用、轮换、引用删除检查以及管理员审计后 reveal；Agent 只有受授权的 `credentials.list/create`，不能读取已存秘密。Agent 自己生成并提交的新秘密在创建前仍可能已在其上下文中，“盲存”指不能取回已保存秘密，不意味着 Agent 从未知道自己生成的材料。[当前凭证验收与边界](56-workspace-credentials-verification.md)、[MCP 凭证工具](../crates/veilway-mcp/src/credentials.rs)
 
-Core 协议执行器可通过特权 `resolve_secret` 使用明文，但它必须留在 Core，不能返回 MCP、插件 RPC 或审计。因此差异应描述为具体信任边界与资源执行闭环，不能声称网关内任何组件都看不到秘密。[Credential Broker 合同](../crates/veilway-credential/src/lib.rs)、[插件 broker](../crates/veilway-server/src/plugin_broker.rs)
+Core 协议执行器可通过特权 `resolve_secret` 使用明文，但它必须留在 Core，不能返回 MCP 或审计。因此差异应描述为具体信任边界与资源执行闭环，不能声称网关内任何组件都看不到秘密。[Credential Broker 合同](../crates/veilway-credential/src/lib.rs)
 
-旧设计文档 49/51 与 ADR-0010 中部分“SSH 尚未实现”的状态落后于当前源码，本次以源码判定实现存在；已有测试/验收不代表本次重新验证生产部署。文档 02 过去把 agentgateway 的 secretless 匹配度评为低到中，依据不足，已同步修正。[旧竞品调研及修订](02-open-source-competitors.md)
+文档 02 过去把 agentgateway 的 secretless 匹配度评为低到中，依据不足，已同步修正。[旧竞品调研及修订](02-open-source-competitors.md)
 
 ## 对比与定位建议
 
@@ -68,10 +66,10 @@ Core 协议执行器可通过特权 `resolve_secret` 使用明文，但它必须
 | 核心管理对象 | route、backend、MCP target、LLM provider 与策略 | workspace 内的应用、凭证与 Agent 资源访问授权 |
 | 核心需求 | 统一连接、保护、观测 Agent 的模型/工具/其他 Agent 通信 | 让 coding agent 使用指定服务器、数据库和缓存，凭据由网关代用 |
 | 已确认重合 | MCP 入口、身份/授权、凭据注入、限流、审计/观测 | 同类入口与治理能力，具体语义和实现不同 |
-| 资源接入 | MCP server、OpenAPI，可外接资源执行服务 | 当前源码有 SSH 命令、MySQL read plan、Redis GET 的受信任执行路径 |
+| 资源接入 | MCP server、OpenAPI，可外接资源执行服务 | 原生 SSH 命令、HTTP、MySQL、PostgreSQL 和 Redis |
 | 当前重点与后续方向 | LLM 路由、预算、guardrails、A2A、Kubernetes inference | 当前完善 SSH/MySQL/Redis 应用访问；后续计划扩展通用 LLM/MCP/A2A |
 
-表中 Agentgateway 依据上文官方资料；Veilway 依据 README、开发者优先设计和当前源码。核心需求与管理对象的归纳是调研判断，不是双方已经验证的用户画像。
+表中 Agentgateway 依据上文官方资料；Veilway 依据 README、原生连接运行说明和当前源码。核心需求与管理对象的归纳是调研判断，不是双方已经验证的用户画像。
 
 建议将 Veilway 的对外表述收敛为：**让 coding agent 安全使用你的服务器、数据库和应用，连接凭据留在网关。** 英文可用 **Secretless infrastructure access for coding agents**。这里的安全承诺须随具体操作和部署边界解释，尤其 SSH 不隔离远端账号原本能读取的全部数据。
 

@@ -17,6 +17,29 @@ use veilway_connect::{ConnectionDialer, SshConnection};
 use veilway_credential::CredentialProvider;
 use veilway_domain::{DomainError, ErrorCode, NetworkEndpoint, SshTarget};
 
+/// Run one command through a configured SSH route using its scoped credentials.
+pub async fn run_command_with_dialer(
+    dialer: &ConnectionDialer,
+    target: &SshTarget,
+    route: &veilway_domain::ConnectionRoute,
+    secret: &str,
+    command: &str,
+    timeout_seconds: u32,
+) -> Result<serde_json::Value, DomainError> {
+    if command.is_empty()
+        || command.len() > 8192
+        || command.contains('\0')
+        || !(1..=120).contains(&timeout_seconds)
+    {
+        return Err(DomainError::validation("invalid SSH command or duration"));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(u64::from(timeout_seconds)), async {
+        let session = Arc::new(dialer.for_workspace(target.workspace_id).connect_ssh(&NetworkEndpoint { host: target.host.clone(), port: target.port }, route, &target.host_key_sha256, &target.user, target.authentication, secret).await?);
+        let result = exec_capture(session.clone(), command, &[]).await?;
+        Ok(serde_json::json!({"exit_code":result.exit_status,"stdout":session.redact_output(&tail(&result.stdout, MAX_CAPTURE_BYTES)),"stderr":session.redact_output(&tail(&result.stderr, MAX_CAPTURE_BYTES)),"truncated":result.truncated}))
+    }).await.map_err(|_| DomainError::new(ErrorCode::UpstreamUnavailable, "SSH command timed out; remote completion may be unknown"))?
+}
+
 /// Outcome of a deploy step, already truncated. The *caller* (MCP
 /// projector) applies the final secret scrub.
 #[derive(Debug, Clone)]
@@ -66,18 +89,15 @@ impl RusshExecutor {
         command: &str,
         timeout_seconds: u32,
     ) -> Result<serde_json::Value, DomainError> {
-        if command.is_empty()
-            || command.len() > 8192
-            || command.contains('\0')
-            || !(1..=120).contains(&timeout_seconds)
-        {
-            return Err(DomainError::validation("invalid SSH command or duration"));
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(u64::from(timeout_seconds)), async {
-            let session = Arc::new(self.dialer.for_workspace(target.workspace_id).connect_ssh(&NetworkEndpoint { host: target.host.clone(), port: target.port }, &target.connection_route, &target.host_key_sha256, &target.user, target.authentication, secret).await?);
-            let result = exec_capture(session.clone(), command, &[]).await?;
-            Ok(serde_json::json!({"exit_code":result.exit_status,"stdout":session.redact_output(&tail(&result.stdout, MAX_CAPTURE_BYTES)),"stderr":session.redact_output(&tail(&result.stderr, MAX_CAPTURE_BYTES)),"truncated":result.truncated}))
-        }).await.map_err(|_| DomainError::new(ErrorCode::UpstreamUnavailable, "SSH command timed out; remote completion may be unknown"))?
+        run_command_with_dialer(
+            &self.dialer,
+            target,
+            &target.connection_route,
+            secret,
+            command,
+            timeout_seconds,
+        )
+        .await
     }
 
     pub fn new() -> Self {
@@ -205,64 +225,14 @@ struct StepResult {
     truncated: bool,
 }
 
-/// Own the channel and its entire proxy/jump route until remote termination has
-/// been requested. Dropping only the session can strand a non-PTY command and
-/// its private Docker config. Cleanup is best-effort if the peer is unreachable.
-struct ActiveCommand {
-    channel: Option<russh::Channel<russh::client::Msg>>,
-    session: Arc<SshConnection>,
-    exited: bool,
-}
-
-impl Drop for ActiveCommand {
-    fn drop(&mut self) {
-        if self.exited {
-            return;
-        }
-        let Some(mut channel) = self.channel.take() else {
-            return;
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let session = self.session.clone();
-        runtime.spawn(async move {
-            // Keep the transport alive while TERM is delivered and the target's
-            // trap runs; sending a signal merely queues it in russh.
-            let _session = session;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                channel.signal(russh::Sig::TERM).await?;
-                while let Some(message) = channel.wait().await {
-                    if matches!(
-                        message,
-                        russh::ChannelMsg::ExitStatus { .. }
-                            | russh::ChannelMsg::ExitSignal { .. }
-                            | russh::ChannelMsg::Close
-                    ) {
-                        break;
-                    }
-                }
-                channel.close().await
-            })
-            .await;
-        });
-    }
-}
-
 /// Execute a command on an open session, capturing bounded output.
 async fn exec_capture(
     session: Arc<SshConnection>,
     cmd: &str,
     stdin: &[u8],
 ) -> Result<StepResult, DomainError> {
-    let channel = session.open_session().await?;
-    let mut command = ActiveCommand {
-        channel: Some(channel),
-        session,
-        exited: false,
-    };
-    // The channel is only taken by Drop, after this borrow has ended.
-    let channel = command.channel.as_mut().expect("active SSH channel");
+    let mut command = session.open_command().await?;
+    let (channel, exited) = command.channel();
     channel
         .exec(true, cmd)
         .await
@@ -293,7 +263,7 @@ async fn exec_capture(
             }
             russh::ChannelMsg::ExitStatus { exit_status: code } => {
                 exit_status = Some(code);
-                command.exited = true;
+                *exited = true;
             }
             russh::ChannelMsg::Close | russh::ChannelMsg::ExitSignal { .. } => break,
             _ => {}
@@ -301,7 +271,7 @@ async fn exec_capture(
     }
     // EOF alone does not end the command; reaching here means the channel
     // closed, or the peer explicitly reported an exit signal.
-    command.exited = true;
+    *exited = true;
 
     Ok(StepResult {
         exit_status,

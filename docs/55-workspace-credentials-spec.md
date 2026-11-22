@@ -1,3 +1,10 @@
+> **V1 更新（2026-10-28）**：团队托管凭证 V1 已关闭“查看/导出已保存明文”的浏览器路径；`/reveal` 固定拒绝，轮换是更新材料的唯一方式。本文中关于 Reveal & Copy 的历史设计保留作背景，当前规则以 [团队托管凭证 V1](72-team-hosted-credentials-v1.md) 为准。
+
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
+>
+> **2026-11-03 产品模型调整**：默认个人作用域，共享空间仅为共享而建；本文的“工作区”在协作场景中指共享空间，默认个人作用域不显示为空间。资源所有权与空间共享分离，同一凭证可随应用共享到多个空间，不复制秘密。见 [默认个人作用域与共享空间模型](77-personal-scope-and-shared-spaces.md)。
+
 # 55. 工作区独立凭证管理与 Agent 托管规范 (Workspace Credentials Spec)
 
 状态：实现已落地，最终验证汇总见 [56](56-workspace-credentials-verification.md)

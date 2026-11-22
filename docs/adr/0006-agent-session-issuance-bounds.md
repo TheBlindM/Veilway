@@ -1,5 +1,7 @@
 # ADR-0006：Agent Session 的 audience、入口 scope 与签发上限
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+
 日期：2026-10-09。状态：Accepted（本地 opaque session 合同）。对应 P2-02、P2-04；
 这是 D-002 所需权限边界的一部分，不替代其 JWT/OIDC 与发送方 proof/replay 要求。
 

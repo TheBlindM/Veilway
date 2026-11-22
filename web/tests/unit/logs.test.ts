@@ -67,11 +67,12 @@ it('shows recorded Agent execution facts and opens trace details without inventi
                   implementation: null,
                 },
               ],
+              total: 2,
             }
           : path.endsWith('/content')
             ? { content: null }
-            : path.endsWith('/configuration-events')
-              ? { events: [] }
+            : path.includes('/configuration-events')
+              ? { events: [], total: 0 }
               : null
       if (value === null) throw new Error('Unexpected request')
       return new Response(JSON.stringify(value), { status: 200 })
@@ -83,6 +84,7 @@ it('shows recorded Agent execution facts and opens trace details without inventi
   const wrapper = mount(Page, { attachTo: document.body })
   await flushPromises()
   expect(wrapper.get('h1').text()).toBe('Logs')
+  expect(wrapper.text()).toContain('Page 1 of 1 · 2 results')
   const row = wrapper.findAll('button').find((button) => button.text().includes('Staging SSH'))
   expect(row).toBeDefined()
   expect(row!.text()).toContain('Execute SSH command')
@@ -109,6 +111,102 @@ it('shows recorded Agent execution facts and opens trace details without inventi
   expect(details!.textContent).toContain(
     'No execution content is available. It may predate logging, be disabled, or have expired.',
   )
+  wrapper.unmount()
+  workspace.clearWorkspaces()
+})
+
+it('pages execution logs by offset and paginates configuration logs independently', async () => {
+  const auditEvent = (index: number) => ({
+    id: `execution-${index}`,
+    agent_id: 'agent-1',
+    session_id: 'session-1',
+    tool_name: 'applications.invoke',
+    contract_version: 1,
+    capability_id: null,
+    decision_allow: true,
+    mcp_request_id: null,
+    status: 'success',
+    error_code: null,
+    connector_ref: null,
+    implementation: null,
+    latency_ms: 10,
+    bytes_in: 1,
+    bytes_out: 1,
+    occurred_at: '2026-10-15T02:00:00Z',
+    context: null,
+  })
+  const configurationEvent = (index: number) => ({
+    id: `config-${index}`,
+    action: 'ssh.checked',
+    outcome: 'success',
+    occurred_at: 1_700_000_000 + index,
+    subject: 'alice',
+  })
+  const auditRequests: URL[] = []
+  const configurationRequests: URL[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path.endsWith('/workspaces'))
+        return new Response(
+          JSON.stringify([{ id: 'ws-1', slug: 'demo', display_name: 'Demo', role: 'owner' }]),
+          { status: 200 },
+        )
+      const url = new URL(path, 'http://localhost')
+      if (url.pathname.endsWith('/audit-events')) {
+        auditRequests.push(url)
+        const offset = Number(url.searchParams.get('offset'))
+        const count = Math.max(0, Math.min(50, 120 - offset))
+        return new Response(
+          JSON.stringify({
+            events: Array.from({ length: count }, (_, index) => auditEvent(offset + index)),
+            total: 120,
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.pathname.endsWith('/configuration-events')) {
+        configurationRequests.push(url)
+        const offset = Number(url.searchParams.get('offset'))
+        const count = Math.max(0, Math.min(20, 25 - offset))
+        return new Response(
+          JSON.stringify({
+            events: Array.from({ length: count }, (_, index) => configurationEvent(offset + index)),
+            total: 25,
+          }),
+          { status: 200 },
+        )
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }),
+  )
+  const workspace = await import('../../src/app/workspace')
+  await workspace.refreshWorkspaces()
+  const Page = (await import('../../src/features/usage/ActivityPage.vue')).default
+  const wrapper = mount(Page, { attachTo: document.body })
+  await flushPromises()
+
+  expect(auditRequests[0].searchParams.get('offset')).toBe('0')
+  expect(configurationRequests[0].searchParams.get('offset')).toBe('0')
+  expect(wrapper.text()).toContain('Page 1 of 3 · 120 results')
+  expect(wrapper.text()).toContain('Page 1 of 2 · 25 results')
+
+  const executionPager = wrapper.get('nav[aria-label="Execution logs pagination"]')
+  await executionPager.get('[aria-label="Next page"]').trigger('click')
+  await flushPromises()
+  expect(auditRequests[auditRequests.length - 1].searchParams.get('offset')).toBe('50')
+  expect(wrapper.text()).toContain('Page 2 of 3 · 120 results')
+  // Paging the execution list must not reload the configuration list.
+  expect(configurationRequests).toHaveLength(1)
+
+  const configurationPager = wrapper.get('nav[aria-label="Configuration logs pagination"]')
+  await configurationPager.get('[aria-label="Next page"]').trigger('click')
+  await flushPromises()
+  expect(configurationRequests[configurationRequests.length - 1].searchParams.get('offset')).toBe(
+    '20',
+  )
+  expect(wrapper.text()).toContain('Page 2 of 2 · 25 results')
+
   wrapper.unmount()
   workspace.clearWorkspaces()
 })

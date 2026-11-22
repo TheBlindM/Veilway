@@ -1,6 +1,6 @@
 # Share repository behavior across PostgreSQL and SQLite
 
-状态：accepted（2026-10-09）。对应 D-001、P1-03。
+状态：**superseded（2026-11-21）**，由 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md) 替代。下文仅保留历史决策，双数据库生产部署与迁移要求均已过时。
 
 生产部署采用 PostgreSQL，SQLite 保留为本地开发和便携部署的适配器。控制面使用一个
 `DatabaseStore` 深模块，经 SQLx Any 选择驱动；现有 policy、audit、plugin state ports

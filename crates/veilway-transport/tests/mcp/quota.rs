@@ -62,35 +62,25 @@ async fn instrumented_quota_fixture(pool: sqlx::AnyPool, slug: &str, grant: Valu
     .execute(&pool)
     .await
     .unwrap();
-    let (_, store, plugins) = app_with_existing_store_auth(
-        None,
-        None,
+    let (_, store) = app_with_existing_store_auth(
         None,
         veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
         Arc::new(SqliteStore::new(pool)),
     )
     .await;
-    // Retain the shared HTTP fixture's persisted contracts and plugin setup.
     // Only wrap its normal executor boundary to observe whether execution
     // begins; policy, database admission, transport and DPoP remain real.
     let executor_calls = Arc::new(AtomicUsize::new(0));
     let authorizer: Arc<dyn veilway_policy::Authorize> =
         Arc::new(veilway_policy::CapabilityAuthorizer::new(store.clone()));
-    let catalog = Arc::new(veilway_mcp::PluginAwareCatalog::new(
-        Arc::new(veilway_mcp::StoreToolCatalog::new(
-            store.clone(),
-            store.clone(),
-        )),
-        plugins.clone(),
+    let catalog = Arc::new(veilway_mcp::StoreToolCatalog::new(
+        store.clone(),
         store.clone(),
     ));
     let executor = Arc::new(CountingExecutor {
-        inner: Arc::new(veilway_mcp::PluginAwareExecutor::new(
-            Arc::new(veilway_mcp::FixedActionExecutor::new(Arc::new(
-                veilway_credential::MockCredentialProvider::new(),
-            ))),
-            plugins.clone(),
-        )),
+        inner: Arc::new(veilway_mcp::FixedActionExecutor::new(Arc::new(
+            veilway_credential::MockCredentialProvider::new(),
+        ))),
         calls: executor_calls.clone(),
     });
     let app = agent_identity::test_router(AppState {
@@ -104,11 +94,7 @@ async fn instrumented_quota_fixture(pool: sqlx::AnyPool, slug: &str, grant: Valu
         store: store.clone(),
         authorizer,
         audit: store.clone(),
-        proxy: Arc::new(veilway_proxy::ProxyService::new()),
         proxy_credential: Arc::new(veilway_credential::MockCredentialProvider::new()),
-        plugins,
-        plugin_packages: None,
-        plugin_catalog: None,
         admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
     });
     let admin = Some(ADMIN_TOKEN);
@@ -252,7 +238,9 @@ async fn direct_and_discovery_share_quota_while_readonly_discovery_is_free() {
 }
 
 #[tokio::test]
-#[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_cancellation_while_waiting_for_quota_preserves_the_budget() {
     let database = postgres::Postgres::start().await;
     let pool = veilway_persistence::connect_and_migrate(&database.url)

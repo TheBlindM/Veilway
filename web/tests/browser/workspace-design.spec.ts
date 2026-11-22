@@ -16,22 +16,23 @@ async function workspaceFixture(page: Page) {
 test('workspace search supports names, slugs, empty results and clearing', async ({ page }) => {
   await workspaceFixture(page)
   await page.goto('/workspaces')
-  const search = page.getByRole('searchbox', { name: 'Search workspaces' })
+  const search = page.getByRole('searchbox', { name: 'Search shared spaces' })
   await search.fill('  PAYMENTS  ')
   await expect(page.getByRole('heading', { name: 'Payments production' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Engineering', exact: true })).toHaveCount(0)
   await search.fill('research-lab')
   await expect(page.getByRole('heading', { name: 'Research lab' })).toBeVisible()
   await search.fill('no-such-workspace')
-  await expect(page.getByText('No matching workspaces')).toBeVisible()
+  await expect(page.getByText('No matching shared spaces')).toBeVisible()
   await page.getByRole('button', { name: 'Clear search' }).click()
   await expect(search).toHaveValue('')
   await expect(page.getByRole('heading', { name: 'Engineering', exact: true })).toBeVisible()
 })
 
-test('workspace creation reveals its result even after filtering, and preserves modal focus', async ({
+test('space creation opens its applications directly and Escape restores modal focus', async ({
   page,
 }) => {
+  await page.route('**/api/v1/**', (route) => route.fulfill({ json: [] }))
   await workspaceFixture(page)
   await page.route('**/api/v1/workspaces', (route) => {
     if (route.request().method() === 'POST') {
@@ -44,19 +45,19 @@ test('workspace creation reveals its result even after filtering, and preserves 
     return route.fulfill({ json: workspaces })
   })
   await page.goto('/workspaces')
-  const opener = page.getByRole('button', { name: 'New workspace' })
+  const opener = page.getByRole('button', { name: 'New shared space' })
   await opener.click()
   await page.keyboard.press('Escape')
   await expect(opener).toBeFocused()
   await page.getByRole('searchbox').fill('Engineering')
   await opener.click()
-  const dialog = page.getByRole('dialog', { name: 'Create workspace' })
-  await dialog.getByRole('textbox', { name: 'Slug', exact: true }).fill('new-team')
+  const dialog = page.getByRole('dialog', { name: 'Create shared space' })
   await dialog.getByRole('textbox', { name: 'Display name', exact: true }).fill('New team')
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
   await expect(dialog).not.toBeVisible()
-  await expect(page.getByRole('searchbox')).toHaveValue('')
+  await expect(page).toHaveURL(/\/workspaces\/new-team$/)
   await expect(page.getByRole('heading', { name: 'New team', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'No applications yet' })).toBeVisible()
 })
 
 test('workspace layout and theme shortcut work at desktop and mobile widths', async ({ page }) => {

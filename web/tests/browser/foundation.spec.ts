@@ -58,8 +58,12 @@ test('theme radio keyboard interaction and semantic text contrast remain usable'
   await expect(page.getByRole('radio', { name: 'Dark', exact: true })).toBeChecked()
   for (const appearance of ['Light', 'Dark']) {
     await page.getByRole('radio', { name: appearance, exact: true }).check()
+    // Theme colors fade through a transition; sample the settled palette.
+    await page.waitForFunction(() =>
+      document.getAnimations().every((animation) => animation.playState !== 'running'),
+    )
     const contrast = await page
-      .getByText('Make this workspace comfortable to use.')
+      .getByRole('link', { name: 'Appearance', exact: true })
       .evaluate((element) => {
         const rgb = (value: string) => (value.match(/[\d.]+/g) || []).slice(0, 3).map(Number)
         const lightness = (channels: number[]) =>
@@ -207,4 +211,24 @@ test('popover, toggles, radios and pagination work without a pointer', async ({ 
   await page.keyboard.press('Enter')
   await expect(page.getByText('Page 2 of 2 · 25 results')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Next page', exact: true })).toBeDisabled()
+})
+
+test('a popover at the bottom edge keeps pointer actions reachable', async ({ page }) => {
+  await page.goto('/tests/fixtures/components.html')
+  const help = page.getByRole('button', { name: 'Connection help' })
+  await help.evaluate((button) => {
+    const container = button.parentElement!
+    container.style.position = 'fixed'
+    container.style.bottom = '16px'
+  })
+  await help.click()
+  const panel = page.getByRole('region', { name: 'Connection help' })
+  await expect(panel).toBeInViewport()
+  const opener = await help.boundingBox()
+  const bounds = await panel.boundingBox()
+  expect(bounds!.y + bounds!.height).toBeLessThan(opener!.y)
+  await panel.getByRole('button', { name: 'Read connection guide' }).click()
+  await expect(page.getByRole('switch', { name: 'Notifications' })).toBeChecked()
+  await page.keyboard.press('Escape')
+  await expect(help).toBeFocused()
 })

@@ -1,5 +1,7 @@
 # SSH 连接变更提案与 Owner 审批
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。旧 PostgreSQL schema、双库契约、Docker fixture 和显式启用命令仅为历史记录，不作为当前运行指引或验收门禁。当前只维护 SQLite，上游 PostgreSQL 原生代理不受影响。
+
 日期：2026-10-19。依据：[工作区共享方案](62-multi-user-workspace-sharing-design.md)、[首版实现](63-workspace-sharing-implementation.md)、[ADR-0015](adr/0015-workspace-members-and-agent-operation-authority.md)。
 
 本文记录工作区共享首版明确保留的“Editor 连接变更提案 / Owner 审批”缺口。此前的 Editor 只能修改应用名称与说明，任何敏感连接修改都必须由 Owner 直接完成。

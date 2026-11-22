@@ -21,20 +21,36 @@ pub struct ErrorBody {
     pub message: String,
     pub request_id: String,
     pub retryable: bool,
+    /// Optional safe structured hints (for example the applications that still
+    /// reference a credential). Never contains secrets or unreadable resources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<serde_json::Value>>,
 }
 
 /// An API error: a safe `DomainError` plus the request id for correlation.
 pub struct ApiError {
     pub domain: DomainError,
     pub request_id: String,
+    pub details: Option<Box<serde_json::Value>>,
 }
 
 impl ApiError {
     pub fn new(domain: DomainError, request_id: impl Into<String>) -> Self {
+        let details = domain
+            .connection
+            .as_ref()
+            .map(|failure| Box::new(serde_json::json!({ "connection": failure })));
         Self {
             domain,
             request_id: request_id.into(),
+            details,
         }
+    }
+
+    /// Attach safe, permission-filtered context to an error response.
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(Box::new(details));
+        self
     }
 }
 
@@ -49,6 +65,7 @@ impl IntoResponse for ApiError {
                     message: self.domain.message.clone(),
                     request_id: self.request_id,
                     retryable: self.domain.code.retryable(),
+                    details: self.details,
                 },
             }),
         )
@@ -58,7 +75,7 @@ impl IntoResponse for ApiError {
 
 pub fn status_for(code: ErrorCode) -> StatusCode {
     match code {
-        ErrorCode::AuthRequired => StatusCode::UNAUTHORIZED,
+        ErrorCode::AuthRequired | ErrorCode::TwoFactorRequired => StatusCode::UNAUTHORIZED,
         ErrorCode::SessionExpired
         | ErrorCode::SessionRevoked
         | ErrorCode::InstallationRevoked
@@ -73,6 +90,8 @@ pub fn status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
         ErrorCode::RetryLater => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::CredentialDisabled | ErrorCode::CredentialInUse => StatusCode::CONFLICT,
+        ErrorCode::WorkspaceMismatch => StatusCode::BAD_REQUEST,
     }
 }
 

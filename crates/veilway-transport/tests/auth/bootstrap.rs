@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn auth_discovery_distinguishes_bootstrap_from_an_authenticated_administrator() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     let (status, config) = get(&app, "/api/v1/auth/config", None).await;
     assert_eq!(status, 200);
     assert_eq!(

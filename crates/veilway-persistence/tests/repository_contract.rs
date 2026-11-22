@@ -1,11 +1,10 @@
 #[path = "support/postgres.rs"]
 mod postgres;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use veilway_domain::*;
 use veilway_persistence::{DatabaseStore, connect_and_migrate};
-use veilway_plugin::*;
 
 #[tokio::test]
 async fn sqlite_repository_preserves_nullable_values_constraints_and_workspace_scope() {
@@ -13,7 +12,9 @@ async fn sqlite_repository_preserves_nullable_values_constraints_and_workspace_s
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_repository_preserves_nullable_values_constraints_and_workspace_scope() {
     let postgres = postgres::Postgres::start().await;
     repository_contract(&postgres.url).await;
@@ -329,6 +330,85 @@ async fn repository_contract(url: &str) {
             .is_empty()
     );
 
+    // Counts and text filtering back the paginated audit views. LIKE wildcards
+    // in operator input are matched literally.
+    let all = veilway_persistence::AuditFilter {
+        limit: 10,
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .count_audit_events_filtered(workspace.id, &all)
+            .await
+            .unwrap(),
+        2
+    );
+    let second_page = veilway_persistence::AuditFilter {
+        limit: 1,
+        offset: 1,
+        ..Default::default()
+    };
+    let page = store
+        .list_audit_events_filtered(workspace.id, &second_page)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, events[1].id);
+    let denied = veilway_persistence::AuditFilter {
+        status: Some(AuditStatus::Denied),
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .count_audit_events_filtered(workspace.id, &denied)
+            .await
+            .unwrap(),
+        1
+    );
+    let text = veilway_persistence::AuditFilter {
+        query: Some("  Redis-REF ".into()),
+        ..Default::default()
+    };
+    let text_matches = store
+        .list_audit_events_filtered(workspace.id, &text)
+        .await
+        .unwrap();
+    assert_eq!(text_matches.len(), 1);
+    assert_eq!(
+        store
+            .count_audit_events_filtered(workspace.id, &text)
+            .await
+            .unwrap(),
+        1
+    );
+    let literal_wildcard = veilway_persistence::AuditFilter {
+        query: Some("%".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .count_audit_events_filtered(workspace.id, &literal_wildcard)
+            .await
+            .unwrap(),
+        0
+    );
+    let invalid = veilway_persistence::AuditFilter {
+        query: Some("x".repeat(129)),
+        ..Default::default()
+    };
+    assert!(
+        store
+            .list_audit_events_filtered(workspace.id, &invalid)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .count_audit_events_filtered(workspace.id, &invalid)
+            .await
+            .is_err()
+    );
+
     let target = SshTarget {
         id: ConnectorId::new(),
         workspace_id: workspace.id,
@@ -453,331 +533,4 @@ async fn repository_contract(url: &str) {
             .is_none()
     );
     assert!(store.list_proxy_rules(other.id).await.unwrap().is_empty());
-
-    let manifest = manifest("1.0.0");
-    store
-        .insert_plugin(&manifest, PluginLifecycle::Installed, &security('1'))
-        .await
-        .unwrap();
-    store
-        .update_plugin_lifecycle(&manifest.id, PluginLifecycle::Enabled)
-        .await
-        .unwrap();
-    let binding = PluginBinding {
-        workspace_id: workspace.id,
-        packs: vec!["cache-reader".into()],
-        credential_refs: BTreeMap::from([("cache".into(), "opaque-cache-ref".into())]),
-        connections: BTreeMap::from([(
-            "cache".into(),
-            PluginConnection::Redis(RedisConnection {
-                endpoint: NetworkEndpoint {
-                    host: "redis.internal".into(),
-                    port: 6379,
-                },
-                key_prefix: "ops:".into(),
-                database: 0,
-                tls: true,
-                tls_ca_ref: None,
-                tls_client_identity_ref: None,
-                route: ConnectionRoute::default(),
-            }),
-        )]),
-    };
-    store
-        .upsert_plugin_binding(&manifest.id, &binding)
-        .await
-        .unwrap();
-    let mut changed = binding.clone();
-    changed
-        .credential_refs
-        .insert("cache".into(), "rotated-cache-ref".into());
-    store
-        .upsert_plugin_binding(&manifest.id, &changed)
-        .await
-        .unwrap();
-    let snapshot = store.load_plugins().await.unwrap();
-    assert_eq!(snapshot.len(), 1);
-    assert_eq!(snapshot[0].bindings.len(), 1);
-    assert_eq!(snapshot[0].bindings[0].workspace_id, workspace.id);
-    assert_eq!(
-        snapshot[0].bindings[0].credential_refs["cache"],
-        "rotated-cache-ref"
-    );
-    assert_eq!(
-        serde_json::to_value(&snapshot[0].bindings[0].connections).unwrap(),
-        serde_json::to_value(&binding.connections).unwrap()
-    );
-    changed.workspace_id = WorkspaceId::new();
-    assert!(
-        store
-            .upsert_plugin_binding(&manifest.id, &changed)
-            .await
-            .is_err()
-    );
-    store
-        .upgrade_plugin(&manifest.id, &self::manifest("2.0.0"), &security('2'))
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .previous_plugin_revision(&manifest.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .manifest
-            .version,
-        "1.0.0"
-    );
-    assert_eq!(
-        store
-            .rollback_plugin(&manifest.id)
-            .await
-            .unwrap()
-            .manifest
-            .version,
-        "1.0.0"
-    );
-    assert_eq!(
-        store
-            .rollback_plugin(&manifest.id)
-            .await
-            .unwrap()
-            .manifest
-            .version,
-        "2.0.0"
-    );
-    store
-        .upgrade_plugin(&manifest.id, &self::manifest("3.0.0"), &security('3'))
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .previous_plugin_revision(&manifest.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .manifest
-            .version,
-        "2.0.0",
-        "the previous revision must follow repeated rollbacks, not timestamp ties"
-    );
-    let registry =
-        PluginRegistry::persistent(Arc::new(MockPluginHost::new()), Arc::new(store.clone()));
-    registry.restore().await.unwrap();
-    assert_eq!(
-        registry
-            .visible_contracts(workspace.id)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(
-        registry
-            .visible_contracts(other.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    store
-        .delete_plugin_binding(&manifest.id, workspace.id)
-        .await
-        .unwrap();
-    assert!(store.load_plugins().await.unwrap()[0].bindings.is_empty());
-    pool.close().await;
-}
-
-fn manifest(version: &str) -> PluginManifest {
-    let mut manifest: PluginManifest =
-        serde_json::from_str(include_str!("../../../plugins/redis/manifest.json")).unwrap();
-    manifest.version = version.into();
-    manifest
-}
-
-fn security(digit: char) -> PluginSecurity {
-    let digest = format!("sha256:{}", digit.to_string().repeat(64));
-    PluginSecurity {
-        status: PluginSecurityStatus::Verified,
-        provenance: Some(PluginPackageProvenance {
-            artifact_ref: format!("oci://registry.example/redis@{digest}"),
-            artifact_digest: digest,
-            manifest_digest: format!("sha256:{}", "a".repeat(64)),
-            runtime_digest: format!("sha256:{}", "b".repeat(64)),
-            sbom_digest: format!("sha256:{}", "c".repeat(64)),
-            signer_key_id: "fixture-key".into(),
-            verified_at: OffsetDateTime::now_utc(),
-        }),
-        quarantine_reason: None,
-    }
-}
-
-#[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
-async fn postgres_concurrent_upgrades_keep_the_immediate_predecessor_and_admission_state() {
-    let postgres = postgres::Postgres::start().await;
-    let pool = connect_and_migrate(&postgres.url).await.unwrap();
-    let store = Arc::new(DatabaseStore::new(pool.clone()));
-    for round in 0..8 {
-        let mut original = manifest("1.0.0");
-        original.id = format!("com.veilway.redis.r{round}");
-        original.namespace = format!("cache{round}");
-        store
-            .insert_plugin(&original, PluginLifecycle::Enabled, &security('1'))
-            .await
-            .unwrap();
-        let barrier = Arc::new(tokio::sync::Barrier::new(5));
-        let mut tasks = tokio::task::JoinSet::new();
-        for version in 2..=5 {
-            let store = store.clone();
-            let barrier = barrier.clone();
-            let mut upgraded = original.clone();
-            upgraded.version = format!("{version}.0.0");
-            tasks.spawn(async move {
-                barrier.wait().await;
-                store
-                    .upgrade_plugin(
-                        &upgraded.id,
-                        &upgraded,
-                        &security(char::from_digit(version, 16).unwrap()),
-                    )
-                    .await
-            });
-        }
-        barrier.wait().await;
-        while let Some(result) = tasks.join_next().await {
-            result.unwrap().unwrap();
-        }
-        let snapshots = store.load_plugins().await.unwrap();
-        let current = snapshots
-            .iter()
-            .find(|s| s.manifest.id == original.id)
-            .unwrap();
-        let previous = store
-            .previous_plugin_revision(&original.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(
-            previous.manifest.version, "1.0.0",
-            "concurrent upgrades must preserve a recently superseded revision"
-        );
-        assert_ne!(current.manifest.version, previous.manifest.version);
-        let rolled_back = store.rollback_plugin(&original.id).await.unwrap();
-        assert_eq!(rolled_back.manifest.version, previous.manifest.version);
-        let snapshots = store.load_plugins().await.unwrap();
-        let after = snapshots
-            .iter()
-            .find(|s| s.manifest.id == original.id)
-            .unwrap();
-        assert_eq!(after.manifest.version, previous.manifest.version);
-        assert_eq!(after.security, previous.security);
-        let pending = PluginSecurity {
-            status: PluginSecurityStatus::Unverified,
-            provenance: None,
-            quarantine_reason: None,
-        };
-        store
-            .update_plugin_security(&original.id, &pending)
-            .await
-            .unwrap();
-        let snapshots = store.load_plugins().await.unwrap();
-        let after = snapshots
-            .iter()
-            .find(|s| s.manifest.id == original.id)
-            .unwrap();
-        assert_eq!(after.security.status, PluginSecurityStatus::Unverified);
-        let registry = PluginRegistry::persistent(Arc::new(MockPluginHost::new()), store.clone());
-        registry.restore().await.unwrap();
-        assert_eq!(
-            registry.lifecycle(&original.id).await,
-            Some(PluginLifecycle::Disabled)
-        );
-    }
-    pool.close().await;
-}
-
-#[tokio::test]
-async fn sqlite_revision_migration_preserves_history_and_orders_the_known_active_last() {
-    revision_migration_contract("sqlite::memory:", true).await;
-}
-
-#[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
-async fn postgres_revision_migration_preserves_history_and_orders_the_known_active_last() {
-    let postgres = postgres::Postgres::start().await;
-    revision_migration_contract(&postgres.url, false).await;
-}
-
-async fn revision_migration_contract(url: &str, sqlite: bool) {
-    sqlx::any::install_default_drivers();
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect(url)
-        .await
-        .unwrap();
-    let (migrations, sequence_version) = if sqlite {
-        (sqlx::migrate!("./migrations"), 12)
-    } else {
-        (sqlx::migrate!("./migrations-postgres"), 2)
-    };
-    for migration in migrations.iter().filter(|m| m.version < sequence_version) {
-        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
-    }
-    let current = manifest("2.0.0");
-    sqlx::query("INSERT INTO plugin_installations (plugin_id, manifest_json, lifecycle, security_json, installed_at, updated_at) VALUES ($1, $2, 'enabled', $3, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
-        .bind(&current.id).bind(serde_json::to_string(&current).unwrap()).bind(serde_json::to_string(&security('2')).unwrap())
-        .execute(&pool).await.unwrap();
-    // The old concurrent implementation could leave two active rows; an old
-    // wall-clock value can also be newer than the known current installation.
-    for (version, state, time) in [
-        (1, "active", "2030-01-01T00:00:00Z"),
-        (2, "active", "2020-01-01T00:00:00Z"),
-        (3, "previous", "2030-01-01T00:00:00Z"),
-    ] {
-        let manifest = manifest(&format!("{version}.0.0"));
-        let security = security(char::from_digit(version, 16).unwrap());
-        sqlx::query("INSERT INTO plugin_revisions (plugin_id, artifact_digest, version, manifest_json, security_json, state, activated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
-            .bind(&manifest.id).bind(&security.provenance.as_ref().unwrap().artifact_digest).bind(&manifest.version)
-            .bind(serde_json::to_string(&manifest).unwrap()).bind(serde_json::to_string(&security).unwrap()).bind(state).bind(time)
-            .execute(&pool).await.unwrap();
-    }
-    let migration = migrations
-        .iter()
-        .find(|m| m.version == sequence_version)
-        .unwrap();
-    sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plugin_revisions")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(count, 3, "migration must retain every artifact");
-    let store = DatabaseStore::new(pool.clone());
-    assert_eq!(
-        store.load_plugins().await.unwrap()[0].manifest.version,
-        "2.0.0"
-    );
-    store
-        .upgrade_plugin(&current.id, &manifest("4.0.0"), &security('4'))
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .previous_plugin_revision(&current.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .manifest
-            .version,
-        "2.0.0"
-    );
-    assert_eq!(
-        store
-            .rollback_plugin(&current.id)
-            .await
-            .unwrap()
-            .manifest
-            .version,
-        "2.0.0"
-    );
-    pool.close().await;
 }

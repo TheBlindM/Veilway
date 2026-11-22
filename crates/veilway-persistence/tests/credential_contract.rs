@@ -11,7 +11,9 @@ async fn sqlite_credential_persistence_and_referential_integrity() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_credential_persistence_and_referential_integrity() {
     let postgres = postgres::Postgres::start().await;
     credential_contract(&postgres.url).await;
@@ -41,6 +43,7 @@ async fn credential_contract(url: &str) {
         workspace_id: ws.id,
         name: "db-master-pass".into(),
         kind: CredentialKind::Password,
+        enabled: true,
         description: Some("Production DB password".into()),
         created_by: user_creator.clone(),
         created_at: now,
@@ -58,6 +61,7 @@ async fn credential_contract(url: &str) {
         workspace_id: ws.id,
         name: "db-master-pass".into(),
         kind: CredentialKind::Password,
+        enabled: true,
         description: None,
         created_by: agent_creator.clone(),
         created_at: now,
@@ -109,6 +113,7 @@ async fn credential_contract(url: &str) {
         workspace_id: ws.id,
         name: "cluster-ssh-key".into(),
         kind: CredentialKind::Keypair,
+        enabled: true,
         description: Some("Shared SSH keypair for cluster nodes".into()),
         created_by: agent_creator.clone(),
         created_at: now,
@@ -191,6 +196,7 @@ async fn credential_contract(url: &str) {
             id: CredentialId::new(),
             name: name.into(),
             kind: data.kind(),
+            enabled: true,
             ..cred1.clone()
         };
         store.create_credential(&credential, &data).await.unwrap();
@@ -348,7 +354,7 @@ async fn credential_contract(url: &str) {
     if let Err(error) = bound {
         assert_eq!(error.code, ErrorCode::ResourceNotFound);
     } else {
-        assert_eq!(deleted.unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(deleted.unwrap_err().code, ErrorCode::CredentialInUse);
         store
             .delete_ssh_target(ws.id, &racing_target.name)
             .await
@@ -425,4 +431,148 @@ fn development_master_key_rejects_symlinks_corruption_and_unicode_configuration(
     assert_eq!(std::fs::read(path).unwrap(), b"invalid");
     // Exactly 64 UTF-8 bytes, with a codepoint spanning the old hex slice boundary.
     assert!(MasterKey::from_hex_or_base64(&format!("a{}", "界".repeat(21))).is_err());
+}
+
+#[tokio::test]
+async fn plugin_bindings_keep_credentials_in_use_and_disabled_material_is_unresolvable() {
+    use std::collections::BTreeMap;
+    use veilway_domain::{
+        Application, ApplicationConnectionState, ApplicationPolicy, ConnectorId, NetworkBinding,
+        NetworkTransport,
+    };
+
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([7u8; 32]));
+    let now = OffsetDateTime::now_utc();
+    let ws = Workspace {
+        id: WorkspaceId::new(),
+        slug: "binding-ws".into(),
+        display_name: "Binding Workspace".into(),
+        created_at: now,
+    };
+    store.create_workspace(&ws).await.unwrap();
+    let credential = Credential {
+        id: CredentialId::new(),
+        workspace_id: ws.id,
+        name: "bound-token".into(),
+        kind: CredentialKind::Token,
+        enabled: true,
+        description: None,
+        created_by: "user:fixture".into(),
+        created_at: now,
+        updated_at: now,
+    };
+    let reference = format!("cred_{}", credential.id);
+    store
+        .create_credential(
+            &credential,
+            &CredentialData::Token {
+                secret: "fixture-application-token".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let application = Application {
+        id: ConnectorId::new(),
+        workspace_id: ws.id,
+        name: "bound-app".into(),
+
+        type_id: "org.example.fixture/app".into(),
+
+        config_schema_version: 1,
+        config: serde_json::json!({"host": "app.internal"}),
+        credential_bindings: BTreeMap::from([("primary".to_string(), reference.clone())]),
+        network_bindings: BTreeMap::from([(
+            "primary".to_string(),
+            NetworkBinding {
+                transport: NetworkTransport::Tcp,
+                host: "app.internal".into(),
+                port: 9000,
+            },
+        )]),
+        operations: vec!["app.read".into()],
+        policy: ApplicationPolicy::default(),
+        config_version: 1,
+        connection_state: ApplicationConnectionState::Draft,
+        legacy_kind: None,
+        owner_user_id: None,
+        created_by: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store
+        .create_application(&application, None, None)
+        .await
+        .unwrap();
+
+    // The generic binding table is the only reference for an application, and it
+    // must block deletion and appear in the safe usage list.
+    let usage = store.credential_usage(ws.id, credential.id).await.unwrap();
+    assert_eq!(usage.applications.len(), 1);
+    assert_eq!(usage.applications[0].name, "bound-app");
+    assert_eq!(usage.total_references, 1);
+    assert_eq!(
+        store
+            .delete_credential(ws.id, credential.id)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::CredentialInUse
+    );
+
+    // Disabled material is retained and still referenced, but cannot be
+    // resolved for a new authentication.
+    store
+        .set_credential_enabled(ws.id, credential.id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .resolve_credential_by_id(ws.id, &reference)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::CredentialDisabled
+    );
+    assert!(
+        store
+            .application_secret_material(&application)
+            .await
+            .is_err()
+    );
+    let summary = store
+        .get_credential_summary(ws.id, credential.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!summary.enabled);
+    assert_eq!(summary.referenced_count, 1);
+
+    store
+        .set_credential_enabled(ws.id, credential.id, None, true)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .resolve_credential_by_id(ws.id, &reference)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the application releases the reference; the credential itself
+    // is never cascaded away.
+    store
+        .delete_application(ws.id, application.id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .credential_usage(ws.id, credential.id)
+            .await
+            .unwrap()
+            .total_references,
+        0
+    );
+    store.delete_credential(ws.id, credential.id).await.unwrap();
 }

@@ -2,6 +2,11 @@
 
 调研日期：2026-10-14。范围：腾讯官方开源仓库 `Tencent/WeKnora` 的身份、工作空间、组织共享、成员邀请与授权实现，用于 Veilway 多用户/共享工作区设计参考。本文没有修改或运行 WeKnora，也没有安装其依赖；结论来自官方文档和固定版本源码的静态阅读，不等同于端到端安全测试。
 
+> **2026-11-03 采用情况**：Veilway 采用 WeKnora 的“资源保留来源归属 + 独立 share 记录 + 接收方只可撤销/降级”
+> 共享模式，但不采用其“每个用户默认一个 Tenant/工作空间”。WeKnora 的 Organization 对应 Veilway 的
+> 共享空间，Tenant 的来源归属对应 Veilway 的用户所有权。逐项对照见
+> [所有权与共享数据模型](78-ownership-and-sharing-data-model.md#11-weknora-对照)。
+
 ## 1. 版本与依据
 
 读取官方 GitHub `main` 时，HEAD 为 **`6c3730a6adfd9e77e3472c3f0e3d10fcd805bda6`**，提交时间 **2026-10-14 08:13:44 UTC / 16:13:44 中国时间**，提交说明为文档锚点导航修复。后文所有 WeKnora 源码链接固定到这个 SHA，避免后续主分支修改导致结论漂移。[官方提交](https://github.com/Tencent/WeKnora/commit/6c3730a6adfd9e77e3472c3f0e3d10fcd805bda6)、[官方提交 API](https://api.github.com/repos/Tencent/WeKnora/commits/6c3730a6adfd9e77e3472c3f0e3d10fcd805bda6)
@@ -140,7 +145,7 @@ Owner 创建 `POST /tenants/:id/invite-links`；同样使用 `tenant_invitations
 1. **第一阶段用 User ↔ Workspace membership 即可。** 一个用户多个工作区，每个成员关系独立角色；前端区分“当前工作区”和“我的所有工作区”。只有明确需要工作区之间共享资源时才引入 Organization/SharedSpace 联盟层，不把多人团队空间和跨团队共享层都叫“共享空间”。
 2. **管理权限先清楚表达 Owner/Admin/Editor/Viewer。** 产品可把 Editor/Viewer 显示为可编辑/只读；成员、共享授权、凭证材料、应用授权扩大等属于单独治理操作。所有权只能细化可写范围，不能绕过 Viewer 只读封顶。共享资源必须保留来源工作区，不靠复制凭证或改 workspace_id 实现访问。
 3. **拆开四项授权：管理读写、Agent 执行、凭证使用、凭证明文查看。** “可编辑工作区/应用”不默认获得 `ssh.exec` 或其他 Agent 操作，不默认可看明文凭证，也不默认可扩大 Agent 授权、替换有权限的连接目标、共享到更多主体。显式能力 grant 与运行时 policy 继续决定执行。
-4. **编辑会扩大能力时按授权变更处理。** 更换 host/账号、引用更强凭据、增加操作、绑定新应用/Agent，不能仅作为普通 metadata edit。保留 Veilway 已有应用实例、工作区、操作与凭证引用边界，在提交时重新计算授权并记录审计。现有相关合同见 [应用规范](50-application-plugin-design.md)、[SSH 合同](51-ssh-application-contract.md)、[工作区凭证规范](55-workspace-credentials-spec.md)。
+4. **编辑会扩大能力时按授权变更处理。** 更换 host/账号、引用更强凭据、增加操作、绑定新应用/Agent，不能仅作为普通 metadata edit。保留 Veilway 已有应用实例、工作区、操作与凭证引用边界，在提交时重新计算授权并记录审计。现有相关合同见 [原生连接运行说明](84-native-connection-operations.md)、[原生连接运行说明](84-native-connection-operations.md)、[工作区凭证规范](55-workspace-credentials-spec.md)。
 5. **借鉴 Caller 与 execution scope 分离。** 后端保存不可由请求覆盖的认证 user/workspace，单独解析资源来源与本次 read/write grant；MCP、Agent、任务和管理 API 共用授权内核，执行空间切换不能产生新的身份或权限。
 6. **邀请要明确目标主体和消费规则。** 定向邀请绑定用户/经验证邮箱；链接邀请短 TTL、可撤销、默认低权限，最好摘要存储并只展示一次。撤销链接与撤销已加入成员分开说明；首次注册/加入不要顺便获得个人工作区 Owner 或额外执行能力。向整个其他工作区共享/加入联盟宜要求双方管理员接受，避免照搬单方面直接添加空间。
 7. **删除/离开/降级要在所有入口实时失效。** 保留最后 Owner 不变量与审计；重新授权现有会话、API Key、Agent grant、共享路径和后台任务。共享计算按“每条路径取上限交集、多路径取合法最高值”，撤权时向管理员显示是否仍有其他有效路径。

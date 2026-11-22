@@ -25,7 +25,7 @@ const inputType = computed(() => (canReveal.value && revealed.value ? 'text' : p
 </script>
 <template>
   <div class="block min-w-0" :class="$attrs.class">
-    <label v-if="label" :for="inputId" class="mb-2 block text-xs font-semibold text-ink"
+    <label v-if="label" :for="inputId" class="field-label"
       >{{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span></label
     >
     <div class="relative min-w-0">
@@ -42,7 +42,7 @@ const inputType = computed(() => (canReveal.value && revealed.value ? 'text' : p
             .filter(Boolean)
             .join(' ') || undefined
         "
-        class="base-input w-full min-w-0 rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-sm text-ink placeholder-muted transition disabled:cursor-not-allowed disabled:opacity-50"
+        class="base-input w-full min-w-0 rounded-lg border border-line bg-surface-1 px-3 py-2.5 text-sm text-ink placeholder-muted transition disabled:cursor-not-allowed disabled:opacity-50"
         :class="[error && '!border-danger', canReveal && 'pr-11']"
       />
       <button
@@ -60,7 +60,7 @@ const inputType = computed(() => (canReveal.value && revealed.value ? 'text' : p
     <p
       v-if="error || hint"
       :id="`${inputId}-help`"
-      class="mt-1 text-xs"
+      class="field-hint"
       :class="error ? 'text-danger' : 'text-muted'"
       :role="error ? 'alert' : undefined"
     >

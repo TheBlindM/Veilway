@@ -121,13 +121,30 @@ impl DatabaseStore {
         &self,
         workspace: WorkspaceId,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<AdminAuthEvent>, DomainError> {
-        if !(1..=200).contains(&limit) {
-            return Err(DomainError::validation("event limit must be 1..200"));
+        if !(1..=200).contains(&limit) || offset > 100_000 {
+            return Err(DomainError::validation(
+                "event limit must be 1..200 and offset bounded",
+            ));
         }
-        let rows = sqlx::query("SELECT id, issuer, subject, session_id, action, outcome, method, route, request_id, occurred_at, workspace_id, capability_id FROM admin_auth_events WHERE workspace_id = $1 ORDER BY occurred_at DESC, id DESC LIMIT $2")
-            .bind(workspace.to_string()).bind(i64::from(limit)).fetch_all(&self.pool).await.map_err(db_err)?;
+        let rows = sqlx::query("SELECT id, issuer, subject, session_id, action, outcome, method, route, request_id, occurred_at, workspace_id, capability_id FROM admin_auth_events WHERE workspace_id = $1 ORDER BY occurred_at DESC, id DESC LIMIT $2 OFFSET $3")
+            .bind(workspace.to_string()).bind(i64::from(limit)).bind(i64::from(offset)).fetch_all(&self.pool).await.map_err(db_err)?;
         rows.into_iter().map(admin_event_from_row).collect()
+    }
+
+    /// Total workspace-scoped management events for pager state.
+    pub async fn count_workspace_admin_events(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Result<u64, DomainError> {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM admin_auth_events WHERE workspace_id = $1")
+                .bind(workspace.to_string())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(count.max(0) as u64)
     }
 
     /// Target-scoped metadata; unknown and foreign targets reveal no events.
@@ -544,7 +561,7 @@ fn lifetime(created_at: i64, expires_at: i64, maximum: i64) -> Result<(), Domain
 
 async fn lock(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<(), DomainError> {
     // A write first avoids SQLite's deferred read-to-write lock upgrade race.
-    // PostgreSQL holds the same row lock until this transaction commits.
+    // The SQLite write lock is retained until this transaction commits.
     sqlx::query("UPDATE admin_auth_guard SET id = id WHERE id = 1")
         .execute(&mut **tx)
         .await

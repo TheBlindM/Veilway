@@ -29,8 +29,7 @@ pub trait ToolCatalog: Send + Sync {
     async fn resolve(&self, name: &str) -> Result<Option<ToolContract>, DomainError>;
 
     /// Resolve a contract in the caller's workspace.  Core-only catalogs use
-    /// the global registry; plugin-aware catalogs override this so an action
-    /// that was disabled or unbound after discovery fails at call time.
+    /// the global registry.
     async fn resolve_for(
         &self,
         _principal: &Principal,
@@ -42,7 +41,7 @@ pub trait ToolCatalog: Send + Sync {
 
 /// Stable cache key for an Agent-visible catalog. Runtime handles, database
 /// ids and timestamps are deliberately excluded; contract/schema/risk and
-/// immutable plugin provenance are enough to invalidate stale tool lists.
+/// implementation provenance are enough to invalidate stale tool lists.
 pub fn catalog_revision(contracts: &[ToolContract]) -> String {
     let mut material: Vec<_> = contracts
         .iter()
@@ -109,113 +108,5 @@ impl ToolCatalog for StoreToolCatalog {
 
     async fn resolve(&self, name: &str) -> Result<Option<ToolContract>, DomainError> {
         self.contracts.get_contract_by_name(name).await
-    }
-}
-
-/// Merge stable Core contracts with the contracts contributed by installed,
-/// enabled and workspace-bound application plugins.
-pub struct PluginAwareCatalog {
-    core: Arc<dyn ToolCatalog>,
-    plugins: Arc<dyn veilway_plugin::PluginActionSource>,
-    capabilities: Arc<dyn CapabilityStore>,
-}
-
-impl PluginAwareCatalog {
-    pub fn new(
-        core: Arc<dyn ToolCatalog>,
-        plugins: Arc<dyn veilway_plugin::PluginActionSource>,
-        capabilities: Arc<dyn CapabilityStore>,
-    ) -> Self {
-        Self {
-            core,
-            plugins,
-            capabilities,
-        }
-    }
-
-    async fn filter_by_capability(
-        &self,
-        principal: &Principal,
-        candidates: Vec<ToolContract>,
-    ) -> Result<Vec<ToolContract>, DomainError> {
-        let caps = self
-            .capabilities
-            .capabilities_for_principal(principal)
-            .await?;
-        let now = time::OffsetDateTime::now_utc();
-        Ok(candidates
-            .into_iter()
-            .filter(|contract| {
-                caps.iter().any(|cap| {
-                    cap.revoked_at.is_none()
-                        && cap.expires_at > now
-                        && cap
-                            .agent_id
-                            .map(|id| id == principal.agent_id)
-                            .unwrap_or(true)
-                        && cap
-                            .tool_patterns
-                            .iter()
-                            .any(|pattern| tool_pattern_matches(pattern, &contract.name))
-                })
-            })
-            .collect())
-    }
-
-    fn merge_contracts(
-        mut core: Vec<ToolContract>,
-        plugins: Vec<ToolContract>,
-    ) -> Vec<ToolContract> {
-        core.extend(plugins);
-        core.sort_by(|a, b| a.name.cmp(&b.name));
-        core.dedup_by(|a, b| a.name == b.name);
-        core
-    }
-}
-
-#[async_trait]
-impl ToolCatalog for PluginAwareCatalog {
-    async fn visible_tools(&self, principal: &Principal) -> Result<Vec<ToolContract>, DomainError> {
-        let core = self.core.visible_tools(principal).await?;
-        let plugin_contracts = self
-            .plugins
-            .direct_contracts(principal.workspace_id)
-            .await?;
-        let plugins = self
-            .filter_by_capability(principal, plugin_contracts)
-            .await?;
-        Ok(Self::merge_contracts(core, plugins))
-    }
-
-    async fn searchable_tools(
-        &self,
-        principal: &Principal,
-    ) -> Result<Vec<ToolContract>, DomainError> {
-        let core = self.core.searchable_tools(principal).await?;
-        let plugin_contracts = self
-            .plugins
-            .visible_contracts(principal.workspace_id)
-            .await?;
-        let plugins = self
-            .filter_by_capability(principal, plugin_contracts)
-            .await?;
-        Ok(Self::merge_contracts(core, plugins))
-    }
-
-    async fn resolve(&self, name: &str) -> Result<Option<ToolContract>, DomainError> {
-        self.core.resolve(name).await
-    }
-
-    async fn resolve_for(
-        &self,
-        principal: &Principal,
-        name: &str,
-    ) -> Result<Option<ToolContract>, DomainError> {
-        if let Some(core) = self.core.resolve_for(principal, name).await? {
-            return Ok(Some(core));
-        }
-        self.plugins
-            .resolve_for_workspace(principal.workspace_id, name)
-            .await
     }
 }

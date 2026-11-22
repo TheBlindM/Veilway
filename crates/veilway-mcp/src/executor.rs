@@ -17,29 +17,12 @@ use veilway_domain::{
 
 #[async_trait]
 pub trait ActionExecutor: Send + Sync {
-    /// Optional server-generated execution facts, never part of Agent output.
-    async fn execute_audited(
-        &self,
-        contract: &ToolContract,
-        input: &Value,
-        principal: &Principal,
-    ) -> Result<ExecutedAction, DomainError> {
-        Ok(ExecutedAction {
-            result: self.execute(contract, input, principal).await?,
-            audit_input: None,
-        })
-    }
     async fn execute(
         &self,
         contract: &ToolContract,
         input: &Value,
         principal: &Principal,
     ) -> Result<Value, DomainError>;
-}
-
-pub struct ExecutedAction {
-    pub result: Value,
-    pub audit_input: Option<Value>,
 }
 
 // `DeployStore` is defined in veilway-policy so the persistence layer does
@@ -146,55 +129,6 @@ impl ActionExecutor for FixedActionExecutor {
             .execute_with_credential(&provider_ref, request)
             .await?;
         Ok(response.body)
-    }
-}
-
-/// Route plugin-owned contracts to the PluginHost while retaining the fixed
-/// Core executor for built-in actions.  Plugin results still return through
-/// `McpGateway`'s schema validation, projection, secret scrub and audit.
-pub struct PluginAwareExecutor {
-    core: Arc<dyn ActionExecutor>,
-    plugins: Arc<dyn veilway_plugin::PluginActionSource>,
-}
-
-impl PluginAwareExecutor {
-    pub fn new(
-        core: Arc<dyn ActionExecutor>,
-        plugins: Arc<dyn veilway_plugin::PluginActionSource>,
-    ) -> Self {
-        Self { core, plugins }
-    }
-}
-
-#[async_trait]
-impl ActionExecutor for PluginAwareExecutor {
-    async fn execute_audited(
-        &self,
-        contract: &ToolContract,
-        input: &Value,
-        principal: &Principal,
-    ) -> Result<ExecutedAction, DomainError> {
-        if contract.connector_ref.starts_with("plugin:") {
-            return Ok(ExecutedAction {
-                result: self.execute(contract, input, principal).await?,
-                audit_input: None,
-            });
-        }
-        self.core.execute_audited(contract, input, principal).await
-    }
-    async fn execute(
-        &self,
-        contract: &ToolContract,
-        input: &Value,
-        principal: &Principal,
-    ) -> Result<Value, DomainError> {
-        if contract.connector_ref.starts_with("plugin:") {
-            return self
-                .plugins
-                .invoke(principal, contract, input.clone())
-                .await;
-        }
-        self.core.execute(contract, input, principal).await
     }
 }
 

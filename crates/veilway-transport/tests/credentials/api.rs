@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn credential_full_crud_lifecycle_and_masking() {
-    let (app, store, _) = app().await;
+    let (app, store) = app().await;
     let admin = Some(ADMIN_TOKEN);
 
     // 1. Create workspace
@@ -96,34 +96,24 @@ async fn credential_full_crud_lifecycle_and_masking() {
     assert_eq!(updated["description"], "Rotated DB master password");
     assert!(updated.get("password").is_none());
 
-    // 6. Reveal credential with mandatory audit logging
-    let (status, revealed) = post(
+    // 6. V1 never returns saved material, even to the workspace owner.
+    let (status, refused) = post(
         &app,
         &format!("/api/v1/workspaces/cred-test/credentials/{cred_id}/reveal"),
         admin,
         json!({}),
     )
     .await;
-    assert_eq!(status, 200, "reveal failed: {revealed}");
-    assert_eq!(revealed["type"], "password");
-    assert_eq!(revealed["username"], "postgres");
-    assert_eq!(revealed["password"], "newsupersecret456");
-
-    // Verify audit event persisted in admin_auth_events
+    assert_eq!(status, 403, "reveal must be refused: {refused}");
+    assert_eq!(refused["error"]["code"], "CAPABILITY_DENIED");
+    assert!(!refused.to_string().contains("newsupersecret456"));
+    assert!(!refused.to_string().contains("supersecretpassword123"));
     let audit_events = store.list_admin_auth_events(None, None, 20).await.unwrap();
-    let reveal_event = audit_events
-        .iter()
-        .find(|e| e.action == "credential.reveal")
-        .expect("credential.reveal audit event must be persisted");
-    assert_eq!(reveal_event.outcome, "success");
-    assert_eq!(reveal_event.subject.as_deref(), Some("bootstrap"));
     assert!(
-        reveal_event
-            .route
-            .as_deref()
-            .unwrap_or_default()
-            .contains("/reveal"),
-        "audit event route must match reveal endpoint"
+        !audit_events
+            .iter()
+            .any(|e| e.action == "credential.reveal" && e.outcome == "success"),
+        "no successful secret disclosure may be audited"
     );
 
     // 7. Delete credential
@@ -147,7 +137,7 @@ async fn credential_full_crud_lifecycle_and_masking() {
 
 #[tokio::test]
 async fn duplicate_credential_name_returns_409_conflict() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     let admin = Some(ADMIN_TOKEN);
 
     let (status, _) = post(
@@ -201,7 +191,7 @@ async fn duplicate_credential_name_returns_409_conflict() {
 
 #[tokio::test]
 async fn referential_integrity_blocks_deletion_with_409_conflict() {
-    let (app, store, _) = app().await;
+    let (app, store) = app().await;
     let admin = Some(ADMIN_TOKEN);
 
     let (status, _) = post(
@@ -275,12 +265,23 @@ async fn referential_integrity_blocks_deletion_with_409_conflict() {
         status, 409,
         "deleting referenced credential must return 409: {err}"
     );
-    assert_eq!(err["error"]["code"], "CONFLICT");
+    assert_eq!(err["error"]["code"], "CREDENTIAL_IN_USE");
+    assert_eq!(
+        err["error"]["details"]["applications"][0]["name"],
+        "worker-node-1"
+    );
+    assert_eq!(
+        err["error"]["details"]["applications"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
         err["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("in use by 1 application(s)"),
+            .contains("still referenced by 1"),
         "error message must state referenced count: {err}"
     );
 
@@ -301,8 +302,8 @@ async fn referential_integrity_blocks_deletion_with_409_conflict() {
 }
 
 #[tokio::test]
-async fn all_credential_kinds_create_and_reveal_roundtrip() {
-    let (app, _, _) = app().await;
+async fn all_credential_kinds_are_stored_without_ever_returning_secret_material() {
+    let (app, _) = app().await;
     let admin = Some(ADMIN_TOKEN);
 
     let (status, _) = post(
@@ -314,70 +315,62 @@ async fn all_credential_kinds_create_and_reveal_roundtrip() {
     .await;
     assert_eq!(status, 201);
 
-    // Token
-    let (status, tok) = post(
-        &app,
-        "/api/v1/workspaces/all-kinds/credentials",
-        admin,
-        json!({
-            "name": "api-token",
-            "kind": "token",
-            "data": {
-                "secret": "tok_xyz789"
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let tok_id = tok["id"].as_str().unwrap();
-    let (status, tok_rev) = post(
-        &app,
-        &format!("/api/v1/workspaces/all-kinds/credentials/{tok_id}/reveal"),
-        admin,
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(tok_rev["type"], "token");
-    assert_eq!(tok_rev["secret"], "tok_xyz789");
-
-    // Certificate
-    let (status, cert) = post(
-        &app,
-        "/api/v1/workspaces/all-kinds/credentials",
-        admin,
-        json!({
-            "name": "client-tls",
-            "kind": "certificate",
-            "data": {
+    let kinds = [
+        (
+            "api-token",
+            "token",
+            json!({"secret": "tok_xyz789"}),
+            "tok_xyz789",
+        ),
+        (
+            "client-tls",
+            "certificate",
+            json!({
                 "client_cert": "-----BEGIN CERTIFICATE-----\nclient\n-----END CERTIFICATE-----",
                 "private_key": "-----BEGIN RSA PRIVATE KEY-----\nkey\n-----END RSA PRIVATE KEY-----",
                 "ca_cert": "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let cert_id = cert["id"].as_str().unwrap();
-    let (status, cert_rev) = post(
-        &app,
-        &format!("/api/v1/workspaces/all-kinds/credentials/{cert_id}/reveal"),
-        admin,
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(cert_rev["type"], "certificate");
-    assert_eq!(
-        cert_rev["client_cert"],
-        "-----BEGIN CERTIFICATE-----\nclient\n-----END CERTIFICATE-----"
-    );
-    assert_eq!(
-        cert_rev["private_key"],
-        "-----BEGIN RSA PRIVATE KEY-----\nkey\n-----END RSA PRIVATE KEY-----"
-    );
-    assert_eq!(
-        cert_rev["ca_cert"],
-        "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
-    );
+            }),
+            "-----BEGIN RSA PRIVATE KEY-----",
+        ),
+        (
+            "ssh-key",
+            "keypair",
+            json!({
+                "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nkey\n-----END OPENSSH PRIVATE KEY-----",
+                "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture"
+            }),
+            "BEGIN OPENSSH PRIVATE KEY",
+        ),
+        (
+            "db-password",
+            "password",
+            json!({"username": "postgres", "password": "fixture-password-42"}),
+            "fixture-password-42",
+        ),
+    ];
+    for (name, credential_kind, data, kind) in kinds {
+        let (status, created) = post(
+            &app,
+            "/api/v1/workspaces/all-kinds/credentials",
+            admin,
+            json!({
+                "name": name,
+                "kind": credential_kind,
+                "data": data
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "creating {name}: {created}");
+        assert!(created.get("data").is_none());
+        let id = created["id"].as_str().unwrap();
+        let (status, refused) = post(
+            &app,
+            &format!("/api/v1/workspaces/all-kinds/credentials/{id}/reveal"),
+            admin,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 403, "reveal of {name} must be refused: {refused}");
+        assert!(!refused.to_string().contains(kind));
+    }
 }

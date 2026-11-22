@@ -22,13 +22,12 @@ withDefaults(
     :type="type"
     :disabled="disabled || loading"
     :aria-busy="loading || undefined"
-    class="base-button inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
+    class="base-button inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
     :class="[
       size === 'sm' ? 'min-h-8 px-3 py-1.5 text-xs' : 'min-h-10 px-4 py-2 text-sm',
       variant === 'primary' && 'bg-accent text-on-accent shadow-sm hover:bg-accent-hover',
-      variant === 'secondary' &&
-        'border border-line bg-surface-1 text-ink shadow-sm hover:bg-surface-2',
-      variant === 'ghost' && 'bg-surface-2 text-muted hover:bg-surface-3 hover:text-ink',
+      variant === 'secondary' && 'border border-line bg-surface-1 text-ink hover:bg-surface-2',
+      variant === 'ghost' && 'text-muted hover:bg-surface-2 hover:text-ink',
       variant === 'danger' && 'bg-danger/10 text-danger hover:bg-danger/20',
     ]"
   >

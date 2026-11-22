@@ -1,5 +1,7 @@
 # Agent Gateway 架构设计方案
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+
 版本：v0.1（基于 2026-09-20 的开源竞品调研）
 
 ## 1. 目标与非目标
@@ -47,7 +49,7 @@
 
 核心原则是：**secret 只在 connector/gateway 的实现内部出现，不存在返回 secret 的 interface。**
 
-应用接入不编译进 Core：GitHub、MySQL、Redis 和内部 SaaS 通过独立 Plugin Runtime 提供 Connector/Tool/Resource/Prompt contract。Core 只负责 plugin catalog、签名/digest、生命周期、workspace binding、policy、credential broker、sanitizer 和 audit；未安装或未绑定的插件对 agent 完全不可见。详见 [应用插件架构](07-plugin-architecture.md)。
+网关内建 HTTP、SSH 原生代理、MySQL、PostgreSQL 和 Redis。数据库协议模块实现统一的 Rust trait。连接检查、凭据绑定、会话限额、撤权和访问记录由共享流程负责。MCP 提供已授权应用发现，原生客户端经本地端口访问上游。详见 [原生连接运行说明](84-native-connection-operations.md)。
 
 ## 3. 面向 agent 的三种接入模式
 
@@ -172,7 +174,7 @@ execute_with_credential(credential_ref, outbound_request, context)
 MySQL 等连接在轮换后下一次建连使用新材料。生产若需减少 backend 读取，可配置
 `VEILWAY_SECRET_CACHE_TTL_SECONDS`，范围为 0–300 秒；过期自动重新解析，非法/过长
 配置失败关闭。Vault provider 当前每次调用直接读取 KV，不缓存 secret。任何 lease 都
-只存在 Core 信任域，不能成为 Agent 可见字段，也不改变插件只能请求业务 broker 的约束。
+只存在 Core 信任域，对 Agent 不可见。
 
 实现内部可以调用 Vault、Infisical、云 STS、Secretless 或数据库动态 secrets engine；调用方永远不能调用 `get_secret()`。
 
@@ -180,14 +182,12 @@ MySQL 等连接在轮换后下一次建连使用新材料。生产若需减少 b
 
 ### 4.4 Protocol Adapter Module
 
-每种协议都是满足统一 policy/credential interface 的 adapter：
+网关按应用类型选择接入方式：
 
-* `HttpAdapter`：host/path/header allowlist、OAuth/key 注入、redirect/SSRF 防护。
-* `McpActionAdapter`：工具 schema、参数验证、上游调用、结构化结果。
-* `MysqlAdapter`：session-scoped port、参数/账号限制、只读或受控写操作。
-* `RedisAdapter`：ACL、key prefix、命令 allowlist、TTL 限制。
-
-新增协议只需增加 adapter，不应改变 Session、Policy、Credential Broker 的 interface。
+* HTTP 使用配置的 origin 和路由规则，由网关注入绑定凭据。
+* MySQL、PostgreSQL、Redis 各自处理协议握手和认证，共用 TCP 连接会话与双向转发。
+* SSH 使用绑定的上游账号执行命令，逐跳校验主机身份。
+* MCP 管理工具校验输入并投影输出。应用工具只返回发现信息。
 
 ### 4.5 Response Sanitizer Module
 
@@ -201,22 +201,6 @@ MySQL 等连接在轮换后下一次建连使用新材料。生产若需减少 b
 
 记录 request id、session、workspace、agent identity、capability、connector、决策、结果状态、延迟、字节数和 token 指纹 hash；不记录 secret、完整 Authorization、cookie 或原始凭据。
 
-### 4.7 Plugin Runtime Module
-
-职责：在 Core 与应用插件之间提供稳定的 out-of-process seam，负责插件安装、签名校验、启动/停止、健康、资源限制、RPC 版本兼容和 workspace binding。
-
-Interface：
-
-```text
-install(plugin_package) -> InstalledPlugin
-activate(binding) -> PluginHandle
-invoke(plugin_handle, action_ref, input, context) -> PluginResult
-health(plugin_handle) -> PluginHealth
-deactivate(plugin_handle) -> void
-```
-
-插件不实现 MCP transport，也不能绕过 Core 的 Session、Policy、Credential Broker、Response Sanitizer 和 Audit。Rust `cdylib` 不是第一版扩展接口；生产插件以签名 OCI artifact 运行在独立进程/容器中。
-
 ## 5. 请求流程
 
 ```text
@@ -224,12 +208,12 @@ deactivate(plugin_handle) -> void
 2. agent 通过 HTTPS_PROXY、MCP 或 connector endpoint 发起请求
 3. Session Module 校验 session、workspace 和 run
 4. Policy Module 校验 action、参数、资源、租户、TTL、配额
-5. Adapter 或 PluginHost 生成受约束的 outbound operation
+5. 选择应用和协议模块
 6. Credential Broker 在内部取得动态 credential/token
-7. Adapter/Plugin 调用上游；secret 不离开 gateway/connector/plugin trust domain
-8. Response Sanitizer 脱敏、裁剪并生成结构化结果
-9. Audit Module 写入不可篡改的调用事件，并记录 plugin id/version/digest
-10. session 到期或撤销，connector/plugin 停止接受请求并回收租约
+7. 协议模块使用绑定凭据连接上游
+8. 原生会话转发流量，MCP 工具结果按 contract 投影
+9. 访问记录保存身份、应用、结果、时间和计数
+10. 会话到期或权限撤销时关闭连接
 ```
 
 ## 6. 控制面与数据面
@@ -240,7 +224,7 @@ deactivate(plugin_handle) -> void
 
 * workspace、agent、session、capability
 * connector 和 secret reference（只存引用，不存明文）
-* plugin catalog、installed artifact、workspace plugin binding 和 capability pack
+* 应用类型、凭据绑定和共享关系
 * policy、审批规则、配额和数据分类
 * audit 查询、撤销、轮换和版本发布
 
@@ -253,7 +237,6 @@ deactivate(plugin_handle) -> void
 * session 验证
 * policy decision 缓存
 * protocol adapter
-* PluginHost 和 plugin RPC adapter
 * credential broker 调用
 * response sanitizer
 * audit event emission
@@ -313,13 +296,6 @@ agent-gateway doctor
 * Vault/Infisical credential provider
 * request/response redaction、审计和 unmatched-host deny
 
-### Phase 1A：Plugin runtime baseline
-
-* plugin manifest、catalog、签名/digest 校验
-* out-of-process PluginHost 和 versioned Plugin RPC
-* installed/enabled/workspace-bound lifecycle
-* plugin egress、credential reference、health 和 crash isolation
-
 ### Phase 2：MCP capability gateway
 
 * 单一 MCP endpoint
@@ -366,7 +342,7 @@ agent-gateway doctor
 ### MVP
 
 * Data plane：Rust（Tokio + Axum）。以清晰的 Session、Policy、Credential Broker、MCP、HTTP proxy 和 connector 深 module seam 组织 HTTP、MCP、TCP connector、secret store client 和并发 session；具体选择以实现规格为准。
-* Control plane：Rust API + PostgreSQL；管理 UI 使用 Vue 3/TypeScript，但不把策略逻辑复制到 UI。
+* Control plane：Rust API + SQLite；管理 UI 使用 Vue 3/TypeScript，但不把策略逻辑复制到 UI。
 * Policy：先用版本化 YAML/JSON capability policy，内部编译成统一 Decision；需要多租户/属性规则时再接 Cedar 或 OPA。
 * Secret backend：先接 Infisical/Vault 二选一，再增加云 secret manager；connector 只接 `Credential Broker` interface。
 * Observability：OpenTelemetry trace/metrics，加上不可写回的 audit sink；默认不采集原始请求/响应 body。

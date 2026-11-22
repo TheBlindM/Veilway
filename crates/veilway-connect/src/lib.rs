@@ -2,9 +2,12 @@
 //! tool for opening an arbitrary connection. Credentials remain inside the
 //! broker trust domain and every SSH hop requires a pinned host key.
 
+mod address_policy;
+pub use address_policy::ConnectionAddressPolicy;
+
 use base64::Engine;
 use russh::{
-    client,
+    MethodKind, MethodSet, client,
     keys::{
         Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
         decode_secret_key,
@@ -14,6 +17,7 @@ use russh::{
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
     collections::BTreeMap,
+    future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -21,21 +25,108 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
 use veilway_credential::{CredentialProvider, CredentialRef, OutboundRequest};
 use veilway_domain::{
-    ConnectionProxy, ConnectionRoute, DomainError, ErrorCode, NetworkEndpoint, ProxyProtocol,
-    SshAuthentication, validate_credential_reference, validate_host_key_pin, validate_ssh_user,
+    ConnectionProxy, ConnectionRoute, ConnectionStage, DomainError, ErrorCode, NetworkEndpoint,
+    ProxyProtocol, SshAuthentication, credential::looks_like_openssh_public_key,
+    validate_credential_reference, validate_host_key_pin, validate_ssh_user,
 };
 
 pub trait ConnectionStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ConnectionStream for T {}
 type BoxStream = Box<dyn ConnectionStream>;
 
-fn unavailable(message: &'static str) -> DomainError {
+/// russh spawns its handshake task. Own cancellation independently so dropping
+/// a timed-out handshake also closes the stream owned by that background task.
+struct StreamAbort(Option<oneshot::Sender<()>>);
+impl Drop for StreamAbort {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+struct AbortableStream<S> {
+    inner: S,
+    cancelled: oneshot::Receiver<()>,
+    aborted: bool,
+}
+impl<S> AbortableStream<S> {
+    fn new(inner: S) -> (Self, StreamAbort) {
+        let (sender, cancelled) = oneshot::channel();
+        (
+            Self {
+                inner,
+                cancelled,
+                aborted: false,
+            },
+            StreamAbort(Some(sender)),
+        )
+    }
+    fn check_cancelled(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+        if !self.aborted && Pin::new(&mut self.cancelled).poll(cx).is_ready() {
+            self.aborted = true;
+        }
+        if self.aborted {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl<S: AsyncRead + Unpin> AsyncRead for AbortableStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Err(error) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for AbortableStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if let Err(error) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Err(error) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if let Err(error) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+type PinnedSession = (
+    client::Handle<PinnedHostKey>,
+    StreamAbort,
+    watch::Receiver<Option<russh::ChannelId>>,
+);
+
+fn unavailable(message: impl Into<String>) -> DomainError {
     DomainError::new(ErrorCode::UpstreamUnavailable, message)
 }
 
-struct PinnedHostKey(String);
+struct PinnedHostKey {
+    fingerprint: String,
+    rejected: Option<oneshot::Sender<Algorithm>>,
+    mismatched: Arc<std::sync::atomic::AtomicBool>,
+    peer_closed: watch::Sender<Option<russh::ChannelId>>,
+}
 
 struct DiscoveredHostKey(Arc<std::sync::Mutex<Option<String>>>);
 impl client::Handler for DiscoveredHostKey {
@@ -69,17 +160,40 @@ struct CertificateCredential {
 
 async fn decode_private_key(secret: &str) -> Result<(PrivateKey, Vec<String>), DomainError> {
     if !secret.trim_start().starts_with('{') {
-        return decode_secret_key(secret, None)
-            .map(|key| (key, vec![]))
-            .map_err(|_| {
-                DomainError::validation(
-                    "SSH private key is invalid or requires a credential bundle",
-                )
-            });
+        return decode_private_key_without_passphrase(secret).map(|key| (key, vec![]));
     }
     let bundle: EncryptedPrivateKey = serde_json::from_str(secret)
         .map_err(|_| DomainError::validation("invalid SSH encrypted-key credential bundle"))?;
     decode_encrypted_private_key(bundle).await
+}
+
+fn private_key_format_error(material: &str, fallback: &'static str) -> DomainError {
+    let material = material.trim();
+    let message =
+        if looks_like_openssh_public_key(material) || PublicKey::from_openssh(material).is_ok() {
+            "SSH public key was provided instead of a private key"
+        } else if material.starts_with("PuTTY-User-Key-File-") {
+            "SSH PuTTY private key could not be read; export an OpenSSH private key"
+        } else if material.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+            "SSH encrypted PKCS#8 keys must be converted to OpenSSH format"
+        } else {
+            fallback
+        };
+    DomainError::validation(message)
+}
+
+fn decode_private_key_without_passphrase(material: &str) -> Result<PrivateKey, DomainError> {
+    decode_secret_key(material, None).map_err(|_| {
+        if PrivateKey::from_openssh(material).is_ok_and(|key| key.is_encrypted()) {
+            return DomainError::validation(
+                "SSH private key is encrypted and requires a passphrase credential bundle",
+            );
+        }
+        private_key_format_error(
+            material,
+            "SSH private key is invalid or requires a credential bundle",
+        )
+    })
 }
 
 async fn decode_encrypted_private_key(
@@ -90,11 +204,22 @@ async fn decode_encrypted_private_key(
             "SSH key passphrase is missing or exceeds limit",
         ));
     }
-    let key = PrivateKey::from_openssh(&bundle.private_key_pem)
-        .map_err(|_| DomainError::validation("SSH encrypted key must use OpenSSH format"))?;
-    if !key.is_encrypted()
-        || !matches!(key.kdf(), Kdf::Bcrypt { rounds: 1..=64, salt } if salt.len() <= 64)
-    {
+    let material = &bundle.private_key_pem;
+    let key = match PrivateKey::from_openssh(material) {
+        Ok(key) if key.is_encrypted() => key,
+        Err(_) if decode_secret_key(material, None).is_err() => {
+            return Err(private_key_format_error(
+                material,
+                "SSH encrypted key must use OpenSSH format",
+            ));
+        }
+        _ => {
+            return Err(DomainError::validation(
+                "SSH private key is not encrypted; omit the passphrase",
+            ));
+        }
+    };
+    if !matches!(key.kdf(), Kdf::Bcrypt { rounds: 1..=64, salt } if salt.len() <= 64) {
         return Err(DomainError::validation(
             "SSH encrypted key has unsupported encryption parameters",
         ));
@@ -147,11 +272,7 @@ async fn decode_certificate(
         })
         .await?
     } else {
-        let key = decode_secret_key(&bundle.private_key_pem, None).map_err(|_| {
-            DomainError::validation(
-                "SSH certificate private key is invalid or requires a passphrase",
-            )
-        })?;
+        let key = decode_private_key_without_passphrase(&bundle.private_key_pem)?;
         (key, vec![bundle.private_key_pem])
     };
     if key.public_key().key_data() != certificate.public_key() {
@@ -167,7 +288,158 @@ impl client::Handler for PinnedHostKey {
     type Error = russh::Error;
 
     async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
-        Ok(key.fingerprint(HashAlg::Sha256).to_string() == self.0)
+        let matches = key.fingerprint(HashAlg::Sha256).to_string() == self.fingerprint;
+        if !matches {
+            self.mismatched
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !matches && let Some(rejected) = self.rejected.take() {
+            let _ = rejected.send(key.algorithm());
+        }
+        Ok(matches)
+    }
+
+    async fn channel_close(
+        &mut self,
+        id: russh::ChannelId,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.peer_closed.send_replace(Some(id));
+        Ok(())
+    }
+}
+
+async fn connect_pinned(
+    stream: impl ConnectionStream + 'static,
+    config: client::Config,
+    pin: &str,
+    rejected: Option<oneshot::Sender<Algorithm>>,
+) -> Result<PinnedSession, DomainError> {
+    let mismatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (peer_closed, close_events) = watch::channel(None);
+    let handler = PinnedHostKey {
+        fingerprint: pin.into(),
+        rejected,
+        mismatched: mismatched.clone(),
+        peer_closed,
+    };
+    let (stream, abort) = AbortableStream::new(stream);
+    let handle = client::connect_stream(Arc::new(config), stream, handler)
+        .await
+        .map_err(|_| {
+            if mismatched.load(std::sync::atomic::Ordering::Relaxed) {
+                unavailable("SSH host key does not match the saved fingerprint")
+                    .at_connection_stage(ConnectionStage::HostKey)
+            } else {
+                unavailable("SSH handshake failed").at_connection_stage(ConnectionStage::Handshake)
+            }
+        })?;
+    Ok((handle, abort, close_events))
+}
+
+async fn connect_pinned_with_retry<S, F>(
+    mut open_stream: impl FnMut() -> F,
+    pin: &str,
+    inactivity_timeout: Option<Duration>,
+) -> Result<PinnedSession, DomainError>
+where
+    S: ConnectionStream + 'static,
+    F: Future<Output = Result<S, DomainError>>,
+{
+    let mut preferred = ssh_client_config_with_timeouts(inactivity_timeout, None).preferred;
+    let mut mismatch = None;
+    loop {
+        let stream = open_stream().await?;
+        let (report, mut rejected) = oneshot::channel();
+        let config = client::Config {
+            preferred: preferred.clone(),
+            ..ssh_client_config_with_timeouts(inactivity_timeout, None)
+        };
+        let error = match connect_pinned(stream, config, pin, Some(report)).await {
+            Ok(handle) => return Ok(handle),
+            Err(error) => error,
+        };
+        let Ok(rejected) = rejected.try_recv() else {
+            // An alternate algorithm may be unavailable after an observed
+            // mismatch. Keep the reason that originally rejected the host.
+            return Err(mismatch.unwrap_or(error));
+        };
+        // A different key can be negotiated on the same approved route
+        // before authentication. RSA signature variants share one key.
+        let algorithms = preferred.key.to_mut();
+        let previous = algorithms.len();
+        algorithms.retain(|algorithm| {
+            algorithm != &rejected
+                && !matches!(
+                    (algorithm, &rejected),
+                    (Algorithm::Rsa { .. }, Algorithm::Rsa { .. })
+                )
+        });
+        if algorithms.is_empty() || algorithms.len() == previous {
+            return Err(error);
+        }
+        mismatch = Some(error);
+    }
+}
+
+const CONTROL_SSH_INACTIVITY: Option<Duration> = Some(Duration::from_secs(120));
+
+fn ssh_client_config() -> client::Config {
+    ssh_client_config_with_timeouts(CONTROL_SSH_INACTIVITY, None)
+}
+
+fn ssh_client_config_with_timeouts(
+    inactivity_timeout: Option<Duration>,
+    keepalive_interval: Option<Duration>,
+) -> client::Config {
+    client::Config {
+        inactivity_timeout: inactivity_timeout.filter(|duration| !duration.is_zero()),
+        keepalive_interval: keepalive_interval.filter(|duration| !duration.is_zero()),
+        ..Default::default()
+    }
+}
+
+fn format_ssh_auth_failure(
+    attempted: SshAuthentication,
+    remaining_methods: &MethodSet,
+    partial_success: bool,
+) -> String {
+    let attempted = match attempted {
+        SshAuthentication::Password => MethodKind::Password,
+        SshAuthentication::PrivateKey | SshAuthentication::Certificate => MethodKind::PublicKey,
+    };
+    let methods = [
+        MethodKind::PublicKey,
+        MethodKind::Password,
+        MethodKind::KeyboardInteractive,
+        MethodKind::HostBased,
+    ]
+    .iter()
+    .filter(|method| remaining_methods.contains(method))
+    .map(<&str>::from)
+    .collect::<Vec<_>>();
+    let method = <&str>::from(&attempted);
+    if partial_success {
+        let mut message = format!("SSH {method} authentication partially succeeded");
+        if methods.is_empty() {
+            message.push_str("; server requires additional authentication");
+        } else {
+            message.push_str(&format!(
+                "; server advertised additional methods: {}",
+                methods.join(", ")
+            ));
+        }
+        if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+            message.push_str(". Veilway does not support interactive SSH authentication");
+        }
+        message
+    } else if !methods.is_empty() && !remaining_methods.contains(&attempted) {
+        format!(
+            "SSH {method} authentication was rejected; server advertised methods: {}",
+            methods.join(", ")
+        )
+    } else {
+        "SSH authentication failed".into()
     }
 }
 
@@ -176,11 +448,13 @@ impl client::Handler for PinnedHostKey {
 pub struct SshConnection {
     handle: Option<client::Handle<PinnedHostKey>>,
     redaction_values: Vec<String>,
+    close_events: watch::Receiver<Option<russh::ChannelId>>,
+    _abort: StreamAbort,
 }
 
 impl SshConnection {
     async fn establish(
-        stream: impl ConnectionStream + 'static,
+        handshake: impl Future<Output = Result<PinnedSession, DomainError>>,
         pin: &str,
         user: &str,
         authentication: SshAuthentication,
@@ -217,16 +491,12 @@ impl SshConnection {
             }
             None
         };
-        let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(120)),
-            ..Default::default()
-        };
-        let handle = client::connect_stream(Arc::new(config), stream, PinnedHostKey(pin.into()))
-            .await
-            .map_err(|_| unavailable("SSH handshake or host key verification failed"))?;
+        let (handle, abort, close_events) = handshake.await?;
         let mut connection = Self {
             handle: Some(handle),
             redaction_values,
+            close_events,
+            _abort: abort,
         };
         let handle = connection
             .handle
@@ -262,8 +532,16 @@ impl SshConnection {
             handle.authenticate_password(user, secret).await
         }
         .map_err(|_| unavailable("SSH authentication failed"))?;
-        if !auth.success() {
-            return Err(unavailable("SSH authentication failed"));
+        if let client::AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } = auth
+        {
+            return Err(unavailable(format_ssh_auth_failure(
+                authentication,
+                &remaining_methods,
+                partial_success,
+            )));
         }
         Ok(connection)
     }
@@ -274,11 +552,37 @@ impl SshConnection {
             .ok_or_else(DomainError::internal)?
             .channel_open_session()
             .await
-            .map_err(|_| unavailable("SSH session channel failed"))
+            .map_err(|_| {
+                unavailable("SSH session channel failed")
+                    .at_connection_stage(ConnectionStage::Channel)
+            })
+    }
+
+    /// For the single-channel SSH tunnel, call after the channel reader ends.
+    /// russh drops its channel sender before it calls the close handler. Wait
+    /// for that notification or for the handler to drop on transport loss.
+    pub async fn channel_closed_by_peer(&self, id: russh::ChannelId) -> bool {
+        self.close_events
+            .clone()
+            .wait_for(|closed| *closed == Some(id))
+            .await
+            .is_ok()
+    }
+
+    pub async fn open_command(self: &Arc<Self>) -> Result<ActiveSshCommand, DomainError> {
+        Ok(ActiveSshCommand {
+            channel: Some(self.open_session().await?),
+            session: self.clone(),
+            exited: false,
+        })
+    }
+
+    pub fn output_filter(&self) -> SshOutputFilter<'_> {
+        SshOutputFilter::new(&self.redaction_values)
     }
 
     /// Remove exact echoes of this session's credential and bundle components.
-    /// Credential parsing stays in the trusted transport, never in an app plugin.
+    /// Credential parsing stays in the trusted transport.
     pub fn redact_output(&self, output: &str) -> String {
         let mut output = output.to_owned();
         for secret in &self.redaction_values {
@@ -301,6 +605,59 @@ impl SshConnection {
     }
 }
 
+/// Own the channel and its entire proxy/jump route until remote termination has
+/// been requested. Dropping only the session can strand a non-PTY command and
+/// its private Docker config. Cleanup is best-effort if the peer is unreachable.
+pub struct ActiveSshCommand {
+    channel: Option<russh::Channel<russh::client::Msg>>,
+    session: Arc<SshConnection>,
+    exited: bool,
+}
+
+impl Drop for ActiveSshCommand {
+    fn drop(&mut self) {
+        if self.exited {
+            return;
+        }
+        let Some(mut channel) = self.channel.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let session = self.session.clone();
+        runtime.spawn(async move {
+            // Keep the transport alive while TERM is delivered and the target's
+            // trap runs; sending a signal merely queues it in russh.
+            let _session = session;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                channel.signal(russh::Sig::TERM).await?;
+                while let Some(message) = channel.wait().await {
+                    if matches!(
+                        message,
+                        russh::ChannelMsg::ExitStatus { .. }
+                            | russh::ChannelMsg::ExitSignal { .. }
+                            | russh::ChannelMsg::Close
+                    ) {
+                        break;
+                    }
+                }
+                channel.close().await
+            })
+            .await;
+        });
+    }
+}
+
+impl ActiveSshCommand {
+    pub fn channel(&mut self) -> (&mut russh::Channel<client::Msg>, &mut bool) {
+        (
+            self.channel.as_mut().expect("active SSH channel"),
+            &mut self.exited,
+        )
+    }
+}
+
 impl Drop for SshConnection {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take()
@@ -313,6 +670,104 @@ impl Drop for SshConnection {
             });
         }
     }
+}
+
+/// Redact exact credential echoes without decoding the SSH channel as text.
+/// Retain only a suffix that could be the beginning of a secret.
+pub struct SshOutputFilter<'a> {
+    patterns: Vec<OutputPattern<'a>>,
+    pending: zeroize::Zeroizing<Vec<u8>>,
+}
+
+struct OutputPattern<'a> {
+    bytes: &'a [u8],
+    prefixes: Vec<usize>,
+    matched: usize,
+}
+
+impl OutputPattern<'_> {
+    fn advance(&mut self, byte: u8) {
+        while self.matched > 0 && byte != self.bytes[self.matched] {
+            self.matched = self.prefixes[self.matched - 1];
+        }
+        if byte == self.bytes[self.matched] {
+            self.matched += 1;
+        }
+    }
+}
+
+impl<'a> SshOutputFilter<'a> {
+    fn new(secrets: &'a [String]) -> Self {
+        let patterns = secrets
+            .iter()
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                let bytes = value.as_bytes();
+                let mut pattern = OutputPattern {
+                    bytes,
+                    prefixes: vec![0; bytes.len()],
+                    matched: 0,
+                };
+                for (index, &byte) in bytes.iter().enumerate().skip(1) {
+                    pattern.advance(byte);
+                    pattern.prefixes[index] = pattern.matched;
+                }
+                pattern.matched = 0;
+                pattern
+            })
+            .collect();
+        Self {
+            patterns,
+            pending: Default::default(),
+        }
+    }
+
+    pub fn filter(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let previous = self.pending.len();
+        self.pending.extend_from_slice(bytes);
+        let mut output = Vec::with_capacity(bytes.len());
+        let mut start = 0;
+        let mut keep = previous;
+        for index in previous..self.pending.len() {
+            let mut complete = 0;
+            keep = 0;
+            for pattern in &mut self.patterns {
+                pattern.advance(self.pending[index]);
+                keep = keep.max(pattern.matched);
+                if pattern.matched == pattern.bytes.len() {
+                    complete = complete.max(pattern.matched);
+                }
+            }
+            if complete > 0 {
+                output.extend_from_slice(&self.pending[start..index + 1 - complete]);
+                output.extend_from_slice(b"[REDACTED]");
+                start = index + 1;
+                for pattern in &mut self.patterns {
+                    pattern.matched = 0;
+                }
+                keep = 0;
+            }
+        }
+        let end = self.pending.len() - keep;
+        output.extend_from_slice(&self.pending[start..end]);
+        self.pending.drain(..end);
+        output
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.pending.to_vec()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ssh_output_filters_credential_echoes_across_packets() {
+    let secrets = ["passpass!".to_owned(), "token".to_owned()];
+    let mut filter = SshOutputFilter::new(&secrets);
+    assert_eq!(filter.filter(b"\xffpasspass"), b"\xff");
+    assert_eq!(filter.filter(b"pass! tok"), b"pass[REDACTED] ");
+    assert_eq!(filter.filter(b"en pass"), b"[REDACTED] ");
+    assert_eq!(filter.finish(), b"pass");
 }
 
 /// An established TCP stream with ownership of every intermediate SSH hop.
@@ -347,20 +802,57 @@ impl AsyncWrite for RoutedStream {
     }
 }
 
+/// A prepared route retains the allowed addresses from its original lookup.
+#[derive(Clone)]
+pub struct ConnectionPlan {
+    route: ConnectionRoute,
+    destinations: Vec<NetworkEndpoint>,
+    proxy_address: Option<NetworkEndpoint>,
+}
+
 #[derive(Default, Clone)]
 pub struct ConnectionDialer {
     provider: Option<Arc<dyn CredentialProvider>>,
+    address_policy: Option<ConnectionAddressPolicy>,
+    #[cfg(test)]
+    resolved_addresses: Option<Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>>,
 }
 
 impl ConnectionDialer {
     pub fn with_provider(provider: Arc<dyn CredentialProvider>) -> Self {
         Self {
             provider: Some(provider),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_address_policy(mut self, policy: ConnectionAddressPolicy) -> Self {
+        self.address_policy = Some(policy);
+        self
+    }
+
+    async fn pin(
+        &self,
+        endpoint: &NetworkEndpoint,
+        role: &str,
+    ) -> Result<NetworkEndpoint, DomainError> {
+        match &self.address_policy {
+            Some(policy) => {
+                #[cfg(test)]
+                if let Some(addresses) = &self.resolved_addresses {
+                    return policy.pin_resolved(addresses.lock().unwrap().iter().copied(), role);
+                }
+                policy.pin(endpoint, role).await
+            }
+            None => Ok(endpoint.clone()),
         }
     }
 
     pub fn for_workspace(&self, workspace_id: veilway_domain::WorkspaceId) -> Self {
         Self {
+            address_policy: self.address_policy.clone(),
+            #[cfg(test)]
+            resolved_addresses: self.resolved_addresses.clone(),
             provider: self.provider.as_ref().map(|p| {
                 Arc::new(veilway_credential::WorkspaceCredentialProvider::new(
                     p.clone(),
@@ -375,11 +867,84 @@ impl ConnectionDialer {
         target: &NetworkEndpoint,
         route: &ConnectionRoute,
     ) -> Result<RoutedStream, DomainError> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let plan = self.prepare(target, route).await?;
+            self.connect_inner(&plan, CONTROL_SSH_INACTIVITY).await
+        })
+        .await
+        .map_err(|_| unavailable("connection route timed out"))?
+    }
+
+    pub async fn prepare(
+        &self,
+        target: &NetworkEndpoint,
+        route: &ConnectionRoute,
+    ) -> Result<ConnectionPlan, DomainError> {
+        self.prepare_inner(target, route, false).await
+    }
+
+    async fn prepare_inner(
+        &self,
+        target: &NetworkEndpoint,
+        route: &ConnectionRoute,
+        discovery: bool,
+    ) -> Result<ConnectionPlan, DomainError> {
         target.validate()?;
-        route.validate()?;
-        tokio::time::timeout(Duration::from_secs(30), self.connect_inner(target, route))
-            .await
-            .map_err(|_| unavailable("connection route timed out"))?
+        if discovery {
+            route.validate_for_discovery()?;
+        } else {
+            route.validate()?;
+        }
+        let mut destinations = Vec::with_capacity(route.jump_hosts.len() + 1);
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, hop) in route.jump_hosts.iter().enumerate() {
+            let address = self
+                .pin(&hop.endpoint, "jump")
+                .await
+                .map_err(|e| e.at_ssh_jump(index + 1))?;
+            if !seen.insert(address.authority()) {
+                return Err(DomainError::validation(
+                    "connection route repeats a resolved hop",
+                ));
+            }
+            destinations.push(address);
+        }
+        let target = self.pin(target, "target").await?;
+        if !seen.insert(target.authority()) {
+            return Err(DomainError::validation(
+                "connection route returns to a jump host",
+            ));
+        }
+        destinations.push(target);
+        let proxy_address = if let Some(proxy) = &route.proxy {
+            Some(
+                self.pin(&proxy.parse()?.endpoint, "proxy")
+                    .await
+                    .map_err(|error| {
+                        DomainError::new(
+                            error.code,
+                            "Proxy address resolution or policy check failed",
+                        )
+                        .at_connection_stage(ConnectionStage::Proxy)
+                    })?,
+            )
+        } else {
+            None
+        };
+        Ok(ConnectionPlan {
+            route: route.clone(),
+            destinations,
+            proxy_address,
+        })
+    }
+
+    pub async fn reconnect(&self, plan: &ConnectionPlan) -> Result<RoutedStream, DomainError> {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.connect_inner(plan, CONTROL_SSH_INACTIVITY),
+        )
+        .await
+        .map_err(|_| unavailable("connection route timed out"))?
     }
 
     pub async fn connect_ssh_password(
@@ -406,10 +971,68 @@ impl ConnectionDialer {
         target: &NetworkEndpoint,
         route: &ConnectionRoute,
     ) -> Result<String, DomainError> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let plan = self.prepare(target, route).await?;
+            self.discover_on_plan(&plan).await
+        })
+        .await
+        .map_err(|_| {
+            unavailable("SSH host key discovery timed out")
+                .at_connection_stage(ConnectionStage::Timeout)
+        })?
+    }
+
+    /// Administrator setup only. Keep every supplied pin, learn missing keys
+    /// through the selected route, and authenticate a hop only after pinning it.
+    /// All probes share the same protected, resolved address snapshot.
+    pub async fn discover_ssh_route(
+        &self,
+        target: &NetworkEndpoint,
+        route: &ConnectionRoute,
+        target_pin: Option<&str>,
+    ) -> Result<(String, ConnectionRoute), DomainError> {
+        if let Some(pin) = target_pin {
+            validate_host_key_pin(pin)?;
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut plan = self.prepare_inner(target, route, true).await?;
+            for index in 0..plan.route.jump_hosts.len() {
+                if !plan.route.jump_hosts[index].host_key_sha256.is_empty() {
+                    continue;
+                }
+                let prefix = ConnectionPlan {
+                    route: ConnectionRoute {
+                        proxy: plan.route.proxy.clone(),
+                        jump_hosts: plan.route.jump_hosts[..index].to_vec(),
+                    },
+                    destinations: plan.destinations[..=index].to_vec(),
+                    proxy_address: plan.proxy_address.clone(),
+                };
+                let pin = self
+                    .discover_on_plan(&prefix)
+                    .await
+                    .map_err(|error| error.at_ssh_jump(index + 1))?;
+                plan.route.jump_hosts[index].host_key_sha256 = pin;
+            }
+            let fingerprint = match target_pin {
+                Some(pin) => pin.to_owned(),
+                None => self.discover_on_plan(&plan).await?,
+            };
+            Ok((fingerprint, plan.route))
+        })
+        .await
+        .map_err(|_| {
+            unavailable("SSH host key discovery timed out")
+                .at_connection_stage(ConnectionStage::Timeout)
+        })?
+    }
+
+    async fn discover_on_plan(&self, plan: &ConnectionPlan) -> Result<String, DomainError> {
         let result = Arc::new(std::sync::Mutex::new(None));
-        let stream = self.connect(target, route).await?;
+        let stream = self.connect_inner(plan, CONTROL_SSH_INACTIVITY).await?;
+        let (stream, _abort) = AbortableStream::new(stream);
         let _ = client::connect_stream(
-            Arc::new(client::Config::default()),
+            Arc::new(ssh_client_config()),
             stream,
             DiscoveredHostKey(result.clone()),
         )
@@ -418,7 +1041,10 @@ impl ConnectionDialer {
             .lock()
             .map_err(|_| DomainError::internal())?
             .clone()
-            .ok_or_else(|| unavailable("SSH host key discovery failed"))?;
+            .ok_or_else(|| {
+                unavailable("SSH host key discovery failed")
+                    .at_connection_stage(ConnectionStage::Handshake)
+            })?;
         validate_host_key_pin(&fingerprint)?;
         Ok(fingerprint)
     }
@@ -435,36 +1061,100 @@ impl ConnectionDialer {
         validate_host_key_pin(pin)?;
         validate_ssh_user(user)?;
         tokio::time::timeout(Duration::from_secs(30), async {
-            let stream = self.connect(target, route).await?;
-            SshConnection::establish(stream, pin, user, authentication, secret).await
+            self.establish_ssh(
+                target,
+                route,
+                pin,
+                user,
+                authentication,
+                secret,
+                CONTROL_SSH_INACTIVITY,
+            )
+            .await
         })
         .await
-        .map_err(|_| unavailable("SSH connection route timed out"))?
+        .map_err(|_| {
+            unavailable("SSH connection route timed out")
+                .at_connection_stage(ConnectionStage::Timeout)
+        })?
     }
 
-    async fn connect_inner(
+    /// The tunnel owns the absolute setup deadline and monitors idle activity
+    /// for the whole session, including all hops.
+    pub async fn connect_ssh_for_tunnel(
         &self,
         target: &NetworkEndpoint,
         route: &ConnectionRoute,
-    ) -> Result<RoutedStream, DomainError> {
-        let first = route
-            .jump_hosts
-            .first()
-            .map(|hop| &hop.endpoint)
-            .unwrap_or(target);
-        let mut stream: BoxStream = if let Some(configured) = &route.proxy {
+        pin: &str,
+        user: &str,
+        authentication: SshAuthentication,
+        secret: &str,
+    ) -> Result<SshConnection, DomainError> {
+        self.establish_ssh(target, route, pin, user, authentication, secret, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn establish_ssh(
+        &self,
+        target: &NetworkEndpoint,
+        route: &ConnectionRoute,
+        pin: &str,
+        user: &str,
+        authentication: SshAuthentication,
+        secret: &str,
+        inactivity_timeout: Option<Duration>,
+    ) -> Result<SshConnection, DomainError> {
+        let plan = self.prepare(target, route).await?;
+        SshConnection::establish(
+            connect_pinned_with_retry(
+                || self.connect_inner(&plan, inactivity_timeout),
+                pin,
+                inactivity_timeout,
+            ),
+            pin,
+            user,
+            authentication,
+            secret,
+        )
+        .await
+        .map_err(|error| error.at_connection_stage(ConnectionStage::Authentication))
+    }
+
+    async fn open_route_entry(&self, plan: &ConnectionPlan) -> Result<BoxStream, DomainError> {
+        let route = &plan.route;
+        let first = &plan.destinations[0];
+        let stream: BoxStream = if let Some(configured) = &route.proxy {
             // The URL scheme is authoritative: http/socks5 stay plaintext while
             // https/socks5s wrap this leg in TLS.
             let proxy = configured.parse()?;
             let secret = match &configured.credential_ref {
-                Some(reference) => Some(self.read_secret(reference, false).await?),
+                Some(reference) => Some(
+                    self.read_secret(reference, "raw")
+                        .await
+                        .map_err(|error| error.at_connection_stage(ConnectionStage::Proxy))?,
+                ),
                 None => None,
             };
-            let socket = TcpStream::connect((proxy.endpoint.host.as_str(), proxy.endpoint.port))
+            let address = plan
+                .proxy_address
+                .as_ref()
+                .ok_or_else(DomainError::internal)?;
+            let socket = TcpStream::connect((address.host.as_str(), address.port))
                 .await
-                .map_err(|_| unavailable("proxy connection failed"))?;
+                .map_err(|_| {
+                    unavailable("proxy connection failed")
+                        .at_connection_stage(ConnectionStage::Proxy)
+                })?;
+            socket.set_nodelay(true).map_err(|_| {
+                unavailable("proxy socket configuration failed")
+                    .at_connection_stage(ConnectionStage::Proxy)
+            })?;
             let mut socket: BoxStream = if proxy.tls {
-                let config = self.proxy_tls_config(configured).await?;
+                let config = self
+                    .proxy_tls_config(configured)
+                    .await
+                    .map_err(|error| error.at_connection_stage(ConnectionStage::Proxy))?;
                 let name = ServerName::try_from(proxy.endpoint.host.clone())
                     .map_err(|_| DomainError::validation("proxy TLS host is invalid"))?;
                 Box::new(
@@ -473,48 +1163,103 @@ impl ConnectionDialer {
                         .await
                         .map_err(|_| {
                             unavailable("proxy TLS handshake or certificate verification failed")
+                                .at_connection_stage(ConnectionStage::Proxy)
                         })?,
                 )
             } else {
                 Box::new(socket)
             };
             match proxy.protocol {
-                ProxyProtocol::HttpConnect => {
-                    http_connect(&mut socket, first, secret.as_deref()).await?
-                }
-                ProxyProtocol::Socks5 => {
-                    socks5_connect(&mut socket, first, secret.as_deref()).await?
-                }
+                ProxyProtocol::HttpConnect => http_connect(&mut socket, first, secret.as_deref())
+                    .await
+                    .map_err(|error| error.at_connection_stage(ConnectionStage::Proxy))?,
+                ProxyProtocol::Socks5 => socks5_connect(&mut socket, first, secret.as_deref())
+                    .await
+                    .map_err(|error| error.at_connection_stage(ConnectionStage::Proxy))?,
             }
             socket
         } else {
-            Box::new(
-                TcpStream::connect((first.host.as_str(), first.port))
-                    .await
-                    .map_err(|_| unavailable("upstream connection failed"))?,
-            )
+            let socket = TcpStream::connect((first.host.as_str(), first.port))
+                .await
+                .map_err(|_| {
+                    let error = unavailable("upstream connection failed")
+                        .at_connection_stage(ConnectionStage::Connect);
+                    if route.jump_hosts.is_empty() {
+                        error
+                    } else {
+                        error.at_ssh_jump(1)
+                    }
+                })?;
+            socket.set_nodelay(true).map_err(|_| {
+                let error = unavailable("upstream socket configuration failed")
+                    .at_connection_stage(ConnectionStage::Connect);
+                if route.jump_hosts.is_empty() {
+                    error
+                } else {
+                    error.at_ssh_jump(1)
+                }
+            })?;
+            Box::new(socket)
         };
-        let mut jumps = Vec::new();
-        for (index, hop) in route.jump_hosts.iter().enumerate() {
-            let secret = self.read_secret(&hop.credential_ref, true).await?;
+        Ok(stream)
+    }
+
+    async fn connect_inner(
+        &self,
+        plan: &ConnectionPlan,
+        inactivity_timeout: Option<Duration>,
+    ) -> Result<RoutedStream, DomainError> {
+        let mut jumps: Vec<SshConnection> = Vec::new();
+        for (index, hop) in plan.route.jump_hosts.iter().enumerate() {
+            let destination = &plan.destinations[index];
+            let parent = jumps.last();
+            let open_stream = || async {
+                if let Some(parent) = parent {
+                    parent.forward(destination).await.map_err(|error| {
+                        error
+                            .at_connection_stage(ConnectionStage::Channel)
+                            .at_ssh_jump(index)
+                    })
+                } else {
+                    self.open_route_entry(plan).await
+                }
+            };
+            let secret = self
+                .read_secret(&hop.credential_ref, "ssh")
+                .await
+                .map_err(|error| {
+                    error
+                        .at_connection_stage(ConnectionStage::Authentication)
+                        .at_ssh_jump(index + 1)
+                })?;
             let session = SshConnection::establish(
-                stream,
+                connect_pinned_with_retry(open_stream, &hop.host_key_sha256, inactivity_timeout),
                 &hop.host_key_sha256,
                 &hop.user,
                 hop.authentication,
                 &secret,
             )
-            .await?;
-            let next = route
-                .jump_hosts
-                .get(index + 1)
-                .map(|hop| &hop.endpoint)
-                .unwrap_or(target);
-            stream = session.forward(next).await?;
+            .await
+            .map_err(|error| {
+                error
+                    .at_connection_stage(ConnectionStage::Authentication)
+                    .at_ssh_jump(index + 1)
+            })?;
             jumps.push(session);
         }
+        let inner = if let Some(last) = jumps.last() {
+            last.forward(&plan.destinations[jumps.len()])
+                .await
+                .map_err(|error| {
+                    error
+                        .at_connection_stage(ConnectionStage::Channel)
+                        .at_ssh_jump(jumps.len())
+                })?
+        } else {
+            self.open_route_entry(plan).await?
+        };
         Ok(RoutedStream {
-            inner: stream,
+            inner,
             _jumps: jumps,
         })
     }
@@ -524,7 +1269,10 @@ impl ConnectionDialer {
         proxy: &ConnectionProxy,
     ) -> Result<Arc<rustls::ClientConfig>, DomainError> {
         let roots = if let Some(reference) = &proxy.tls_ca_ref {
-            let material = self.read_secret(reference, false).await?;
+            let material = self
+                .read_secret(reference, "tls_ca")
+                .await
+                .map_err(|_| unavailable("proxy TLS CA resolution failed"))?;
             let certs = CertificateDer::pem_slice_iter(material.as_bytes())
                 .take(17)
                 .collect::<Result<Vec<_>, _>>()
@@ -554,7 +1302,7 @@ impl ConnectionDialer {
         Ok(Arc::new(config))
     }
 
-    async fn read_secret(&self, reference: &str, ssh: bool) -> Result<String, DomainError> {
+    async fn read_secret(&self, reference: &str, format: &str) -> Result<String, DomainError> {
         validate_credential_reference(reference)?;
         let provider = self
             .provider
@@ -569,10 +1317,7 @@ impl ConnectionDialer {
                     target: String::new(),
                     params: BTreeMap::from([
                         ("mode".into(), "raw".into()),
-                        (
-                            "credential_format".into(),
-                            if ssh { "ssh" } else { "raw" }.into(),
-                        ),
+                        ("credential_format".into(), format.into()),
                     ]),
                 },
             )
@@ -630,7 +1375,7 @@ where
         std::str::from_utf8(&headers).map_err(|_| unavailable("HTTP proxy response is invalid"))?;
     let mut status = text.lines().next().unwrap_or_default().split_whitespace();
     if !matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0")) || status.next() != Some("200") {
-        return Err(unavailable("HTTP proxy denied the connection"));
+        return Err(unavailable("HTTP proxy rejected CONNECT"));
     }
     Ok(())
 }
@@ -726,4 +1471,98 @@ where
         .await
         .map_err(|_| unavailable("SOCKS5 response failed"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::SocketAddr, sync::Mutex};
+    use tokio::{net::TcpListener, time::timeout};
+
+    #[test]
+    fn zero_disables_ssh_inactivity_and_keepalive() {
+        let config = ssh_client_config_with_timeouts(Some(Duration::ZERO), Some(Duration::ZERO));
+        assert_eq!(config.inactivity_timeout, None);
+        assert_eq!(config.keepalive_interval, None);
+        assert_eq!(
+            ssh_client_config().inactivity_timeout,
+            Some(Duration::from_secs(120))
+        );
+    }
+
+    #[test]
+    fn ssh_authentication_failure_uses_only_advertised_protocol_methods() {
+        let methods = MethodSet::from(&[MethodKind::None, MethodKind::KeyboardInteractive][..]);
+        assert_eq!(
+            format_ssh_auth_failure(SshAuthentication::Certificate, &methods, true),
+            "SSH publickey authentication partially succeeded; server advertised additional methods: keyboard-interactive. Veilway does not support interactive SSH authentication"
+        );
+        let methods = MethodSet::from(&[MethodKind::PublicKey][..]);
+        assert_eq!(
+            format_ssh_auth_failure(SshAuthentication::Password, &methods, false),
+            "SSH password authentication was rejected; server advertised methods: publickey"
+        );
+        assert_eq!(
+            format_ssh_auth_failure(SshAuthentication::PrivateKey, &methods, false),
+            "SSH authentication failed"
+        );
+        assert_eq!(
+            format_ssh_auth_failure(SshAuthentication::PrivateKey, &MethodSet::empty(), false),
+            "SSH authentication failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_route_dials_original_address_after_dns_changes() {
+        let original = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = original.local_addr().unwrap();
+        let replacement = TcpListener::bind(("::1", first.port())).await.unwrap();
+        let second = replacement.local_addr().unwrap();
+        let blocked = SocketAddr::from(([169, 254, 169, 254], first.port()));
+        let answers = Arc::new(Mutex::new(vec![blocked, first]));
+        let dialer = ConnectionDialer {
+            address_policy: Some(ConnectionAddressPolicy {
+                allow_loopback: true,
+                ..Default::default()
+            }),
+            resolved_addresses: Some(answers.clone()),
+            ..Default::default()
+        };
+        let target = NetworkEndpoint {
+            host: "fixture.test".into(),
+            port: first.port(),
+        };
+        let route = ConnectionRoute::default();
+        let plan = dialer.prepare(&target, &route).await.unwrap();
+        *answers.lock().unwrap() = vec![blocked, second];
+
+        timeout(Duration::from_secs(3), async {
+            let mut existing = dialer.reconnect(&plan).await.unwrap();
+            existing.write_u8(1).await.unwrap();
+            assert_eq!(
+                original.accept().await.unwrap().0.read_u8().await.unwrap(),
+                1
+            );
+
+            let mut fresh = dialer.connect(&target, &route).await.unwrap();
+            fresh.write_u8(2).await.unwrap();
+            assert_eq!(
+                replacement
+                    .accept()
+                    .await
+                    .unwrap()
+                    .0
+                    .read_u8()
+                    .await
+                    .unwrap(),
+                2
+            );
+        })
+        .await
+        .unwrap();
+
+        *answers.lock().unwrap() = vec![blocked];
+        let error = dialer.prepare(&target, &route).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::CapabilityDenied);
+    }
 }

@@ -1,5 +1,9 @@
 # Agent 接入 V2.0：P0 核心实现与验证
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
+本文记录 2026-10-14 的实现与验收。现行本地账号的设备接入见 [ADR-0021](adr/0021-account-bound-agent-access.md)。
+
 日期：2026-10-14。依据：[需求原文](requirements/agent-onboarding-v2-2026-10-13.md)、[改造前分析](58-agent-onboarding-v2-code-analysis.md)、[ADR-0008](adr/0008-browser-device-enrollment.md)。用户明确开发阶段不保留旧接入兼容。
 
 状态：真实 Rust 服务与控制台已更新。公开配置、浏览器配对、设备授权、JWT/DPoP、独立运行会话及即时撤销已实现；公开 npm 发布和 Windows/Linux 原生运行验证尚未完成。不能将此记录理解为全部平台与分发验收完成。

@@ -1,5 +1,7 @@
 # Capability生命周期：后续切片计划
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+
 日期：2026-10-09。状态：**检查点30幂等撤销实施中；版本发布及审批仍仅为计划**。
 
 本计划承接 P2-05 的 policy versioning/publish/revoke，以及 P2-03 尚缺的完整审批。
@@ -9,7 +11,7 @@
 实施顺序为：**幂等撤销 → 不可变版本及原子发布 → 绑定输入和版本的审批**，分别取得公开合同证据。
 不把三项合并成一次完整治理重构。
 
-依据：[任务计划](04-task-plan.md)、[架构](03-architecture-design.md)、
+依据：[原生连接运行说明](84-native-connection-operations.md)、[架构](03-architecture-design.md)、
 [MCP设计](05-mcp-design.md)、[领域词汇](../CONTEXT.md)、
 [分钟配额合同](39-capability-quota-plan.md)及[ADR-0008](adr/0008-capability-minute-quota.md)。
 

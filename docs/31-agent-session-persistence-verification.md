@@ -1,5 +1,7 @@
 # Agent Session audience / scope 仓储验收
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。范围：领域合同、SQLite/PostgreSQL 持久化、公开仓储行为。
 HTTP、SSE、server 配置和浏览器证据由各自验收记录补充；本文不据此宣称 JWT、
 OIDC Agent Session、DPoP/mTLS、proof/replay 或逐工具 scope 已完成。

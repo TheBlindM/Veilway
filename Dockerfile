@@ -12,16 +12,17 @@ ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
-COPY plugins/ plugins/
-COPY vendor/ vendor/
+COPY tools/agent-dpop-client/ tools/agent-dpop-client/
+# A changed COPY layer must invalidate Cargo artifacts from an earlier build.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=veilway-rust-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo build --release --locked -p veilway-server \
+    find crates tools/agent-dpop-client -type f -exec touch {} + \
+    && cargo build --release --locked -p veilway-server \
     && cp /src/target/release/veilway-server /tmp/veilway-server
 
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS runtime
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl \
+    && apt-get install --yes --no-install-recommends ca-certificates curl openssl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 veilway \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin veilway \
@@ -29,10 +30,11 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=rust /tmp/veilway-server /usr/local/bin/veilway-server
 COPY --from=web /src/web/dist /app/web/dist
+COPY --chmod=755 scripts/docker-entrypoint.sh /usr/local/bin/veilway-entrypoint
 ENV VEILWAY_LISTEN_ADDR=0.0.0.0:8080 \
     VEILWAY_WEB_DIST=/app/web/dist
 USER 10001:10001
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD curl --fail --silent --max-time 2 http://127.0.0.1:8080/readyz || exit 1
-ENTRYPOINT ["/usr/local/bin/veilway-server"]
+ENTRYPOINT ["/usr/local/bin/veilway-entrypoint"]

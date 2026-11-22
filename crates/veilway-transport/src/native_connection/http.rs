@@ -1,0 +1,633 @@
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, Bytes},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
+    },
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{TryStreamExt, stream};
+use http_body_util::{BodyDataStream, BodyExt, Limited};
+use hyper::body::{Body as _, Incoming};
+use hyper_util::rt::TokioIo;
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+};
+use veilway_connect::{ConnectionDialer, ConnectionStream};
+use veilway_domain::{
+    Application, AuditEvent, AuditSink, AuditStatus, CredentialData, DomainError, ErrorCode,
+    HttpRequestAudit, InvocationId, NetworkEndpoint,
+};
+use veilway_persistence::DatabaseStore;
+use zeroize::Zeroizing;
+
+use super::upstream::Target;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+static AUDIT_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+
+pub(super) struct RequestAudit {
+    store: Arc<DatabaseStore>,
+    audit: Arc<dyn AuditSink>,
+    event: Option<AuditEvent>,
+    metadata: HttpRequestAudit,
+    started: tokio::time::Instant,
+    uploaded: Arc<AtomicU64>,
+    downloaded: u64,
+    error: Option<ErrorCode>,
+}
+
+impl RequestAudit {
+    pub(super) fn start(
+        state: &crate::AppState,
+        mut event: AuditEvent,
+        app: &Application,
+        request_id: InvocationId,
+    ) -> Self {
+        event.id = request_id;
+        event.tool_name = "http.request".into();
+        Self {
+            store: state.store.clone(),
+            audit: state.audit.clone(),
+            event: Some(event),
+            metadata: HttpRequestAudit {
+                route_id: "configured_path".into(),
+                authentication: app.config["authentication"]
+                    .as_str()
+                    .filter(|mode| matches!(*mode, "header" | "bearer" | "query" | "basic"))
+                    .unwrap_or("none")
+                    .into(),
+                status: None,
+                outcome: "request_interrupted".into(),
+            },
+            started: tokio::time::Instant::now(),
+            uploaded: Arc::new(AtomicU64::new(0)),
+            downloaded: 0,
+            error: Some(ErrorCode::UpstreamUnavailable),
+        }
+    }
+
+    pub(super) fn rejected(&mut self, code: ErrorCode) {
+        self.metadata.outcome = "request_failed".into();
+        self.error = Some(code);
+    }
+}
+
+impl Drop for RequestAudit {
+    fn drop(&mut self) {
+        let Some(mut event) = self.event.take() else {
+            return;
+        };
+        event.occurred_at = time::OffsetDateTime::now_utc();
+        event.latency_ms = self.started.elapsed().as_millis() as u64;
+        event.bytes_in = self.uploaded.load(Ordering::Relaxed);
+        event.bytes_out = self.downloaded;
+        event.error_code = self.error;
+        event.status = if self.error.is_some() {
+            AuditStatus::Error
+        } else {
+            AuditStatus::Success
+        };
+        if let Some(context) = event
+            .context
+            .as_mut()
+            .and_then(|context| context.connection.as_mut())
+        {
+            context.http_request = Some(self.metadata.clone());
+        }
+        let store = self.store.clone();
+        let audit = self.audit.clone();
+        let Ok(permit) = AUDIT_WRITES.try_acquire() else {
+            tracing::warn!(
+                failures = store.record_connection_audit_failure(),
+                "HTTP access record queue is full"
+            );
+            return;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(2), audit.record(event)).await,
+                Ok(Ok(()))
+            ) {
+                tracing::warn!(
+                    failures = store.record_connection_audit_failure(),
+                    "HTTP access record write failed"
+                );
+            }
+        });
+    }
+}
+
+fn invalid(msg: &'static str) -> DomainError {
+    DomainError::validation(msg)
+}
+
+fn upstream_failure() -> DomainError {
+    DomainError::new(
+        veilway_domain::ErrorCode::UpstreamUnavailable,
+        "HTTP upstream connection failed",
+    )
+}
+
+pub(super) async fn connect(
+    app: &Application,
+    target: &Target,
+    dialer: &ConnectionDialer,
+    identity: Option<CredentialData>,
+) -> Result<Box<dyn ConnectionStream>, DomainError> {
+    let stream = dialer.connect(&target.endpoint, &target.route).await?;
+    if app.config["scheme"].as_str() == Some("http") {
+        if identity.is_some() || target.ca_pem.is_some() {
+            return Err(invalid("TLS material requires an HTTPS upstream"));
+        }
+        return Ok(Box::new(stream));
+    }
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = &target.ca_pem {
+        let mut count = 0;
+        for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots
+                .add(certificate.map_err(|_| invalid("Invalid upstream CA"))?)
+                .map_err(|_| invalid("Invalid upstream CA"))?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(invalid("Invalid upstream CA"));
+        }
+    }
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| upstream_failure())?
+            .with_root_certificates(roots);
+    let config = if let Some(identity) = identity {
+        let CredentialData::Certificate {
+            client_cert,
+            private_key,
+            ..
+        } = identity
+        else {
+            return Err(invalid("Upstream client identity must be a certificate"));
+        };
+        let private_key = Zeroizing::new(private_key);
+        let chain = CertificateDer::pem_slice_iter(client_cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid("Invalid upstream client certificate"))?;
+        let key = PrivateKeyDer::from_pem_slice(private_key.as_bytes())
+            .map_err(|_| invalid("Invalid upstream client key"))?;
+        config
+            .with_client_auth_cert(chain, key)
+            .map_err(|_| invalid("Invalid upstream client identity"))?
+    } else {
+        config.with_no_client_auth()
+    };
+    let name = ServerName::try_from(target.endpoint.host.clone())
+        .map_err(|_| invalid("Invalid HTTPS host"))?;
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, stream)
+        .await
+        .map_err(|_| upstream_failure())?;
+    Ok(Box::new(stream))
+}
+
+pub(super) struct RequestPlan {
+    uri: Uri,
+    headers: HeaderMap,
+    secrets: Vec<Zeroizing<Vec<u8>>>,
+}
+
+impl RequestPlan {
+    pub(super) fn build(
+        app: &Application,
+        target: &NetworkEndpoint,
+        method: &Method,
+        requested: &Uri,
+        received: &HeaderMap,
+        credential: Option<CredentialData>,
+    ) -> Result<Self, DomainError> {
+        if matches!(*method, Method::CONNECT | Method::TRACE)
+            || !app.config["allowed_methods"]
+                .as_str()
+                .unwrap_or("GET")
+                .split(',')
+                .any(|allowed| allowed.trim() == method.as_str())
+        {
+            return Err(DomainError::capability_denied(
+                "HTTP method is not permitted by this application",
+            ));
+        }
+        let prefix = app.config["allowed_path_prefix"]
+            .as_str()
+            .unwrap_or("/")
+            .trim_end_matches('/');
+        let path = requested.path();
+        if requested.authority().is_some()
+            || requested.scheme().is_some()
+            || !path.starts_with('/')
+            || path.starts_with("//")
+            || path.contains('\\')
+            || path.split('/').any(|segment| matches!(segment, "." | ".."))
+            || path.as_bytes().windows(3).any(|part| {
+                part[0] == b'%'
+                    && (part[1..].eq_ignore_ascii_case(b"2e")
+                        || part[1..].eq_ignore_ascii_case(b"2f")
+                        || part[1..].eq_ignore_ascii_case(b"5c")
+                        || part[1..].eq_ignore_ascii_case(b"25")
+                        || part[1..] == *b"00")
+            })
+            || !(path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.starts_with('/')))
+        {
+            return Err(DomainError::capability_denied(
+                "HTTP path is not permitted by this application",
+            ));
+        }
+
+        let allowed = app.config["allowed_headers"]
+            .as_str()
+            .unwrap_or("content-type,accept,range");
+        let hop_headers = received
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let sensitive = |name: &str| {
+            matches!(
+                name,
+                "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "dpop"
+                    | "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "transfer-encoding"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+                    | "proxy-connection"
+                    | "accept-encoding"
+                    | "content-length"
+            ) || name.starts_with("x-forwarded-")
+                || name == "forwarded"
+        };
+        let mut headers = HeaderMap::new();
+        for (name, value) in received {
+            if !sensitive(name.as_str())
+                && !hop_headers.iter().any(|hop| hop == name.as_str())
+                && allowed
+                    .split(',')
+                    .any(|entry| entry.trim().eq_ignore_ascii_case(name.as_str()))
+            {
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_str(&target.authority()).map_err(|_| invalid("Invalid HTTP host"))?,
+        );
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        let mut path_and_query = Zeroizing::new(
+            requested
+                .path_and_query()
+                .map(|value| value.as_str())
+                .unwrap_or("/")
+                .to_owned(),
+        );
+        let mut secrets = Vec::new();
+        let mode = app.config["authentication"].as_str().unwrap_or("none");
+        let injection_name = || {
+            app.config["injection_name"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| invalid("HTTP authentication requires a configured name"))
+        };
+        if mode != "none" {
+            if app.config["scheme"].as_str() == Some("http") {
+                return Err(invalid("HTTP credentials require an HTTPS upstream"));
+            }
+            match (mode, credential) {
+                (
+                    "basic",
+                    Some(CredentialData::Password {
+                        username: Some(username),
+                        password,
+                    }),
+                ) => {
+                    let password = Zeroizing::new(password);
+                    if username.is_empty()
+                        || username.contains(':')
+                        || username.chars().any(char::is_control)
+                        || password.is_empty()
+                        || password.len() > 4096
+                    {
+                        return Err(invalid("Invalid Basic Auth credentials"));
+                    }
+                    let pair = Zeroizing::new(format!("{username}:{}", password.as_str()));
+                    let encoded = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
+                    secrets.extend([
+                        Zeroizing::new(password.as_bytes().to_vec()),
+                        Zeroizing::new(encoded.as_bytes().to_vec()),
+                    ]);
+                    headers.insert(
+                        header::AUTHORIZATION,
+                        HeaderValue::from_str(&format!("Basic {}", encoded.as_str()))
+                            .map_err(|_| invalid("Invalid Basic Auth credentials"))?,
+                    );
+                }
+                ("bearer" | "header" | "query", Some(CredentialData::Token { secret })) => {
+                    let secret = Zeroizing::new(secret);
+                    if secret.is_empty() || secret.len() > 4096 {
+                        return Err(invalid("Invalid HTTP token length"));
+                    }
+                    secrets.push(Zeroizing::new(secret.as_bytes().to_vec()));
+                    match mode {
+                        "bearer" => {
+                            let value = Zeroizing::new(format!("Bearer {}", secret.as_str()));
+                            headers.insert(
+                                header::AUTHORIZATION,
+                                HeaderValue::from_str(&value)
+                                    .map_err(|_| invalid("Invalid bearer token"))?,
+                            );
+                        }
+                        "header" => {
+                            let name = HeaderName::from_bytes(injection_name()?.as_bytes())
+                                .map_err(|_| invalid("Invalid credential header"))?;
+                            if sensitive(name.as_str()) {
+                                return Err(invalid("Header is reserved for HTTP transport"));
+                            }
+                            headers.insert(
+                                name,
+                                HeaderValue::from_str(&secret)
+                                    .map_err(|_| invalid("Invalid header token"))?,
+                            );
+                        }
+                        _ => {
+                            let name = injection_name()?;
+                            if url::form_urlencoded::parse(
+                                requested.query().unwrap_or("").as_bytes(),
+                            )
+                            .any(|(key, _)| key == name)
+                            {
+                                return Err(invalid(
+                                    "Request already contains the configured authentication field",
+                                ));
+                            }
+                            let pair = Zeroizing::new(
+                                url::form_urlencoded::Serializer::new(String::new())
+                                    .append_pair(name, &secret)
+                                    .finish(),
+                            );
+                            let encoded = pair
+                                .split_once('=')
+                                .map(|(_, value)| value)
+                                .unwrap_or_default();
+                            secrets.push(Zeroizing::new(encoded.as_bytes().to_vec()));
+                            path_and_query.push(if requested.query().is_some() {
+                                '&'
+                            } else {
+                                '?'
+                            });
+                            path_and_query.push_str(&pair);
+                        }
+                    }
+                }
+                _ => {
+                    return Err(invalid(
+                        "HTTP authentication credential is unavailable or incompatible",
+                    ));
+                }
+            }
+        }
+        let uri = path_and_query
+            .parse()
+            .map_err(|_| invalid("Invalid HTTP request path"))?;
+        Ok(Self {
+            uri,
+            headers,
+            secrets,
+        })
+    }
+}
+
+pub(super) async fn check(
+    plan: RequestPlan,
+    stream: Box<dyn ConnectionStream>,
+) -> Result<(), DomainError> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| upstream_failure())?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let _driver = AbortOnDrop(driver);
+    let mut request = Request::new(Body::empty());
+    *request.method_mut() = Method::HEAD;
+    *request.uri_mut() = plan.uri;
+    *request.headers_mut() = plan.headers;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| upstream_failure())?;
+    if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        return Err(upstream_failure());
+    }
+    Ok(())
+}
+
+struct ResponseStream {
+    data: BodyDataStream<Incoming>,
+    pending: Zeroizing<Vec<u8>>,
+    secrets: Vec<Zeroizing<Vec<u8>>>,
+    retained: usize,
+    remaining: usize,
+    deadline: tokio::time::Instant,
+    _connection: AbortOnDrop,
+    audit: RequestAudit,
+    finished: bool,
+}
+
+impl ResponseStream {
+    fn fail(mut self, outcome: &'static str) -> io::Error {
+        self.audit.metadata.outcome = outcome.into();
+        drop(self);
+        io::Error::other("HTTP response stopped before completion")
+    }
+}
+
+fn contains_secret(data: &[u8], secrets: &[Zeroizing<Vec<u8>>]) -> bool {
+    secrets
+        .iter()
+        .any(|needle| !needle.is_empty() && memchr::memmem::find(data, needle).is_some())
+}
+
+pub(super) async fn forward(
+    request: Request<Incoming>,
+    plan: RequestPlan,
+    stream: Box<dyn ConnectionStream>,
+    max_request: usize,
+    max_response: usize,
+    duration: Duration,
+    audit: &mut Option<RequestAudit>,
+) -> Result<Response<Body>, DomainError> {
+    let deadline = tokio::time::Instant::now() + duration;
+    let RequestPlan {
+        uri,
+        headers,
+        secrets,
+    } = plan;
+    let (mut parts, body) = request.into_parts();
+    parts.uri = uri;
+    parts.headers = headers;
+    let (mut sender, connection) = tokio::time::timeout_at(
+        deadline,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| upstream_failure())?
+    .map_err(|_| upstream_failure())?;
+    let connection = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let metadata = audit.as_mut().ok_or_else(DomainError::internal)?;
+    let uploaded = metadata.uploaded.clone();
+    let body = Limited::new(body, max_request).map_frame(move |frame| {
+        if let Some(bytes) = frame.data_ref() {
+            uploaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        frame
+    });
+    let request = Request::from_parts(parts, body);
+    let response = match tokio::time::timeout_at(deadline, sender.send_request(request)).await {
+        Ok(Ok(response)) => response,
+        _ => return Err(upstream_failure()),
+    };
+    let (mut parts, body) = response.into_parts();
+    metadata.metadata.status = Some(parts.status.as_u16());
+    let identity_encoding = parts
+        .headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let known_length_exceeds_budget = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|size| size > max_response);
+    if !identity_encoding || known_length_exceeds_budget {
+        return Err(upstream_failure());
+    }
+    let mut allowed = HeaderMap::new();
+    for (name, value) in &parts.headers {
+        if matches!(
+            name.as_str(),
+            "content-type"
+                | "content-disposition"
+                | "content-range"
+                | "accept-ranges"
+                | "cache-control"
+                | "etag"
+                | "last-modified"
+                | "location"
+                | "retry-after"
+        ) {
+            if contains_secret(value.as_bytes(), &secrets) {
+                return Err(upstream_failure());
+            }
+            allowed.append(name.clone(), value.clone());
+        }
+    }
+    parts.headers = allowed;
+    if parts.status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(upstream_failure());
+    }
+    if body.is_end_stream() {
+        metadata.metadata.outcome = "completed".into();
+        metadata.error = None;
+        return Ok(Response::from_parts(parts, Body::empty()));
+    }
+    let retained = secrets
+        .iter()
+        .map(|secret| secret.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    let state = ResponseStream {
+        data: body.into_data_stream(),
+        pending: Zeroizing::new(Vec::new()),
+        secrets,
+        retained,
+        remaining: max_response,
+        deadline,
+        _connection: connection,
+        audit: audit.take().ok_or_else(DomainError::internal)?,
+        finished: false,
+    };
+    let stream = stream::try_unfold(state, |mut state| async move {
+        if state.finished {
+            return Ok(None);
+        }
+        loop {
+            let frame = match tokio::time::timeout_at(state.deadline, state.data.try_next()).await {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(_)) => return Err(state.fail("response_incomplete")),
+                Err(_) => return Err(state.fail("response_timeout")),
+            };
+            if let Some(bytes) = frame {
+                let Some(remaining) = state.remaining.checked_sub(bytes.len()) else {
+                    return Err(state.fail("response_limit"));
+                };
+                state.remaining = remaining;
+                state.pending.extend_from_slice(&bytes);
+                if contains_secret(&state.pending, &state.secrets) {
+                    return Err(state.fail("credential_echo_blocked"));
+                }
+                let count = state.pending.len().saturating_sub(state.retained);
+                if count > 0 {
+                    let remainder = state.pending.split_off(count);
+                    let result = Bytes::from(std::mem::replace(&mut *state.pending, remainder));
+                    state.audit.downloaded += result.len() as u64;
+                    return Ok(Some((result, state)));
+                }
+            } else {
+                state.finished = true;
+                state.audit.metadata.outcome = "completed".into();
+                state.audit.error = None;
+                if state.pending.is_empty() {
+                    return Ok(None);
+                }
+                let result = Bytes::from(std::mem::take(&mut *state.pending));
+                state.audit.downloaded += result.len() as u64;
+                return Ok(Some((result, state)));
+            }
+        }
+    });
+    Ok(Response::from_parts(parts, Body::from_stream(stream)))
+}

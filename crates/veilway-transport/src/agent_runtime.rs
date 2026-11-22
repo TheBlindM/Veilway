@@ -8,8 +8,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-const PACKAGE: &[u8] =
-    include_bytes!("../../../tools/agent-dpop-client/dist/veilway-agent-0.3.0-dev.3.tgz");
+const PACKAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/veilway-agent.tgz"));
 fn digest() -> String {
     format!("{:x}.tgz", Sha256::digest(PACKAGE))
 }
@@ -36,6 +35,6 @@ pub async fn settings(State(state): State<AppState>) -> Json<Value> {
                 matches!(host.as_str(), "127.0.0.1" | "[::1]" | "::1" | "localhost")
             });
     Json(
-        json!({"public_origin":origin,"audience":state.agent_auth.issuer_policy().audience(),"runtime_package_url":format!("{origin}/api/v1/agent-runtime/{}",digest()),"runtime_version":"0.3.0-dev.3","export_ready":ready}),
+        json!({"public_origin":origin,"audience":state.agent_auth.issuer_policy().audience(),"runtime_package_url":format!("{origin}/api/v1/agent-runtime/{}",digest()),"runtime_version":env!("VEILWAY_RUNTIME_VERSION"),"export_ready":ready}),
     )
 }

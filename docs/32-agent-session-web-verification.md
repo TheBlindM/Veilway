@@ -2,7 +2,7 @@
 
 日期：2026-10-09。范围：client key 页面、公开管理 API 客户端、浏览器 fixture，
 以及真实 Rust 网关的两项 Chromium 闭环。本记录不代替工作区全量检查或生产部署验收。
-原任务状态仍以[完整账本](18-completion-ledger.md)为准。
+原任务状态仍以[原生连接运行说明](84-native-connection-operations.md)为准。
 
 ## 页面与 API 合同
 

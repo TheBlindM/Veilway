@@ -1,5 +1,7 @@
 # Capability分钟配额：公开执行入口验证
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。旧 PostgreSQL schema、双库契约、Docker fixture 和显式启用命令仅为历史记录，不作为当前运行指引或验收门禁。当前只维护 SQLite，上游 PostgreSQL 原生代理不受影响。
+
 日期：2026-10-09。检查点29已完成本地统一验收；汇总见任务计划检查点29。
 合同见 [39](39-capability-quota-plan.md) 与 [ADR-0008](adr/0008-capability-minute-quota.md)。
 

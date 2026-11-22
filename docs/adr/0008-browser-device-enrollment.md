@@ -1,5 +1,7 @@
 # ADR-0008：公开 MCP 配置与浏览器设备登记
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+
 日期：2026-10-14。状态：Accepted。来源：[V2.0 需求](../requirements/agent-onboarding-v2-2026-10-13.md)、用户明确开发期不保留旧接入兼容。
 
 此决策替代 ADR-0007 中“管理员先创建 client key、公钥绑定，再用 Bearer 交换”的接入入口。ADR-0007 的 JWT/DPoP 密码学、nonce、防重放、数据库时钟、在线撤销与失败关闭原则继续有效。

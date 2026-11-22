@@ -9,7 +9,7 @@ Veilway 的 MCP server 不是“把内部 API 包一层 JSON-RPC”，而是一�
 
 本设计吸收了 [同类产品 MCP 工具治理调研](06-mcp-competitor-research.md) 的一手资料，尤其是 Docker/Google 的 profile-toolset 模式，以及 OpenConnector/Composio 的 discovery-first 模式。
 
-应用接入的安装、隔离和运行时契约见 [应用插件架构](07-plugin-architecture.md)：MCP catalog 可以由插件提供，但插件不能绕过 Core 的 session、policy、credential、sanitizer 和 audit seam。
+内建应用通过 `applications.list` 和 `applications.describe` 返回已授权的连接来源。原生访问见 [原生连接运行说明](84-native-connection-operations.md)。
 
 ```text
 MCP Client / Agent
@@ -292,7 +292,7 @@ MVP 支持：
 - `progress` 只能返回阶段、百分比和安全摘要，不能包含凭据、原始响应或未脱敏数据。
 - 只有标记为 idempotent 或带 idempotency key 的 action 才允许 gateway/client 自动重试。
 - 分页使用 opaque、HMAC 签名的 cursor；当前 `tools/list` cursor 绑定 workspace、agent、MCP session、catalog revision 和过期时间（15 分钟），不能被 agent 改成任意 offset/SQL。未来带资源/筛选条件的列表必须把规范化筛选条件一并绑定；篡改、跨 session、目录 revision 变化或过期都必须拒绝。
-- Streamable HTTP `/mcp` 同时提供认证后的 GET SSE notification stream；插件安装/启用/停用/绑定/解绑/升级/回滚会发送 `notifications/tools/list_changed`。通知不携带工具或权限，Agent 必须重新 `tools/list`，而 `tools/call` 仍在调用时重新授权。没有持久化 SSE 连接的客户端仍受 call-time authorization 保护。
+- Streamable HTTP `/mcp` 同时提供认证后的 GET SSE notification stream；当前会话可见工具目录的变化会触发 `notifications/tools/list_changed`。通知不携带工具或权限，Agent 必须重新 `tools/list`，而 `tools/call` 仍在调用时重新授权。没有持久化 SSE 连接的客户端仍受 call-time authorization 保护。
 
 ## 6. 安全模型
 
@@ -307,9 +307,7 @@ principal + workspace + run_id + tool_name + contract_version
 ```
 
 当前实现会在 `tools/list` 和 `search_actions` 的结果 `_meta`/字段中返回
-`catalogRevision`。它由当前 session 可见 contract 的 schema、风险、版本和插件 immutable
-provenance 计算，不包含数据库 id、runtime handle 或时间戳。插件启停、升级和回滚会改变该值；
-Agent 可以把它作为本地 tool cache 的失效键，而不能把它当作执行授权，调用时仍需走完整策略。
+`catalogRevision`。它从当前会话可见的工具契约计算。Agent 可以用它更新本地工具缓存，调用时仍由网关执行授权检查。
 
 不能因为 tool 曾经出现在 list 中，就认为后续调用仍然有效；session 可能已撤销、policy 可能已发布新版本、资源范围也可能已变化。
 

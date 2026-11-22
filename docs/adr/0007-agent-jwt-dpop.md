@@ -1,5 +1,7 @@
 # ADR-0007：短期Agent JWT与强制DPoP受控客户端
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+
 日期：2026-10-09。状态：Accepted（受控Agent profile）；对应D-002、P2-02。
 本决策保留 [ADR-0006](0006-agent-session-issuance-bounds.md) 的audience、入口scope与TTL上限，
 将Agent HTTP授权载体升级为短期JWT，并强制发送方证明。

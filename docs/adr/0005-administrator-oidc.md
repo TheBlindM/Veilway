@@ -1,5 +1,7 @@
 # ADR-0005：管理员 OIDC 与服务端管理会话
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+
 日期：2026-10-09。状态：Accepted（本地协议与浏览器闭环已验收）。对应 D-005、P2-01。
 
 ## 身份与权限

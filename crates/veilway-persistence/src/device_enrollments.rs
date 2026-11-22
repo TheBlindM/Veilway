@@ -122,6 +122,13 @@ impl DatabaseStore {
         proof: &DpopProofReceipt,
         replay: &DpopReplayPolicy,
     ) -> Result<DpopOutcome<DeviceEnrollment>, DomainError> {
+        if let Some(user) = input.requested_user_id
+            && input.workspace.slug != format!("ws-{user}")
+        {
+            return Err(DomainError::validation(
+                "Use the personal workspace for account pairing",
+            ));
+        }
         uuid::Uuid::parse_str(&input.registration_id)
             .map_err(|_| DomainError::validation("Invalid registration identifier"))?;
         for name in [&input.device_name, &input.client_name] {
@@ -201,7 +208,6 @@ impl DatabaseStore {
                 version: 1,
                 created_at: now,
                 expires_at: now + 600,
-                application_ids: vec![],
                 requested_user_id: input.requested_user_id,
                 owner_user_id: None,
                 approved_by: None,
@@ -255,24 +261,15 @@ impl DatabaseStore {
                 EnrollmentStatus::Approved | EnrollmentStatus::Consumed
             )
         {
-            let initialized:i64=sqlx::query_scalar("SELECT COUNT(*) FROM local_users").fetch_one(&mut *tx).await.map_err(db)?;
-            if initialized>0 {
-                let user=r.enrollment.owner_user_id.ok_or_else(||DomainError::capability_denied("Device account must be confirmed"))?;
-                crate::workspace_members::member_role_tx(&mut tx,r.enrollment.workspace_id,user).await?;
-                for application in &r.enrollment.application_ids {
-                    if crate::workspace_authority::member_operations_tx(&mut tx,r.enrollment.workspace_id,user,*application).await?.is_empty(){return Err(DomainError::capability_denied("Application operation grant is no longer available"));}
-                }
+            if let Some(user) = r.enrollment.owner_user_id {
+                crate::workspace_members::member_role_tx(&mut tx, r.enrollment.workspace_id, user).await?;
+            } else if has_local_accounts(&mut tx).await? {
+                return Err(DomainError::capability_denied("Pair again using your Agent configuration"));
             }
             let installation = if let Some(id) = r.enrollment.installation_id {
                 validate_installation(&mut tx,id,now).await?;
                 load_installation(&mut tx, id).await?.installation
             } else {
-                crate::applications::checked_applications(
-                    &mut tx,
-                    r.enrollment.workspace_id,
-                    &r.enrollment.application_ids,
-                )
-                .await?;
                 let id = AgentId::new();
                 let created = time::OffsetDateTime::from_unix_timestamp(now)
                     .map_err(|_| DomainError::internal())?;
@@ -311,7 +308,7 @@ impl DatabaseStore {
                     .min(now + 300);
                 sqlx::query("INSERT INTO capabilities (id,workspace_id,agent_id,tool_patterns,resource_constraints,approval_required,expires_at,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
                     .bind(capability_id.to_string()).bind(r.enrollment.workspace_id.to_string()).bind(id.to_string())
-                    .bind(encode(&vec!["applications.list","applications.invoke"])?).bind(encode(&serde_json::json!({"application_id":r.enrollment.application_ids}))?)
+                    .bind(encode(&vec!["applications.list","applications.describe"])?).bind(encode(&serde_json::json!({}))?)
                     .bind("[]").bind(timestamp(initial_expiry)?).bind(timestamp(now)?).execute(&mut *tx).await.map_err(db)?;
                 let installation = Installation {
                     version: 1,
@@ -322,7 +319,6 @@ impl DatabaseStore {
                     client_name: r.enrollment.client_name.clone(),
                     jkt: proof.jkt.clone(),
                     public_key_jwk: r.enrollment.public_key_jwk.clone(),
-                    application_ids: r.enrollment.application_ids.clone(),
                     status: InstallationStatus::Active,
                     owner_user_id: r.enrollment.owner_user_id,
                     approved_by: r
@@ -523,7 +519,7 @@ impl DatabaseStore {
         let raw:Option<String>=sqlx::query_scalar("SELECT record FROM agent_device_enrollments WHERE user_code_digest=$1 AND expires_at>$2")
             .bind(digest).bind(now).fetch_optional(&mut *tx).await.map_err(db)?;
         let enrollment=decode::<EnrollmentRecord>(&raw.ok_or_else(||DomainError::not_found("Pairing request not found or expired"))?)?.enrollment;
-        crate::workspace_members::actor_role_tx(&mut tx,enrollment.workspace_id,actor).await?;
+        authorize_device_management(&mut tx, enrollment.workspace_id, enrollment.requested_user_id, actor).await?;
         tx.commit().await.map_err(db)?;
         Ok(enrollment)
         }.await;
@@ -533,7 +529,7 @@ impl DatabaseStore {
         &self,
         id: &str,
         version: i64,
-        applications: Option<Vec<ConnectorId>>,
+        allow: bool,
         ttl_days: Option<u32>,
         actor: &AdminMutationContext,
     ) -> Result<DeviceEnrollment, DomainError> {
@@ -565,38 +561,15 @@ impl DatabaseStore {
                     "Pairing request changed or expired. Review it again.",
                 ));
             }
-            let member =
-                crate::workspace_members::actor_role_tx(&mut tx, r.enrollment.workspace_id, actor)
-                    .await?;
-            if applications.is_none()
-                && member.is_some_and(|(_, role)| role != WorkspaceRole::Owner)
-            {
-                return Err(DomainError::capability_denied(
-                    "Only the owner may reject device requests",
-                ));
-            }
-            if let Some((user, _)) = member
-                && applications.is_some()
-                && r.enrollment
-                    .requested_user_id
-                    .is_some_and(|expected| expected != user)
-            {
-                return Err(DomainError::capability_denied(
-                    "Sign in with the account selected in your Agent configuration",
-                ));
-            }
-            let action = if let Some(ids) = applications {
-                crate::workspace_authority::pairing_applications_tx(
-                    &mut tx,
-                    r.enrollment.workspace_id,
-                    actor,
-                    &ids,
-                )
-                .await?;
-                crate::applications::checked_applications(&mut tx, r.enrollment.workspace_id, &ids)
-                    .await?;
-                r.enrollment.owner_user_id = member.map(|(user, _)| user);
-                r.enrollment.application_ids = ids;
+            authorize_device_management(
+                &mut tx,
+                r.enrollment.workspace_id,
+                r.enrollment.requested_user_id,
+                actor,
+            )
+            .await?;
+            let action = if allow {
+                r.enrollment.owner_user_id = r.enrollment.requested_user_id;
                 r.enrollment.approved_by = Some(DeviceApprover {
                     issuer: actor.issuer.clone(),
                     subject: actor.subject.clone(),
@@ -639,6 +612,8 @@ impl DatabaseStore {
         if r.installation.workspace_id != workspace {
             return Err(DomainError::not_found("Installation not found"));
         }
+        authorize_device_management(&mut tx, workspace, r.installation.owner_user_id, actor)
+            .await?;
         let now = observe_time(&mut tx).await?;
         let outcome = async {
             let mut tx = tx.begin().await.map_err(db)?;
@@ -658,6 +633,33 @@ impl DatabaseStore {
         .await;
         crate::agent_identity::finish_observed_transaction(tx, outcome).await
     }
+}
+
+async fn has_local_accounts(tx: &mut Transaction<'_, Any>) -> Result<bool, DomainError> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM local_users")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(count > 0)
+}
+
+async fn authorize_device_management(
+    tx: &mut Transaction<'_, Any>,
+    workspace: WorkspaceId,
+    account: Option<UserId>,
+    actor: &AdminMutationContext,
+) -> Result<(), DomainError> {
+    if let Some(account) = account {
+        if actor.issuer == "veilway:local" && actor.subject == account.to_string() {
+            crate::workspace_members::member_role_tx(tx, workspace, account).await?;
+            return Ok(());
+        }
+    } else if actor.issuer != "veilway:local" && !has_local_accounts(tx).await? {
+        return Ok(());
+    }
+    Err(DomainError::capability_denied(
+        "Sign in with the account selected in your Agent configuration",
+    ))
 }
 
 pub(crate) async fn validate_installation(
@@ -686,11 +688,9 @@ pub(crate) async fn validate_installation(
             ));
         }
         let owner_row = sqlx::query(
-            "SELECT o.revoked_at, u.active AS user_active, m.active AS member_active \
+            "SELECT o.revoked_at, u.active AS user_active \
              FROM agent_installation_owners o \
              JOIN local_users u ON u.id = o.user_id \
-             JOIN agent_installations i ON i.id = o.installation_id \
-             LEFT JOIN workspace_members m ON m.workspace_id = i.workspace_id AND m.user_id = o.user_id \
              WHERE o.installation_id = $1",
         )
         .bind(agent.to_string())
@@ -700,35 +700,22 @@ pub(crate) async fn validate_installation(
         if let Some(row) = owner_row {
             let revoked_at: Option<i64> = row.get("revoked_at");
             let user_active: i64 = row.get("user_active");
-            let member_active: Option<i64> = row.get("member_active");
-            if revoked_at.is_some() || user_active != 1 || member_active != Some(1) {
+            if revoked_at.is_some() || user_active != 1 {
                 return Err(DomainError::new(
                     ErrorCode::InstallationRevoked,
-                    "Installation owner membership is no longer active.",
+                    "The device account is no longer active",
                 ));
             }
-        } else {
-            let initialized: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM local_users")
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(db)?;
-            if initialized > 0 {
-                return Err(DomainError::new(
-                    ErrorCode::InstallationRevoked,
-                    "Device ownership must be confirmed or paired again",
-                ));
-            }
-        }
-    } else {
-        let initialized: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM local_users")
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db)?;
-        if initialized > 0 {
-            return Err(DomainError::capability_denied(
-                "An enrolled user device is required",
+        } else if has_local_accounts(tx).await? {
+            return Err(DomainError::new(
+                ErrorCode::InstallationRevoked,
+                "Pair again using your Agent configuration",
             ));
         }
+    } else if has_local_accounts(tx).await? {
+        return Err(DomainError::capability_denied(
+            "An enrolled user device is required",
+        ));
     }
     Ok(())
 }
@@ -821,67 +808,6 @@ pub(crate) async fn attach_runtime(
 }
 
 impl DatabaseStore {
-    pub async fn update_installation_applications(
-        &self,
-        workspace: WorkspaceId,
-        id: AgentId,
-        version: i64,
-        ids: Vec<ConnectorId>,
-        actor: &AdminMutationContext,
-    ) -> Result<Installation, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        lock_guard(&mut tx).await?;
-        crate::capability_quota::lock_workspace(&mut tx, workspace).await?;
-        let mut r = load_installation(&mut tx, id).await?;
-        let now = observe_time(&mut tx).await?;
-        let outcome = async {
-            let mut tx = tx.begin().await.map_err(db)?;
-        if r.installation.workspace_id != workspace {
-            return Err(DomainError::not_found("Installation not found"));
-        }
-        if r.installation.version != version {
-            return Err(DomainError::new(
-                ErrorCode::Conflict,
-                "Device access changed. Review it again.",
-            ));
-        }
-        if r.installation.status != InstallationStatus::Active
-            || r.installation.expires_at.is_some_and(|at| at <= now)
-        {
-            return Err(denied());
-        }
-        if !ids.is_empty() {
-            crate::applications::checked_applications(&mut tx, workspace, &ids).await?;
-        }
-        r.installation.application_ids = ids;
-        r.installation.version += 1;
-        sqlx::query("UPDATE agent_installations SET record=$1 WHERE id=$2")
-            .bind(encode(&r)?)
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        let updated=sqlx::query("UPDATE capabilities SET resource_constraints=$1 WHERE id=$2 AND workspace_id=$3 AND revoked_at IS NULL")
-            .bind(encode(&serde_json::json!({"application_id":r.installation.application_ids}))?).bind(r.capability_id.to_string()).bind(workspace.to_string()).execute(&mut *tx).await.map_err(db)?;
-        if updated.rows_affected() != 1 {
-            return Err(DomainError::capability_denied(
-                "Installation access grant was revoked",
-            ));
-        }
-        audit(
-            &mut tx,
-            workspace,
-            Some(r.capability_id),
-            actor,
-            "installation.applications_changed",
-            now,
-        )
-        .await?;
-        tx.commit().await.map_err(db)?;
-        Ok(r.installation)
-        }.await;
-        crate::agent_identity::finish_observed_transaction(tx, outcome).await
-    }
     pub async fn list_installation_sessions(
         &self,
         workspace: WorkspaceId,

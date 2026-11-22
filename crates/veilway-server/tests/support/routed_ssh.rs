@@ -275,6 +275,18 @@ impl Network {
     ) -> Self {
         Self::route_to_with_proxy_and_key(target, protocol, None, Some(ca)).await
     }
+    #[allow(dead_code)]
+    pub async fn start_with_target_and_jump_certificate(ca: PublicKey) -> Self {
+        let observed = Arc::new(Mutex::new(Observed::default()));
+        let (target, target_pin, task) = ssh(observed.clone(), None, None, vec![], None).await;
+        let mut network =
+            Self::route_to_with_certificate_authority(target, ProxyProtocol::HttpConnect, ca).await;
+        network.target_pin = target_pin;
+        network.observed = observed;
+        network.tasks.push(task);
+        network
+    }
+
     pub async fn start_with_target_and_jump_keys(
         target_key: PublicKey,
         jump_key: PublicKey,

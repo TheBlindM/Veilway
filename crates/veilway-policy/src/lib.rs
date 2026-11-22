@@ -93,49 +93,13 @@ pub trait DeployStore: Send + Sync {
     ) -> Result<Option<veilway_domain::AcrCredential>, DomainError>;
 }
 
-/// Trusted application lookup. Access is evaluated again immediately before
-/// execution; a workspace-wide legacy capability alone never selects an app.
+/// Connection discovery for the enrolled device.
 #[async_trait]
 pub trait ApplicationStore: Send + Sync {
     async fn accessible_applications(
         &self,
         principal: &Principal,
     ) -> Result<Vec<veilway_domain::ApplicationSummary>, DomainError>;
-    async fn authorized_ssh_application(
-        &self,
-        principal: &Principal,
-        id: veilway_domain::ConnectorId,
-    ) -> Result<
-        (
-            veilway_domain::ApplicationSummary,
-            veilway_domain::SshTarget,
-        ),
-        DomainError,
-    >;
-    async fn authorized_redis_application(
-        &self,
-        principal: &Principal,
-        id: veilway_domain::ConnectorId,
-        operation: &str,
-    ) -> Result<
-        (
-            veilway_domain::ApplicationSummary,
-            veilway_domain::RedisTarget,
-        ),
-        DomainError,
-    >;
-    async fn authorized_mysql_application(
-        &self,
-        principal: &Principal,
-        id: veilway_domain::ConnectorId,
-        operation: &str,
-    ) -> Result<
-        (
-            veilway_domain::ApplicationSummary,
-            veilway_domain::MysqlTarget,
-        ),
-        DomainError,
-    >;
 }
 
 /// Storage interface for workspace credential discovery and agent blind enrollment.
@@ -330,54 +294,6 @@ impl<T: ApplicationStore + ?Sized> ApplicationStore for std::sync::Arc<T> {
         principal: &Principal,
     ) -> Result<Vec<veilway_domain::ApplicationSummary>, DomainError> {
         (**self).accessible_applications(principal).await
-    }
-
-    async fn authorized_ssh_application(
-        &self,
-        principal: &Principal,
-        id: veilway_domain::ConnectorId,
-    ) -> Result<
-        (
-            veilway_domain::ApplicationSummary,
-            veilway_domain::SshTarget,
-        ),
-        DomainError,
-    > {
-        (**self).authorized_ssh_application(principal, id).await
-    }
-
-    async fn authorized_redis_application(
-        &self,
-        principal: &Principal,
-        id: veilway_domain::ConnectorId,
-        operation: &str,
-    ) -> Result<
-        (
-            veilway_domain::ApplicationSummary,
-            veilway_domain::RedisTarget,
-        ),
-        DomainError,
-    > {
-        (**self)
-            .authorized_redis_application(principal, id, operation)
-            .await
-    }
-
-    async fn authorized_mysql_application(
-        &self,
-        principal: &Principal,
-        id: veilway_domain::ConnectorId,
-        operation: &str,
-    ) -> Result<
-        (
-            veilway_domain::ApplicationSummary,
-            veilway_domain::MysqlTarget,
-        ),
-        DomainError,
-    > {
-        (**self)
-            .authorized_mysql_application(principal, id, operation)
-            .await
     }
 }
 

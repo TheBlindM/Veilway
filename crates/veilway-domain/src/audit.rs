@@ -44,8 +44,38 @@ pub struct AuditContext {
     pub client_type: Option<String>,
     pub application_id: Option<crate::ConnectorId>,
     pub application_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_type: Option<String>,
     pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ConnectionAuditContext>,
 }
+/// Identity and outcome of one native connection, without protocol content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionAuditContext {
+    pub id: uuid::Uuid,
+    pub config_version: u64,
+    #[serde(default)]
+    pub credential_versions: std::collections::BTreeMap<String, String>,
+    pub source: crate::ConnectionSource,
+    pub resource_owner_user_id: crate::UserId,
+    pub close_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_request: Option<HttpRequestAudit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpRequestAudit {
+    pub route_id: String,
+    pub authentication: String,
+    pub status: Option<u16>,
+    pub outcome: String,
+}
+
 /// One immutable audit record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -77,20 +107,9 @@ pub struct AuditEvent {
     pub occurred_at: OffsetDateTime,
 }
 
-/// Metadata is append-only. Optional execution content is retained separately
-/// with redaction, encryption, role checks and expiry; raw material is transient.
+/// Append-only audit metadata.
 #[async_trait::async_trait]
 pub trait AuditSink: Send + Sync {
-    /// Content is transient here. Implementations must redact, bound and encrypt
-    /// it before storage, and must not include it in metadata list responses.
-    async fn record_execution(
-        &self,
-        event: AuditEvent,
-        _input: &serde_json::Value,
-        _output: Option<&serde_json::Value>,
-    ) -> Result<(), DomainError> {
-        self.record(event).await
-    }
     async fn snapshot(
         &self,
         _principal: &crate::Principal,
@@ -103,14 +122,6 @@ pub trait AuditSink: Send + Sync {
 
 #[async_trait::async_trait]
 impl<T: AuditSink + ?Sized> AuditSink for std::sync::Arc<T> {
-    async fn record_execution(
-        &self,
-        event: AuditEvent,
-        input: &serde_json::Value,
-        output: Option<&serde_json::Value>,
-    ) -> Result<(), DomainError> {
-        (**self).record_execution(event, input, output).await
-    }
     async fn snapshot(
         &self,
         principal: &crate::Principal,

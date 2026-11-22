@@ -79,7 +79,7 @@ export function identityStore(
   root = defaultStateDirectory(),
   userId,
 ) {
-  const identity = JSON.stringify(userId ? [origin, workspace, userId] : [origin, workspace]);
+  const identity = JSON.stringify(userId ? [origin, "account", userId] : [origin, workspace]);
   const directory = join(
     root,
     createHash("sha256").update(identity).digest("hex"),

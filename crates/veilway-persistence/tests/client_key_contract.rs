@@ -148,7 +148,9 @@ async fn sqlite_key_rotation_is_atomic_and_revokes_only_its_own_sessions() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_key_rotation_is_atomic_and_revokes_only_its_own_sessions() {
     let postgres = postgres::Postgres::start().await;
     lifecycle_contract(&postgres.url).await;
@@ -451,7 +453,9 @@ async fn sqlite_exchange_races_cannot_outlive_key_revocation_or_rotation() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_exchange_races_cannot_outlive_key_revocation_or_rotation() {
     let postgres = postgres::Postgres::start().await;
     tokio::time::timeout(
@@ -569,7 +573,9 @@ async fn sqlite_concurrent_rotations_have_exactly_one_successor() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_concurrent_rotations_have_exactly_one_successor() {
     let postgres = postgres::Postgres::start().await;
     tokio::time::timeout(
@@ -657,7 +663,9 @@ async fn sqlite_legacy_sessions_are_revoked_once_and_new_provenance_survives_res
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_legacy_sessions_are_revoked_once_and_new_provenance_survives_restart() {
     let postgres = postgres::Postgres::start().await;
     legacy_migration_contract(&postgres.url, "migrations-postgres", 5).await;

@@ -85,8 +85,8 @@ cargo fmt --all -- --check
 默认测试有 25 项 SSH Agent 回归、5 项 opt-in ignored（3 Docker + 2 原生 SSH），
 Redis Agent 14 项。是否通过以当前命令实际结果为准。
 MySQL Agent 现在为 3 项。MySQL broker 并发参数解析故障已通过单独的
-[测试依赖修补](14-mysql-protocol-fixture-verification.md) 解决；插件初始化超时的
-[调查](10-plugin-runtime-startup-diagnostics.md) 仍保留，不因定向测试通过而关闭。
+[原生连接运行说明](84-native-connection-operations.md) 解决；插件初始化超时的
+[原生连接运行说明](84-native-connection-operations.md) 仍保留，不因定向测试通过而关闭。
 
 ## 尚未证明的保证
 

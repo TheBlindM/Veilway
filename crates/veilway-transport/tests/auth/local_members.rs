@@ -40,13 +40,371 @@ async fn call(
     )
 }
 
+/// Issue a fresh join code with the requested role through the owner's API.
+async fn join_code_for(
+    app: &axum::Router,
+    slug: &str,
+    cookie: &str,
+    csrf: &str,
+    role: &str,
+) -> String {
+    let (status, settings, _) = call(
+        app,
+        "GET",
+        &format!("/api/v1/workspaces/{slug}/join-settings"),
+        Value::Null,
+        Some(cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "join settings unavailable");
+    let (status, _, _) = call(
+        app,
+        "PUT",
+        &format!("/api/v1/workspaces/{slug}/join-settings"),
+        json!({
+            "require_approval": false,
+            "discoverable": false,
+            "member_limit": 0,
+            "link_ttl_seconds": 604800,
+            "invite_role": role,
+            "version": settings["version"],
+        }),
+        Some(cookie),
+        Some(csrf),
+    )
+    .await;
+    assert_eq!(status, 200, "join settings rejected");
+    let (status, rotated, _) = call(
+        app,
+        "POST",
+        &format!("/api/v1/workspaces/{slug}/invite-code"),
+        Value::Null,
+        Some(cookie),
+        Some(csrf),
+    )
+    .await;
+    assert_eq!(status, 200, "invite code rotation failed");
+    rotated["invite_code"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn joining_routes_are_routed_for_signed_in_accounts() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (app, _) = app_with_auth(None, auth).await;
+    let (_, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    let cookie = cookie.unwrap();
+    let (_, session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    let csrf = session["csrf_token"].as_str().unwrap();
+
+    let (status, discovery, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspace-discovery",
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(discovery.as_array().is_some());
+
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces",
+        json!({"slug":"alpha","display_name":"Alpha"}),
+        Some(&cookie),
+        Some(csrf),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, settings, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspaces/alpha/join-settings",
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(settings["invite_code"].is_null());
+    let (status, rotated, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces/alpha/invite-code",
+        Value::Null,
+        Some(&cookie),
+        Some(csrf),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(rotated["invite_code"].as_str().unwrap().len(), 16);
+
+    // A missing workspace is a domain 404 with a JSON error body, not an
+    // unmatched route (which would return plain text and hide the cause).
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces/missing/join",
+        json!({}),
+        Some(&cookie),
+        Some(csrf),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert!(body["error"]["message"].is_string());
+}
+
+#[tokio::test]
+async fn discoverable_workspaces_are_searchable_and_joinable_by_another_account() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (app, _) = app_with_auth(None, auth).await;
+    let (_, _, owner_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    let owner_cookie = owner_cookie.unwrap();
+    let (_, owner_session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    let owner_csrf = owner_session["csrf_token"].as_str().unwrap();
+
+    let (status, workspace, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces",
+        json!({"slug":"discoverable-demo","display_name":"Discoverable Demo"}),
+        Some(&owner_cookie),
+        Some(owner_csrf),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let workspace_id = workspace["id"].as_str().unwrap().to_string();
+    let (status, profile, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspaces/discoverable-demo/profile",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(profile["description"], "");
+    let (status, profile, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/workspaces/discoverable-demo/profile",
+        json!({"display_name":"Discoverable Demo","description":"finance shared space"}),
+        Some(&owner_cookie),
+        Some(owner_csrf),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(profile["description"], "finance shared space");
+    let (_, members, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspaces/discoverable-demo/members",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert!(members[0]["created_at"].is_number());
+    let (_, settings, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspaces/discoverable-demo/join-settings",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/workspaces/discoverable-demo/join-settings",
+        json!({
+            "require_approval": false,
+            "discoverable": true,
+            "member_limit": 0,
+            "link_ttl_seconds": 604800,
+            "invite_role": "member",
+            "version": settings["version"],
+        }),
+        Some(&owner_cookie),
+        Some(owner_csrf),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/users",
+        json!({"username":"seeker","display_name":"Seeker","password":"Public-fixture-password-45"}),
+        Some(&owner_cookie),
+        Some(owner_csrf),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, _, seeker_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/sign-in",
+        json!({"username":"seeker","password":"Public-fixture-password-45"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let seeker_cookie = seeker_cookie.unwrap();
+    let (_, seeker_session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&seeker_cookie),
+        None,
+    )
+    .await;
+    let seeker_csrf = seeker_session["csrf_token"].as_str().unwrap();
+
+    let (status, found, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspace-discovery?q=discoverable",
+        Value::Null,
+        Some(&seeker_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let found = found.as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["slug"], "discoverable-demo");
+    assert_eq!(found[0]["joined"], false);
+    assert_eq!(found[0]["requested"], false);
+    assert_eq!(found[0]["description"], "finance shared space");
+
+    // The description is searchable too.
+    let (_, by_description, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspace-discovery?q=finance",
+        Value::Null,
+        Some(&seeker_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(by_description.as_array().unwrap().len(), 1);
+
+    let (status, by_id, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/workspace-discovery?q={workspace_id}"),
+        Value::Null,
+        Some(&seeker_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(by_id.as_array().unwrap().len(), 1);
+
+    let (_, miss, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspace-discovery?q=unrelated",
+        Value::Null,
+        Some(&seeker_cookie),
+        None,
+    )
+    .await;
+    assert!(miss.as_array().unwrap().is_empty());
+
+    let (status, joined, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces/discoverable-demo/join",
+        json!({}),
+        Some(&seeker_cookie),
+        Some(seeker_csrf),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(joined["status"], "member");
+
+    let (_, after, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspace-discovery?q=discoverable",
+        Value::Null,
+        Some(&seeker_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(after.as_array().unwrap()[0]["joined"], true);
+
+    // The owner also sees the discoverable workspace, marked as joined.
+    let (_, own, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspace-discovery?q=discoverable",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(own.as_array().unwrap()[0]["joined"], true);
+}
+
 #[tokio::test]
 async fn execution_content_has_separate_role_checks_and_policy_mutations_require_csrf() {
     use veilway_domain::*;
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
-    let (app, store, _) = app_with_auth(None, None, None, auth).await;
-    let (_,_,cookie)=call(&app,"POST","/api/v1/auth/setup",json!({"email":"owner@example.test","display_name":"Owner","password":"Public-fixture-password-42"}),None,None).await;
+    let (app, store) = app_with_auth(None, auth).await;
+    let (_, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
     let cookie = cookie.unwrap();
     let (_, session, _) = call(
         &app,
@@ -94,14 +452,7 @@ async fn execution_content_has_separate_role_checks_and_policy_mutations_require
         implementation: None,
         occurred_at: OffsetDateTime::now_utc(),
     };
-    store
-        .record_execution_log(
-            &event,
-            &json!({"operation":"ssh.exec","input":{"command":"echo public-fixture"}}),
-            Some(&json!({"stdout":"public-fixture"})),
-        )
-        .await
-        .unwrap();
+    store.record(event.clone()).await.unwrap();
     let path = format!(
         "/api/v1/workspaces/execution/audit-events/{}/content",
         event.id
@@ -112,12 +463,7 @@ async fn execution_content_has_separate_role_checks_and_policy_mutations_require
     );
     let (code, result, _) = call(&app, "GET", &path, Value::Null, Some(&cookie), None).await;
     assert_eq!(code, 200);
-    assert!(
-        result["content"]["input"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("echo public-fixture")
-    );
+    assert!(result["content"].is_null());
     let (_, list, _) = call(
         &app,
         "GET",
@@ -127,17 +473,9 @@ async fn execution_content_has_separate_role_checks_and_policy_mutations_require
         None,
     )
     .await;
-    assert!(!list.to_string().contains("echo public-fixture"));
-    let (_, invite, _) = call(
-        &app,
-        "POST",
-        "/api/v1/workspaces/execution/invitations",
-        json!({"email":"viewer@example.test","role":"viewer"}),
-        Some(&cookie),
-        Some(csrf),
-    )
-    .await;
-    let (_,_,viewer)=call(&app,"POST","/api/v1/auth/register",json!({"invitation_token":invite["token"],"email":"viewer@example.test","display_name":"Viewer","password":"Public-fixture-password-43"}),None,None).await;
+    assert!(list.to_string().contains(&event.id.to_string()));
+    let join_code = join_code_for(&app, "execution", &cookie, csrf, "member").await;
+    let (_,_,viewer)=call(&app,"POST","/api/v1/auth/register",json!({"join_code":join_code,"username":"member","display_name":"Viewer","password":"Public-fixture-password-43"}),None,None).await;
     let viewer = viewer.unwrap();
     assert_eq!(
         call(&app, "GET", &path, Value::Null, Some(&viewer), None)
@@ -149,7 +487,7 @@ async fn execution_content_has_separate_role_checks_and_policy_mutations_require
     let (code, mut policy, _) =
         call(&app, "GET", policy_path, Value::Null, Some(&viewer), None).await;
     assert_eq!(code, 200);
-    policy["minimum_role"] = json!("viewer");
+    policy["minimum_role"] = json!("member");
     assert_eq!(
         call(
             &app,
@@ -194,8 +532,16 @@ async fn execution_content_has_separate_role_checks_and_policy_mutations_require
 async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_cannot_mutate() {
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
-    let (app, _, _) = app_with_auth(None, None, None, auth).await;
-    let (code,_,cookie)=call(&app,"POST","/api/v1/auth/setup",json!({"email":"owner@example.test","display_name":"Owner","password":"Public-fixture-password-42"}),None,None).await;
+    let (app, _) = app_with_auth(None, auth).await;
+    let (code, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(code, 201);
     let cookie = cookie.unwrap();
     let (_, s, _) = call(
@@ -237,18 +583,8 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
             201
         );
     }
-    let (code, inv, _) = call(
-        &app,
-        "POST",
-        "/api/v1/workspaces/alpha/invitations",
-        json!({"email":"viewer@example.test","role":"viewer"}),
-        Some(&cookie),
-        Some(csrf),
-    )
-    .await;
-    assert_eq!(code, 201);
-    let token = inv["token"].as_str().unwrap();
-    let (code,_,viewer_cookie)=call(&app,"POST","/api/v1/auth/register",json!({"invitation_token":token,"email":"viewer@example.test","display_name":"Viewer","password":"Public-fixture-password-43"}),None,None).await;
+    let join_code = join_code_for(&app, "alpha", &cookie, csrf, "member").await;
+    let (code,_,viewer_cookie)=call(&app,"POST","/api/v1/auth/register",json!({"join_code":join_code,"username":"member","display_name":"Viewer","password":"Public-fixture-password-43"}),None,None).await;
     assert_eq!(code, 201);
     let viewer_cookie = viewer_cookie.unwrap();
     let (_, s, _) = call(
@@ -271,9 +607,17 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
     )
     .await;
     assert_eq!(code, 200);
-    assert_eq!(list.as_array().unwrap().len(), 1);
-    assert_eq!(list[0]["slug"], "alpha");
-    assert_eq!(list[0]["role"], "viewer");
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let shared = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scope| scope["slug"] == "alpha")
+        .unwrap();
+    assert_eq!(shared["role"], "member");
+    assert!(list.as_array().unwrap().iter().any(|scope| {
+        scope["slug"].as_str().unwrap().starts_with("ws-") && scope["role"] == "owner"
+    }));
     assert_eq!(
         call(
             &app,
@@ -304,8 +648,8 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
         call(
             &app,
             "POST",
-            "/api/v1/workspaces/alpha/invitations",
-            json!({"email":"third@example.test","role":"editor"}),
+            "/api/v1/workspaces/alpha/invite-code",
+            Value::Null,
             Some(&viewer_cookie),
             Some(vc)
         )
@@ -313,7 +657,20 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
         .0,
         403
     );
-    assert_eq!(call(&app,"POST","/api/v1/auth/setup",json!({"email":"other@example.test","display_name":"Other","password":"Public-fixture-password-44"}),None,None).await.0,409);
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/api/v1/workspaces/alpha/join-settings",
+            Value::Null,
+            Some(&viewer_cookie),
+            None
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(call(&app,"POST","/api/v1/auth/setup",json!({"username":"other","display_name":"Other","password":"Public-fixture-password-44"}),None,None).await.0,409);
     let req = Request::builder()
         .method("GET")
         .uri("/api/v1/workspaces")
@@ -357,7 +714,7 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
             &app,
             "POST",
             "/api/v1/auth/sign-in",
-            json!({"email":"viewer@example.test","password":"wrong-password"}),
+            json!({"username":"member","password":"wrong-password"}),
             None,
             None
         )
@@ -369,7 +726,7 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
         &app,
         "POST",
         "/api/v1/auth/sign-in",
-        json!({"email":"viewer@example.test","password":"Public-fixture-password-43"}),
+        json!({"username":"member","password":"Public-fixture-password-43"}),
         None,
         None,
     )
@@ -425,40 +782,44 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
     .await;
     let owner_csrf = owner_session["csrf_token"].as_str().unwrap();
 
-    let (code, invitations, _) = call(
+    let (code, settings, _) = call(
         &app,
         "GET",
-        "/api/v1/workspaces/alpha/invitations",
+        "/api/v1/workspaces/alpha/join-settings",
         Value::Null,
         Some(&cookie),
         None,
     )
     .await;
     assert_eq!(code, 200);
-    assert_eq!(invitations.as_array().unwrap().len(), 0);
+    let version = settings["version"].as_i64().unwrap();
 
-    let (code, new_inv, _) = call(
+    let (code, rotated, _) = call(
         &app,
         "POST",
-        "/api/v1/workspaces/alpha/invitations",
-        json!({"email":"editor2@example.test","role":"editor"}),
-        Some(&cookie),
-        Some(owner_csrf),
-    )
-    .await;
-    assert_eq!(code, 201);
-    let inv_id = new_inv["invitation"]["id"].as_str().unwrap();
-
-    let (code, _, _) = call(
-        &app,
-        "DELETE",
-        &format!("/api/v1/workspaces/alpha/invitations/{inv_id}"),
+        "/api/v1/workspaces/alpha/invite-code",
         Value::Null,
         Some(&cookie),
         Some(owner_csrf),
     )
     .await;
-    assert_eq!(code, 204);
+    assert_eq!(code, 200);
+    let previous = rotated["invite_code"].as_str().unwrap().to_string();
+    assert_eq!(previous.len(), 16);
+
+    // Rotating again invalidates the previous link immediately.
+    let (code, rotated_again, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces/alpha/invite-code",
+        Value::Null,
+        Some(&cookie),
+        Some(owner_csrf),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_ne!(rotated_again["invite_code"], previous);
+    assert_eq!(rotated_again["version"].as_i64().unwrap(), version + 2);
 
     let (code, updated, _) = call(
         &app,
@@ -505,22 +866,32 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
     )
     .await;
     assert_eq!(code, 200);
-    assert_eq!(list.as_array().unwrap().len(), 0);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(list[0]["slug"].as_str().unwrap().starts_with("ws-"));
+    assert_eq!(list[0]["role"], "owner");
 }
 
 #[tokio::test]
 async fn signing_in_again_atomically_replaces_the_browser_session() {
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
-    let (app, _, _) = app_with_auth(None, None, None, auth).await;
-    let (status,_,old)=call(&app,"POST","/api/v1/auth/setup",json!({"email":"owner@example.test","display_name":"Owner","password":"Public-fixture-password-42"}),None,None).await;
+    let (app, _) = app_with_auth(None, auth).await;
+    let (status, _, old) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 201);
     let old = old.unwrap();
     let (status, _, new) = call(
         &app,
         "POST",
         "/api/v1/auth/sign-in",
-        json!({"email":"owner@example.test","password":"Public-fixture-password-42"}),
+        json!({"username":"owner","password":"Public-fixture-password-42"}),
         Some(&old),
         None,
     )
@@ -556,12 +927,19 @@ async fn signing_in_again_atomically_replaces_the_browser_session() {
 }
 
 #[tokio::test]
-async fn editor_can_create_sealed_credentials_and_edit_metadata_without_redirecting_another_users_secret()
- {
+async fn editor_can_bind_space_credentials_and_update_ssh_connections_directly() {
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
-    let (app, _, _) = app_with_auth(None, None, None, auth).await;
-    let (_,_,owner_cookie)=call(&app,"POST","/api/v1/auth/setup",json!({"email":"owner@example.test","display_name":"Owner","password":"Public-fixture-password-42"}),None,None).await;
+    let (app, _) = app_with_auth(None, auth).await;
+    let (_, _, owner_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
     let owner_cookie = owner_cookie.unwrap();
     let (_, s, _) = call(
         &app,
@@ -594,16 +972,8 @@ async fn editor_can_create_sealed_credentials_and_edit_metadata_without_redirect
     let reference = format!("cred_{}", credential["id"].as_str().unwrap());
     let (status,target,_)=call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"shared-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":reference,"managed":true}),Some(&owner_cookie),Some(oc)).await;
     assert_eq!(status, 201);
-    let (_, invite, _) = call(
-        &app,
-        "POST",
-        "/api/v1/workspaces/alpha/invitations",
-        json!({"email":"editor@example.test","role":"editor"}),
-        Some(&owner_cookie),
-        Some(oc),
-    )
-    .await;
-    let (_,_,editor_cookie)=call(&app,"POST","/api/v1/auth/register",json!({"invitation_token":invite["token"],"email":"editor@example.test","display_name":"Editor","password":"Public-fixture-password-43"}),None,None).await;
+    let join_code = join_code_for(&app, "alpha", &owner_cookie, oc, "editor").await;
+    let (_,_,editor_cookie)=call(&app,"POST","/api/v1/auth/register",json!({"join_code":join_code,"username":"editor","display_name":"Editor","password":"Public-fixture-password-43"}),None,None).await;
     let editor_cookie = editor_cookie.unwrap();
     let (_, s, _) = call(
         &app,
@@ -641,9 +1011,9 @@ async fn editor_can_create_sealed_credentials_and_edit_metadata_without_redirect
         )
         .await
         .0,
-        403
+        200
     );
-    // Even a currently equal connection field is outside an editor metadata patch.
+    // Editors update connection fields directly, without an approval request.
     assert_eq!(
         call(
             &app,
@@ -655,7 +1025,7 @@ async fn editor_can_create_sealed_credentials_and_edit_metadata_without_redirect
         )
         .await
         .0,
-        403
+        200
     );
     assert_eq!(
         call(
@@ -668,10 +1038,10 @@ async fn editor_can_create_sealed_credentials_and_edit_metadata_without_redirect
         )
         .await
         .0,
-        403
+        200
     );
     assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"editor-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":format!("cred_{}",new_credential["id"].as_str().unwrap()),"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
-    assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"secret-forwarder","host":"127.0.0.2","user":"fixture","credential_ref":reference,"managed":true}),Some(&editor_cookie),Some(ec)).await.0,403);
+    assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"shared-credential-host","host":"127.0.0.2","user":"fixture","credential_ref":reference,"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
     assert_eq!(
         call(
             &app,
@@ -703,7 +1073,7 @@ async fn editor_can_create_sealed_credentials_and_edit_metadata_without_redirect
         )
         .await
         .0,
-        204
+        404
     );
     assert_eq!(
         call(
@@ -721,7 +1091,7 @@ async fn editor_can_create_sealed_credentials_and_edit_metadata_without_redirect
         .0,
         200
     );
-    assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"after-owner-rotation","host":"127.0.0.2","user":"fixture","credential_ref":format!("cred_{}",new_credential["id"].as_str().unwrap()),"managed":true}),Some(&editor_cookie),Some(ec)).await.0,403);
+    assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"after-owner-rotation","host":"127.0.0.2","user":"fixture","credential_ref":format!("cred_{}",new_credential["id"].as_str().unwrap()),"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
 }
 
 #[tokio::test]
@@ -731,7 +1101,7 @@ async fn first_account_setup_needs_no_token_and_still_closes_after_initializatio
         ("https://console.example.test", false),
     ] {
         let auth = veilway_transport::admin_auth::AdminAuth::local(origin, dev).unwrap();
-        let (app, store, _) = app_with_auth(None, None, None, auth).await;
+        let (app, store) = app_with_auth(None, auth).await;
         let (_, config, _) =
             call(&app, "GET", "/api/v1/auth/config", Value::Null, None, None).await;
         assert!(config.get("setup_token_required").is_none());
@@ -754,7 +1124,7 @@ async fn first_account_setup_needs_no_token_and_still_closes_after_initializatio
             let request = Request::builder().method("POST").uri("/api/v1/auth/setup")
                 .header("host", origin.split("://").nth(1).unwrap()).header("origin", origin)
                 .header("content-type", "application/json")
-                .body(Body::from(json!({"email":"owner@example.test","display_name":"Owner","password":"Public-fixture-password-42"}).to_string())).unwrap();
+                .body(Body::from(json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}).to_string())).unwrap();
             assert_eq!(
                 app.clone()
                     .oneshot(request)
@@ -777,14 +1147,14 @@ async fn first_account_setup_needs_no_token_and_still_closes_after_initializatio
 async fn platform_admin_can_manage_users_and_toggle_registration() {
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
-    let (app, _, _) = app_with_auth(None, None, None, auth).await;
+    let (app, _) = app_with_auth(None, auth).await;
 
     // 1. First admin setup
     let (code, _, cookie) = call(
         &app,
         "POST",
         "/api/v1/auth/setup",
-        json!({"email":"admin@example.test","display_name":"Admin","password":"Public-fixture-password-42"}),
+        json!({"username":"admin","display_name":"Admin","password":"Public-fixture-password-42"}),
         None,
         None,
     )
@@ -812,7 +1182,7 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
         &app,
         "POST",
         "/api/v1/auth/register",
-        json!({"email":"newuser@example.test","display_name":"New User","password":"Public-fixture-password-42"}),
+        json!({"username":"newuser","display_name":"New User","password":"Public-fixture-password-42"}),
         None,
         None,
     )
@@ -854,7 +1224,7 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
         &app,
         "POST",
         "/api/v1/auth/register",
-        json!({"email":"newuser@example.test","display_name":"New User","password":"Public-fixture-password-42"}),
+        json!({"username":"newuser","display_name":"New User","password":"Public-fixture-password-42"}),
         None,
         None,
     )
@@ -878,7 +1248,7 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
     assert_eq!(ws_list[0]["role"], "owner");
 
     // Consecutive public signups each receive a distinct personal workspace.
-    let (code, _, second_cookie) = call(&app, "POST", "/api/v1/auth/register", json!({"email":"another@example.test","display_name":"Another","password":"Public-fixture-password-43"}), None, None).await;
+    let (code, _, second_cookie) = call(&app, "POST", "/api/v1/auth/register", json!({"username":"another","display_name":"Another","password":"Public-fixture-password-43"}), None, None).await;
     assert_eq!(code, 201);
     let (_, second_workspaces, _) = call(
         &app,
@@ -937,7 +1307,7 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
         &app,
         "POST",
         "/api/v1/auth/sign-in",
-        json!({"email":"newuser@example.test","password":"Public-fixture-password-42"}),
+        json!({"username":"newuser","password":"Public-fixture-password-42"}),
         None,
         None,
     )
@@ -969,17 +1339,20 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
     assert_eq!(code, 200);
     assert_eq!(updated["active"], true);
 
-    // 14. Now user can sign in with new password
-    let (code, _, _) = call(
+    // 14. Now user can sign in with new password. The administrator reset also
+    // revoked the account's previous sessions, so the test must use this fresh
+    // cookie for the following authorization check.
+    let (code, _, reactivated_cookie) = call(
         &app,
         "POST",
         "/api/v1/auth/sign-in",
-        json!({"email":"newuser@example.test","password":"Brand-new-password-123"}),
+        json!({"username":"newuser","password":"Brand-new-password-123"}),
         None,
         None,
     )
     .await;
     assert_eq!(code, 200);
+    let reactivated_cookie = reactivated_cookie.unwrap();
 
     // Closing registration persists too; a regular member cannot reopen it.
     assert_eq!(
@@ -1011,7 +1384,7 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
         "GET",
         "/api/v1/auth/session",
         Value::Null,
-        Some(&new_user_cookie),
+        Some(&reactivated_cookie),
         None,
     )
     .await;
@@ -1021,7 +1394,7 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
             "PUT",
             "/api/v1/settings",
             json!({"allow_registration":true}),
-            Some(&new_user_cookie),
+            Some(&reactivated_cookie),
             regular_session["csrf_token"].as_str()
         )
         .await
@@ -1054,13 +1427,392 @@ async fn platform_admin_can_manage_users_and_toggle_registration() {
 }
 
 #[tokio::test]
-async fn editor_proposes_sensitive_connection_change_and_only_owner_can_approve() {
+async fn signed_in_human_can_read_the_application_type_catalog() {
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
-    let (app, _, _) = app_with_auth(None, None, None, auth).await;
-    let (_, _, owner_cookie) = call(&app, "POST", "/api/v1/auth/setup", json!({"email":"owner@example.test","display_name":"Owner","password":"Public-fixture-password-42"}), None, None).await;
-    let owner_cookie = owner_cookie.unwrap();
+    let (app, _) = app_with_auth(None, auth).await;
+    let (_, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"catalog","display_name":"Catalog","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    let cookie = cookie.unwrap();
+    // The console labels every application from this catalog, so reading it is
+    // not an owner-only change. Only management mutations belong behind the
+    // workspace owner checks.
+    let (code, catalog, _) = call(
+        &app,
+        "GET",
+        "/api/v1/application-types",
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "catalog read was denied: {catalog}");
+    assert!(catalog.is_array());
+    // An unknown type id must report "not found", never the owner-only denial.
+    let (code, _, _) = call(
+        &app,
+        "GET",
+        "/api/v1/application-types/org.example.missing",
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_ne!(code, 403);
+}
+
+#[tokio::test]
+async fn failed_ssh_check_preserves_the_jump_diagnostic_in_application_details() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let store = Arc::new(SqliteStore::with_master_key(
+        veilway_persistence::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+        veilway_persistence::MasterKey::from_bytes([42; 32]),
+    ));
+    let agent_auth = veilway_transport::agent_auth::AgentAuth::new(
+        agent_identity::token_service(agent_identity::AUDIENCE),
+        "http://127.0.0.1:8088".into(),
+        30,
+        veilway_domain::DpopReplayPolicy::default(),
+    )
+    .unwrap();
+    let (app, _) = app_with_agent_auth(None, auth, store, agent_auth).await;
+    let (status, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let cookie = cookie.as_deref();
     let (_, session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        cookie,
+        None,
+    )
+    .await;
+    let csrf = session["csrf_token"].as_str();
+    let slug = format!("ws-{}", session["user"]["id"].as_str().unwrap());
+    let base = format!("/api/v1/workspaces/{slug}");
+    let secret = "public-fixture-ssh-password";
+    let (status, credential, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/credentials"),
+        json!({"name":"ssh-check-key","kind":"password","data":{"password":secret}}),
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 201, "{credential}");
+    let reference = format!("cred_{}", credential["id"].as_str().unwrap());
+
+    struct JumpHost;
+    impl russh::server::Handler for JumpHost {
+        type Error = russh::Error;
+    }
+    let jump = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jump_port = jump.local_addr().unwrap().port();
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::Algorithm::Ed25519)
+            .unwrap();
+    let config = Arc::new(russh::server::Config {
+        keys: vec![key],
+        ..Default::default()
+    });
+    let jump_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = jump.accept().await {
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, socket, JumpHost).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    let stale_pin = format!("SHA256:{}", "A".repeat(43));
+    let route = json!({
+        "jump_hosts": [{
+            "endpoint": {"host":"127.0.0.1","port":jump_port},
+            "user":"ssh-check-user",
+            "authentication":"password",
+            "credential_ref":reference,
+            "host_key_sha256":stale_pin,
+        }],
+    });
+    let directory = format!("{base}/applications");
+    let (status, saved, _) = call(
+        &app,
+        "POST",
+        &directory,
+        json!({
+            "name":"SSH check diagnostic",
+            "type_id":"ssh-tunnel",
+            "config":{
+                "host":"127.0.0.1","port":target_port,"user":"ssh-check-user",
+                "authentication":"password","host_key_sha256":stale_pin,"route":route.to_string(),
+            },
+            "credential_bindings":{"primary":reference,"route_jump_0":reference},
+        }),
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 201, "{saved}");
+    let path = format!("{directory}/{}", saved["id"].as_str().unwrap());
+    let (status, failure, _) = call(
+        &app,
+        "POST",
+        &format!("{path}/check"),
+        Value::Null,
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 502, "{failure}");
+    let expected = json!({"stage":"host_key","jump":1});
+    assert_eq!(failure["error"]["details"]["connection"], expected);
+
+    let (status, reopened, _) = call(&app, "GET", &path, Value::Null, cookie, None).await;
+    assert_eq!(status, 200, "{reopened}");
+    let state = &reopened["connection_state"];
+    assert_eq!(state["state"], "failed");
+    assert_eq!(state["checked_config_version"], reopened["config_version"]);
+    assert_eq!(state["connection"], expected);
+    for private in ["127.0.0.1", "ssh-check-user", secret, stale_pin.as_str()] {
+        assert!(!state.to_string().contains(private));
+        assert!(!failure.to_string().contains(private));
+    }
+    jump_task.abort();
+}
+
+#[tokio::test]
+async fn application_groups_scope_membership_without_changing_access() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (app, _) = app_with_auth(None, auth).await;
+    let (code, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, 201);
+    let cookie = cookie.unwrap();
+    let (_, session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    let csrf = session["csrf_token"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/v1/workspaces",
+            json!({"slug":"grouped","display_name":"Grouped"}),
+            Some(&cookie),
+            Some(csrf)
+        )
+        .await
+        .0,
+        201
+    );
+    let groups_path = "/api/v1/workspaces/grouped/application-groups";
+    let (code, group, _) = call(
+        &app,
+        "POST",
+        groups_path,
+        json!({"name":"fev"}),
+        Some(&cookie),
+        Some(csrf),
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert_eq!(group["name"], "fev");
+    assert_eq!(group["application_count"], 0);
+    let group_id = group["id"].as_str().unwrap().to_string();
+    // A duplicate name in the same workspace is a conflict, not a new group.
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            groups_path,
+            json!({"name":"fev"}),
+            Some(&cookie),
+            Some(csrf)
+        )
+        .await
+        .0,
+        409
+    );
+    // A blank name is rejected before it can reach the database.
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            groups_path,
+            json!({"name":"   "}),
+            Some(&cookie),
+            Some(csrf)
+        )
+        .await
+        .0,
+        400
+    );
+    let (code, list, _) = call(&app, "GET", groups_path, Value::Null, Some(&cookie), None).await;
+    assert_eq!(code, 200);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "fev");
+    assert_eq!(list[0]["application_count"], 0);
+
+    // One native SSH application joins the unified directory.
+    let (_, credential, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces/grouped/credentials",
+        json!({"name":"group-key","kind":"password","data":{"password":"public-fixture-secret"}}),
+        Some(&cookie),
+        Some(csrf),
+    )
+    .await;
+    let reference = format!("cred_{}", credential["id"].as_str().unwrap());
+    let (code, target, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces/grouped/ssh-targets",
+        json!({"name":"grouped-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":reference,"managed":true}),
+        Some(&cookie),
+        Some(csrf),
+    )
+    .await;
+    assert_eq!(code, 201);
+    let target_id = target["id"].as_str().unwrap().to_string();
+    let assignment = format!("/api/v1/workspaces/grouped/applications/{target_id}/group");
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &assignment,
+            json!({"group_id": group_id}),
+            Some(&cookie),
+            Some(csrf)
+        )
+        .await
+        .0,
+        204
+    );
+    let applications_path = "/api/v1/workspaces/grouped/applications";
+    let (_, applications, _) = call(
+        &app,
+        "GET",
+        applications_path,
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(applications[0]["group_id"], group_id);
+    let (_, list, _) = call(&app, "GET", groups_path, Value::Null, Some(&cookie), None).await;
+    assert_eq!(list[0]["application_count"], 1);
+
+    // Renaming keeps the membership; an unknown group cannot receive it.
+    assert_eq!(
+        call(
+            &app,
+            "PATCH",
+            &format!("{groups_path}/{group_id}"),
+            json!({"name":"pro"}),
+            Some(&cookie),
+            Some(csrf)
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &assignment,
+            json!({"group_id": "01900000-0000-7000-8000-000000000000"}),
+            Some(&cookie),
+            Some(csrf)
+        )
+        .await
+        .0,
+        404
+    );
+    // Deleting the group ungroups the application instead of deleting it.
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("{groups_path}/{group_id}"),
+            Value::Null,
+            Some(&cookie),
+            Some(csrf)
+        )
+        .await
+        .0,
+        204
+    );
+    let (_, applications, _) = call(
+        &app,
+        "GET",
+        applications_path,
+        Value::Null,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(applications.as_array().unwrap().len(), 1);
+    assert_eq!(applications[0]["name"], "grouped-host");
+    assert!(applications[0].get("group_id").is_none());
+    let (_, list, _) = call(&app, "GET", groups_path, Value::Null, Some(&cookie), None).await;
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn credential_status_and_usage_are_owner_scoped() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (app, store) = app_with_auth(None, auth).await;
+    let (_, _, owner_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    let owner_cookie = owner_cookie.unwrap();
+    let (_, s, _) = call(
         &app,
         "GET",
         "/api/v1/auth/session",
@@ -1069,51 +1821,110 @@ async fn editor_proposes_sensitive_connection_change_and_only_owner_can_approve(
         None,
     )
     .await;
-    let oc = session["csrf_token"].as_str().unwrap();
-    call(
+    let oc = s["csrf_token"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/v1/workspaces",
+            json!({"slug":"alpha","display_name":"Alpha"}),
+            Some(&owner_cookie),
+            Some(oc)
+        )
+        .await
+        .0,
+        201
+    );
+    // A referenced credential (used by a shared application) and an
+    // unreferenced one that only owners/editors may discover.
+    let (_, used, _) = call(
         &app,
         "POST",
-        "/api/v1/workspaces",
-        json!({"slug":"proposals","display_name":"Proposals"}),
+        "/api/v1/workspaces/alpha/credentials",
+        json!({"name":"shared-token","kind":"token","data":{"secret":"fixture-token-value"}}),
         Some(&owner_cookie),
         Some(oc),
     )
     .await;
-    let (_, owner_credential, _) = call(
+    let used_id = used["id"].as_str().unwrap().to_string();
+    let reference = format!("cred_{used_id}");
+    assert_eq!(
+        call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"shared-app","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":reference,"managed":true}),Some(&owner_cookie),Some(oc)).await.0,
+        201
+    );
+    let (_, idle, _) = call(
         &app,
         "POST",
-        "/api/v1/workspaces/proposals/credentials",
-        json!({"name":"owner-password","kind":"password","data":{"password":"public-fixture-secret"}}),
+        "/api/v1/workspaces/alpha/credentials",
+        json!({"name":"idle-token","kind":"token","data":{"secret":"fixture-idle-value"}}),
         Some(&owner_cookie),
         Some(oc),
     )
     .await;
-    let owner_reference = format!("cred_{}", owner_credential["id"].as_str().unwrap());
-    let (_, other_credential, _) = call(
+    let idle_id = idle["id"].as_str().unwrap().to_string();
+
+    // Safe usage lists the dependent application and never the secret.
+    let (status, usage, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/workspaces/alpha/credentials/{used_id}/usage"),
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{usage}");
+    assert_eq!(usage["applications"][0]["name"], "shared-app");
+    assert_eq!(usage["total_references"], 1);
+    assert!(!usage.to_string().contains("fixture-token-value"));
+
+    // Disabling is a status change, not a deletion: bindings and metadata stay.
+    let (status, disabled, _) = call(
         &app,
         "POST",
-        "/api/v1/workspaces/proposals/credentials",
-        json!({"name":"owner-second-password","kind":"password","data":{"password":"public-fixture-secret-2"}}),
+        &format!("/api/v1/workspaces/alpha/credentials/{used_id}/disable"),
+        Value::Null,
         Some(&owner_cookie),
         Some(oc),
     )
     .await;
-    let other_reference = format!("cred_{}", other_credential["id"].as_str().unwrap());
-    let (status, target, _) = call(&app, "POST", "/api/v1/workspaces/proposals/ssh-targets", json!({"name":"shared-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":owner_reference,"managed":true}), Some(&owner_cookie), Some(oc)).await;
-    assert_eq!(status, 201);
-    let target_id = target["id"].as_str().unwrap().to_string();
-    let (_, invite, _) = call(
+    assert_eq!(status, 200, "{disabled}");
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["referenced_count"], 1);
+    let (_, usage, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/workspaces/alpha/credentials/{used_id}/usage"),
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(usage["total_references"], 1);
+    let (status, enabled, _) = call(
         &app,
         "POST",
-        "/api/v1/workspaces/proposals/invitations",
-        json!({"email":"editor@example.test","role":"editor"}),
+        &format!("/api/v1/workspaces/alpha/credentials/{used_id}/enable"),
+        Value::Null,
         Some(&owner_cookie),
         Some(oc),
     )
     .await;
-    let (_, _, editor_cookie) = call(&app, "POST", "/api/v1/auth/register", json!({"invitation_token":invite["token"],"email":"editor@example.test","display_name":"Editor","password":"Public-fixture-password-43"}), None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(enabled["enabled"], true);
+
+    let join_code = join_code_for(&app, "alpha", &owner_cookie, oc, "editor").await;
+    let (_, _, editor_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/register",
+        json!({"join_code":join_code,"username":"editor","display_name":"Editor","password":"Public-fixture-password-43"}),
+        None,
+        None,
+    )
+    .await;
     let editor_cookie = editor_cookie.unwrap();
-    let (_, session, _) = call(
+    let (_, es, _) = call(
         &app,
         "GET",
         "/api/v1/auth/session",
@@ -1122,28 +1933,16 @@ async fn editor_proposes_sensitive_connection_change_and_only_owner_can_approve(
         None,
     )
     .await;
-    let ec = session["csrf_token"].as_str().unwrap();
-    let proposed = |host: &str, reference: &str| {
-        json!({
-            "target_id": target_id,
-            "proposed": {
-                "host": host,
-                "port": 9,
-                "user": "fixture",
-                "credential_ref": reference,
-                "authentication": "password",
-                "connection_route": {"proxy": null, "jump_hosts": []}
-            },
-            "note": "move to the maintenance host"
-        })
-    };
-    // A different credential is only accepted when the editor owns its material.
+    let ec = es["csrf_token"].as_str().unwrap();
+
+    // Editors maintain unresolved credentials, so they see workspace
+    // metadata, but shared credential status remains owner-only.
     assert_eq!(
         call(
             &app,
             "POST",
-            "/api/v1/workspaces/proposals/ssh-connection-proposals",
-            proposed("no-such-host.invalid", &other_reference),
+            &format!("/api/v1/workspaces/alpha/credentials/{used_id}/disable"),
+            Value::Null,
             Some(&editor_cookie),
             Some(ec)
         )
@@ -1151,161 +1950,103 @@ async fn editor_proposes_sensitive_connection_change_and_only_owner_can_approve(
         .0,
         403
     );
-    let (status, created, _) = call(
+    let (status, editor_list, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspaces/alpha/credentials",
+        Value::Null,
+        Some(&editor_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(editor_list.as_array().unwrap().len(), 2);
+
+    // A read-only member only sees credentials their visible applications
+    // bind; unreferenced names stay hidden, and status writes are refused.
+    let viewer_code = join_code_for(&app, "alpha", &owner_cookie, oc, "member").await;
+    let (_, _, viewer_cookie) = call(
         &app,
         "POST",
-        "/api/v1/workspaces/proposals/ssh-connection-proposals",
-        proposed("no-such-host.invalid", &owner_reference),
-        Some(&editor_cookie),
-        Some(ec),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let proposal_id = created["proposal"]["id"].as_str().unwrap().to_string();
-    assert_eq!(created["proposal"]["status"], "pending");
-    assert_eq!(
-        created["proposal"]["created_by"],
-        session["user"]["subject"]
-    );
-    // The editor sees only their own request and cannot decide it.
-    let (code, list, _) = call(
-        &app,
-        "GET",
-        "/api/v1/workspaces/proposals/ssh-connection-proposals",
-        Value::Null,
-        Some(&editor_cookie),
+        "/api/v1/auth/register",
+        json!({"join_code":viewer_code,"username":"member","display_name":"Viewer","password":"Public-fixture-password-44"}),
+        None,
         None,
     )
     .await;
-    assert_eq!(code, 200);
-    assert_eq!(list["proposals"].as_array().unwrap().len(), 1);
-    for action in ["approve", "reject"] {
-        assert_eq!(
-            call(
-                &app,
-                "POST",
-                &format!(
-                    "/api/v1/workspaces/proposals/ssh-connection-proposals/{proposal_id}/{action}"
-                ),
-                json!({}),
-                Some(&editor_cookie),
-                Some(ec)
-            )
-            .await
-            .0,
-            403
-        );
-    }
-    // The active connection is unchanged while the request is pending.
-    let (_, current, _) = call(
+    let viewer_cookie = viewer_cookie.unwrap();
+    let (status, viewer_list, _) = call(
         &app,
         "GET",
-        "/api/v1/workspaces/proposals/ssh-targets/shared-host",
+        "/api/v1/workspaces/alpha/credentials",
         Value::Null,
-        Some(&owner_cookie),
+        Some(&viewer_cookie),
         None,
     )
     .await;
-    assert_eq!(current["host"], "127.0.0.1");
-    // The owner sees the request and approves it; the check runs immediately and
-    // leaves the application paused for review because the fixture host is down.
-    let (code, list, _) = call(
-        &app,
-        "GET",
-        "/api/v1/workspaces/proposals/ssh-connection-proposals?status=pending",
-        Value::Null,
-        Some(&owner_cookie),
-        None,
-    )
-    .await;
-    assert_eq!(code, 200);
-    assert_eq!(list["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(status, 200);
+    let visible: Vec<&str> = viewer_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(visible.contains(&"shared-token"));
+    assert!(!visible.contains(&"idle-token"));
     assert_eq!(
         call(
             &app,
             "GET",
-            "/api/v1/workspaces/proposals/ssh-connection-proposals?status=bogus",
+            &format!("/api/v1/workspaces/alpha/credentials/{idle_id}"),
             Value::Null,
-            Some(&owner_cookie),
+            Some(&viewer_cookie),
             None
         )
         .await
         .0,
-        400
+        404
     );
-    let (code, approved, _) = call(
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/api/v1/workspaces/alpha/credentials/{used_id}/disable"),
+            Value::Null,
+            Some(&viewer_cookie),
+            None
+        )
+        .await
+        .0,
+        403
+    );
+
+    // Deleting a referenced credential returns the visible dependency list and
+    // keeps the secret out of the error.
+    let (status, error, _) = call(
         &app,
-        "POST",
-        &format!("/api/v1/workspaces/proposals/ssh-connection-proposals/{proposal_id}/approve"),
-        json!({"note":"approved for maintenance"}),
+        "DELETE",
+        &format!("/api/v1/workspaces/alpha/credentials/{used_id}"),
+        Value::Null,
         Some(&owner_cookie),
         Some(oc),
     )
     .await;
-    assert_eq!(code, 200);
-    assert_eq!(approved["proposal"]["status"], "approved");
-    assert_eq!(approved["application"]["host"], "no-such-host.invalid");
-    assert_eq!(approved["console_state"]["phase"], "draft");
-    assert_eq!(approved["console_state"]["check_status"], "failed");
-    let (_, applied, _) = call(
-        &app,
-        "GET",
-        "/api/v1/workspaces/proposals/ssh-targets/shared-host",
-        Value::Null,
-        Some(&owner_cookie),
-        None,
-    )
-    .await;
-    assert_eq!(applied["host"], "no-such-host.invalid");
-    // A request prepared against the old connection can no longer be approved.
-    let (status, stale, _) = call(
-        &app,
-        "POST",
-        "/api/v1/workspaces/proposals/ssh-connection-proposals",
-        proposed("stale-host.invalid", &owner_reference),
-        Some(&editor_cookie),
-        Some(ec),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let stale_id = stale["proposal"]["id"].as_str().unwrap();
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["error"]["code"], "CREDENTIAL_IN_USE");
     assert_eq!(
-        call(
-            &app,
-            "PUT",
-            "/api/v1/workspaces/proposals/ssh-targets/shared-host",
-            json!({"host":"no-such-four.invalid"}),
-            Some(&owner_cookie),
-            Some(oc)
-        )
-        .await
-        .0,
-        200
+        error["error"]["details"]["applications"][0]["name"],
+        "shared-app"
     );
+    assert!(!error.to_string().contains("fixture-token-value"));
+
+    // The store still holds the binding after the refused delete.
+    let workspace = store.get_workspace_by_slug("alpha").await.unwrap();
     assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/api/v1/workspaces/proposals/ssh-connection-proposals/{stale_id}/approve"),
-            json!({}),
-            Some(&owner_cookie),
-            Some(oc)
-        )
-        .await
-        .0,
-        409
-    );
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/api/v1/workspaces/proposals/ssh-connection-proposals/{stale_id}/reject"),
-            json!({"note":"stale"}),
-            Some(&owner_cookie),
-            Some(oc)
-        )
-        .await
-        .0,
-        200
+        store
+            .credential_usage(workspace.id, used_id.parse().unwrap())
+            .await
+            .unwrap()
+            .total_references,
+        1
     );
 }

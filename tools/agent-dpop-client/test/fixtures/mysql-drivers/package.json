@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "mysql2": "3.24.6",
+    "pg": "8.16.3",
+    "ssh2": "1.17.0"
+  }
+}

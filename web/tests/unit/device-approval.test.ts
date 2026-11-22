@@ -18,7 +18,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-it('requires an explicit application selection and approves the workspace bound to the reviewed code', async () => {
+it('approves the reviewed device scope without selecting applications', async () => {
   const writes: { path: string; body: Record<string, unknown> }[] = []
   vi.stubGlobal(
     'fetch',
@@ -34,7 +34,6 @@ it('requires an explicit application selection and approves the workspace bound 
           jkt: 'public-key-fingerprint',
           status: 'pending',
           expires_at: 2000000000,
-          application_ids: [],
         })
       if (path.endsWith('/applications'))
         return json([
@@ -75,23 +74,23 @@ it('requires an explicit application selection and approves the workspace bound 
   await flushPromises()
   const approve = () =>
     wrapper.findAll('button').find((button) => button.text() === 'Approve device')!
-  expect(approve().attributes('disabled')).toBeDefined()
+  expect(approve().attributes('disabled')).toBeUndefined()
+  expect(wrapper.find('input[type=checkbox]').exists()).toBe(false)
   expect(writes).toHaveLength(0)
   expect(wrapper.text()).toContain('requested')
-  await wrapper.find('input[type="checkbox"]').setValue(true)
   await approve().trigger('click')
   await flushPromises()
   expect(writes).toEqual([
     {
       path: '/api/v1/device-enrollments/pair-1/approve',
-      body: { expected_version: 4, application_ids: ['app-1'] },
+      body: { expected_version: 4 },
     },
   ])
   expect(wrapper.text()).toContain('Device approved.')
   wrapper.unmount()
 })
 
-it('signs in before reviewing the prefilled pairing code without automatically granting applications', async () => {
+it('signs in before reviewing the code and still requires explicit device approval', async () => {
   clearToken()
   const lookups: string[] = []
   vi.stubGlobal(
@@ -145,6 +144,6 @@ it('signs in before reviewing the prefilled pairing code without automatically g
       .findAll('button')
       .find((b) => b.text() === 'Approve device')
       ?.attributes('disabled'),
-  ).toBeDefined()
+  ).toBeUndefined()
   wrapper.unmount()
 })

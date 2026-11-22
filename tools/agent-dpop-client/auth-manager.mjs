@@ -20,16 +20,11 @@ export function publicSettings(env = process.env) {
     throw new Error(
       "VEILWAY_URL must be an HTTPS gateway origin (loopback HTTP is allowed for development).",
     );
-  const workspace = env.VEILWAY_WORKSPACE;
-  if (
-    typeof workspace !== "string" ||
-    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(workspace)
-  )
-    throw new Error(
-      "Set VEILWAY_WORKSPACE to the public workspace identifier.",
-    );
   const userId = env.VEILWAY_USER_ID;
   if (userId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(userId)) throw new Error("VEILWAY_USER_ID must be the account ID exported by the console.");
+  const workspace = userId ? undefined : env.VEILWAY_WORKSPACE;
+  if (!userId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(workspace ?? ""))
+    throw new Error("Copy the Veilway configuration from the console.");
   return {
     ...(userId ? { userId } : {}),
     origin: url.origin,
@@ -116,14 +111,13 @@ export function createAuthManager(settings) {
         } catch (e) {
           if (!force) throw e;
         }
-        if (profile?.phase === "active" && !force) return state(profile);
-        if (["revoked", "expired"].includes(profile?.phase) && !force)
-          throw new Error(
-            "This installation was revoked. Run veilway login --force and explicitly approve a new device.",
-          );
+        const needsNewDevice = ["revoked", "expired"].includes(profile?.phase);
+        if (!force && (profile?.phase === "active" || (automatic && needsNewDevice)))
+          return state(profile);
         if (
           force ||
           !profile ||
+          needsNewDevice ||
           (profile.phase === "pending" &&
             profile.enrollment &&
             ["expired", "rejected"].includes(profile.enrollment.status))
@@ -233,7 +227,7 @@ export function createAuthManager(settings) {
         if (result.status === "approved") {
           if (
             typeof result.installation?.id !== "string" ||
-            result.installation.workspace_slug !== settings.workspace ||
+            (!settings.userId && result.installation.workspace_slug !== settings.workspace) ||
             result.installation.status !== "active" ||
             (settings.userId && result.installation.owner_user_id !== settings.userId)
           )

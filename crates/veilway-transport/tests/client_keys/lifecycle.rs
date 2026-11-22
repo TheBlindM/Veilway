@@ -25,7 +25,7 @@ async fn workspace_with_agent(app: &axum::Router, slug: &str) -> String {
 
 #[tokio::test]
 async fn key_list_is_workspace_scoped_metadata_and_requires_admin() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     let agent = workspace_with_agent(&app, "keys").await;
     workspace_with_agent(&app, "other").await;
     let path = "/api/v1/workspaces/keys/client-keys";
@@ -90,7 +90,7 @@ async fn session_status(app: &axum::Router, session: &Value) -> u16 {
 
 #[tokio::test]
 async fn rotating_a_key_revokes_its_sessions_and_preserves_other_keys() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     let agent = workspace_with_agent(&app, "rotate").await;
     let path = "/api/v1/workspaces/rotate/client-keys";
     let (_, old) = post(
@@ -144,7 +144,7 @@ async fn rotating_a_key_revokes_its_sessions_and_preserves_other_keys() {
 
 #[tokio::test]
 async fn revoke_is_scoped_idempotent_and_does_not_revoke_a_replacement() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     workspace_with_agent(&app, "revoke").await;
     workspace_with_agent(&app, "outsider").await;
     let path = "/api/v1/workspaces/revoke/client-keys";
@@ -214,7 +214,7 @@ async fn revoke_is_scoped_idempotent_and_does_not_revoke_a_replacement() {
 
 #[tokio::test]
 async fn key_creation_rejects_foreign_agent_and_invalid_labels_without_side_effects() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     workspace_with_agent(&app, "scope").await;
     let foreign = workspace_with_agent(&app, "foreign").await;
     let path = "/api/v1/workspaces/scope/client-keys";
@@ -249,7 +249,7 @@ async fn key_creation_rejects_foreign_agent_and_invalid_labels_without_side_effe
 
 #[tokio::test]
 async fn credential_and_admin_responses_are_not_cacheable() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     workspace_with_agent(&app, "cache").await;
     for (path, token, body) in [
         (

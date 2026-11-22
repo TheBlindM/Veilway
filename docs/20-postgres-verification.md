@@ -1,5 +1,7 @@
 # PostgreSQL 控制面持久化验收
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。范围：控制面资源与审计的 PostgreSQL/SQLite 共享存储；不是 PostgreSQL 业务连接插件，也不是生产高可用部署验收。
 
 ## 实现边界

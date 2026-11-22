@@ -142,9 +142,8 @@ test('real gateway: browser pairing creates only explicit device access and revo
       .fill(enrollment.user_code)
     await page.getByRole('button', { name: 'Review request', exact: true }).click()
     const approve = page.getByRole('button', { name: 'Approve device', exact: true })
-    await expect(approve).toBeDisabled()
-    await expect(page.getByRole('checkbox')).not.toBeChecked()
-    await page.getByRole('checkbox').check()
+    await expect(approve).toBeEnabled()
+    await expect(page.getByRole('checkbox')).toHaveCount(0)
     await approve.click()
     await expect(page.getByRole('status')).toContainText('Device approved.')
     const consumed = await agentRequest(
@@ -156,7 +155,7 @@ test('real gateway: browser pairing creates only explicit device access and revo
     )
     expect(consumed.status()).toBe(200)
     const installation = (await consumed.json()).installation
-    expect(installation.application_ids).toEqual([appId])
+    expect(installation).not.toHaveProperty('application_ids')
     const exchange = await agentRequest(
       request,
       origin,

@@ -16,7 +16,7 @@ use veilway_domain::*;
 #[derive(Serialize)]
 pub struct UserSummaryResponse {
     pub id: String,
-    pub email: String,
+    pub username: String,
     pub display_name: String,
     pub active: bool,
     pub platform_admin: bool,
@@ -27,7 +27,7 @@ impl From<User> for UserSummaryResponse {
     fn from(u: User) -> Self {
         Self {
             id: u.id.to_string(),
-            email: u.email,
+            username: u.username,
             display_name: u.display_name,
             active: u.active,
             platform_admin: u.platform_admin,
@@ -65,7 +65,7 @@ pub async fn list_users(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateUserRequest {
-    pub email: String,
+    pub username: String,
     pub display_name: String,
     pub password: String,
     #[serde(default)]
@@ -95,7 +95,7 @@ pub async fn create_user(
     let user = state
         .store
         .create_local_user(
-            &body.email,
+            &body.username,
             &body.display_name,
             &hashed,
             body.platform_admin,
@@ -189,9 +189,13 @@ pub async fn reset_password(
         }
     };
 
+    // An administrator reset is the recovery path for a lost authenticator:
+    // clear the old second factors and end every existing session in the same
+    // transaction. Otherwise a user who lost both their authenticator and
+    // recovery codes could never sign in again.
     state
         .store
-        .update_user_password(user_id, &hashed)
+        .reset_local_credentials(user_id, &hashed)
         .await
         .map_err(fail)?;
     Ok(StatusCode::NO_CONTENT)

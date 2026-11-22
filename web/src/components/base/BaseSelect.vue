@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import BaseIcon from './BaseIcon.vue'
+import { t } from '../../lib/i18n'
 
 export interface SelectOption {
   value: string
@@ -20,11 +21,17 @@ const props = withDefaults(
     required?: boolean
     hint?: string
     error?: string
+    /** Smaller trigger for toolbars and sidebars. */
+    compact?: boolean
+    /** Accessible name when the trigger itself carries the selected value. */
+    ariaLabel?: string
+    searchable?: boolean
   }>(),
   {
-    placeholder: 'Select an option',
+    placeholder: '',
     disabled: false,
     required: false,
+    compact: false,
   },
 )
 
@@ -36,14 +43,46 @@ const emit = defineEmits<{
 const generatedId = useId()
 const selectId = computed(() => props.id || generatedId)
 const open = ref(false)
+const query = ref('')
+const searchInput = ref<HTMLInputElement>()
 const root = ref<HTMLElement>()
 const trigger = ref<HTMLButtonElement>()
+const listbox = ref<HTMLElement>()
+const visibleOptions = computed(() => {
+  const term = query.value.trim().toLocaleLowerCase()
+  return props.searchable && term
+    ? props.options.filter((option) =>
+        `${option.label} ${option.description ?? ''}`.toLocaleLowerCase().includes(term),
+      )
+    : props.options
+})
+const enabledIndexes = computed(() =>
+  visibleOptions.value.flatMap((option, index) => (option.disabled ? [] : [index])),
+)
+const listboxId = computed(() => `${selectId.value}-options`)
 
 const selectedOption = computed(() => props.options.find((opt) => opt.value === model.value))
 
-function toggle() {
+function focusOption(index: number | undefined) {
+  if (index === undefined) return
+  void nextTick(() =>
+    listbox.value?.querySelector<HTMLElement>(`[data-option-index="${index}"]`)?.focus(),
+  )
+}
+
+function show(last = false) {
   if (props.disabled) return
-  open.value = !open.value
+  query.value = ''
+  open.value = true
+  const indexes = enabledIndexes.value
+  const selected = indexes.find((index) => visibleOptions.value[index]?.value === model.value)
+  if (props.searchable) void nextTick(() => searchInput.value?.focus())
+  else focusOption(selected ?? (last ? indexes.at(-1) : indexes[0]))
+}
+
+function toggle() {
+  if (open.value) close()
+  else show()
 }
 
 function select(option: SelectOption) {
@@ -65,12 +104,44 @@ function onOutside(event: PointerEvent) {
   }
 }
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
+function onFocusout(event: FocusEvent) {
+  if (event.relatedTarget instanceof Node && !root.value?.contains(event.relatedTarget)) close()
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && open.value) {
+    event.preventDefault()
+    event.stopPropagation()
     close(true)
-  } else if (e.key === 'ArrowDown' && !open.value) {
-    e.preventDefault()
-    open.value = true
+    return
+  }
+  const key = event.key
+  if (event.target === searchInput.value && key === 'Enter') {
+    event.preventDefault()
+    const index = enabledIndexes.value[0]
+    const option = index === undefined ? undefined : visibleOptions.value[index]
+    if (option) select(option)
+    return
+  }
+  if (event.target === searchInput.value && key !== 'ArrowDown' && key !== 'ArrowUp') return
+  if (key === 'ArrowDown' || key === 'ArrowUp') {
+    event.preventDefault()
+    if (!open.value) {
+      show(key === 'ArrowUp')
+      return
+    }
+    const index = Number((event.target as HTMLElement).dataset.optionIndex)
+    const indexes = enabledIndexes.value
+    const position = indexes.indexOf(index)
+    const next = position + (key === 'ArrowDown' ? 1 : -1)
+    focusOption(indexes[next] ?? (position < 0 && key === 'ArrowUp' ? indexes.at(-1) : undefined))
+  } else if (open.value && (key === 'Home' || key === 'End')) {
+    event.preventDefault()
+    focusOption(key === 'Home' ? enabledIndexes.value[0] : enabledIndexes.value.at(-1))
+  } else if (open.value && (key === 'Enter' || key === ' ') && event.target !== trigger.value) {
+    event.preventDefault()
+    const option = visibleOptions.value[Number((event.target as HTMLElement).dataset.optionIndex)]
+    if (option) select(option)
   }
 }
 
@@ -84,24 +155,36 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="relative block min-w-0" @keydown="onKeydown">
-    <label v-if="label" :for="selectId" class="mb-2 block text-xs font-semibold text-ink">
-      {{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span>
-    </label>
+  <div ref="root" class="relative block min-w-0" @focusout="onFocusout" @keydown="onKeydown">
+    <div v-if="label" class="mb-1.5 flex items-center justify-between gap-2">
+      <label :for="selectId" class="field-label !mb-0">
+        {{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span>
+      </label>
+      <slot name="label-action" />
+    </div>
 
     <button
       :id="selectId"
       ref="trigger"
       type="button"
       :disabled="disabled"
+      :aria-label="ariaLabel"
       :aria-expanded="open"
-      :aria-haspopup="'listbox'"
-      class="base-select-trigger flex h-10 w-full items-center justify-between gap-2 rounded-lg border border-line bg-surface-1 px-3 py-2 text-left text-sm text-ink transition hover:border-muted/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20 disabled:cursor-not-allowed disabled:opacity-50"
-      :class="[error && '!border-danger', open && 'border-accent ring-2 ring-accent/20']"
+      aria-haspopup="listbox"
+      :aria-controls="open ? listboxId : undefined"
+      :aria-invalid="error ? true : undefined"
+      :aria-describedby="error || hint ? `${selectId}-help` : undefined"
+      class="base-select-trigger flex w-full items-center justify-between gap-2 border border-line bg-surface-1 text-left text-ink transition hover:border-muted/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20 disabled:cursor-not-allowed disabled:opacity-50"
+      :class="[
+        compact ? 'h-9 rounded-md px-2 py-1 text-xs' : 'h-10 rounded-lg px-3 py-2 text-sm',
+        error && '!border-danger',
+        open && 'border-accent ring-2 ring-accent/20',
+      ]"
       @click="toggle"
     >
       <span class="flex min-w-0 flex-1 items-center gap-2">
         <template v-if="selectedOption">
+          <slot name="option-leading" :option="selectedOption" />
           <span class="truncate font-medium text-ink">{{ selectedOption.label }}</span>
           <span
             v-if="selectedOption.tag"
@@ -110,7 +193,7 @@ onBeforeUnmount(() => {
             {{ selectedOption.tag }}
           </span>
         </template>
-        <span v-else class="truncate text-muted">{{ placeholder }}</span>
+        <span v-else class="truncate text-muted">{{ placeholder || t('Select an option') }}</span>
       </span>
 
       <span
@@ -139,52 +222,83 @@ onBeforeUnmount(() => {
       leave-from-class="transform scale-100 opacity-100"
       leave-to-class="transform scale-95 opacity-0"
     >
-      <ul
+      <div
         v-if="open"
-        role="listbox"
-        class="absolute left-0 right-0 z-50 mt-1 max-h-60 overflow-y-auto rounded-xl border border-line bg-surface-1 p-1 shadow-xl outline-none"
+        class="absolute left-0 right-0 z-50 mt-1 overflow-hidden rounded-xl border border-line bg-surface-1 p-1 shadow-xl"
       >
-        <li
-          v-for="opt in options"
-          :key="opt.value"
-          role="option"
-          :aria-selected="opt.value === model"
-          class="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs transition"
-          :class="[
-            opt.disabled ? 'cursor-not-allowed opacity-40' : 'hover:bg-surface-2',
-            opt.value === model ? 'bg-accent/10 font-semibold text-accent' : 'text-ink',
-          ]"
-          @click="select(opt)"
+        <input
+          v-if="searchable"
+          ref="searchInput"
+          v-model="query"
+          type="search"
+          :aria-label="t('Search options')"
+          :aria-controls="listboxId"
+          :placeholder="t('Search by name')"
+          class="mb-1 h-9 w-full rounded-lg border border-line bg-surface-2 px-3 text-sm outline-none focus:border-accent"
+        />
+        <ul
+          :id="listboxId"
+          ref="listbox"
+          role="listbox"
+          :aria-label="ariaLabel || label || placeholder || t('Select an option')"
+          class="max-h-60 overflow-y-auto outline-none"
         >
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center gap-2">
-              <span class="truncate">{{ opt.label }}</span>
-              <span
-                v-if="opt.tag"
-                class="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] font-normal text-muted"
-                :class="opt.value === model && '!bg-accent/20 text-accent'"
+          <li
+            v-for="(opt, index) in visibleOptions"
+            :key="opt.value"
+            :data-option-index="index"
+            :aria-disabled="opt.disabled || undefined"
+            tabindex="-1"
+            role="option"
+            :aria-selected="opt.value === model"
+            class="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs outline-offset-[-2px] transition"
+            :class="[
+              opt.disabled ? 'cursor-not-allowed opacity-40' : 'hover:bg-surface-2',
+              opt.value === model ? 'bg-accent/10 font-semibold text-accent' : 'text-ink',
+            ]"
+            @click="select(opt)"
+          >
+            <slot name="option-leading" :option="opt" />
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2">
+                <span class="truncate">{{ opt.label }}</span>
+                <span
+                  v-if="opt.tag"
+                  class="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] font-normal text-muted"
+                  :class="opt.value === model && '!bg-accent/20 text-accent'"
+                >
+                  {{ opt.tag }}
+                </span>
+              </div>
+              <p
+                v-if="opt.description"
+                class="mt-1 text-xs font-normal leading-relaxed text-muted break-words"
               >
-                {{ opt.tag }}
-              </span>
+                {{ opt.description }}
+              </p>
             </div>
-            <p v-if="opt.description" class="mt-0.5 truncate text-[11px] font-normal text-muted">
-              {{ opt.description }}
-            </p>
-          </div>
 
-          <BaseIcon
-            v-if="opt.value === model"
-            name="check"
-            :size="14"
-            class="shrink-0 text-accent"
-          />
-        </li>
-      </ul>
+            <BaseIcon
+              v-if="opt.value === model"
+              name="check"
+              :size="14"
+              class="shrink-0 text-accent"
+            />
+          </li>
+        </ul>
+        <div v-if="!visibleOptions.length && $slots.empty" class="px-2 py-1">
+          <slot name="empty" :close="close" />
+        </div>
+        <p v-if="!visibleOptions.length" role="status" class="px-3 py-3 text-xs text-muted">
+          {{ t('No matching options.') }}
+        </p>
+      </div>
     </transition>
 
     <p
       v-if="error || hint"
-      class="mt-1 text-xs"
+      :id="`${selectId}-help`"
+      class="field-hint"
       :class="error ? 'text-danger' : 'text-muted'"
       :role="error ? 'alert' : undefined"
     >

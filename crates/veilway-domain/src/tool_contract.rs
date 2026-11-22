@@ -45,9 +45,9 @@ pub enum Idempotency {
 /// control-plane/audit metadata and is never accepted from Agent input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplementationProvenance {
-    /// Stable implementation kind, currently `plugin`.
+    /// Implementation kind stored in historical tool and audit records.
     pub kind: String,
-    /// Publisher-scoped implementation id, e.g. `com.veilway.github`.
+    /// Publisher-scoped implementation identifier.
     pub id: String,
     pub version: String,
     /// Immutable artifact digest when the implementation is packaged.

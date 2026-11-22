@@ -1,0 +1,142 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocketServer } from "ws";
+import { manageTunnels } from "../tunnel.mjs";
+
+async function fixture(t, upgrade) {
+  const id = randomUUID();
+  const installationId = randomUUID();
+  const sessionId = randomUUID();
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const server = createServer((request, response) => {
+    request.resume();
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/auth/token") {
+      response.end(JSON.stringify({
+        installation_id: installationId, runtime_session_id: sessionId, token_type: "DPoP",
+        session_token: "fixture.session.token", audience: "fixture",
+      }));
+    } else if (request.url.endsWith("/connection")) {
+      response.end(JSON.stringify({ application_id: id, protocol: "redis", source: { kind: "personal" } }));
+    } else {
+      response.end("{}");
+    }
+  });
+  server.on("upgrade", upgrade);
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const tunnels = manageTunnels({
+    context: async () => ({
+      config: { publicOrigin: `http://127.0.0.1:${server.address().port}`, installationId, privateKey },
+    }),
+  });
+  t.after(async () => {
+    await tunnels.closeAll();
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const listener = await tunnels.open(id);
+  return { tunnels, stderr, listener };
+}
+
+function rejectUpgrade(socket, status, envelope, headers = []) {
+  const body = JSON.stringify(envelope);
+  socket.end([
+    `HTTP/1.1 ${status}`, "Content-Type: application/json",
+    `Content-Length: ${Buffer.byteLength(body)}`, "Connection: close",
+    ...headers, "", body,
+  ].join("\r\n"));
+}
+
+async function collect(listener) {
+  const socket = connect(listener.port, listener.host);
+  const chunks = [];
+  socket.on("data", chunk => chunks.push(chunk));
+  await once(socket, "close", { signal: AbortSignal.timeout(4000) });
+  return Buffer.concat(chunks);
+}
+
+async function observedFailure(tunnels, code) {
+  // The local socket can see native EOF before the WS close frame arrives.
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const failure = tunnels.list()[0].last_failure;
+    if (failure?.code === code) return failure;
+    await delay(25);
+  }
+  assert.fail(`Tunnel did not report ${code}`);
+}
+
+test("tunnel retries the nonce challenge once and reports only safe admission diagnostics", async (t) => {
+  const requestId = randomUUID();
+  let attempts = 0;
+  const { tunnels, stderr, listener } = await fixture(t, (_request, socket) => {
+    if (++attempts === 1) {
+      rejectUpgrade(socket, "401 Unauthorized", { error: "use_dpop_nonce" }, [
+        'WWW-Authenticate: DPoP error="use_dpop_nonce"', `DPoP-Nonce: ${"a".repeat(43)}`,
+      ]);
+      return;
+    }
+    rejectUpgrade(socket, "429 Too Many Requests", {
+      error: { code: "RATE_LIMITED", request_id: requestId, message: "fixture-secret\nforged log" },
+    });
+  });
+  assert.equal((await collect(listener)).length, 0);
+  assert.equal(attempts, 2);
+  assert.deepEqual(await observedFailure(tunnels, "RATE_LIMITED"), {
+    code: "RATE_LIMITED", status: 429, request_id: requestId,
+    message: `Connection limit reached (HTTP 429, RATE_LIMITED, request ${requestId}).`,
+  });
+  const logs = stderr.mock.calls.map(call => call.arguments.join("")).join("");
+  assert.ok(logs.includes(requestId));
+  assert.doesNotMatch(logs, /fixture-secret|forged log/);
+});
+
+test("an incomplete rejection body falls back to the HTTP status and request ID", async (t) => {
+  const requestId = randomUUID();
+  const { tunnels, listener } = await fixture(t, (_request, socket) => {
+    socket.write([
+      "HTTP/1.1 502 Bad Gateway", "Content-Type: application/json",
+      "Content-Length: 1024", `X-Request-Id: ${requestId}`, "", '{"error":',
+    ].join("\r\n"));
+  });
+  assert.equal((await collect(listener)).length, 0);
+  assert.deepEqual(tunnels.list()[0].last_failure, {
+    status: 502, request_id: requestId,
+    message: `Gateway request failed (HTTP 502, request ${requestId}).`,
+  });
+});
+
+test("tunnel close diagnostics are visible on stderr and list without becoming TCP bytes", async (t) => {
+  const connectionId = randomUUID();
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on("headers", (headers) => headers.push(`Veilway-Connection-Id: ${connectionId}`));
+  let attempts = 0;
+  const { tunnels, stderr, listener } = await fixture(t, (request, socket, head) => {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.send(Buffer.concat([Buffer.of(0), Buffer.from("native")]));
+      ws.send(Buffer.of(1));
+      const reason = ++attempts === 1 ? "credentials_changed" : "fixture-secret\nforged log";
+      setTimeout(() => ws.close(1011, reason), 50);
+    });
+  });
+  assert.equal((await collect(listener)).toString(), "native");
+  assert.deepEqual(await observedFailure(tunnels, "credentials_changed"), {
+    code: "credentials_changed", message: "Application credentials changed", connection_id: connectionId,
+  });
+  assert.equal((await collect(listener)).toString(), "native");
+  await observedFailure(tunnels, "connection_interrupted");
+  const logs = stderr.mock.calls.map(call => call.arguments.join("")).join("");
+  assert.ok(logs.includes(connectionId));
+  assert.doesNotMatch(logs, /fixture-secret|forged log/);
+});

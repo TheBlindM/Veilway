@@ -1,4 +1,4 @@
-//! Local human accounts. Raw passwords and invitation credentials never enter audit.
+//! Local human accounts. Raw passwords and invite codes never enter audit.
 use crate::{
     AppState,
     admin_auth::{AdminAuth, cookie_token, derive, random_token, single_header},
@@ -21,6 +21,7 @@ pub struct LocalAuth {
     pub origin: String,
     authority: String,
     secure: bool,
+    pub(crate) loopback_development: bool,
     hashing: Arc<tokio::sync::Semaphore>,
 }
 impl LocalAuth {
@@ -28,10 +29,16 @@ impl LocalAuth {
         let url = url::Url::parse(origin)
             .map_err(|_| DomainError::validation("Invalid public origin"))?;
         let secure = url.scheme() == "https";
-        let loopback = url
-            .host_str()
-            .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
-            .is_some_and(|i| i.is_loopback());
+        // `localhost` is a browser secure context and a valid WebAuthn RP ID,
+        // unlike a literal IP address. Accept it only when the operator has
+        // explicitly enabled insecure loopback development.
+        let loopback = url.host_str().is_some_and(|host| {
+            let host = host.trim_matches(['[', ']']);
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
         if !(secure || url.scheme() == "http" && allow_loopback && loopback)
             || url.origin().ascii_serialization() != origin
             || url.path() != "/"
@@ -46,13 +53,14 @@ impl LocalAuth {
             origin: origin.into(),
             authority: url[url::Position::BeforeHost..url::Position::AfterPort].into(),
             secure,
+            loopback_development: allow_loopback && loopback,
             hashing: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("{}veilway_admin", if self.secure { "__Host-" } else { "" })
     }
-    fn cookie(&self, value: &str, age: u32) -> String {
+    pub(crate) fn cookie(&self, value: &str, age: u32) -> String {
         format!(
             "{}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{}",
             self.name(),
@@ -110,9 +118,9 @@ impl LocalAuth {
         Ok(u.active.then_some(record))
     }
     pub async fn hash(&self, pwd: String) -> Result<String, DomainError> {
-        if pwd.chars().count() < 12 || pwd.len() > 128 {
+        if pwd.chars().count() < 8 || pwd.chars().count() > 128 || pwd.len() > 512 {
             return Err(DomainError::validation(
-                "Password must contain at least 12 characters and at most 128 bytes",
+                "Password must contain at least 8 characters and at most 128 characters",
             ));
         }
         let permit =
@@ -130,8 +138,12 @@ impl LocalAuth {
         .await
         .map_err(|_| DomainError::internal())?
     }
-    async fn verify(&self, pwd: String, hash: Option<String>) -> Result<bool, DomainError> {
-        if pwd.len() > 128 {
+    pub(crate) async fn verify(
+        &self,
+        pwd: String,
+        hash: Option<String>,
+    ) -> Result<bool, DomainError> {
+        if pwd.len() > 512 {
             return Ok(false);
         };
         let permit =
@@ -157,7 +169,7 @@ impl LocalAuth {
         .map_err(|_| DomainError::internal())?
     }
 }
-fn settings(s: &AppState) -> Result<&LocalAuth, DomainError> {
+pub(crate) fn settings(s: &AppState) -> Result<&LocalAuth, DomainError> {
     match &s.admin_auth {
         AdminAuth::Local(a) => Ok(a),
         _ => Err(DomainError::not_found("Local accounts are unavailable")),
@@ -166,31 +178,34 @@ fn settings(s: &AppState) -> Result<&LocalAuth, DomainError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setup {
-    email: String,
+    username: String,
     display_name: String,
     password: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignIn {
-    email: String,
+    username: String,
     password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Register {
     #[serde(default)]
-    pub invitation_token: Option<String>,
-    pub email: String,
+    pub join_code: Option<String>,
+    pub username: String,
     pub display_name: String,
     pub password: String,
 }
-async fn issue(
+pub(crate) async fn issue(
     s: &AppState,
     a: &LocalAuth,
     u: User,
     status: StatusCode,
     headers: &HeaderMap,
+    join: Option<JoinOutcome>,
 ) -> Result<Response, DomainError> {
     let token = random_token();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -208,10 +223,14 @@ async fn issue(
     s.store
         .create_admin_session(&record, previous.as_deref())
         .await?;
+    let mut body = json!({"user":u});
+    if let Some(join) = join {
+        body["join"] = json!(join);
+    }
     Ok((
         status,
         [("set-cookie", a.cookie(&token, 28800))],
-        Json(json!({"user":u})),
+        Json(body),
     )
         .into_response())
 }
@@ -232,10 +251,12 @@ pub async fn setup(
     let hashed = a.hash(b.password).await.map_err(fail)?;
     let u = s
         .store
-        .initialize_local_user(&b.email, &b.display_name, &hashed)
+        .initialize_local_user(&b.username, &b.display_name, &hashed)
         .await
         .map_err(fail)?;
-    issue(&s, a, u, StatusCode::CREATED, &h).await.map_err(fail)
+    issue(&s, a, u, StatusCode::CREATED, &h, None)
+        .await
+        .map_err(fail)
 }
 pub async fn sign_in(
     State(s): State<AppState>,
@@ -245,9 +266,10 @@ pub async fn sign_in(
     let fail = |e| ApiError::new(e, request_id_from(&h));
     let a = settings(&s).map_err(fail)?;
     a.check_origin(&h).map_err(fail)?;
-    let email = veilway_persistence::workspace_members::normalize_email(&b.email).map_err(fail)?;
-    s.store.admit_local_auth(&email).await.map_err(fail)?;
-    let record = s.store.local_password_record(&email).await.map_err(fail)?;
+    let handle = veilway_persistence::workspace_members::normalize_login_handle(&b.username)
+        .map_err(fail)?;
+    s.store.admit_local_auth(&handle).await.map_err(fail)?;
+    let record = s.store.local_password_record(&handle).await.map_err(fail)?;
     let good = a
         .verify(b.password, record.as_ref().map(|(_, h)| h.clone()))
         .await
@@ -255,8 +277,17 @@ pub async fn sign_in(
     let u = record
         .filter(|(u, _)| good && u.active)
         .map(|(u, _)| u)
-        .ok_or_else(|| fail(DomainError::auth_required("Email or password is incorrect")))?;
-    issue(&s, a, u, StatusCode::OK, &h).await.map_err(fail)
+        .ok_or_else(|| {
+            fail(DomainError::auth_required(
+                "Username or password is incorrect",
+            ))
+        })?;
+    crate::account_security::verify_second_factor(&s, u.id, b.totp_code.as_deref())
+        .await
+        .map_err(fail)?;
+    issue(&s, a, u, StatusCode::OK, &h, None)
+        .await
+        .map_err(fail)
 }
 pub async fn register(
     State(s): State<AppState>,
@@ -266,36 +297,26 @@ pub async fn register(
     let fail = |e| ApiError::new(e, request_id_from(&h));
     let a = settings(&s).map_err(fail)?;
     a.check_origin(&h).map_err(fail)?;
-    let email = veilway_persistence::workspace_members::normalize_email(&b.email).map_err(fail)?;
-    s.store.admit_local_auth(&email).await.map_err(fail)?;
+    s.store.admit_local_auth(&b.username).await.map_err(fail)?;
     let pwd = a.hash(b.password).await.map_err(fail)?;
-    let u = if let Some(token) = b.invitation_token.filter(|t| !t.trim().is_empty()) {
-        let hash = invitation_hash(&token).map_err(fail)?;
-        s.store
-            .lookup_workspace_invitation(&hash)
+    if let Some(code) = b.join_code.as_deref().filter(|c| !c.trim().is_empty()) {
+        let (u, join) = s
+            .store
+            .register_with_join_code(code, &b.username, &b.display_name, &pwd)
             .await
             .map_err(fail)?;
-        s.store
-            .register_invited_user(&hash, &email, &b.display_name, &pwd)
+        return issue(&s, a, u, StatusCode::CREATED, &h, Some(join))
             .await
-            .map_err(fail)?
-    } else {
-        s.store
-            .register_open_user(&email, &b.display_name, &pwd)
-            .await
-            .map_err(fail)?
-    };
-    issue(&s, a, u, StatusCode::CREATED, &h).await.map_err(fail)
-}
-pub fn invitation_hash(token: &str) -> Result<String, DomainError> {
-    if token.len() != 43
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(DomainError::auth_required("Invitation is unavailable"));
+            .map_err(fail);
     }
-    Ok(hash_token(token))
+    let u = s
+        .store
+        .register_open_user(&b.username, &b.display_name, &pwd)
+        .await
+        .map_err(fail)?;
+    issue(&s, a, u, StatusCode::CREATED, &h, None)
+        .await
+        .map_err(fail)
 }
 pub async fn session(
     s: &AppState,
@@ -321,7 +342,7 @@ pub async fn session(
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| DomainError::internal())?;
     Ok(Json(
-        json!({"mode":"local","authenticated":true,"user":{"issuer":"veilway:local","subject":u.id,"id":u.id,"display_name":u.display_name,"email":u.email,"role":if u.platform_admin{"platform_admin"}else{"user"}},"expires_at":expires,"csrf_token":derive("veilway-admin-csrf-v1",token,"")}),
+        json!({"mode":"local","authenticated":true,"user":{"issuer":"veilway:local","subject":u.id,"id":u.id,"display_name":u.display_name,"username":u.username,"role":if u.platform_admin{"platform_admin"}else{"user"}},"expires_at":expires,"csrf_token":derive("veilway-admin-csrf-v1",token,"")}),
     ))
 }
 pub async fn logout(s: &AppState, a: &LocalAuth, h: &HeaderMap) -> Result<Response, DomainError> {
@@ -337,27 +358,26 @@ pub async fn logout(s: &AppState, a: &LocalAuth, h: &HeaderMap) -> Result<Respon
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InvitationLookup {
-    invitation_token: String,
+pub struct JoinPreviewInput {
+    code: String,
 }
-pub async fn invitation(
+pub async fn join_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<InvitationLookup>,
+    Json(input): Json<JoinPreviewInput>,
 ) -> Result<Json<Value>, ApiError> {
     let fail = |e| ApiError::new(e, request_id_from(&headers));
     let auth = settings(&state).map_err(fail)?;
     auth.check_origin(&headers).map_err(fail)?;
-    let hash = invitation_hash(&input.invitation_token).map_err(fail)?;
     state
         .store
-        .admit_local_auth(&format!("invitation:{hash}"))
+        .admit_join_attempt(&input.code)
         .await
         .map_err(fail)?;
-    let invitation = state
+    let preview = state
         .store
-        .lookup_workspace_invitation(&hash)
+        .preview_invite_code(&input.code)
         .await
         .map_err(fail)?;
-    Ok(Json(json!(invitation)))
+    Ok(Json(json!(preview)))
 }

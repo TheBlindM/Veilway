@@ -34,7 +34,7 @@ it('first-account setup only asks for account details without migration controls
   const wrapper = mount(Page, { global: { plugins: [router] } })
   await flushPromises()
   expect(wrapper.findAll('input')).toHaveLength(3)
-  expect(wrapper.find('input[type="email"]').exists()).toBe(true)
+  expect(wrapper.find('input[type="text"]').exists()).toBe(true)
   expect(wrapper.findAll('input[type="password"]')).toHaveLength(1)
   expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(0)
   wrapper.unmount()

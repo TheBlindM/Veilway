@@ -1,6 +1,16 @@
-use serde_json::json;
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use sqlx::AnyPool;
 use veilway_domain::*;
-use veilway_persistence::{DatabaseStore, MasterKey, connect_and_migrate};
+use veilway_persistence::{
+    DatabaseStore, MasterKey, connect_and_migrate,
+    execution_logs::{ExecutionLog, LogBody},
+};
 #[path = "support/postgres.rs"]
 mod postgres;
 
@@ -29,13 +39,56 @@ fn event(workspace: WorkspaceId) -> AuditEvent {
     }
 }
 
+async fn seed_historical_content(
+    store: &DatabaseStore,
+    pool: &AnyPool,
+    event: &AuditEvent,
+    input: &str,
+    output: Option<&str>,
+) {
+    store.record_audit(event).await.unwrap();
+    let created = event.occurred_at.unix_timestamp();
+    let expires = created + time::Duration::days(7).whole_seconds();
+    let body = |text: &str| LogBody {
+        text: text.into(),
+        truncated: false,
+    };
+    let content = ExecutionLog {
+        input: body(input),
+        output: output.map(body),
+        redacted: true,
+        expires_at: expires,
+    };
+    let raw = serde_json::to_vec(&content).unwrap();
+    let key = Sha256::digest([b"veilway:execution-log:v1:".as_slice(), &[42; 32]].concat());
+    let mut nonce = [0_u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let aad = format!("{}:{}", event.workspace_id, event.id);
+    let encrypted = Aes256Gcm::new_from_slice(&key)
+        .unwrap()
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &raw,
+                aad: aad.as_bytes(),
+            },
+        )
+        .unwrap();
+    sqlx::query("INSERT INTO execution_logs(invocation_id,workspace_id,ciphertext,nonce,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(event.id.to_string()).bind(event.workspace_id.to_string())
+        .bind(STANDARD.encode(encrypted)).bind(STANDARD.encode(nonce))
+        .bind(created).bind(expires).execute(pool).await.unwrap();
+}
+
 #[tokio::test]
-async fn owner_can_read_redacted_execution_content_but_list_only_returns_metadata() {
+async fn owner_can_read_historical_content_but_list_only_returns_metadata() {
     content_roundtrip("sqlite::memory:").await;
 }
 
 #[tokio::test]
-#[ignore = "requires Docker; uses a disposable owned PostgreSQL fixture"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_execution_content_roundtrip() {
     let pg = postgres::Postgres::start().await;
     content_roundtrip(&pg.url).await;
@@ -43,7 +96,7 @@ async fn postgres_execution_content_roundtrip() {
 
 async fn content_roundtrip(url: &str) {
     let pool = connect_and_migrate(url).await.unwrap();
-    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([42; 32]));
+    let store = DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([42; 32]));
     let ws = Workspace {
         id: WorkspaceId::new(),
         slug: "logs".into(),
@@ -52,19 +105,18 @@ async fn content_roundtrip(url: &str) {
     };
     store.create_workspace(&ws).await.unwrap();
     let owner = store
-        .initialize_local_user("owner@example.test", "Owner", "$argon2id$fixture")
+        .initialize_local_user("owner", "Owner", "$argon2id$fixture")
         .await
         .unwrap();
     let ev = event(ws.id);
-    store.record_execution_log(&ev, &json!({"operation":"ssh.exec", "input":{"command":"echo hello; export PASSWORD='hidden pass'", "token":"opaque-secret"}}), Some(&json!({"stdout":"hello", "stderr":"", "exit_code":0}))).await.unwrap();
+    seed_historical_content(&store, &pool, &ev, "echo hello [REDACTED]", Some("hello")).await;
     let detail = store
         .execution_log(ws.id, ev.id, Some(owner.id))
         .await
         .unwrap()
         .unwrap();
     assert!(detail.input.text.contains("echo hello"));
-    assert!(!detail.input.text.contains("hidden pass"));
-    assert!(!detail.input.text.contains("opaque-secret"));
+    assert!(detail.redacted);
     assert!(detail.output.unwrap().text.contains("hello"));
     let list = serde_json::to_string(&store.list_audit_events(ws.id, 10).await.unwrap()).unwrap();
     assert!(!list.contains("echo hello"));
@@ -93,14 +145,7 @@ async fn encrypted_content_survives_restart_and_requires_the_original_key() {
     };
     store.create_workspace(&ws).await.unwrap();
     let ev = event(ws.id);
-    store
-        .record_execution_log(
-            &ev,
-            &json!({"operation":"ssh.exec","input":{"command":"unique-command-at-rest-fixture"}}),
-            None,
-        )
-        .await
-        .unwrap();
+    seed_historical_content(&store, &pool, &ev, "unique-command-at-rest-fixture", None).await;
     assert!(!store.has_credentials().await.unwrap());
     assert!(store.has_encrypted_material().await.unwrap());
     pool.close().await;
@@ -110,7 +155,7 @@ async fn encrypted_content_survives_restart_and_requires_the_original_key() {
     let pool = connect_and_migrate(&url).await.unwrap();
     let wrong = DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([7; 32]));
     assert!(wrong.verify_execution_log_key().await.is_err());
-    let correct = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([42; 32]));
+    let correct = DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([42; 32]));
     correct.verify_execution_log_key().await.unwrap();
     assert!(
         correct
@@ -127,7 +172,7 @@ async fn encrypted_content_survives_restart_and_requires_the_original_key() {
 #[tokio::test]
 async fn content_permissions_follow_current_membership_and_workspace_policy() {
     let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
-    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([42; 32]));
+    let store = DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([42; 32]));
     let ws = Workspace {
         id: WorkspaceId::new(),
         slug: "team".into(),
@@ -136,34 +181,38 @@ async fn content_permissions_follow_current_membership_and_workspace_policy() {
     };
     store.create_workspace(&ws).await.unwrap();
     let owner = store
-        .initialize_local_user("owner@example.test", "Owner", "$argon2id$fixture")
+        .initialize_local_user("owner", "Owner", "$argon2id$fixture")
         .await
         .unwrap();
-    let hash = hash_token("execution-log-reader");
+    let current = store
+        .workspace_join_settings(ws.id, owner.id)
+        .await
+        .unwrap();
     store
-        .create_workspace_invitation(
+        .update_workspace_join_settings(
             ws.id,
             owner.id,
-            "viewer@example.test",
-            WorkspaceRole::Viewer,
-            &hash,
-            3600,
+            JoinSettingsUpdate {
+                require_approval: false,
+                discoverable: false,
+                member_limit: 0,
+                link_ttl_seconds: 3600,
+                invite_role: WorkspaceRole::Member,
+                version: current.version,
+            },
         )
         .await
         .unwrap();
-    let viewer = store
-        .register_invited_user(&hash, "viewer@example.test", "Viewer", "$argon2id$fixture")
+    store
+        .rotate_workspace_invite_code(ws.id, owner.id, "0123456789abcdef")
+        .await
+        .unwrap();
+    let (viewer, _) = store
+        .register_with_join_code("0123456789abcdef", "member", "Viewer", "$argon2id$fixture")
         .await
         .unwrap();
     let ev = event(ws.id);
-    store
-        .record_execution_log(
-            &ev,
-            &json!({"operation":"ssh.exec","input":{"command":"whoami"}}),
-            None,
-        )
-        .await
-        .unwrap();
+    seed_historical_content(&store, &pool, &ev, "whoami", None).await;
     assert!(
         store
             .execution_log(ws.id, ev.id, Some(viewer.id))
@@ -171,7 +220,7 @@ async fn content_permissions_follow_current_membership_and_workspace_policy() {
             .is_err()
     );
     let mut policy = store.execution_log_policy(ws.id).await.unwrap();
-    policy.minimum_role = WorkspaceRole::Viewer;
+    policy.minimum_role = WorkspaceRole::Member;
     assert!(
         store
             .update_execution_log_policy(ws.id, Some(viewer.id), &policy)
@@ -202,7 +251,7 @@ async fn content_permissions_follow_current_membership_and_workspace_policy() {
             owner.id,
             viewer.id,
             member.version,
-            WorkspaceRole::Viewer,
+            WorkspaceRole::Member,
             false,
         )
         .await
@@ -216,42 +265,19 @@ async fn content_permissions_follow_current_membership_and_workspace_policy() {
 }
 
 #[tokio::test]
-async fn logging_is_bounded_optional_and_retention_removes_only_content() {
+async fn shortening_retention_removes_only_historical_content() {
     let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
-    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([42; 32]));
+    let store = DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([42; 32]));
     let ws = Workspace {
         id: WorkspaceId::new(),
-        slug: "limits".into(),
-        display_name: "Limits".into(),
+        slug: "retention".into(),
+        display_name: "Retention".into(),
         created_at: time::OffsetDateTime::now_utc(),
     };
     store.create_workspace(&ws).await.unwrap();
-    let mut policy = store.execution_log_policy(ws.id).await.unwrap();
-    policy.max_body_bytes = 1024;
-    store
-        .update_execution_log_policy(ws.id, None, &policy)
-        .await
-        .unwrap();
-    let ev = event(ws.id);
-    store
-        .record_execution_log(
-            &ev,
-            &json!({"operation":"ssh.exec","input":{"command":"日志".repeat(1000)}}),
-            Some(&json!({"stdout":"😀".repeat(1000)})),
-        )
-        .await
-        .unwrap();
-    let content = store
-        .execution_log(ws.id, ev.id, None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(content.input.truncated && content.input.text.len() <= 1024);
-    let output = content.output.unwrap();
-    assert!(output.truncated && output.text.len() <= 1024);
     let mut old = event(ws.id);
     old.occurred_at -= time::Duration::days(2);
-    store.record_execution_log(&old,&json!({"operation":"mysql.exec","input":{"sql":"SELECT * FROM accounts WHERE email='alice@example.test'"}}),None).await.unwrap();
+    seed_historical_content(&store, &pool, &old, "historical body", None).await;
     assert!(
         store
             .execution_log(ws.id, old.id, None)
@@ -259,6 +285,8 @@ async fn logging_is_bounded_optional_and_retention_removes_only_content() {
             .unwrap()
             .is_some()
     );
+
+    let mut policy = store.execution_log_policy(ws.id).await.unwrap();
     policy.retention_days = 1;
     store
         .update_execution_log_policy(ws.id, None, &policy)
@@ -271,28 +299,7 @@ async fn logging_is_bounded_optional_and_retention_removes_only_content() {
             .unwrap()
             .is_none()
     );
-    policy.enabled = false;
-    store
-        .update_execution_log_policy(ws.id, None, &policy)
-        .await
-        .unwrap();
-    let disabled = event(ws.id);
-    store
-        .record_execution_log(
-            &disabled,
-            &json!({"operation":"ssh.exec","input":{"command":"disabled body"}}),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store
-            .execution_log(ws.id, disabled.id, None)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(store.list_audit_events(ws.id, 10).await.unwrap().len(), 3);
+    assert_eq!(store.list_audit_events(ws.id, 10).await.unwrap().len(), 1);
     policy.retention_days = 0;
     assert!(
         store
@@ -300,28 +307,4 @@ async fn logging_is_bounded_optional_and_retention_removes_only_content() {
             .await
             .is_err()
     );
-}
-
-#[tokio::test]
-async fn nested_secrets_and_pem_blocks_are_redacted_before_truncation() {
-    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
-    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([42; 32]));
-    let ws = Workspace {
-        id: WorkspaceId::new(),
-        slug: "redaction".into(),
-        display_name: "Redaction".into(),
-        created_at: time::OffsetDateTime::now_utc(),
-    };
-    store.create_workspace(&ws).await.unwrap();
-    let ev = event(ws.id);
-    store.record_execution_log(&ev,&json!({"operation":"mysql.exec","sql":"SELECT * FROM users WHERE email='alice@example.test'"}),Some(&json!({"stdout":"-----BEGIN OPENSSH PRIVATE KEY-----\nhidden-material\n-----END OPENSSH PRIVATE KEY-----", "value":"{\"password\":\"opaque-redis-value\"}"}))).await.unwrap();
-    let c = store
-        .execution_log(ws.id, ev.id, None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!c.input.text.contains("alice@example.test"));
-    let output = c.output.unwrap().text;
-    assert!(!output.contains("hidden-material"));
-    assert!(!output.contains("opaque-redis-value"));
 }

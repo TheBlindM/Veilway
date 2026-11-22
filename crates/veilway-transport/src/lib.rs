@@ -6,30 +6,40 @@
 //! - `POST /mcp`                         — MCP streamable HTTP endpoint
 //! - `/api/v1/...`                       — control-plane admin API
 
+pub mod account_security;
 pub mod admin;
 pub mod admin_auth;
 pub mod agent_auth;
 pub mod agent_runtime;
+pub mod application_groups;
+pub mod application_shares;
 pub mod applications;
 pub mod auth;
+mod connection_audit;
+mod connection_budget;
+mod connection_lifecycle;
 pub mod device_enrollments;
 pub mod error;
 pub mod execution_logs;
 pub mod local_accounts;
 pub mod mcp_route;
-pub mod proposals;
-pub mod proxy_route;
+mod native_connection;
+mod native_routing;
 pub mod ssh_console;
 pub mod state;
+pub mod totp;
 pub mod user_management;
+pub mod webauthn;
 pub mod workspace_sharing;
 
 pub use state::AppState;
 
 use axum::Router;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use tower_http::request_id::{PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
+
+pub use native_connection::ssh::SshHostKey;
 
 /// Build the application router around a shared [`AppState`].
 pub fn build_router(state: AppState) -> Router {
@@ -45,14 +55,6 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             post(workspace_sharing::transfer_ownership),
         )
         .route(
-            "/workspaces/{slug}/members/{user}/applications",
-            get(workspace_sharing::member_applications),
-        )
-        .route(
-            "/workspaces/{slug}/members/{user}/applications/{application}",
-            put(workspace_sharing::grant_operations),
-        )
-        .route(
             "/workspaces/{slug}/members",
             get(workspace_sharing::list_members),
         )
@@ -61,20 +63,33 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             put(workspace_sharing::update_member).delete(workspace_sharing::remove_member),
         )
         .route(
-            "/workspaces/{slug}/invitations",
-            post(workspace_sharing::invite).get(workspace_sharing::list_invitations),
+            "/workspaces/{slug}/profile",
+            get(workspace_sharing::get_profile).put(workspace_sharing::update_profile),
+        )
+        .route("/workspaces/{slug}/join", post(workspace_sharing::join))
+        .route(
+            "/workspaces/{slug}/join-settings",
+            get(workspace_sharing::get_join_settings).put(workspace_sharing::update_join_settings),
         )
         .route(
-            "/workspaces/{slug}/invitations/{id}",
-            axum::routing::delete(workspace_sharing::cancel_invitation),
+            "/workspaces/{slug}/invite-code",
+            post(workspace_sharing::rotate_invite_code),
         )
         .route(
-            "/workspaces/invitations/accept",
-            post(workspace_sharing::accept_invitation),
+            "/workspaces/{slug}/join-requests",
+            get(workspace_sharing::list_join_requests),
         )
         .route(
-            "/workspaces/{slug}/installations/{id}/applications",
-            put(device_enrollments::update_applications),
+            "/workspaces/{slug}/join-requests/{id}/approve",
+            post(workspace_sharing::approve_join_request),
+        )
+        .route(
+            "/workspaces/{slug}/join-requests/{id}/reject",
+            post(workspace_sharing::reject_join_request),
+        )
+        .route(
+            "/workspace-discovery",
+            get(workspace_sharing::discover_workspaces),
         )
         .route(
             "/workspaces/{slug}/installations/{id}/sessions",
@@ -110,41 +125,50 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             post(ssh_console::check),
         )
         .route(
-            "/workspaces/{slug}/ssh-targets/{name}/restore-access",
-            post(ssh_console::restore),
+            "/application-types",
+            get(applications::list_application_types),
         )
         .route(
-            "/workspaces/{slug}/ssh-connection-proposals",
-            get(proposals::list).post(proposals::create),
+            "/application-types/{type_id}",
+            get(applications::get_application_type),
         )
         .route(
-            "/workspaces/{slug}/ssh-connection-proposals/{id}/approve",
-            post(proposals::approve),
+            "/workspaces/{slug}/applications",
+            get(applications::list).post(applications::create_application),
         )
         .route(
-            "/workspaces/{slug}/ssh-connection-proposals/{id}/reject",
-            post(proposals::reject),
+            "/workspaces/{slug}/applications/ssh-host-key",
+            post(applications::discover_ssh_host_key),
         )
         .route(
-            "/workspaces/{slug}/ssh-connection-proposals/{id}/cancel",
-            post(proposals::cancel),
-        )
-        .route("/workspaces/{slug}/applications", get(applications::list))
-        .route(
-            "/workspaces/{slug}/mysql-targets",
-            post(applications::create_mysql).get(applications::list_mysql_targets),
+            "/workspaces/{slug}/application-groups",
+            get(application_groups::list).post(application_groups::create),
         )
         .route(
-            "/workspaces/{slug}/mysql-targets/{id}",
-            axum::routing::delete(applications::delete_mysql_target),
+            "/workspaces/{slug}/application-groups/{id}",
+            patch(application_groups::rename).delete(application_groups::delete),
         )
         .route(
-            "/workspaces/{slug}/redis-targets",
-            post(applications::create_redis).get(applications::list_redis_targets),
+            "/workspaces/{slug}/applications/{id}/group",
+            put(application_groups::set_group),
         )
         .route(
-            "/workspaces/{slug}/redis-targets/{id}",
-            axum::routing::delete(applications::delete_redis_target),
+            "/workspaces/{slug}/applications/{id}/shares",
+            get(application_shares::list).post(application_shares::create),
+        )
+        .route(
+            "/workspaces/{slug}/applications/{id}/shares/{share}",
+            delete(application_shares::delete),
+        )
+        .route(
+            "/workspaces/{slug}/applications/{id}",
+            get(applications::get_application)
+                .patch(applications::update_application)
+                .delete(applications::delete_application),
+        )
+        .route(
+            "/workspaces/{slug}/applications/{id}/check",
+            post(applications::check_application),
         )
         .route(
             "/workspaces/{slug}/applications/{id}/policy",
@@ -184,6 +208,14 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             get(admin::list_capability_events),
         )
         .route(
+            "/workspaces/{slug}/connection-sessions",
+            get(connection_audit::list),
+        )
+        .route(
+            "/workspaces/{slug}/connection-sessions/{id}",
+            get(connection_audit::detail),
+        )
+        .route(
             "/workspaces/{slug}/audit-events",
             get(admin::list_audit_events),
         )
@@ -194,10 +226,6 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
         .route(
             "/workspaces/{slug}/audit-events/{id}/content",
             get(execution_logs::detail),
-        )
-        .route(
-            "/workspaces/{slug}/proxy-rules",
-            post(admin::create_proxy_rule).get(admin::list_proxy_rules),
         )
         .route(
             "/workspaces/{slug}/ssh-targets",
@@ -232,30 +260,16 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             post(admin::reveal_credential),
         )
         .route(
-            "/plugins",
-            post(admin::install_plugin).get(admin::list_plugins),
+            "/workspaces/{slug}/credentials/{id}/usage",
+            get(admin::credential_usage),
         )
-        .route("/plugin-catalog", get(admin::list_plugin_catalog))
         .route(
-            "/plugin-catalog/{plugin_id}/install",
-            post(admin::install_catalog_plugin),
+            "/workspaces/{slug}/credentials/{id}/enable",
+            post(admin::enable_credential),
         )
-        .route("/plugins/packages/admit", post(admin::admit_plugin_package))
         .route(
-            "/plugins/{plugin_id}/upgrade/preview",
-            post(admin::preview_plugin_upgrade),
-        )
-        .route("/plugins/{plugin_id}/upgrade", post(admin::upgrade_plugin))
-        .route(
-            "/plugins/{plugin_id}/rollback",
-            post(admin::rollback_plugin),
-        )
-        .route("/plugins/{plugin_id}/enable", post(admin::enable_plugin))
-        .route("/plugins/{plugin_id}/disable", post(admin::disable_plugin))
-        .route("/plugins/{plugin_id}/health", get(admin::plugin_health))
-        .route(
-            "/workspaces/{slug}/plugin-bindings/{plugin_id}",
-            post(admin::bind_plugin).delete(admin::unbind_plugin),
+            "/workspaces/{slug}/credentials/{id}/disable",
+            post(admin::disable_credential),
         )
         .route("/sessions/{session_id}/revoke", post(admin::revoke_session))
         .route(
@@ -274,6 +288,41 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             "/settings",
             get(user_management::get_settings).put(user_management::update_settings),
         )
+        .route(
+            "/account/security",
+            get(account_security::security_overview),
+        )
+        .route("/account/password", post(account_security::change_password))
+        .route("/account/totp/setup", post(account_security::totp_setup))
+        .route("/account/totp/enable", post(account_security::totp_enable))
+        .route(
+            "/account/totp/disable",
+            post(account_security::totp_disable),
+        )
+        .route(
+            "/account/totp/recovery-codes",
+            post(account_security::totp_recovery_codes),
+        )
+        .route(
+            "/account/passkeys/options",
+            post(account_security::passkey_register_options),
+        )
+        .route(
+            "/account/passkeys",
+            post(account_security::passkey_register_finish),
+        )
+        .route(
+            "/account/passkeys/{id}",
+            axum::routing::delete(account_security::passkey_delete),
+        )
+        .route(
+            "/account",
+            axum::routing::delete(account_security::delete_account),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            connection_lifecycle::notify_control_commit,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth::guard,
@@ -291,8 +340,16 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
         .route("/agent-runtime/{digest}", get(agent_runtime::package))
         .route("/auth/setup", post(local_accounts::setup))
         .route("/auth/sign-in", post(local_accounts::sign_in))
+        .route(
+            "/auth/passkey/options",
+            post(account_security::passkey_login_options),
+        )
+        .route(
+            "/auth/passkey/verify",
+            post(account_security::passkey_login_finish),
+        )
         .route("/auth/register", post(local_accounts::register))
-        .route("/auth/invitation", post(local_accounts::invitation))
+        .route("/auth/join-preview", post(local_accounts::join_preview))
         .route("/auth/config", get(admin_auth::config))
         .route("/auth/session", get(admin_auth::session))
         .route("/auth/logout", post(admin_auth::logout))
@@ -304,16 +361,24 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route(
+            "/api/v1/applications/{id}/connection",
+            get(native_connection::describe),
+        )
+        .route(
+            "/api/v1/applications/{id}/tunnel",
+            get(native_connection::open),
+        )
+        .layer(axum::Extension(native_connection::CancelRegistry::default()))
+        .layer(axum::Extension(
+            connection_budget::ConnectionBudget::default(),
+        ))
+        .route(
             "/mcp",
             post(mcp_route::mcp_endpoint)
                 .get(mcp_route::mcp_event_stream)
                 .layer(axum::Extension(std::sync::Arc::new(
                     mcp_route::McpHttpSessions::default(),
                 ))),
-        )
-        .route(
-            "/proxy/{slug}/{*rest}",
-            axum::routing::any(proxy_route::proxy_handler),
         )
         .nest("/api/v1", api);
 
@@ -418,7 +483,23 @@ async fn serve_file(path: std::path::PathBuf) -> axum::response::Response {
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
             let mime = mime_for(&path);
-            ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+            // The SPA entry point must never outlive a rebuild; hashed assets can
+            // be cached forever because their name changes with their content.
+            let cache = if path.file_name().and_then(|name| name.to_str()) == Some("index.html") {
+                "no-store"
+            } else if path
+                .components()
+                .any(|component| component.as_os_str() == "assets")
+            {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            (
+                [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache)],
+                bytes,
+            )
+                .into_response()
         }
         Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
     }

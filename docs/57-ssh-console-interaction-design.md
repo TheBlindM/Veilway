@@ -6,7 +6,7 @@
 
 用户测试正式控制台后指出：缺少独立凭证管理页面，整体交互过于复杂。通过 `grill-with-docs` 逐项收敛设计，并随术语确认维护根目录 `CONTEXT.md`。
 
-沿用既有设计背景：个人开发者优先，团队治理逐步展开。参考 [应用合同](51-ssh-application-contract.md)、[Agent 接入设计](54-one-step-agent-onboarding-design.md)、[凭证规范](55-workspace-credentials-spec.md)与 [凭证领域决策](adr/0012-workspace-credentials-and-agent-enrollment.md)。
+沿用既有设计背景：个人开发者优先，团队治理逐步展开。参考 [原生连接运行说明](84-native-connection-operations.md)、[Agent 接入设计](54-one-step-agent-onboarding-design.md)、[凭证规范](55-workspace-credentials-spec.md)与 [凭证领域决策](adr/0012-workspace-credentials-and-agent-enrollment.md)。
 
 ## 已确认决策
 

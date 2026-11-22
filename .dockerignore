@@ -1,10 +1,14 @@
 .git
 .github
 target
+**/target
 web/node_modules
 web/dist
 web/test-results
 web/playwright-report
+tools/agent-dpop-client/dist
+tools/agent-dpop-client/node_modules
+.pnpm-store
 **/*.db
 **/*.db-*
 **/.env

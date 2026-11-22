@@ -187,6 +187,16 @@ pub struct ConnectionRoute {
 
 impl ConnectionRoute {
     pub fn validate(&self) -> Result<(), DomainError> {
+        self.validate_inner(false)
+    }
+
+    /// Only administrator setup may discover missing host identities. Runtime
+    /// routes continue to require every pin via `validate`.
+    pub fn validate_for_discovery(&self) -> Result<(), DomainError> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, allow_missing_pins: bool) -> Result<(), DomainError> {
         if self.jump_hosts.len() > 4 {
             return Err(DomainError::validation(
                 "connection supports at most four SSH jump hosts",
@@ -211,7 +221,9 @@ impl ConnectionRoute {
             hop.endpoint.validate()?;
             validate_ssh_user(&hop.user)?;
             validate_credential_reference(&hop.credential_ref)?;
-            validate_host_key_pin(&hop.host_key_sha256)?;
+            if !allow_missing_pins || !hop.host_key_sha256.is_empty() {
+                validate_host_key_pin(&hop.host_key_sha256)?;
+            }
             if !seen.insert(hop.endpoint.authority()) {
                 return Err(DomainError::validation("SSH jump route repeats a host"));
             }

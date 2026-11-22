@@ -17,13 +17,10 @@ use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use veilway_domain::{
     Agent, Capability, ClientKey, ClientKeySessionPolicy, Credential, CredentialData,
-    CredentialKind, CredentialSummary, DomainError, SessionScope, Workspace, hash_token, ids::*,
+    CredentialKind, CredentialSummary, CredentialUsage, DomainError, ErrorCode, SessionScope,
+    Workspace, hash_token, ids::*,
 };
 use veilway_identity::agent::{parse_agent_public_jwk, strict_json_from_slice};
-use veilway_plugin::{
-    PluginBinding, PluginCatalogEntry, PluginHealth, PluginLifecycle, PluginManifest,
-    PluginManifestDiff, PluginPack, PluginPermissions, PluginSecurity, diff_plugin_manifests,
-};
 
 use crate::auth::generate_client_key;
 use crate::error::{ApiError, request_id_from};
@@ -181,636 +178,12 @@ pub struct AuditQuery {
     pub application_id: Option<ConnectorId>,
     pub client_type: Option<String>,
     pub since: Option<i64>,
+    /// Case-insensitive literal match over tool name, error code and connector.
+    pub q: Option<String>,
 }
 
 fn default_audit_limit() -> u32 {
     50
-}
-
-#[derive(Debug, Serialize)]
-pub struct PluginResponse {
-    pub id: String,
-    pub version: String,
-    pub namespace: String,
-    pub display_name: String,
-    pub publisher: String,
-    pub lifecycle: PluginLifecycle,
-    pub permissions: PluginPermissions,
-    pub packs: Vec<PluginPack>,
-    pub action_count: usize,
-    pub security: PluginSecurity,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct BindPluginRequest {
-    pub packs: Vec<String>,
-    /// Opaque broker references only. The API never accepts or returns
-    /// credential bytes in this field.
-    #[serde(default)]
-    pub credential_refs: BTreeMap<String, String>,
-    #[serde(default)]
-    pub connections: BTreeMap<String, veilway_plugin::PluginConnection>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AdmitPluginPackageRequest {
-    pub plugin_id: String,
-    pub artifact_digest: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UpgradePluginRequest {
-    pub artifact_digest: String,
-    /// Required when the candidate changes actions, packs or permissions.
-    /// A no-op implementation/version bump remains directly upgradeable.
-    #[serde(default)]
-    pub acknowledge_manifest_changes: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PluginUpgradePreviewResponse {
-    pub plugin_id: String,
-    pub current_version: String,
-    pub candidate_version: String,
-    pub artifact_digest: String,
-    pub security: PluginSecurity,
-    pub diff: PluginManifestDiff,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct PluginCatalogQuery {
-    /// Case-insensitive search across id, namespace, publisher, description
-    /// and categories. The catalog source remains read-only.
-    #[serde(default)]
-    pub q: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PluginCatalogInstallRequest {
-    /// The immutable artifact selected in the catalog UI. A catalog refresh
-    /// must not silently replace the version that the operator selected.
-    pub artifact_digest: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PluginCatalogResponse {
-    pub id: String,
-    pub version: String,
-    pub namespace: String,
-    pub display_name: String,
-    pub publisher: String,
-    pub description: String,
-    pub categories: Vec<String>,
-    pub artifact_digest: String,
-    pub permissions: PluginPermissions,
-    pub packs: Vec<PluginPack>,
-    pub action_count: usize,
-    /// The installed state is a separate view from catalog metadata. A
-    /// catalog entry never implies that its tools are agent-visible.
-    pub installed: Option<PluginResponse>,
-}
-
-fn plugin_response(
-    manifest: PluginManifest,
-    lifecycle: PluginLifecycle,
-    security: PluginSecurity,
-) -> PluginResponse {
-    let action_count = manifest.actions.len();
-    PluginResponse {
-        id: manifest.id,
-        version: manifest.version,
-        namespace: manifest.namespace,
-        display_name: manifest.display_name,
-        publisher: manifest.publisher,
-        lifecycle,
-        permissions: manifest.permissions,
-        packs: manifest.packs,
-        action_count,
-        security,
-    }
-}
-
-fn plugin_catalog_response(
-    entry: PluginCatalogEntry,
-    installed: Option<PluginResponse>,
-) -> PluginCatalogResponse {
-    let action_count = entry.manifest.actions.len();
-    PluginCatalogResponse {
-        id: entry.id,
-        version: entry.version,
-        namespace: entry.namespace,
-        display_name: entry.display_name,
-        publisher: entry.publisher,
-        description: entry.description,
-        categories: entry.categories,
-        artifact_digest: entry.artifact_digest,
-        permissions: entry.manifest.permissions,
-        packs: entry.manifest.packs,
-        action_count,
-        installed,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
-
-pub async fn list_plugins(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<PluginResponse>>, ApiError> {
-    let mut response = Vec::new();
-    for installation in state.plugins.installations().await {
-        response.push(plugin_response(
-            installation.manifest,
-            installation.lifecycle,
-            installation.security,
-        ));
-    }
-    Ok(Json(response))
-}
-
-/// List operator-approved catalog entries. This is discovery metadata only;
-/// it does not expose package contents as an Agent tool and does not grant a
-/// workspace binding.
-pub async fn list_plugin_catalog(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<PluginCatalogQuery>,
-) -> Result<Json<Vec<PluginCatalogResponse>>, ApiError> {
-    let request_id = request_id_from(&headers);
-    let Some(source) = &state.plugin_catalog else {
-        return Ok(Json(Vec::new()));
-    };
-    let limit = query.limit.unwrap_or(100).clamp(1, 100);
-    let installed = state.plugins.installations().await;
-    let entries = source
-        .list(query.q.as_deref())
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(Json(
-        entries
-            .into_iter()
-            .take(limit)
-            .map(|entry| {
-                let installed = installed
-                    .iter()
-                    .find(|item| item.manifest.id == entry.id)
-                    .map(|item| {
-                        plugin_response(
-                            item.manifest.clone(),
-                            item.lifecycle,
-                            item.security.clone(),
-                        )
-                    });
-                plugin_catalog_response(entry, installed)
-            })
-            .collect(),
-    ))
-}
-
-/// Install an entry selected from the operator-approved catalog. If a trusted
-/// package source is configured, the immutable artifact is admitted in the
-/// same request; otherwise the manifest is staged as unverified and remains
-/// disabled until explicit package admission.
-pub async fn install_catalog_plugin(
-    State(state): State<AppState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<PluginCatalogInstallRequest>,
-) -> Result<(axum::http::StatusCode, Json<PluginResponse>), ApiError> {
-    let request_id = request_id_from(&headers);
-    let source = state.plugin_catalog.as_ref().ok_or_else(|| {
-        ApiError::new(
-            DomainError::not_found("plugin catalog is not configured"),
-            &request_id,
-        )
-    })?;
-    let entry = source
-        .get(&plugin_id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?
-        .ok_or_else(|| {
-            ApiError::new(
-                DomainError::not_found("plugin catalog entry not found"),
-                &request_id,
-            )
-        })?;
-    if body.artifact_digest != entry.artifact_digest {
-        return Err(ApiError::new(
-            DomainError::validation("plugin catalog entry changed; refresh and select it again"),
-            &request_id,
-        ));
-    }
-    let core_contracts = state
-        .store
-        .list_tool_contracts()
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    let plugin_tool_names: std::collections::BTreeSet<String> = entry
-        .manifest
-        .actions
-        .iter()
-        .map(|action| action.tool_name(&entry.manifest.namespace))
-        .collect();
-    if core_contracts
-        .iter()
-        .any(|contract| plugin_tool_names.contains(&contract.name))
-    {
-        return Err(ApiError::new(
-            DomainError::validation("plugin action name collides with a Core tool contract"),
-            &request_id,
-        ));
-    }
-    state
-        .plugins
-        .register_manifest(entry.manifest.clone())
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-
-    if let Some(package_source) = &state.plugin_packages {
-        let package = match package_source
-            .load_verified(&entry.id, &entry.artifact_digest)
-            .await
-        {
-            Ok(package) => package,
-            Err(error) => {
-                let _ = state
-                    .plugins
-                    .quarantine_unverified(&entry.id, error.message.clone())
-                    .await;
-                return Err(ApiError::new(error, &request_id));
-            }
-        };
-        let manifests_match = serde_json::to_value(package.manifest())
-            .ok()
-            .zip(serde_json::to_value(&entry.manifest).ok())
-            .is_some_and(|(left, right)| left == right);
-        if !manifests_match {
-            let reason = "catalog manifest does not match verified package";
-            let _ = state.plugins.quarantine_unverified(&entry.id, reason).await;
-            return Err(ApiError::new(
-                DomainError::capability_denied(reason),
-                &request_id,
-            ));
-        }
-        state
-            .plugins
-            .install_verified(package)
-            .await
-            .map_err(|e| ApiError::new(e, &request_id))?;
-    }
-
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(plugin_response(
-            entry.manifest,
-            PluginLifecycle::Installed,
-            state
-                .plugins
-                .installations()
-                .await
-                .into_iter()
-                .find(|item| item.manifest.id == plugin_id)
-                .map(|item| item.security)
-                .unwrap_or_else(PluginSecurity::unverified),
-        )),
-    ))
-}
-
-/// Register manifest metadata for catalog review. This endpoint intentionally
-/// creates an unverified record: package admission must later supply signed
-/// runtime and SBOM evidence before the plugin can be enabled.
-pub async fn install_plugin(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(manifest): Json<PluginManifest>,
-) -> Result<(axum::http::StatusCode, Json<PluginResponse>), ApiError> {
-    let request_id = request_id_from(&headers);
-    let plugin_tool_names: std::collections::BTreeSet<String> = manifest
-        .actions
-        .iter()
-        .map(|action| action.tool_name(&manifest.namespace))
-        .collect();
-    let core_contracts = state
-        .store
-        .list_tool_contracts()
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    if core_contracts
-        .iter()
-        .any(|contract| plugin_tool_names.contains(&contract.name))
-    {
-        return Err(ApiError::new(
-            DomainError::validation("plugin action name collides with a Core tool contract"),
-            &request_id,
-        ));
-    }
-    state
-        .plugins
-        .register_manifest(manifest.clone())
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(plugin_response(
-            manifest,
-            PluginLifecycle::Installed,
-            PluginSecurity::unverified(),
-        )),
-    ))
-}
-
-/// Promote a staged immutable package to `verified`. The package source is
-/// configured by the server; callers cannot provide a filesystem path or a
-/// public key in this request.
-pub async fn admit_plugin_package(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<AdmitPluginPackageRequest>,
-) -> Result<(axum::http::StatusCode, Json<PluginResponse>), ApiError> {
-    let request_id = request_id_from(&headers);
-    let source = state.plugin_packages.as_ref().ok_or_else(|| {
-        ApiError::new(
-            DomainError::not_found("trusted plugin package source is not configured"),
-            &request_id,
-        )
-    })?;
-    let package = match source
-        .load_verified(&body.plugin_id, &body.artifact_digest)
-        .await
-    {
-        Ok(package) => package,
-        Err(error) => {
-            let _ = state
-                .plugins
-                .quarantine_unverified(&body.plugin_id, error.message.clone())
-                .await;
-            return Err(ApiError::new(error, &request_id));
-        }
-    };
-    let manifest = package.manifest().clone();
-    let security = package.security().clone();
-    let plugin_tool_names: std::collections::BTreeSet<String> = manifest
-        .actions
-        .iter()
-        .map(|action| action.tool_name(&manifest.namespace))
-        .collect();
-    let core_contracts = state
-        .store
-        .list_tool_contracts()
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    if core_contracts
-        .iter()
-        .any(|contract| plugin_tool_names.contains(&contract.name))
-    {
-        return Err(ApiError::new(
-            DomainError::validation("plugin action name collides with a Core tool contract"),
-            &request_id,
-        ));
-    }
-    state
-        .plugins
-        .install_verified(package)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    let lifecycle = state
-        .plugins
-        .lifecycle(&manifest.id)
-        .await
-        .unwrap_or(PluginLifecycle::Installed);
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(plugin_response(manifest, lifecycle, security)),
-    ))
-}
-
-/// Stage, health-check and activate a new immutable artifact for an existing
-/// plugin id. The previous verified revision remains available to rollback.
-pub async fn preview_plugin_upgrade(
-    State(state): State<AppState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<UpgradePluginRequest>,
-) -> Result<Json<PluginUpgradePreviewResponse>, ApiError> {
-    let request_id = request_id_from(&headers);
-    let source = state.plugin_packages.as_ref().ok_or_else(|| {
-        ApiError::new(
-            DomainError::not_found("trusted plugin package source is not configured"),
-            &request_id,
-        )
-    })?;
-    let package = source
-        .load_verified(&plugin_id, &body.artifact_digest)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    let current = state
-        .plugins
-        .installations()
-        .await
-        .into_iter()
-        .find(|installation| installation.manifest.id == plugin_id)
-        .ok_or_else(|| ApiError::new(DomainError::not_found("plugin not found"), &request_id))?;
-    let candidate_manifest = package.manifest().clone();
-    let diff = diff_plugin_manifests(&current.manifest, &candidate_manifest)
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(Json(PluginUpgradePreviewResponse {
-        plugin_id,
-        current_version: current.manifest.version,
-        candidate_version: candidate_manifest.version,
-        artifact_digest: body.artifact_digest,
-        security: package.security().clone(),
-        diff,
-    }))
-}
-
-pub async fn upgrade_plugin(
-    State(state): State<AppState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<UpgradePluginRequest>,
-) -> Result<Json<PluginResponse>, ApiError> {
-    let request_id = request_id_from(&headers);
-    let source = state.plugin_packages.as_ref().ok_or_else(|| {
-        ApiError::new(
-            DomainError::not_found("trusted plugin package source is not configured"),
-            &request_id,
-        )
-    })?;
-    let package = source
-        .load_verified(&plugin_id, &body.artifact_digest)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    let manifest = package.manifest().clone();
-    let current = state
-        .plugins
-        .installations()
-        .await
-        .into_iter()
-        .find(|installation| installation.manifest.id == plugin_id)
-        .ok_or_else(|| ApiError::new(DomainError::not_found("plugin not found"), &request_id))?;
-    let diff = diff_plugin_manifests(&current.manifest, &manifest)
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    if diff.requires_reapproval() && !body.acknowledge_manifest_changes {
-        return Err(ApiError::new(
-            DomainError::capability_denied(
-                "manifest changes require an explicit upgrade preview acknowledgement",
-            ),
-            &request_id,
-        ));
-    }
-    let plugin_tool_names: std::collections::BTreeSet<String> = manifest
-        .actions
-        .iter()
-        .map(|action| action.tool_name(&manifest.namespace))
-        .collect();
-    let core_contracts = state
-        .store
-        .list_tool_contracts()
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    if core_contracts
-        .iter()
-        .any(|contract| plugin_tool_names.contains(&contract.name))
-    {
-        return Err(ApiError::new(
-            DomainError::validation("plugin action name collides with a Core tool contract"),
-            &request_id,
-        ));
-    }
-    state
-        .plugins
-        .upgrade_verified(package)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    let installation = state
-        .plugins
-        .installations()
-        .await
-        .into_iter()
-        .find(|installation| installation.manifest.id == plugin_id)
-        .ok_or_else(|| ApiError::new(DomainError::not_found("plugin not found"), &request_id))?;
-    Ok(Json(plugin_response(
-        installation.manifest,
-        installation.lifecycle,
-        installation.security,
-    )))
-}
-
-pub async fn rollback_plugin(
-    State(state): State<AppState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<PluginResponse>, ApiError> {
-    let request_id = request_id_from(&headers);
-    state
-        .plugins
-        .rollback(&plugin_id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    let installation = state
-        .plugins
-        .installations()
-        .await
-        .into_iter()
-        .find(|installation| installation.manifest.id == plugin_id)
-        .ok_or_else(|| ApiError::new(DomainError::not_found("plugin not found"), &request_id))?;
-    Ok(Json(plugin_response(
-        installation.manifest,
-        installation.lifecycle,
-        installation.security,
-    )))
-}
-
-pub async fn plugin_health(
-    State(state): State<AppState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<PluginHealth>, ApiError> {
-    let request_id = request_id_from(&headers);
-    let health = state
-        .plugins
-        .health(&plugin_id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(Json(health))
-}
-
-pub async fn enable_plugin(
-    State(state): State<AppState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<axum::http::StatusCode, ApiError> {
-    let request_id = request_id_from(&headers);
-    state
-        .plugins
-        .enable(&plugin_id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-pub async fn disable_plugin(
-    State(state): State<AppState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<axum::http::StatusCode, ApiError> {
-    let request_id = request_id_from(&headers);
-    state
-        .plugins
-        .disable(&plugin_id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-pub async fn bind_plugin(
-    State(state): State<AppState>,
-    Path((slug, plugin_id)): Path<(String, String)>,
-    headers: HeaderMap,
-    Json(body): Json<BindPluginRequest>,
-) -> Result<axum::http::StatusCode, ApiError> {
-    let request_id = request_id_from(&headers);
-    let workspace = state
-        .store
-        .get_workspace_by_slug(&slug)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    state
-        .plugins
-        .bind_workspace_for(
-            &plugin_id,
-            PluginBinding {
-                workspace_id: workspace.id,
-                packs: body.packs,
-                credential_refs: body.credential_refs,
-                connections: body.connections,
-            },
-        )
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-pub async fn unbind_plugin(
-    State(state): State<AppState>,
-    Path((slug, plugin_id)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<axum::http::StatusCode, ApiError> {
-    let request_id = request_id_from(&headers);
-    let workspace = state
-        .store
-        .get_workspace_by_slug(&slug)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    state
-        .plugins
-        .unbind_workspace(&plugin_id, workspace.id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 pub async fn list_workspaces(
@@ -1133,9 +506,7 @@ pub async fn create_capability(
         .create_capability(&cap)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
-    // Capability changes alter the Agent-visible tool surface. Notify the
-    // MCP SSE stream, while keeping call-time policy as the source of truth.
-    state.plugins.notify_workspace_catalog_changed(ws.id);
+    state.store.notify_connection_change();
     Ok((axum::http::StatusCode::CREATED, Json(cap.into())))
 }
 
@@ -1216,14 +587,12 @@ pub async fn revoke_capability(
     let id = id
         .parse::<CapabilityId>()
         .map_err(|_| ApiError::new(DomainError::validation("invalid capability id"), request_id))?;
-    let result = state
+    state
         .store
         .revoke_capability(ws.id, id, &context)
         .await
         .map_err(|error| ApiError::new(error, request_id))?;
-    if result.newly_revoked {
-        state.plugins.notify_workspace_catalog_changed(ws.id);
-    }
+    state.store.notify_connection_change();
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1254,176 +623,6 @@ pub async fn list_capability_events(
 // Proxy rules
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-pub struct CreateProxyRuleRequest {
-    pub slug: String,
-    pub upstream_base_url: String,
-    pub allowed_methods: Vec<String>,
-    #[serde(default = "default_path_prefix")]
-    pub allowed_path_prefix: String,
-    #[serde(default)]
-    pub allowed_headers: Vec<String>,
-    pub credential_ref: String,
-    #[serde(default = "default_injection_mode")]
-    pub injection_mode: String,
-    #[serde(default)]
-    pub injection_name: Option<String>,
-    #[serde(default = "default_timeout_ms")]
-    pub timeout_ms: u32,
-    #[serde(default = "default_max_response_bytes")]
-    pub max_response_bytes: u32,
-}
-
-fn default_path_prefix() -> String {
-    "/".into()
-}
-fn default_injection_mode() -> String {
-    "bearer".into()
-}
-fn default_timeout_ms() -> u32 {
-    10_000
-}
-fn default_max_response_bytes() -> u32 {
-    1_000_000
-}
-
-#[derive(Debug, Serialize)]
-pub struct ProxyRuleResponse {
-    pub id: String,
-    pub slug: String,
-    pub upstream_base_url: String,
-    pub allowed_methods: Vec<String>,
-    pub allowed_path_prefix: String,
-    pub allowed_headers: Vec<String>,
-    pub credential_ref: String,
-    pub injection_mode: String,
-    pub injection_name: Option<String>,
-    pub timeout_ms: u32,
-    pub max_response_bytes: u32,
-}
-
-fn proxy_rule_response(r: &veilway_domain::ProxyRule) -> ProxyRuleResponse {
-    ProxyRuleResponse {
-        id: r.id.to_string(),
-        slug: r.slug.clone(),
-        upstream_base_url: r.upstream_base_url.clone(),
-        allowed_methods: r.allowed_methods.clone(),
-        allowed_path_prefix: r.allowed_path_prefix.clone(),
-        allowed_headers: r.allowed_headers.clone(),
-        credential_ref: r.credential_ref.clone(),
-        injection_mode: r.injection_mode.as_str().to_string(),
-        injection_name: r.injection_name.clone(),
-        timeout_ms: r.timeout_ms,
-        max_response_bytes: r.max_response_bytes,
-    }
-}
-
-pub async fn create_proxy_rule(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<CreateProxyRuleRequest>,
-) -> Result<(axum::http::StatusCode, Json<ProxyRuleResponse>), ApiError> {
-    let request_id = request_id_from(&headers);
-    let ws = state
-        .store
-        .get_workspace_by_slug(&slug)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-
-    validate_slug(&body.slug).map_err(|e| ApiError::new(e, &request_id))?;
-    let injection_mode =
-        veilway_domain::InjectionMode::parse(&body.injection_mode).ok_or_else(|| {
-            ApiError::new(
-                DomainError::validation("injection_mode must be bearer|header|query_param"),
-                &request_id,
-            )
-        })?;
-    if body.allowed_methods.is_empty() {
-        return Err(ApiError::new(
-            DomainError::validation("allowed_methods must not be empty"),
-            &request_id,
-        ));
-    }
-    let methods: Vec<String> = body
-        .allowed_methods
-        .iter()
-        .map(|m| m.to_ascii_uppercase())
-        .collect();
-    if methods.iter().any(|m| {
-        !matches!(
-            m.as_str(),
-            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
-        )
-    }) {
-        return Err(ApiError::new(
-            DomainError::validation("unsupported http method in allowed_methods"),
-            &request_id,
-        ));
-    }
-    let base = body.upstream_base_url.trim_end_matches('/');
-    if !(base.starts_with("https://") || base.starts_with("http://")) || base.contains(' ') {
-        return Err(ApiError::new(
-            DomainError::validation("upstream_base_url must be an http(s) origin"),
-            &request_id,
-        ));
-    }
-    if !body.allowed_path_prefix.starts_with('/') {
-        return Err(ApiError::new(
-            DomainError::validation("allowed_path_prefix must start with '/'"),
-            &request_id,
-        ));
-    }
-
-    let rule = veilway_domain::ProxyRule {
-        id: ConnectorId::new(),
-        workspace_id: ws.id,
-        slug: body.slug,
-        upstream_base_url: base.to_string(),
-        allowed_methods: methods,
-        allowed_path_prefix: body.allowed_path_prefix,
-        allowed_headers: body
-            .allowed_headers
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect(),
-        credential_ref: body.credential_ref,
-        injection_mode,
-        injection_name: body.injection_name,
-        timeout_ms: body.timeout_ms.clamp(100, 60_000),
-        max_response_bytes: body.max_response_bytes.clamp(1, 10_000_000),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    state
-        .store
-        .create_proxy_rule(&rule)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(proxy_rule_response(&rule)),
-    ))
-}
-
-pub async fn list_proxy_rules(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<ProxyRuleResponse>>, ApiError> {
-    let request_id = request_id_from(&headers);
-    let ws = state
-        .store
-        .get_workspace_by_slug(&slug)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    let rules = state
-        .store
-        .list_proxy_rules(ws.id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
-    Ok(Json(rules.iter().map(proxy_rule_response).collect()))
-}
-
 pub async fn list_audit_events(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -1436,22 +635,26 @@ pub async fn list_audit_events(
         .get_workspace_by_slug(&slug)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
+    let filter = veilway_persistence::AuditFilter {
+        limit: q.limit.min(200),
+        offset: q.offset,
+        status: q.status,
+        user_id: q.user_id,
+        application_id: q.application_id,
+        client_type: q.client_type,
+        since: q
+            .since
+            .and_then(|epoch| OffsetDateTime::from_unix_timestamp(epoch).ok()),
+        query: q.q,
+    };
     let events = state
         .store
-        .list_audit_events_filtered(
-            ws.id,
-            &veilway_persistence::AuditFilter {
-                limit: q.limit.min(200),
-                offset: q.offset,
-                status: q.status,
-                user_id: q.user_id,
-                application_id: q.application_id,
-                client_type: q.client_type,
-                since: q
-                    .since
-                    .and_then(|epoch| OffsetDateTime::from_unix_timestamp(epoch).ok()),
-            },
-        )
+        .list_audit_events_filtered(ws.id, &filter)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
+    let total = state
+        .store
+        .count_audit_events_filtered(ws.id, &filter)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
     let body: Vec<serde_json::Value> = events
@@ -1478,7 +681,7 @@ pub async fn list_audit_events(
             })
         })
         .collect();
-    Ok(Json(serde_json::json!({ "events": body })))
+    Ok(Json(serde_json::json!({ "events": body, "total": total })))
 }
 
 fn validate_slug(slug: &str) -> Result<(), DomainError> {
@@ -1553,6 +756,7 @@ pub struct UpdateSshConnectionRequest {
 
 pub async fn update_ssh_connection(
     State(state): State<AppState>,
+    actor: Option<Extension<crate::workspace_sharing::HumanActor>>,
     Path((slug, name)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<UpdateSshConnectionRequest>,
@@ -1583,6 +787,39 @@ pub async fn update_ssh_connection(
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("ssh target not found"), &request_id)
         })?;
+    // Connection-target changes are security-relevant. Record the resource id
+    // in addition to the generic management.authorized event.
+    let event = veilway_persistence::AdminAuthEvent {
+        id: uuid::Uuid::now_v7().to_string(),
+        issuer: Some(
+            actor
+                .as_ref()
+                .map_or("veilway:bootstrap", |_| "veilway:local")
+                .into(),
+        ),
+        subject: Some(
+            actor
+                .as_ref()
+                .map_or_else(|| "bootstrap".to_string(), |value| value.0.0.to_string()),
+        ),
+        session_id: None,
+        action: "application.connection_changed".to_string(),
+        outcome: "success".to_string(),
+        method: Some("PUT".to_string()),
+        route: Some(format!(
+            "/api/v1/workspaces/{{slug}}/ssh-targets/{}/connection",
+            target.id
+        )),
+        request_id: uuid::Uuid::now_v7().to_string(),
+        occurred_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        workspace_id: Some(ws.id),
+        capability_id: None,
+    };
+    state
+        .store
+        .append_admin_auth_event(&event)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
     Ok(Json(ssh_target_response(&target)))
 }
 
@@ -2010,6 +1247,7 @@ pub struct CredentialSummaryResponse {
     pub name: String,
     pub kind: String,
     pub description: Option<String>,
+    pub enabled: bool,
     pub referenced_count: usize,
     pub created_by: String,
     pub created_at: String,
@@ -2029,6 +1267,7 @@ impl From<CredentialSummary> for CredentialSummaryResponse {
             name: s.name,
             kind: s.kind.to_string(),
             description: s.description,
+            enabled: s.enabled,
             referenced_count: s.referenced_count,
             created_by: s.created_by,
             created_at: format(s.created_at),
@@ -2075,6 +1314,7 @@ pub async fn create_credential(
         workspace_id: ws.id,
         name: body.name,
         kind: body.kind,
+        enabled: true,
         description: body.description,
         created_by,
         created_at: now,
@@ -2106,6 +1346,7 @@ pub async fn list_credentials(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     headers: HeaderMap,
+    actor: Option<Extension<crate::workspace_sharing::HumanActor>>,
 ) -> Result<Json<Vec<CredentialSummaryResponse>>, ApiError> {
     let request_id = request_id_from(&headers);
     let ws = state
@@ -2114,11 +1355,24 @@ pub async fn list_credentials(
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
 
-    let list = state
+    let mut list = state
         .store
         .list_credentials(ws.id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
+    // A read-only member only needs the credentials their visible
+    // applications already bind. Unreferenced credential names remain
+    // owner/editor metadata instead of workspace-wide disclosure.
+    if let Some(Extension(actor)) = actor {
+        let role = state
+            .store
+            .require_workspace_role(ws.id, actor.0, veilway_domain::WorkspaceRole::Member)
+            .await
+            .map_err(|e| ApiError::new(e, &request_id))?;
+        if role == veilway_domain::WorkspaceRole::Member {
+            list.retain(|credential| credential.referenced_count > 0);
+        }
+    }
 
     Ok(Json(
         list.into_iter()
@@ -2131,6 +1385,7 @@ pub async fn get_credential(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, String)>,
     headers: HeaderMap,
+    actor: Option<Extension<crate::workspace_sharing::HumanActor>>,
 ) -> Result<Json<CredentialSummaryResponse>, ApiError> {
     let request_id = request_id_from(&headers);
     let ws = state
@@ -2154,8 +1409,114 @@ pub async fn get_credential(
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
+    if let Some(Extension(actor)) = actor {
+        let role = state
+            .store
+            .require_workspace_role(ws.id, actor.0, veilway_domain::WorkspaceRole::Member)
+            .await
+            .map_err(|e| ApiError::new(e, &request_id))?;
+        if role == veilway_domain::WorkspaceRole::Member && summary.referenced_count == 0 {
+            return Err(ApiError::new(
+                DomainError::not_found("credential not found"),
+                &request_id,
+            ));
+        }
+    }
 
     Ok(Json(CredentialSummaryResponse::from(summary)))
+}
+
+/// Safe dependency view used before deleting or moving a credential. It lists
+/// only applications in the caller's workspace and never returns configuration
+/// or secret material.
+pub async fn credential_usage(
+    State(state): State<AppState>,
+    Path((slug, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<CredentialUsage>, ApiError> {
+    let request_id = request_id_from(&headers);
+    let ws = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
+    let cred_id = id.parse::<CredentialId>().map_err(|_| {
+        ApiError::new(
+            DomainError::validation("invalid credential id"),
+            &request_id,
+        )
+    })?;
+    state
+        .store
+        .get_credential_summary(ws.id, cred_id)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?
+        .ok_or_else(|| {
+            ApiError::new(DomainError::not_found("credential not found"), &request_id)
+        })?;
+    let usage = state
+        .store
+        .credential_usage(ws.id, cred_id)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
+    Ok(Json(usage))
+}
+
+async fn set_credential_status(
+    state: &AppState,
+    slug: &str,
+    id: &str,
+    headers: &HeaderMap,
+    context: &veilway_persistence::AdminMutationContext,
+    enabled: bool,
+) -> Result<Json<CredentialSummaryResponse>, ApiError> {
+    let request_id = request_id_from(headers);
+    let ws = state
+        .store
+        .get_workspace_by_slug(slug)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
+    let cred_id = id.parse::<CredentialId>().map_err(|_| {
+        ApiError::new(
+            DomainError::validation("invalid credential id"),
+            &request_id,
+        )
+    })?;
+    // Local sessions always carry a user id; bootstrap/OIDC identities are
+    // platform administrators without a workspace membership row.
+    let actor = context.subject.parse::<UserId>().ok();
+    state
+        .store
+        .set_credential_enabled(ws.id, cred_id, actor, enabled)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
+    let summary = state
+        .store
+        .get_credential_summary(ws.id, cred_id)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?
+        .ok_or_else(|| {
+            ApiError::new(DomainError::not_found("credential not found"), &request_id)
+        })?;
+    Ok(Json(CredentialSummaryResponse::from(summary)))
+}
+
+pub async fn disable_credential(
+    State(state): State<AppState>,
+    Path((slug, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Extension(context): Extension<veilway_persistence::AdminMutationContext>,
+) -> Result<Json<CredentialSummaryResponse>, ApiError> {
+    set_credential_status(&state, &slug, &id, &headers, &context, false).await
+}
+
+pub async fn enable_credential(
+    State(state): State<AppState>,
+    Path((slug, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Extension(context): Extension<veilway_persistence::AdminMutationContext>,
+) -> Result<Json<CredentialSummaryResponse>, ApiError> {
+    set_credential_status(&state, &slug, &id, &headers, &context, true).await
 }
 
 pub async fn update_credential(
@@ -2220,6 +1581,7 @@ pub async fn update_credential(
         workspace_id: ws.id,
         name: updated_name,
         kind: existing.kind,
+        enabled: existing.enabled,
         description: updated_desc,
         created_by: existing.created_by,
         created_at: existing.created_at,
@@ -2281,7 +1643,7 @@ pub async fn delete_credential(
         )
     })?;
 
-    if context.issuer == "veilway:local" {
+    let outcome = if context.issuer == "veilway:local" {
         let user = context
             .subject
             .parse()
@@ -2292,17 +1654,34 @@ pub async fn delete_credential(
             .await
     } else {
         state.store.delete_credential(ws.id, cred_id).await
+    };
+    match outcome {
+        Ok(()) => Ok(axum::http::StatusCode::NO_CONTENT),
+        Err(error) if error.code == ErrorCode::CredentialInUse => {
+            // Return the visible dependency list with the refusal. The list is
+            // scoped to this workspace, so it cannot disclose another tenant's
+            // application names.
+            let usage = state
+                .store
+                .credential_usage(ws.id, cred_id)
+                .await
+                .map_err(|e| ApiError::new(e, &request_id))?;
+            Err(
+                ApiError::new(error, &request_id).with_details(serde_json::json!({
+                    "credential_id": cred_id.to_string(),
+                    "applications": usage.applications,
+                    "other_reference_count": usage.other_reference_count,
+                })),
+            )
+        }
+        Err(error) => Err(ApiError::new(error, &request_id)),
     }
-    .map_err(|e| ApiError::new(e, &request_id))?;
-
-    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 pub async fn reveal_credential(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, String)>,
     headers: HeaderMap,
-    Extension(context): Extension<veilway_persistence::AdminMutationContext>,
 ) -> Result<Json<CredentialData>, ApiError> {
     let request_id = request_id_from(&headers);
     let ws = state
@@ -2318,36 +1697,21 @@ pub async fn reveal_credential(
         )
     })?;
 
-    let res = state
+    // V1 does not expose stored credential material to any browser or Agent.
+    // Rotation is the supported recovery path; it keeps the reference and
+    // updates every dependent application on its next authentication.
+    let exists = state
         .store
-        .reveal_credential(ws.id, cred_id)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?
-        .ok_or_else(|| {
-            ApiError::new(DomainError::not_found("credential not found"), &request_id)
-        })?;
-
-    // Fail-closed audit emission: must persist before returning decrypted secret.
-    let audit_event = veilway_persistence::AdminAuthEvent {
-        id: uuid::Uuid::now_v7().to_string(),
-        issuer: Some(context.issuer.clone()),
-        subject: Some(context.subject.clone()),
-        session_id: context.session_id.clone(),
-        action: "credential.reveal".to_string(),
-        outcome: "success".to_string(),
-        method: Some("POST".to_string()),
-        route: Some(format!("/api/v1/workspaces/{slug}/credentials/{id}/reveal")),
-        request_id: request_id.clone(),
-        occurred_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-        workspace_id: Some(ws.id),
-        capability_id: None,
-    };
-
-    state
-        .store
-        .append_admin_auth_event(&audit_event)
+        .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
-
-    Ok(Json(res.1))
+    exists.ok_or_else(|| {
+        ApiError::new(DomainError::not_found("credential not found"), &request_id)
+    })?;
+    Err(ApiError::new(
+        DomainError::capability_denied(
+            "Saved credential material cannot be read or exported; rotate it instead",
+        ),
+        &request_id,
+    ))
 }

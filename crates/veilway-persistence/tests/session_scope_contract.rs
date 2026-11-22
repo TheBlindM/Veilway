@@ -70,7 +70,9 @@ async fn sqlite_mcp_only_key_cannot_issue_a_proxy_session() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_mcp_only_key_cannot_issue_a_proxy_session() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();
@@ -178,7 +180,9 @@ async fn sqlite_exchange_enforces_exact_audience_scope_sets_and_ttl_ceilings() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_exchange_enforces_exact_audience_scope_sets_and_ttl_ceilings() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();
@@ -399,7 +403,9 @@ async fn sqlite_new_keys_require_a_valid_explicit_ceiling() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_new_keys_require_a_valid_explicit_ceiling() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();
@@ -482,7 +488,9 @@ async fn key_bounds_contract(store: &DatabaseStore) {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_trusted_session_creation_rejects_invalid_lifetime() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();
@@ -496,7 +504,9 @@ async fn sqlite_validation_fails_closed_for_invalid_persisted_authorization() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_validation_fails_closed_for_invalid_persisted_authorization() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();
@@ -584,7 +594,9 @@ async fn sqlite_missing_or_corrupt_key_ceiling_cannot_issue_or_rotate() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_missing_or_corrupt_key_ceiling_cannot_issue_or_rotate() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();

@@ -20,6 +20,7 @@ const style = computed(() => {
     case 'unverified':
       return 'bg-warn/10 text-warn'
     case 'error':
+    case 'failure':
     case 'destructive':
     case 'unhealthy':
     case 'quarantined':

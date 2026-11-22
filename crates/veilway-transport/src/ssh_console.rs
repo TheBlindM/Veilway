@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
 };
 use serde::Deserialize;
@@ -94,7 +94,7 @@ pub async fn check(
 /// Run the owner-visible SSH check against the exact configuration that was
 /// loaded. First-use host trust is pinned here, then the login is verified and
 /// the result is recorded with the same configuration version. Shared by the
-/// standalone check endpoint and proposal approval so both paths behave alike.
+/// standalone check endpoint.
 pub(crate) async fn perform_check(
     state: &AppState,
     workspace_id: veilway_domain::WorkspaceId,
@@ -189,39 +189,21 @@ pub(crate) async fn perform_check(
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RestoreRequest {
-    expected_version: i64,
+pub struct ConfigurationEventQuery {
+    #[serde(default = "default_configuration_event_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
 }
-pub async fn restore(
-    State(state): State<AppState>,
-    Path((slug, name)): Path<(String, String)>,
-    Extension(context): Extension<AdminMutationContext>,
-    headers: HeaderMap,
-    Json(body): Json<RestoreRequest>,
-) -> Result<Json<SshConsoleState>, ApiError> {
-    let fail = |e| ApiError::new(e, request_id_from(&headers));
-    let ws = state
-        .store
-        .get_workspace_by_slug(&slug)
-        .await
-        .map_err(fail)?;
-    let target = state
-        .store
-        .get_ssh_target(ws.id, &name)
-        .await
-        .map_err(fail)?
-        .ok_or_else(|| fail(DomainError::not_found("SSH application not found")))?;
-    Ok(Json(
-        state
-            .store
-            .restore_ssh_access(&target, body.expected_version, &context)
-            .await
-            .map_err(fail)?,
-    ))
+
+fn default_configuration_event_limit() -> u32 {
+    50
 }
+
 pub async fn activity(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    Query(query): Query<ConfigurationEventQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let fail = |e| ApiError::new(e, request_id_from(&headers));
@@ -230,7 +212,15 @@ pub async fn activity(
         .get_workspace_by_slug(&slug)
         .await
         .map_err(fail)?;
-    Ok(Json(
-        json!({"events":state.store.list_workspace_admin_events(ws.id, 100).await.map_err(fail)?}),
-    ))
+    let events = state
+        .store
+        .list_workspace_admin_events(ws.id, query.limit.min(200), query.offset)
+        .await
+        .map_err(fail)?;
+    let total = state
+        .store
+        .count_workspace_admin_events(ws.id)
+        .await
+        .map_err(fail)?;
+    Ok(Json(json!({"events": events, "total": total})))
 }

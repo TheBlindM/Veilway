@@ -1,5 +1,9 @@
 # Agent 接入 V2.0：现有代码分析与 P0 实施方案
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
+本文记录改造前的历史方案。现行本地账号的设备接入见 [ADR-0021](adr/0021-account-bound-agent-access.md)。
+
 初审日期：2026-10-13。方案修订：2026-10-14。
 
 状态：**本文件保留改造前的第一轮分析；P0 已按此方案实现，当前实现与验证记录见 [实施记录](59-agent-onboarding-v2-implementation.md)。** 分析基于当前工作目录的源码，包含此前正在完成的凭证与真实 SSH 改动，不把原型、历史设计文档或运行中的旧二进制当成新功能的实现证据。

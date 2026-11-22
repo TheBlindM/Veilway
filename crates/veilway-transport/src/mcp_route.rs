@@ -15,7 +15,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::{BroadcastStream, IntervalStream};
+use tokio_stream::wrappers::{IntervalStream, WatchStream};
 use veilway_domain::{
     DomainError, ErrorCode, Principal, SessionId, SessionRequirement, SessionScope,
 };
@@ -124,8 +124,8 @@ pub async fn mcp_endpoint(
 
 /// Long-lived MCP notification stream. Only changes to this session's
 /// authorized Direct/Discovery catalog produce `tools/list_changed`. A
-/// periodic session check closes revoked/expired streams even when plugins
-/// remain idle; the event never contains tools, permissions or credentials.
+/// periodic session check closes revoked/expired streams while the catalog
+/// stays idle; the event never contains tools, permissions or credentials.
 pub async fn mcp_event_stream(
     State(state): State<AppState>,
     Extension(sessions): Extension<Arc<McpHttpSessions>>,
@@ -141,17 +141,7 @@ pub async fn mcp_event_stream(
         .accept(&auth.0, session_id, requested_protocol, None)
         .map_err(|error| ApiError::new(error, &request_id))?;
     let admitted_claims = auth.1;
-    // Subscribe first so changes during the initial catalog read are queued
-    // and compared against that read on the first stream poll.
-    let workspace_id = auth.0.workspace_id;
-    let changes =
-        BroadcastStream::new(state.plugins.subscribe_catalog_changes()).filter_map(move |event| {
-            match event {
-                Ok(change) if change.workspace_id.is_some_and(|id| id != workspace_id) => None,
-                // Lagged receivers must recompute to recover the visible catalog.
-                _ => Some(()),
-            }
-        });
+    let changes = WatchStream::from_changes(state.store.watch_connection_changes()).map(|_| ());
     let initial = state
         .gateway
         .visible_catalog_revision(&auth.0)

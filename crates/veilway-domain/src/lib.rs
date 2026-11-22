@@ -14,7 +14,6 @@ pub mod deploy;
 pub mod error;
 pub mod ids;
 pub mod principal;
-pub mod proposal;
 pub mod proxy_rule;
 pub mod session;
 pub mod target;
@@ -26,8 +25,23 @@ pub use agent_identity::{
     DpopCapacityLimits, DpopNonceChallenge, DpopOutcome, DpopProofReceipt, DpopPurgeResult,
     DpopReplayPolicy, JwtIssuerPolicy, JwtSessionGrant, JwtSessionIssueRequest, validate_dpop_jkt,
 };
-pub use application::{ApplicationPolicy, ApplicationSummary, SshApplicationPolicy};
-pub use audit::{AuditContext, AuditEvent, AuditResource, AuditSink, AuditStatus};
+pub use application::{
+    APPLICATION_ACTION_TIMEOUT_MAX_MS, APPLICATION_CONFIG_MAX_BYTES, APPLICATION_ICONS,
+    APPLICATION_MAX_CREDENTIAL_SLOTS, APPLICATION_MAX_NETWORK_SLOTS, APPLICATION_MAX_OPERATIONS,
+    APPLICATION_NAME_MAX, APPLICATION_OPERATION_ID_MAX, APPLICATION_SCHEMA_MAX_BYTES,
+    APPLICATION_SCHEMA_MAX_DEPTH, APPLICATION_SCHEMA_MAX_PROPERTIES, APPLICATION_TYPE_ID_MAX,
+    Application, ApplicationConnectionCheck, ApplicationConnectionState, ApplicationCredentialSlot,
+    ApplicationGroup, ApplicationGroupSummary, ApplicationNetworkSlot,
+    ApplicationOperationDeclaration, ApplicationPolicy, ApplicationShare, ApplicationSummary,
+    ApplicationType, ApplicationUi, AuthorizedConnection, ConnectionSource, NetworkBinding,
+    NetworkTransport, SshApplicationPolicy, resolve_json_pointer, schema_pointer_exists,
+    validate_application_group_name, validate_application_type_id, validate_config_schema,
+    validate_instance, validate_json_pointer, validate_operation_schema,
+};
+pub use audit::{
+    AuditContext, AuditEvent, AuditResource, AuditSink, AuditStatus, ConnectionAuditContext,
+    HttpRequestAudit,
+};
 pub use capability::{Capability, Decision, ExecutionDenied, tool_pattern_matches};
 pub use connection::{
     ConnectionProxy, ConnectionRoute, NetworkEndpoint, ParsedProxy, ProxyProtocol,
@@ -35,16 +49,16 @@ pub use connection::{
     validate_ssh_user,
 };
 pub use credential::{
-    Credential, CredentialData, CredentialKind, CredentialSummary, validate_credential_name,
+    Credential, CredentialData, CredentialKind, CredentialSummary, CredentialUsage,
+    CredentialUsageApplication, validate_credential_name,
 };
 pub use deploy::{AcrCredential, SshTarget, validate_image_ref};
-pub use error::{DomainError, ErrorCode};
+pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{
-    AgentId, CapabilityId, ClientKeyId, ConnectorId, CredentialId, InvocationId, ProposalId,
-    SessionId, ToolContractId, UserId, WorkspaceId,
+    AgentId, ApplicationGroupId, ApplicationShareId, CapabilityId, ClientKeyId, ConnectorId,
+    CredentialId, InvocationId, SessionId, ToolContractId, UserId, WorkspaceId,
 };
 pub use principal::Principal;
-pub use proposal::{ConnectionProposalStatus, SshConnectionChange, SshConnectionProposal};
 pub use proxy_rule::{InjectionMode, ProxyRule};
 pub use session::{
     AgentSession, ClientKey, ClientKeySessionPolicy, SessionIssueRequest, SessionIssuerPolicy,

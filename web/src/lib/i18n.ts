@@ -65,6 +65,19 @@ export function t(message: Message | undefined, values?: Record<string, string |
     : translated
 }
 
+export function localizeDiagnostic(message: string) {
+  const label = t(message)
+  if (
+    locale.value === 'zh-CN' &&
+    label === message &&
+    /[a-z]/i.test(message) &&
+    !/\p{Script=Han}/u.test(message)
+  ) {
+    return { label: t('Unknown error. Please try again.'), detail: message }
+  }
+  return { label, detail: '' }
+}
+
 export function formatDateTime(value: string | number): string {
   const date =
     typeof value === 'number' ? new Date(value < 1e11 ? value * 1000 : value) : new Date(value)

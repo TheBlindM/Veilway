@@ -25,7 +25,7 @@ const id = useId()
     </button>
     <div>
       <label :id="`${id}-label`" :for="id" class="text-sm font-medium text-ink">{{ label }}</label>
-      <p v-if="hint" :id="`${id}-hint`" class="mt-1 text-xs text-muted">
+      <p v-if="hint" :id="`${id}-hint`" class="field-hint text-muted">
         {{ hint }}
       </p>
     </div>

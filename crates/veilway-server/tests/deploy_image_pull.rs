@@ -233,13 +233,7 @@ async fn fixture_with_provider(
         gateway,
         authorizer,
         audit,
-        proxy: Arc::new(veilway_proxy::ProxyService::new()),
         proxy_credential: provider,
-        plugins: Arc::new(veilway_plugin::PluginRegistry::new(Arc::new(
-            veilway_plugin::MockPluginHost::new(),
-        ))),
-        plugin_packages: None,
-        plugin_catalog: None,
         admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
     };
 

@@ -1,5 +1,7 @@
 # Capability分钟配额：实施合同
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+
 日期：2026-10-09。状态：检查点29固定分钟配额已完成本地统一验收；完整审批和policy版本仍未完成。
 本计划承接P2-03，不把DPoP防重放误作业务频率限制，也不一并实现approval/policy version。
 
@@ -73,7 +75,7 @@ context明确区分 `Tool(&ToolContract)` 与 `Proxy`。成功返回已提交的
 79个suite合计 **432 passed、0 failed、69 ignored**。
 格式、全targets严格Clippy、credential无默认feature构建和server正常依赖检查均通过。
 正常依赖无Plugin SDK、应用插件或opensrv-mysql。日志前缀为 `/tmp/veilway-checkpoint29-`，
-完整汇总见 [任务计划检查点29](04-task-plan.md#29-实施检查点2026-10-09-capability固定分钟配额)。
+完整汇总见 [原生连接运行说明](84-native-connection-operations.md)。
 
 另有SQLite8项和真实PG10项仓库合同、包含真实PG取消的MCP6项、proxy15项、管理API2项，
 以及Web51单测、17项fixture Chromium和最终二进制的3项真实Chromium通过。

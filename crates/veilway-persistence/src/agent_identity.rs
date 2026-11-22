@@ -399,7 +399,7 @@ async fn lock_grant(
 }
 
 pub(crate) async fn observe_time(tx: &mut Transaction<'_, Any>) -> Result<i64, DomainError> {
-    // The clock view uses PostgreSQL clock_timestamp(), never transaction time.
+    // Historical PostgreSQL clock_timestamp() clock views are obsolete (ADR-0023).
     // SQLite executes strftime at this statement after its write lock is held.
     let row = sqlx::query("SELECT c.epoch_seconds, g.observed_epoch FROM agent_auth_clock c CROSS JOIN agent_auth_guard g WHERE g.id = 1")
         .fetch_one(&mut **tx).await.map_err(db_error)?;

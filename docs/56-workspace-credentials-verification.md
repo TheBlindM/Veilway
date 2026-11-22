@@ -1,3 +1,7 @@
+> **V1 更新（2026-10-28）**：明文揭示接口已停用，相关验证结论不再代表当前行为；当前边界见 [团队托管凭证 V1](72-team-hosted-credentials-v1.md)。
+
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 # 工作区凭证管理验收
 
 日期：2026-10-13。范围：[工作区凭证规范](55-workspace-credentials-spec.md)与

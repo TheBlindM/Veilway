@@ -60,7 +60,7 @@ async fn target_events(app: &axum::Router, path: &str) -> Value {
 
 #[tokio::test]
 async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_limits() {
-    let (app, _, _) = app().await;
+    let (app, _) = app().await;
     let slug = "revoke-admin-boundary";
     let capability = create_grant(&app, slug).await;
     let path = capability_path(slug, &capability);
@@ -413,9 +413,7 @@ async fn audit_fault_fixture() -> (
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::new(pool.clone()));
-    let (app, store, _) = app_with_existing_store_auth(
-        None,
-        None,
+    let (app, store) = app_with_existing_store_auth(
         None,
         veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
         store,

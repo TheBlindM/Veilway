@@ -100,7 +100,7 @@ struct InvocationContext<'a> {
 
 impl McpGateway {
     /// Fingerprint the Direct and Discovery contracts currently available to
-    /// this session. Plugin lifecycle events use this to avoid notifying
+    /// this session. Management changes use this to avoid notifying
     /// unrelated workspaces or agents about changes they cannot see.
     pub async fn visible_catalog_revision(
         &self,
@@ -502,23 +502,15 @@ impl McpGateway {
             _ => None,
         };
 
-        let resource = if tool_name == "applications.invoke" {
+        let resource = if tool_name == "applications.describe" {
             input
                 .get("application_id")
                 .and_then(Value::as_str)
                 .and_then(|value| value.parse().ok())
-                .zip(
-                    input
-                        .get("operation")
-                        .and_then(Value::as_str)
-                        .filter(|op| matches!(*op, "ssh.exec" | "redis.exec" | "mysql.exec")),
-                )
-                .map(
-                    |(application_id, operation)| veilway_domain::AuditResource {
-                        application_id,
-                        operation: operation.into(),
-                    },
-                )
+                .map(|application_id| veilway_domain::AuditResource {
+                    application_id,
+                    operation: "describe".into(),
+                })
         } else {
             None
         };
@@ -542,7 +534,6 @@ impl McpGateway {
                 projected,
                 contract,
                 decision,
-                audit_input,
             }) => {
                 let bytes_out = projected.to_string().len() as u64;
                 self.record_audit(
@@ -551,8 +542,6 @@ impl McpGateway {
                     Some(contract.contract_version),
                     decision.capability_id,
                     &input,
-                    Some(&projected),
-                    audit_input.as_ref(),
                     true,
                     AuditStatus::Success,
                     None,
@@ -591,8 +580,6 @@ impl McpGateway {
                     contract_version,
                     capability_id,
                     &input,
-                    None,
-                    None,
                     decision_allow,
                     if decision_allow
                         || matches!(
@@ -872,7 +859,7 @@ impl McpGateway {
                 ErrorCode::InvocationCancelled,
                 "invocation cancelled; external side effects may already have occurred",
             )),
-            result = self.executor.execute_audited(&contract, &input, principal) => result,
+            result = self.executor.execute(&contract, &input, principal) => result,
         }
         .map_err(|e| CallFailure {
             error: e,
@@ -884,18 +871,16 @@ impl McpGateway {
         })?;
 
         // 5. Project: allowlist, output-schema validation, scrub, size cap.
-        let projected =
-            ResultProjector::project(&contract, internal.result).map_err(|e| CallFailure {
-                error: e,
-                decision_allow: true,
-                capability_id: decision.capability_id,
-                contract_version: Some(contract.contract_version),
-                connector_ref: Some(contract.connector_ref.clone()),
-                implementation: contract.implementation.clone(),
-            })?;
+        let projected = ResultProjector::project(&contract, internal).map_err(|e| CallFailure {
+            error: e,
+            decision_allow: true,
+            capability_id: decision.capability_id,
+            contract_version: Some(contract.contract_version),
+            connector_ref: Some(contract.connector_ref.clone()),
+            implementation: contract.implementation.clone(),
+        })?;
 
         Ok(CallOutcome {
-            audit_input: internal.audit_input,
             projected,
             contract,
             decision,
@@ -910,8 +895,6 @@ impl McpGateway {
         contract_version: Option<u32>,
         capability_id: Option<veilway_domain::CapabilityId>,
         input: &Value,
-        output: Option<&Value>,
-        audit_input: Option<&Value>,
         decision_allow: bool,
         status: AuditStatus,
         error_code: Option<ErrorCode>,
@@ -945,11 +928,7 @@ impl McpGateway {
             implementation,
             occurred_at: time::OffsetDateTime::now_utc(),
         };
-        if let Err(e) = self
-            .audit
-            .record_execution(event, audit_input.unwrap_or(input), output)
-            .await
-        {
+        if let Err(e) = self.audit.record(event).await {
             // Audit failure must not crash the data path, but it is logged.
             tracing::error!(error = %e, "failed to record audit event");
         }
@@ -957,7 +936,6 @@ impl McpGateway {
 }
 
 struct CallOutcome {
-    audit_input: Option<Value>,
     projected: Value,
     contract: veilway_domain::ToolContract,
     decision: veilway_domain::Decision,

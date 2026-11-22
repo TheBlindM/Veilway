@@ -1,3 +1,5 @@
+//! Obsolete PostgreSQL control-plane test support, retained as history (ADR-0023).
+#![allow(dead_code)]
 //! Real PostgreSQL failures exercised through the public management HTTP API.
 //!
 //! SQL below is exclusively fixture-owned fault injection: a trigger rejects or
@@ -160,7 +162,7 @@ async fn postgres_app(
         },
     )
     .unwrap();
-    let (app, store, _) = app_with_existing_store_auth(None, None, None, auth, store).await;
+    let (app, store) = app_with_existing_store_auth(None, auth, store).await;
     (app, store)
 }
 
@@ -206,13 +208,17 @@ async fn create_workspace(
 }
 
 #[tokio::test]
-#[ignore = "starts an owned Docker PostgreSQL fixture and injects an audit INSERT error"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn failed_authorization_audit_prevents_workspace_creation() {
     authorization_audit_contract(false).await;
 }
 
 #[tokio::test]
-#[ignore = "starts an owned Docker PostgreSQL fixture and stalls one audit action"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn stalled_authorization_audit_returns_500_without_creating_a_workspace() {
     authorization_audit_contract(true).await;
 }
@@ -241,7 +247,9 @@ async fn authorization_audit_contract(stall: bool) {
 }
 
 #[tokio::test]
-#[ignore = "starts an owned Docker PostgreSQL fixture and stalls one audit action"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn stalled_completion_audit_preserves_the_committed_201_response() {
     let database = Postgres::start().await;
     let fixture = provider::Fixture::start().await;
@@ -265,7 +273,9 @@ async fn stalled_completion_audit_preserves_the_committed_201_response() {
 }
 
 #[tokio::test]
-#[ignore = "starts an owned Docker PostgreSQL fixture and stalls one audit action"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn stalled_logout_completion_audit_preserves_revocation_and_204() {
     let database = Postgres::start().await;
     let fixture = provider::Fixture::start().await;
@@ -308,13 +318,17 @@ async fn stalled_logout_completion_audit_preserves_revocation_and_204() {
 }
 
 #[tokio::test]
-#[ignore = "starts an owned Docker PostgreSQL fixture and injects an audit INSERT error"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn failed_login_completion_audit_never_issues_an_administrator_cookie() {
     login_audit_contract(false).await;
 }
 
 #[tokio::test]
-#[ignore = "starts an owned Docker PostgreSQL fixture and stalls one audit action"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn stalled_login_completion_audit_returns_without_issuing_a_cookie() {
     login_audit_contract(true).await;
 }

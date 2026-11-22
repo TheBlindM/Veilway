@@ -1,5 +1,7 @@
 # Agent Session audience、scope 与期限的 HTTP 验收
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。旧 PostgreSQL schema、双库契约、Docker fixture 和显式启用命令仅为历史记录，不作为当前运行指引或验收门禁。当前只维护 SQLite，上游 PostgreSQL 原生代理不受影响。
+
 日期：2026-10-09。范围：固定资源 audience、key 签发上限、Agent 入口及 SSE 到期。
 局部验证及最终冻结源码的统一工作区出口已通过；首轮预检超时的未决根因仍保留。
 仓库与迁移见 [31](31-agent-session-persistence-verification.md)，前端与真实浏览器见
@@ -86,7 +88,7 @@ Plugin SDK 或 `opensrv-mysql`。最新服务二进制的真实 Chromium suite �
 首轮全量在 `runtime_preflight` 的即时 shell fixture 出现一次 3 秒预检超时，10 passed /
 1 failed；随后同一二进制单项 50 次与完整 suite 10 次对照均通过，最终全量重跑通过。
 没有修改源码、放宽 timeout 或增加自动重试；尚无同次失败的阶段证据，不能宣称根因
-已修复或与历史插件加载波动同源，详见 [启动调查](10-plugin-runtime-startup-diagnostics.md)。
+已修复或与历史插件加载波动同源，详见 [原生连接运行说明](84-native-connection-operations.md)。
 既有 `russh` future-incompatibility 提示仍保留。
 
 日志为 `/tmp/veilway-checkpoint27-workspace-final.log`、

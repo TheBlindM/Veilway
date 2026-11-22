@@ -134,10 +134,7 @@ fn validate_url(
             let literal_loopback = host
                 .and_then(|host| host.parse::<std::net::IpAddr>().ok())
                 .is_some_and(|host| host.is_loopback());
-            let loopback_listener = listen_addr
-                .parse::<std::net::SocketAddr>()
-                .is_ok_and(|address| address.ip().is_loopback());
-            if super::boolean_env("VEILWAY_DEV_MODE")? && literal_loopback && loopback_listener {
+            if literal_loopback && super::development_http_listener(listen_addr)? {
                 Ok(())
             } else {
                 Err(invalid())

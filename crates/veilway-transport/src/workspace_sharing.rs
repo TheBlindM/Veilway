@@ -1,11 +1,11 @@
-//! Workspace management policy. Human membership never implies Agent execution.
+//! Space roles govern configuration and membership management; members use applications through their enrolled devices.
 use crate::{
     AppState,
     error::{ApiError, request_id_from},
 };
 use axum::{
     Extension, Json,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
@@ -17,49 +17,10 @@ pub struct HumanActor(pub UserId);
 fn permission_denied() -> DomainError {
     DomainError::capability_denied("This change requires the workspace owner")
 }
-fn decode_target_name(raw: &str) -> String {
-    url::form_urlencoded::parse(format!("name={}", raw.replace('+', "%2B")).as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_default()
-}
-async fn own_credential(
-    s: &AppState,
-    workspace: WorkspaceId,
-    user: UserId,
-    reference: &str,
-) -> Result<(), DomainError> {
-    let id = reference
-        .strip_prefix("cred_")
-        .and_then(|v| v.parse::<CredentialId>().ok())
-        .ok_or_else(permission_denied)?;
-    let summary = s
-        .store
-        .get_credential_summary(workspace, id)
-        .await?
-        .ok_or_else(permission_denied)?;
-    if summary.material_owner_id != Some(user) {
-        return Err(permission_denied());
-    }
-    Ok(())
-}
-async fn own_route_credentials(
-    s: &AppState,
-    workspace: WorkspaceId,
-    user: UserId,
-    reference: &str,
-    route: &ConnectionRoute,
-) -> Result<(), DomainError> {
-    own_credential(s, workspace, user, reference).await?;
-    if let Some(proxy) = &route.proxy
-        && let Some(reference) = &proxy.credential_ref
-    {
-        own_credential(s, workspace, user, reference).await?;
-    }
-    for jump in &route.jump_hosts {
-        own_credential(s, workspace, user, &jump.credential_ref).await?;
-    }
-    Ok(())
+fn not_a_local_account() -> DomainError {
+    DomainError::capability_denied(
+        "Joining shared workspaces requires a local account; single sign-on accounts join by administrator action",
+    )
 }
 pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<(), DomainError> {
     let uri = r
@@ -70,7 +31,7 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
     let path = uri.path();
     let method = r.method().as_str().to_owned();
     let read = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-    if path == "/api/v1/workspaces" || path == "/api/v1/workspaces/invitations/accept" {
+    if path == "/api/v1/workspaces" || path == "/api/v1/workspace-discovery" {
         return Ok(());
     }
     if let Some(rest) = path.strip_prefix("/api/v1/workspaces/") {
@@ -78,130 +39,71 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
         if slug.is_empty() || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(permission_denied());
         }
+        if tail == "join" && method == "POST" {
+            // Any signed-in account may redeem a code or ask a discoverable
+            // workspace to let it in; the repository re-checks both doors.
+            return Ok(());
+        }
         let ws = s.store.get_workspace_by_slug(slug).await?;
         let role = s
             .store
-            .require_workspace_role(ws.id, user, WorkspaceRole::Viewer)
+            .require_workspace_role(ws.id, user, WorkspaceRole::Member)
             .await?;
         r.extensions_mut().insert(ws.id);
         if role == WorkspaceRole::Owner {
             return Ok(());
         }
+        // The invite code and pending requests are owner-only, including reads.
+        if tail == "profile"
+            || tail == "join-settings"
+            || tail == "invite-code"
+            || tail == "join-requests"
+            || tail.starts_with("join-requests/")
+        {
+            return Err(permission_denied());
+        }
         if read {
-            if tail == "invitations" {
-                return Err(permission_denied());
-            }
             return Ok(());
         }
-        if role != WorkspaceRole::Editor {
-            return Err(permission_denied());
-        }
-        if tail == "credentials" && method == "POST" {
+        // The repository checks the installation's account before revocation.
+        if method == "POST" && tail.starts_with("installations/") && tail.ends_with("/revoke") {
             return Ok(());
         }
-        if let Some(id) = tail.strip_prefix("credentials/")
-            && !id.contains('/')
-            && matches!(method.as_str(), "PUT" | "DELETE")
-        {
-            let credential = id
-                .parse::<CredentialId>()
-                .map_err(|_| permission_denied())?;
-            let summary = s
-                .store
-                .get_credential_summary(ws.id, credential)
-                .await?
-                .ok_or_else(permission_denied)?;
-            if summary.material_owner_id != Some(user) || summary.referenced_count > 0 {
-                return Err(permission_denied());
-            }
+        if !role.can_edit() {
+            return Err(DomainError::capability_denied(
+                "Editing permission is required",
+            ));
+        }
+        // Editors maintain application connections and their same-space
+        // credentials directly. Space membership and ownership remain Owner-only.
+        let resource = tail.split('/').next().unwrap_or_default();
+        if matches!(
+            resource,
+            "applications"
+                | "application-groups"
+                | "ssh-targets"
+                | "mysql-targets"
+                | "redis-targets"
+                | "credentials"
+        ) {
             return Ok(());
         }
-        if tail == "ssh-connection-proposals" && method == "POST" {
-            return Ok(());
-        }
-        if let Some(rest) = tail.strip_prefix("ssh-connection-proposals/") {
-            let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
-            if !id.is_empty() && !id.contains('/') && method == "POST" && action == "cancel" {
-                // The handler checks that the author or owner is cancelling.
-                return Ok(());
-            }
-            return Err(permission_denied());
-        }
-        let creating = tail == "ssh-targets" && method == "POST";
-        let Some(target_tail) = tail.strip_prefix("ssh-targets/").or(creating.then_some("")) else {
-            return Err(permission_denied());
-        };
-        let (name, action) = target_tail.split_once('/').unwrap_or((target_tail, ""));
-        if !creating
-            && !matches!(
-                (method.as_str(), action),
-                ("PUT", "") | ("PUT", "connection") | ("POST", "check") | ("DELETE", "")
-            )
-        {
-            return Err(permission_denied());
-        }
-        let target = if creating {
-            None
-        } else {
-            Some(
-                s.store
-                    .get_ssh_target(ws.id, &decode_target_name(name))
-                    .await?
-                    .ok_or_else(permission_denied)?,
-            )
-        };
-        let own = if let Some(target) = &target {
-            s.store.resource_created_by(ws.id, target.id, user).await?
-        } else {
-            true
-        };
-        if method == "DELETE" {
-            if !own {
-                return Err(permission_denied());
-            }
-            return Ok(());
-        }
-        let body = std::mem::replace(r.body_mut(), axum::body::Body::empty());
-        let raw = axum::body::to_bytes(body, 160 * 1024)
-            .await
-            .map_err(|_| DomainError::validation("Request is too large"))?;
-        let value: Value = serde_json::from_slice(&raw)
-            .map_err(|_| DomainError::validation("Invalid application update"))?;
-        if creating {
-            let input: crate::admin::CreateSshTargetRequest = serde_json::from_value(value.clone())
-                .map_err(|_| DomainError::validation("Invalid application details"))?;
-            own_route_credentials(
-                s,
-                ws.id,
-                user,
-                &input.credential_ref,
-                &input.connection_route,
-            )
-            .await?;
-        } else {
-            if !action.is_empty() || method != "PUT" {
-                return Err(permission_denied());
-            }
-            let object = value.as_object().ok_or_else(permission_denied)?;
-            if object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "name" | "description" | "expected_version"))
-            {
-                return Err(permission_denied());
-            }
-        }
-        *r.body_mut() = axum::body::Body::from(raw);
-        return Ok(());
+        return Err(permission_denied());
     }
     if path.starts_with("/api/v1/device-enrollments/") {
         return Ok(());
     } // repository checks actual enrollment scope
     let account = s.store.local_user(user).await?;
-    if read && path == "/api/v1/session-policy"
+    let application_types = read
+        && (path == "/api/v1/application-types" || path.starts_with("/api/v1/application-types/"));
+    if application_types
+        || read && path == "/api/v1/session-policy"
+        // Every signed-in human owns their own account security settings;
+        // these routes never name a workspace and never widen its role.
+        || path == "/api/v1/account"
+        || path.starts_with("/api/v1/account/")
         || account.platform_admin
-            && (path.starts_with("/api/v1/plugins")
-                || path.starts_with("/api/v1/plugin-catalog")
-                || path.starts_with("/api/v1/users")
+            && (path.starts_with("/api/v1/users")
                 || path.starts_with("/api/v1/settings"))
     {
         return Ok(());
@@ -210,36 +112,160 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Invite {
-    email: String,
-    role: WorkspaceRole,
+pub struct ProfileInput {
+    pub display_name: String,
+    pub description: String,
 }
-pub async fn invite(
+
+pub async fn get_profile(
     State(s): State<AppState>,
     Path(slug): Path<String>,
     Extension(actor): Extension<HumanActor>,
     h: HeaderMap,
-    Json(b): Json<Invite>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let fail = |e| ApiError::new(e, request_id_from(&h));
     let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
-    let token = crate::admin_auth::random_token();
-    let i = s
+    let profile = s
         .store
-        .create_workspace_invitation(
+        .workspace_profile(ws.id, actor.0)
+        .await
+        .map_err(fail)?;
+    Ok(Json(json!(profile)))
+}
+
+pub async fn update_profile(
+    State(s): State<AppState>,
+    Path(slug): Path<String>,
+    Extension(actor): Extension<HumanActor>,
+    h: HeaderMap,
+    Json(b): Json<ProfileInput>,
+) -> Result<Json<Value>, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&h));
+    let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
+    let profile = s
+        .store
+        .update_workspace_profile(ws.id, actor.0, &b.display_name, &b.description)
+        .await
+        .map_err(fail)?;
+    Ok(Json(json!(profile)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinSettingsInput {
+    pub require_approval: bool,
+    pub discoverable: bool,
+    pub member_limit: i64,
+    pub link_ttl_seconds: i64,
+    pub invite_role: WorkspaceRole,
+    pub version: i64,
+}
+
+pub async fn get_join_settings(
+    State(s): State<AppState>,
+    Path(slug): Path<String>,
+    Extension(actor): Extension<HumanActor>,
+    h: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&h));
+    let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
+    let settings = s
+        .store
+        .workspace_join_settings(ws.id, actor.0)
+        .await
+        .map_err(fail)?;
+    Ok(Json(json!(settings)))
+}
+
+pub async fn update_join_settings(
+    State(s): State<AppState>,
+    Path(slug): Path<String>,
+    Extension(actor): Extension<HumanActor>,
+    h: HeaderMap,
+    Json(b): Json<JoinSettingsInput>,
+) -> Result<Json<Value>, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&h));
+    let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
+    let settings = s
+        .store
+        .update_workspace_join_settings(
             ws.id,
             actor.0,
-            &b.email,
-            b.role,
-            &hash_token(&token),
-            604800,
+            JoinSettingsUpdate {
+                require_approval: b.require_approval,
+                discoverable: b.discoverable,
+                member_limit: b.member_limit,
+                link_ttl_seconds: b.link_ttl_seconds,
+                invite_role: b.invite_role,
+                version: b.version,
+            },
         )
         .await
         .map_err(fail)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"invitation":i,"token":token})),
-    ))
+    Ok(Json(json!(settings)))
+}
+
+/// Invite codes are short, typed by hand and rotated often. 64 bits of OS
+/// randomness keeps guessing out of reach once combined with rate limiting.
+fn new_invite_code() -> String {
+    let mut bytes = [0u8; 8];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub async fn rotate_invite_code(
+    State(s): State<AppState>,
+    Path(slug): Path<String>,
+    Extension(actor): Extension<HumanActor>,
+    h: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&h));
+    let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
+    let settings = s
+        .store
+        .rotate_workspace_invite_code(ws.id, actor.0, &new_invite_code())
+        .await
+        .map_err(fail)?;
+    Ok(Json(json!(settings)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinInput {
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// Redeem an invite code for this workspace, or ask a discoverable workspace to
+/// let the caller in. Approval policy decides between membership and a request.
+pub async fn join(
+    State(s): State<AppState>,
+    Path(slug): Path<String>,
+    actor: Option<Extension<HumanActor>>,
+    h: HeaderMap,
+    Json(b): Json<JoinInput>,
+) -> Result<Json<Value>, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&h));
+    let actor = actor
+        .map(|Extension(actor)| actor)
+        .ok_or_else(|| fail(not_a_local_account()))?;
+    let outcome = match b.code.as_deref().filter(|code| !code.trim().is_empty()) {
+        Some(code) => {
+            let preview = s.store.preview_invite_code(code).await.map_err(fail)?;
+            if preview.workspace_slug != slug {
+                return Err(fail(DomainError::not_found(
+                    "Invitation code does not belong to this workspace",
+                )));
+            }
+            s.store.join_with_code(code, actor.0).await.map_err(fail)?
+        }
+        None => s
+            .store
+            .request_workspace_join(&slug, actor.0)
+            .await
+            .map_err(fail)?,
+    };
+    Ok(Json(json!(outcome)))
 }
 
 pub async fn list_members(
@@ -310,7 +336,7 @@ pub async fn remove_member(
             actor.0,
             target,
             b.version,
-            WorkspaceRole::Viewer,
+            WorkspaceRole::Member,
             false,
         )
         .await
@@ -318,22 +344,23 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn list_invitations(
+pub async fn list_join_requests(
     State(s): State<AppState>,
     Path(slug): Path<String>,
+    Extension(actor): Extension<HumanActor>,
     h: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let fail = |e| ApiError::new(e, request_id_from(&h));
     let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
-    let invitations = s
+    let requests = s
         .store
-        .list_workspace_invitations(ws.id)
+        .list_join_requests(ws.id, actor.0)
         .await
         .map_err(fail)?;
-    Ok(Json(json!(invitations)))
+    Ok(Json(json!(requests)))
 }
 
-pub async fn cancel_invitation(
+pub async fn approve_join_request(
     State(s): State<AppState>,
     Path((slug, id)): Path<(String, String)>,
     Extension(actor): Extension<HumanActor>,
@@ -342,82 +369,49 @@ pub async fn cancel_invitation(
     let fail = |e| ApiError::new(e, request_id_from(&h));
     let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
     s.store
-        .cancel_workspace_invitation(ws.id, actor.0, &id)
+        .decide_join_request(ws.id, actor.0, &id, true)
         .await
         .map_err(fail)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AcceptInvitationInput {
-    pub invitation_token: String,
-}
-
-pub async fn accept_invitation(
+pub async fn reject_join_request(
     State(s): State<AppState>,
+    Path((slug, id)): Path<(String, String)>,
     Extension(actor): Extension<HumanActor>,
     h: HeaderMap,
-    Json(b): Json<AcceptInvitationInput>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let fail = |e| ApiError::new(e, request_id_from(&h));
-    let hash = crate::local_accounts::invitation_hash(&b.invitation_token).map_err(fail)?;
-    let member = s
-        .store
-        .accept_workspace_invitation(&hash, actor.0)
-        .await
-        .map_err(fail)?;
-    Ok((StatusCode::OK, Json(json!(member))))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperationsInput {
-    operations: Vec<String>,
-}
-pub async fn grant_operations(
-    State(s): State<AppState>,
-    Path((slug, user, application)): Path<(String, UserId, ConnectorId)>,
-    Extension(actor): Extension<HumanActor>,
-    h: HeaderMap,
-    Json(input): Json<OperationsInput>,
 ) -> Result<StatusCode, ApiError> {
     let fail = |e| ApiError::new(e, request_id_from(&h));
-    let workspace = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
+    let ws = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
     s.store
-        .grant_member_application_operations(
-            workspace.id,
-            actor.0,
-            user,
-            application,
-            &input.operations,
-        )
+        .decide_join_request(ws.id, actor.0, &id, false)
         .await
         .map_err(fail)?;
     Ok(StatusCode::NO_CONTENT)
 }
-pub async fn member_applications(
+
+#[derive(Deserialize)]
+pub struct DiscoveryQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+pub async fn discover_workspaces(
     State(s): State<AppState>,
-    Path((slug, user)): Path<(String, UserId)>,
+    actor: Option<Extension<HumanActor>>,
     h: HeaderMap,
+    Query(query): Query<DiscoveryQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let fail = |e| ApiError::new(e, request_id_from(&h));
-    let workspace = s.store.get_workspace_by_slug(&slug).await.map_err(fail)?;
-    let mut result = Vec::new();
-    for app in s
+    let actor = actor
+        .map(|Extension(actor)| actor)
+        .ok_or_else(|| fail(not_a_local_account()))?;
+    let workspaces = s
         .store
-        .list_applications(workspace.id)
+        .discover_workspaces(actor.0, query.q.as_deref().unwrap_or_default())
         .await
-        .map_err(fail)?
-    {
-        let operations = s
-            .store
-            .member_application_operations(workspace.id, user, app.id)
-            .await
-            .map_err(fail)?;
-        result.push(json!({"application_id":app.id,"name":app.name,"operations":operations,"available_operations":app.operations}));
-    }
-    Ok(Json(json!(result)))
+        .map_err(fail)?;
+    Ok(Json(json!(workspaces)))
 }
 
 #[derive(Deserialize)]

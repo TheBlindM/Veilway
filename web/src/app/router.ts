@@ -32,8 +32,8 @@ const router = createRouter({
       : []),
     {
       path: '/join',
-      name: 'invitation',
-      component: () => import('../features/login/LoginPage.vue'),
+      name: 'join',
+      component: () => import('../features/login/JoinPage.vue'),
       meta: { public: true },
     },
     {
@@ -50,6 +50,11 @@ const router = createRouter({
       path: '/applications',
       name: 'applications',
       component: () => import('../features/applications/ApplicationsPage.vue'),
+    },
+    {
+      path: '/applications/new',
+      name: 'new-application',
+      component: () => import('../features/applications/NewApplicationPage.vue'),
     },
     {
       path: '/workspaces',
@@ -82,14 +87,14 @@ const router = createRouter({
       component: () => import('../features/usage/ActivityPage.vue'),
     },
     {
-      path: '/plugins',
-      name: 'plugins',
-      component: () => import('../features/plugins/PluginsPage.vue'),
-    },
-    {
       path: '/users',
       name: 'users',
       component: () => import('../features/users/UsersPage.vue'),
+    },
+    {
+      path: '/settings/security',
+      name: 'account-security',
+      component: () => import('../features/settings/SecurityPage.vue'),
     },
     {
       path: '/settings',

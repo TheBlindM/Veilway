@@ -1,16 +1,21 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useLocale, type Locale } from '../../lib/i18n'
+import BaseSelect from './BaseSelect.vue'
 const { locale, setLocale } = useLocale()
+const options = computed(() => [
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'en', label: 'English' },
+])
 </script>
 
 <template>
-  <select
-    :value="locale"
-    aria-label="Language / 语言"
-    class="h-9 shrink-0 cursor-pointer rounded-lg border border-line bg-surface-1 px-2 text-xs font-semibold text-ink"
-    @change="setLocale(($event.target as HTMLSelectElement).value as Locale)"
-  >
-    <option value="zh-CN" lang="zh-CN">简体中文</option>
-    <option value="en" lang="en">English</option>
-  </select>
+  <BaseSelect
+    class="w-[112px]"
+    :model-value="locale"
+    :options="options"
+    :aria-label="'Language / 语言'"
+    compact
+    @update:model-value="setLocale(String($event ?? 'en') as Locale)"
+  />
 </template>

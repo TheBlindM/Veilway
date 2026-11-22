@@ -93,7 +93,9 @@ macro_rules! paired_contract {
             $contract(&url).await;
         }
         #[tokio::test]
-        #[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+        // Obsolete PostgreSQL control-plane contract; see ADR-0023.
+        #[cfg(any())]
+        #[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
         async fn $pg() {
             let pg = postgres::Postgres::start().await;
             $contract(&pg.url).await;
@@ -108,7 +110,9 @@ async fn sqlite_two_pools_cannot_exceed_the_selected_grant_budget_or_fall_back()
     selected_grant_contract(&url).await;
 }
 #[tokio::test]
-#[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_two_pools_cannot_exceed_the_selected_grant_budget_or_fall_back() {
     let pg = postgres::Postgres::start().await;
     selected_grant_contract(&pg.url).await;
@@ -731,6 +735,8 @@ async fn workspace_wait_contract(url: &str) {
     }
 }
 
+// Obsolete PostgreSQL-only fixture helper (ADR-0023).
+#[cfg(any())]
 async fn wait_for_postgres_lock(pool: &sqlx::AnyPool, query_fragment: &str) {
     for _ in 0..100 {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1")
@@ -744,7 +750,9 @@ async fn wait_for_postgres_lock(pool: &sqlx::AnyPool, query_fragment: &str) {
 }
 
 #[tokio::test]
-#[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_selected_capability_and_usage_waits_recheck_time_without_fallback() {
     let pg = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&pg.url).await.unwrap();
@@ -906,6 +914,8 @@ async fn postgres_selected_capability_and_usage_waits_recheck_time_without_fallb
     }
 }
 
+// Obsolete PostgreSQL-only fixture helper (ADR-0023).
+#[cfg(any())]
 fn resource_contract() -> ToolContract {
     ToolContract {
         id: ToolContractId::new(),
@@ -931,7 +941,9 @@ fn resource_contract() -> ToolContract {
 }
 
 #[tokio::test]
-#[ignore = "uses an owned pinned PostgreSQL Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_selected_grant_reloads_all_policy_fields_after_lock_wait() {
     let pg = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&pg.url).await.unwrap();

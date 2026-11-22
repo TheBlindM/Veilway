@@ -1,5 +1,7 @@
 # 管理员 OIDC HTTP 链路
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。状态：HTTP/持久化/提供器/真实浏览器本地闭环及冻结源码的统一工作区验证均已通过。
 
 对应 [ADR-0005](adr/0005-administrator-oidc.md)、P2-01 与 D-005。身份提供器、数据库和浏览器证据分别见 [26](26-oidc-provider-verification.md)、[27](27-admin-identity-store-verification.md)、[28](28-admin-oidc-web-verification.md)。这不是全项目生产验收。
@@ -57,7 +59,7 @@ cargo test -p veilway-transport --locked --test http_api oidc_audit_postgres -- 
 
 冻结源码后，`cargo test --workspace --locked --quiet` 最终退出 0：**358 passed / 0 failed / 38 ignored**，日志 `/tmp/veilway-checkpoint26-workspace-final.log`。`cargo fmt --all -- --check`、全 targets 严格 Clippy 和 credential 无 HTTP feature 构建均通过。最新服务二进制的两项真实浏览器测试再次通过（8.9 秒），日志 `/tmp/veilway-checkpoint26-live-final.log`。Core 正常依赖树仍无应用插件、SDK 或协议测试库。
 
-首轮全量曾在既有容器 owner 测试发现 fork→exec 继承持锁描述符的竞态；诊断后在最后一个 owner 引用析构时显式解锁，保留活动恢复/清理工作的 Arc 生命周期。最终全量包含 **11 项**恢复回归，另两项真实 Docker SIGKILL 恢复与 Host 退出清理已单独通过，测试容器无残留。首轮失败日志保留在 `/tmp/veilway-checkpoint26-workspace-first.log`；根因、红绿及独立审查见[容器恢复验收](15-container-recovery-verification.md)。
+首轮全量曾在既有容器 owner 测试发现 fork→exec 继承持锁描述符的竞态；诊断后在最后一个 owner 引用析构时显式解锁，保留活动恢复/清理工作的 Arc 生命周期。最终全量包含 **11 项**恢复回归，另两项真实 Docker SIGKILL 恢复与 Host 退出清理已单独通过，测试容器无残留。首轮失败日志保留在 `/tmp/veilway-checkpoint26-workspace-first.log`；根因、红绿及独立审查见[原生连接运行说明](84-native-connection-operations.md)。
 
 38 项默认 ignored 不代表全部已执行；本轮真实 PostgreSQL、Docker 等显式验收分别按上述记录计数。既有 `russh 0.54.5` future-incompatibility 提示仍保留。CI 定义包含 PG 仓库及上述故障用例，尚未远程运行；本轮没有重建产品镜像。
 

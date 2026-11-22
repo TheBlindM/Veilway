@@ -305,9 +305,7 @@ async fn removing_an_identity_mapping_invalidates_its_existing_cookie_without_da
             .unwrap()
             .is_some()
     );
-    let (reconfigured, _, _) = app_with_existing_store_auth(
-        None,
-        None,
+    let (reconfigured, _) = app_with_existing_store_auth(
         None,
         auth(&fixture, &["different-administrator"]),
         store.clone(),
@@ -449,14 +447,8 @@ async fn authentication_database_failure_returns_500_instead_of_anonymous_succes
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::new(pool.clone()));
-    let (app, _, _) = app_with_existing_store_auth(
-        None,
-        None,
-        None,
-        auth(&fixture, &["admin-subject-001"]),
-        store,
-    )
-    .await;
+    let (app, _) =
+        app_with_existing_store_auth(None, auth(&fixture, &["admin-subject-001"]), store).await;
     let cookie = authenticated_cookie(&app, &fixture).await;
     pool.close().await;
     for path in ["/api/v1/auth/session", "/api/v1/workspaces"] {

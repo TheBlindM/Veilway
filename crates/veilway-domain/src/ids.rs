@@ -66,8 +66,12 @@ define_id!(
 );
 define_id!(CredentialId, "Unique identifier of a Credential.");
 define_id!(
-    ProposalId,
-    "Unique identifier of an application change proposal."
+    ApplicationGroupId,
+    "Unique identifier of a workspace application group."
+);
+define_id!(
+    ApplicationShareId,
+    "Unique identifier of an application share into a shared space."
 );
 
 define_id!(UserId, "Unique identifier of a human User.");

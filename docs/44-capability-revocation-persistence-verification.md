@@ -1,5 +1,7 @@
 # Capability幂等撤销：持久化验收
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。旧 PostgreSQL schema、双库契约、Docker fixture 和显式启用命令仅为历史记录，不作为当前运行指引或验收门禁。当前只维护 SQLite，上游 PostgreSQL 原生代理不受影响。
+
 日期：2026-10-09。状态：检查点30持久化合同及聚合回归已通过；
 HTTP、MCP、浏览器及统一出口由主任务单独记录。
 合同依据：[生命周期计划](43-capability-lifecycle-plan.md)及[ADR-0009](adr/0009-capability-revocation.md)。

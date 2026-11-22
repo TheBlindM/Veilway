@@ -28,7 +28,7 @@ fn private_code() -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartInput {
-    workspace: String,
+    workspace: Option<String>,
     registration_id: String,
     device_name: String,
     client_name: String,
@@ -72,15 +72,22 @@ pub async fn start(
             "Device public key does not match its possession proof",
         )));
     }
-    if matches!(state.admin_auth, crate::admin_auth::AdminAuth::Local(_)) && input.user_id.is_none()
-    {
-        return Err(fail(DomainError::validation(
-            "Copy the Agent configuration for your signed-in account from the console",
-        )));
-    }
+    let workspace_slug = match (&state.admin_auth, input.user_id, input.workspace) {
+        (crate::admin_auth::AdminAuth::Local(_), Some(user), None) => format!("ws-{user}"),
+        (
+            crate::admin_auth::AdminAuth::Bootstrap(_) | crate::admin_auth::AdminAuth::Oidc(_),
+            None,
+            Some(workspace),
+        ) => workspace,
+        _ => {
+            return Err(fail(DomainError::validation(
+                "Copy the Agent configuration from the console",
+            )));
+        }
+    };
     let workspace = state
         .store
-        .get_workspace_by_slug(&input.workspace)
+        .get_workspace_by_slug(&workspace_slug)
         .await
         .map_err(|_| {
             fail(DomainError::auth_required(
@@ -215,7 +222,6 @@ pub struct LookupInput {
 #[serde(deny_unknown_fields)]
 pub struct ApproveInput {
     expected_version: i64,
-    application_ids: Vec<ConnectorId>,
     ttl_days: Option<u32>,
 }
 #[derive(Deserialize)]
@@ -229,31 +235,18 @@ pub async fn lookup(
     axum::Extension(actor): axum::Extension<veilway_persistence::AdminMutationContext>,
     headers: HeaderMap,
     Json(input): Json<LookupInput>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<DeviceEnrollment>, ApiError> {
     let fail = |e| ApiError::new(e, request_id_from(&headers));
     if input.user_code.len() > 32 {
         return Err(fail(DomainError::validation("Invalid pairing code")));
     }
-    let enrollment = state
-        .store
-        .lookup_device_enrollment(&input.user_code, &actor)
-        .await
-        .map_err(fail)?;
-    let mut value = serde_json::to_value(&enrollment).map_err(|_| fail(DomainError::internal()))?;
-    if actor.issuer == "veilway:local" {
-        let user = actor
-            .subject
-            .parse::<UserId>()
-            .map_err(|_| fail(DomainError::internal()))?;
-        let role = state
+    Ok(Json(
+        state
             .store
-            .require_workspace_role(enrollment.workspace_id, user, WorkspaceRole::Viewer)
+            .lookup_device_enrollment(&input.user_code, &actor)
             .await
-            .map_err(fail)?;
-        value["reviewer_role"] =
-            serde_json::to_value(role).map_err(|_| fail(DomainError::internal()))?;
-    }
-    Ok(Json(value))
+            .map_err(fail)?,
+    ))
 }
 pub async fn approve(
     State(state): State<AppState>,
@@ -266,13 +259,7 @@ pub async fn approve(
     Ok(Json(
         state
             .store
-            .decide_device_enrollment(
-                &id,
-                input.expected_version,
-                Some(input.application_ids),
-                input.ttl_days,
-                &actor,
-            )
+            .decide_device_enrollment(&id, input.expected_version, true, input.ttl_days, &actor)
             .await
             .map_err(fail)?,
     ))
@@ -288,7 +275,7 @@ pub async fn reject(
     Ok(Json(
         state
             .store
-            .decide_device_enrollment(&id, input.expected_version, None, None, &actor)
+            .decide_device_enrollment(&id, input.expected_version, false, None, &actor)
             .await
             .map_err(fail)?,
     ))
@@ -429,39 +416,6 @@ pub async fn token(
     ))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApplicationsInput {
-    expected_version: i64,
-    application_ids: Vec<ConnectorId>,
-}
-pub async fn update_applications(
-    State(state): State<AppState>,
-    Path((slug, id)): Path<(String, AgentId)>,
-    axum::Extension(actor): axum::Extension<veilway_persistence::AdminMutationContext>,
-    headers: HeaderMap,
-    Json(input): Json<ApplicationsInput>,
-) -> Result<Json<Installation>, ApiError> {
-    let fail = |e| ApiError::new(e, request_id_from(&headers));
-    let ws = state
-        .store
-        .get_workspace_by_slug(&slug)
-        .await
-        .map_err(fail)?;
-    Ok(Json(
-        state
-            .store
-            .update_installation_applications(
-                ws.id,
-                id,
-                input.expected_version,
-                input.application_ids,
-                &actor,
-            )
-            .await
-            .map_err(fail)?,
-    ))
-}
 pub async fn sessions(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, AgentId)>,

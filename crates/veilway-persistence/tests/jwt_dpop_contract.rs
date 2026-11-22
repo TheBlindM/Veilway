@@ -71,7 +71,9 @@ async fn sqlite_bound_session_requires_nonce_and_consumes_each_proof_once() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_bound_session_requires_nonce_and_consumes_each_proof_once() {
     let postgres = postgres::Postgres::start().await;
     let pool = connect_and_migrate(&postgres.url).await.unwrap();
@@ -270,7 +272,9 @@ macro_rules! paired_contract {
             $contract(pool).await;
         }
         #[tokio::test]
-        #[ignore = "uses an owned PostgreSQL 17 Docker fixture; --pull=never"]
+        // Obsolete PostgreSQL control-plane contract; see ADR-0023.
+        #[cfg(any())]
+        #[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
         async fn $postgres() {
             let pg = postgres::Postgres::start().await;
             let pool = connect_and_migrate(&pg.url).await.unwrap();
@@ -864,7 +868,9 @@ async fn sqlite_independent_process_replay_and_waited_deadlines() {
     process_and_wait_contract(&url).await;
 }
 #[tokio::test]
-#[ignore = "uses an owned PostgreSQL 17 Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_independent_process_replay_and_waited_deadlines() {
     let pg = postgres::Postgres::start().await;
     process_and_wait_contract(&pg.url).await;
@@ -1055,7 +1061,9 @@ async fn sqlite_real_pre_dpop_schema_upgrade_preserves_history() {
     upgrade_contract(&url, "migrations", 16).await;
 }
 #[tokio::test]
-#[ignore = "uses an owned PostgreSQL 17 Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_real_pre_dpop_schema_upgrade_preserves_history() {
     let pg = postgres::Postgres::start().await;
     upgrade_contract(&pg.url, "migrations-postgres", 6).await;
@@ -1549,7 +1557,9 @@ async fn sqlite_concurrent_capacity_admission_is_bounded() {
     concurrent_capacity_contract(&url).await;
 }
 #[tokio::test]
-#[ignore = "uses an owned PostgreSQL 17 Docker fixture; --pull=never"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_concurrent_capacity_admission_is_bounded() {
     let pg = postgres::Postgres::start().await;
     concurrent_capacity_contract(&pg.url).await;

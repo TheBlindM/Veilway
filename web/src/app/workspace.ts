@@ -12,13 +12,25 @@ let generation = 0
 let pending: Promise<void> | null = null
 export const workspaceState = readonly(state)
 export const currentWorkspace = computed(() => state.workspaces.find((w) => w.slug === state.slug))
-export const canEditWorkspace = computed(
+/**
+ * The personal scope is not a user-facing shared space. Registered accounts
+ * use the generated `ws-<userId>` workspace; legacy deployments fall back to
+ * the oldest workspace so the console still has an internal owner scope.
+ */
+export const personalWorkspace = computed(
   () =>
-    authState.mode !== 'local' || ['owner', 'editor'].includes(currentWorkspace.value?.role || ''),
+    state.workspaces.find((workspace) => workspace.slug.startsWith('ws-')) ?? state.workspaces[0],
 )
-export const ownsWorkspace = computed(
-  () => authState.mode !== 'local' || currentWorkspace.value?.role === 'owner',
-)
+export function canEditScope(workspace: Workspace | undefined): boolean {
+  return authState.mode !== 'local' || ['owner', 'editor'].includes(workspace?.role ?? '')
+}
+export function ownsScope(workspace: Workspace | undefined): boolean {
+  return authState.mode !== 'local' || workspace?.role === 'owner'
+}
+export function rememberWorkspace(workspace: Workspace) {
+  state.workspaces = [...state.workspaces.filter((entry) => entry.id !== workspace.id), workspace]
+}
+
 export function selectWorkspace(slug: string) {
   if (!state.workspaces.some((w) => w.slug === slug)) return
   state.slug = slug
@@ -52,8 +64,10 @@ export function refreshWorkspaces(): Promise<void> {
         /* no saved scope */
       }
       state.workspaces = workspaces
+      const personal =
+        workspaces.find((workspace) => workspace.slug.startsWith('ws-')) ?? workspaces[0]
       state.slug =
-        workspaces.find((w) => w.slug === (state.slug || saved))?.slug ?? workspaces[0]?.slug ?? ''
+        workspaces.find((w) => w.slug === (state.slug || saved))?.slug ?? personal?.slug ?? ''
     } catch (error) {
       if (version === generation)
         state.error = error instanceof ApiError ? error.message : 'Unable to load workspaces.'

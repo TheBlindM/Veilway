@@ -1,7 +1,7 @@
 //! Authenticated encryption for credential secret materials using AES-256-GCM.
 //!
 //! Plaintext secrets are strictly held in `CredentialData` in memory and are encrypted
-//! at rest before insertion into SQLite or PostgreSQL.
+//! at rest before insertion into SQLite.
 
 use aes_gcm::{
     Aes256Gcm,
@@ -214,4 +214,40 @@ pub fn decrypt_credential(
     let data: CredentialData =
         serde_json::from_slice(&plaintext).map_err(|_| DomainError::internal())?;
     Ok(data)
+}
+
+/// Seal an opaque secret (for example a TOTP seed) with the store master key.
+///
+/// Nonces are fresh for every call. The caller must persist both the
+/// ciphertext and the nonce; neither value is logged or returned by the API.
+pub fn seal_secret(
+    master_key: &MasterKey,
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), DomainError> {
+    if plaintext.is_empty() || plaintext.len() > 4096 {
+        return Err(DomainError::validation("invalid secret length"));
+    }
+    let cipher = Aes256Gcm::new(GenericArray::from_slice(master_key.as_bytes()));
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let ciphertext = cipher
+        .encrypt(GenericArray::from_slice(&nonce), plaintext)
+        .map_err(|_| DomainError::internal())?;
+    Ok((ciphertext, nonce.to_vec()))
+}
+
+/// Open a secret sealed by [`seal_secret`]. A wrong key or tampered ciphertext
+/// fails closed without exposing which condition failed.
+pub fn open_secret(
+    master_key: &MasterKey,
+    ciphertext: &[u8],
+    nonce: &[u8],
+) -> Result<Vec<u8>, DomainError> {
+    if nonce.len() != 12 || ciphertext.len() > 8192 {
+        return Err(DomainError::internal());
+    }
+    let cipher = Aes256Gcm::new(GenericArray::from_slice(master_key.as_bytes()));
+    cipher
+        .decrypt(GenericArray::from_slice(nonce), ciphertext)
+        .map_err(|_| DomainError::internal())
 }

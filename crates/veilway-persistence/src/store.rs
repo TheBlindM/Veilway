@@ -9,15 +9,11 @@ use veilway_domain::validate_dpop_jkt;
 use veilway_domain::{
     AcrCredential, Agent, AgentSession, AuditEvent, AuditStatus, Capability, ClientKey,
     ClientKeySessionPolicy, ContractStatus, Credential, CredentialData, CredentialId,
-    CredentialKind, CredentialSummary, DomainError, ErrorCode, Idempotency,
-    ImplementationProvenance, InjectionMode, MysqlTarget, Principal, ProxyRule, RedisTarget, Risk,
-    SessionIssueRequest, SessionIssuerPolicy, SessionRequirement, SessionScope, SessionStatus,
-    SideEffect, SshTarget, ToolContract, ValidatedSession, Workspace, ids::*,
-    validate_session_audience, validate_session_scopes,
-};
-use veilway_plugin::{
-    PluginBinding, PluginLifecycle, PluginManifest, PluginRevision, PluginSecurity, PluginSnapshot,
-    PluginStateStore,
+    CredentialKind, CredentialSummary, CredentialUsage, CredentialUsageApplication, DomainError,
+    ErrorCode, Idempotency, ImplementationProvenance, InjectionMode, MysqlTarget, Principal,
+    ProxyRule, RedisTarget, Risk, SessionIssueRequest, SessionIssuerPolicy, SessionRequirement,
+    SessionScope, SessionStatus, SideEffect, SshTarget, ToolContract, ValidatedSession, Workspace,
+    ids::*, validate_session_audience, validate_session_scopes,
 };
 use veilway_policy::{CapabilityStore, ExecutionContext, ExecutionDenied, Intent};
 
@@ -38,6 +34,49 @@ pub(crate) fn fmt_time(t: &OffsetDateTime) -> String {
 fn parse_time(s: &str) -> OffsetDateTime {
     OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+/// Shared predicate for filtered audit listings and their totals. Parameter 7
+/// is the escaped free-text pattern; keep the bind order in both query builders
+/// below in sync with these placeholders.
+const AUDIT_FILTER_PREDICATE: &str = "workspace_id=$1 AND (connection_session_id IS NULL OR connection_phase='rejected') AND (CAST($2 AS TEXT) IS NULL OR status=$2) AND (CAST($3 AS TEXT) IS NULL OR snapshot_user_id=$3) AND (CAST($4 AS TEXT) IS NULL OR snapshot_application_id=$4) AND (CAST($5 AS TEXT) IS NULL OR snapshot_client_type=$5) AND (CAST($6 AS TEXT) IS NULL OR occurred_at>=$6) AND (CAST($7 AS TEXT) IS NULL OR lower(tool_name) LIKE lower($7) ESCAPE '\\' OR lower(COALESCE(error_code,'')) LIKE lower($7) ESCAPE '\\' OR lower(COALESCE(connector_ref,'')) LIKE lower($7) ESCAPE '\\')";
+
+fn validate_audit_filter(filter: &crate::AuditFilter) -> Result<(), DomainError> {
+    if !(1..=200).contains(&filter.limit)
+        || filter.offset > 100_000
+        || filter
+            .client_type
+            .as_ref()
+            .is_some_and(|v| v.len() > 64 || v.chars().any(char::is_control))
+    {
+        return Err(DomainError::validation("Invalid audit filter"));
+    }
+    Ok(())
+}
+
+/// Escape LIKE wildcards so an operator searches for literal text. `None` means
+/// the caller did not ask for a text filter (or only sent whitespace).
+fn audit_query_pattern(filter: &crate::AuditFilter) -> Result<Option<String>, DomainError> {
+    let Some(raw) = filter.query.as_deref() else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(DomainError::validation("Invalid audit filter"));
+    }
+    let mut pattern = String::with_capacity(trimmed.len() + 2);
+    pattern.push('%');
+    for ch in trimmed.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    Ok(Some(pattern))
 }
 
 pub(crate) fn client_key_from_row(r: sqlx::any::AnyRow) -> Result<ClientKey, DomainError> {
@@ -150,24 +189,12 @@ pub(crate) async fn insert_client_key(
     Ok(())
 }
 
-/// Allocate under the installation row lock, independent of wall-clock time.
-async fn next_revision_sequence(
-    tx: &mut sqlx::Transaction<'_, Any>,
-    plugin_id: &str,
-) -> Result<i64, DomainError> {
-    sqlx::query_scalar(
-        "SELECT COALESCE(MAX(activation_sequence), 0) + 1 FROM plugin_revisions WHERE plugin_id = $1",
-    )
-    .bind(plugin_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db_err)
-}
-
 #[derive(Clone)]
 pub struct DatabaseStore {
     pub(crate) pool: Pool<Any>,
     pub(crate) master_key: Option<MasterKey>,
+    connection_changes: tokio::sync::watch::Sender<()>,
+    connection_audit_failures: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DatabaseStore {
@@ -176,6 +203,8 @@ impl DatabaseStore {
         Self {
             pool,
             master_key: None,
+            connection_changes: tokio::sync::watch::channel(()).0,
+            connection_audit_failures: Default::default(),
         }
     }
 
@@ -183,7 +212,23 @@ impl DatabaseStore {
         Self {
             pool,
             master_key: Some(master_key),
+            connection_changes: tokio::sync::watch::channel(()).0,
+            connection_audit_failures: Default::default(),
         }
+    }
+
+    pub fn watch_connection_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.connection_changes.subscribe()
+    }
+
+    pub fn notify_connection_change(&self) {
+        self.connection_changes.send_replace(());
+    }
+
+    pub fn record_connection_audit_failure(&self) -> u64 {
+        self.connection_audit_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
     }
 
     fn master_key(&self) -> Result<&MasterKey, DomainError> {
@@ -196,33 +241,6 @@ impl DatabaseStore {
     pub async fn ping(&self) -> bool {
         sqlx::query("SELECT 1").fetch_one(&self.pool).await.is_ok()
     }
-
-    /// Serialize changes to one plugin before reading its current revision.
-    /// PostgreSQL's default READ COMMITTED isolation does not serialize an
-    /// initial SELECT: concurrent upgrades could otherwise leave two active
-    /// revisions and lose the immediate rollback predecessor. A no-op UPDATE
-    /// takes the row's write lock and works on both supported databases.
-    async fn begin_plugin_change(
-        &self,
-        plugin_id: &str,
-    ) -> Result<sqlx::Transaction<'_, Any>, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let updated = sqlx::query(
-            "UPDATE plugin_installations SET updated_at = updated_at WHERE plugin_id = $1",
-        )
-        .bind(plugin_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if updated.rows_affected() == 0 {
-            return Err(DomainError::not_found("plugin not found"));
-        }
-        Ok(tx)
-    }
-
-    // ------------------------------------------------------------------
-    // Workspaces & agents
-    // ------------------------------------------------------------------
 
     pub async fn create_workspace(&self, ws: &Workspace) -> Result<(), DomainError> {
         sqlx::query(
@@ -393,7 +411,7 @@ impl DatabaseStore {
     }
 
     /// Lock before reading so exchange, rotation, and revocation serialize on
-    /// both PostgreSQL READ COMMITTED and SQLite. Never lock only in memory:
+    /// SQLite transactions. Never lock only in memory:
     /// multiple gateway processes may share this database.
     async fn lock_client_key(
         &self,
@@ -748,45 +766,6 @@ impl DatabaseStore {
         if !crate::capability_quota::lock_workspace(&mut tx, t.workspace_id).await? {
             return Err(DomainError::not_found("Workspace is unavailable"));
         }
-        if let Some(user) = creator
-            && crate::workspace_members::member_role_tx(&mut tx, t.workspace_id, user).await?
-                == veilway_domain::WorkspaceRole::Editor
-        {
-            let mut references = vec![t.credential_ref.as_str()];
-            if let Some(proxy) = &t.connection_route.proxy
-                && let Some(reference) = &proxy.credential_ref
-            {
-                references.push(reference);
-            }
-            references.extend(
-                t.connection_route
-                    .jump_hosts
-                    .iter()
-                    .map(|jump| jump.credential_ref.as_str()),
-            );
-            for reference in references {
-                let credential = reference
-                    .strip_prefix("cred_")
-                    .and_then(|id| id.parse::<CredentialId>().ok())
-                    .ok_or_else(|| {
-                        DomainError::capability_denied("Only your sealed credentials may be used")
-                    })?;
-                let owner: Option<String> = sqlx::query_scalar(
-                    "SELECT material_owner_id FROM credentials WHERE workspace_id=$1 AND id=$2",
-                )
-                .bind(t.workspace_id.to_string())
-                .bind(credential.to_string())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?
-                .flatten();
-                if owner != Some(user.to_string()) {
-                    return Err(DomainError::capability_denied(
-                        "Only your sealed credentials may be used",
-                    ));
-                }
-            }
-        }
         validate_local_references(
             &mut tx,
             t.workspace_id,
@@ -818,6 +797,46 @@ impl DatabaseStore {
             state.phase = "draft".into();
             crate::ssh_console::save_state(&mut tx, t, &state).await?;
         }
+        let console = crate::ssh_console::load_state(&mut tx, t).await?;
+        let connection_state = match console.phase.as_str() {
+            "ready" => veilway_domain::ApplicationConnectionState::Connected {
+                checked_config_version: 1,
+                checked_at: console
+                    .checked_at
+                    .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
+                    .unwrap_or_else(OffsetDateTime::now_utc),
+                message: Some("SSH connection check passed".into()),
+            },
+            "draft" => veilway_domain::ApplicationConnectionState::Draft,
+            _ => veilway_domain::ApplicationConnectionState::Migrated {
+                migrated_at: OffsetDateTime::now_utc(),
+                message: Some("migrated legacy SSH application".into()),
+            },
+        };
+        crate::applications::project_legacy_application_tx(
+            &mut tx,
+            "ssh",
+            t.id,
+            t.workspace_id,
+            &t.name,
+            serde_json::json!({
+                "host": t.host,
+                "port": t.port,
+                "user": t.user,
+                "authentication": t.authentication.as_str(),
+                "host_key_sha256": t.host_key_sha256,
+                "connection_route": serde_json::to_value(&t.connection_route).unwrap_or(serde_json::Value::Null),
+                "image_repo_allowlist": t.image_repo_allowlist,
+                "description": t.description,
+            }),
+            &t.credential_ref,
+            &t.host,
+            t.port,
+            connection_state,
+            creator,
+            t.created_at,
+        )
+        .await?;
         if let Some(user) = creator {
             sqlx::query("INSERT INTO workspace_resource_creators(workspace_id,resource_id,user_id) VALUES($1,$2,$3)").bind(t.workspace_id.to_string()).bind(t.id.to_string()).bind(user.to_string()).execute(&mut *tx).await.map_err(db_err)?;
         }
@@ -831,6 +850,13 @@ impl DatabaseStore {
         name: &str,
     ) -> Result<(), DomainError> {
         let mut tx = self.begin_credential_change(workspace_id).await?;
+        let target_id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
+                .bind(workspace_id.to_string())
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
         sqlx::query("DELETE FROM ssh_application_policies WHERE workspace_id = $1 AND target_id IN (SELECT id FROM ssh_targets WHERE workspace_id = $1 AND name = $2)")
             .bind(workspace_id.to_string()).bind(name).execute(&mut *tx).await.map_err(db_err)?;
         let res = sqlx::query("DELETE FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
@@ -842,6 +868,10 @@ impl DatabaseStore {
 
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("ssh target not found"));
+        }
+        if let Some(id) = target_id {
+            let id = id.parse().map_err(|_| DomainError::internal())?;
+            crate::applications::remove_legacy_application_tx(&mut tx, workspace_id, id).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(())
@@ -903,6 +933,17 @@ impl DatabaseStore {
         .execute(&mut *tx).await.map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("ssh target not found"));
+        }
+        let current = sqlx::query("SELECT id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
+            .bind(workspace_id.to_string())
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if let Some(row) = current {
+            let target = row_to_ssh_target(row)?;
+            let state = crate::ssh_console::load_state(&mut tx, &target).await?;
+            crate::applications::sync_legacy_ssh_application_tx(&mut tx, &target, &state).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(())
@@ -1021,30 +1062,15 @@ impl DatabaseStore {
                 "SSH configuration changed; refresh before saving",
             ));
         }
-        // An editor patch changes only metadata. Preserve connection material from the
-        // locked row, even if the owner changed it after HTTP admission.
-        let metadata_target;
-        let target = if let Some(user) = user {
+        if let Some(user) = user {
             let role =
                 crate::workspace_members::member_role_tx(&mut *tx, workspace_id, user).await?;
-            if role == veilway_domain::WorkspaceRole::Viewer {
+            if !role.can_edit() {
                 return Err(DomainError::capability_denied(
                     "Editing permission is required",
                 ));
             }
-            if role == veilway_domain::WorkspaceRole::Editor {
-                metadata_target = SshTarget {
-                    name: target.name.clone(),
-                    description: target.description.clone(),
-                    ..old.clone()
-                };
-                &metadata_target
-            } else {
-                target
-            }
-        } else {
-            target
-        };
+        }
         crate::ssh_console::invalidate(&mut *tx, &old, target).await?;
         validate_local_references(
             &mut *tx,
@@ -1088,6 +1114,8 @@ impl DatabaseStore {
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("ssh target not found"));
         }
+        let state = crate::ssh_console::load_state(tx, target).await?;
+        crate::applications::sync_legacy_ssh_application_tx(tx, target, &state).await?;
         Ok(())
     }
 
@@ -1151,6 +1179,33 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        crate::applications::project_legacy_application_tx(
+            &mut tx,
+            "redis",
+            t.id,
+            t.workspace_id,
+            &t.name,
+            serde_json::json!({
+                "host": t.connection.endpoint.host,
+                "port": t.connection.endpoint.port,
+                "key_prefix": t.connection.key_prefix,
+                "database": t.connection.database,
+                "tls": t.connection.tls,
+                "tls_ca_ref": t.connection.tls_ca_ref,
+                "tls_client_identity_ref": t.connection.tls_client_identity_ref,
+                "route": serde_json::to_value(&t.connection.route).unwrap_or(serde_json::Value::Null),
+            }),
+            &t.credential_ref,
+            &t.connection.endpoint.host,
+            t.connection.endpoint.port,
+            veilway_domain::ApplicationConnectionState::Migrated {
+                migrated_at: OffsetDateTime::now_utc(),
+                message: Some("created through the legacy Redis endpoint".into()),
+            },
+            None,
+            t.created_at,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -1186,14 +1241,7 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "DELETE FROM member_application_grants WHERE workspace_id = $1 AND application_id = $2",
-        )
-        .bind(&workspace)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+
         sqlx::query(
             "DELETE FROM workspace_resource_creators WHERE workspace_id = $1 AND resource_id = $2",
         )
@@ -1211,6 +1259,12 @@ impl DatabaseStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("application not found"));
         }
+        crate::applications::remove_legacy_application_tx(
+            &mut tx,
+            workspace_id,
+            id.parse().map_err(|_| DomainError::internal())?,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -1258,6 +1312,32 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        crate::applications::project_legacy_application_tx(
+            &mut tx,
+            "mysql",
+            t.id,
+            t.workspace_id,
+            &t.name,
+            serde_json::json!({
+                "host": t.connection.endpoint.host,
+                "port": t.connection.endpoint.port,
+                "database": t.connection.database,
+                "tls": t.connection.tls,
+                "tls_ca_ref": t.connection.tls_ca_ref,
+                "tls_client_identity_ref": t.connection.tls_client_identity_ref,
+                "route": serde_json::to_value(&t.connection.route).unwrap_or(serde_json::Value::Null),
+            }),
+            &t.credential_ref,
+            &t.connection.endpoint.host,
+            t.connection.endpoint.port,
+            veilway_domain::ApplicationConnectionState::Migrated {
+                migrated_at: OffsetDateTime::now_utc(),
+                message: Some("created through the legacy MySQL endpoint".into()),
+            },
+            None,
+            t.created_at,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -1293,14 +1373,7 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "DELETE FROM member_application_grants WHERE workspace_id = $1 AND application_id = $2",
-        )
-        .bind(&workspace)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+
         sqlx::query(
             "DELETE FROM workspace_resource_creators WHERE workspace_id = $1 AND resource_id = $2",
         )
@@ -1318,6 +1391,12 @@ impl DatabaseStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("application not found"));
         }
+        crate::applications::remove_legacy_application_tx(
+            &mut tx,
+            workspace_id,
+            id.parse().map_err(|_| DomainError::internal())?,
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -1630,12 +1709,22 @@ impl DatabaseStore {
     // ------------------------------------------------------------------
 
     pub async fn record_audit(&self, event: &AuditEvent) -> Result<(), DomainError> {
+        let connection = event
+            .context
+            .as_ref()
+            .and_then(|context| context.connection.as_ref())
+            .filter(|_| event.tool_name.contains(".connection."));
+        let phase = connection.and_then(|_| event.tool_name.rsplit('.').next());
+        let source = connection.map(|connection| match &connection.source {
+            veilway_domain::ConnectionSource::Personal { .. } => "personal",
+            veilway_domain::ConnectionSource::Shared { .. } => "shared",
+        });
         sqlx::query(
             "INSERT INTO audit_events (id, workspace_id, agent_id, session_id, run_id, mcp_request_id,
                                        tool_name, contract_version, capability_id, normalized_input_hash,
                                        decision_allow, status, error_code, latency_ms, bytes_in, bytes_out,
-                                       connector_ref, occurred_at, implementation_json,context_json,snapshot_user_id,snapshot_application_id,snapshot_client_type)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,$20,$21,$22,$23)",
+                                       connector_ref, occurred_at, implementation_json,context_json,snapshot_user_id,snapshot_application_id,snapshot_client_type, connection_session_id, connection_phase, connection_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,$20,$21,$22,$23,$24,$25,$26)",
         )
         .bind(event.id.to_string())
         .bind(event.workspace_id.to_string())
@@ -1667,6 +1756,9 @@ impl DatabaseStore {
         .bind(event.context.as_ref().and_then(|c|c.user_id).map(|id|id.to_string()))
         .bind(event.context.as_ref().and_then(|c|c.application_id).map(|id|id.to_string()))
         .bind(event.context.as_ref().and_then(|c|c.client_type.clone()))
+        .bind(connection.map(|connection| connection.id.to_string()))
+        .bind(phase)
+        .bind(source)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1692,28 +1784,22 @@ impl DatabaseStore {
         workspace_id: WorkspaceId,
         filter: &crate::AuditFilter,
     ) -> Result<Vec<AuditEvent>, DomainError> {
-        if !(1..=200).contains(&filter.limit)
-            || filter.offset > 100_000
-            || filter
-                .client_type
-                .as_ref()
-                .is_some_and(|v| v.len() > 64 || v.chars().any(char::is_control))
-        {
-            return Err(DomainError::validation("Invalid audit filter"));
-        }
-        let rows = sqlx::query(
+        validate_audit_filter(filter)?;
+        let pattern = audit_query_pattern(filter)?;
+        let rows = sqlx::query(&format!(
             "SELECT id, workspace_id, agent_id, session_id, run_id, mcp_request_id, tool_name,
                     contract_version, capability_id, normalized_input_hash, decision_allow, status,
                     error_code, latency_ms, bytes_in, bytes_out, connector_ref, occurred_at,
                     implementation_json,context_json
-             FROM audit_events WHERE workspace_id=$1 AND (CAST($2 AS TEXT) IS NULL OR status=$2) AND (CAST($3 AS TEXT) IS NULL OR snapshot_user_id=$3) AND (CAST($4 AS TEXT) IS NULL OR snapshot_application_id=$4) AND (CAST($5 AS TEXT) IS NULL OR snapshot_client_type=$5) AND (CAST($6 AS TEXT) IS NULL OR occurred_at>=$6) ORDER BY occurred_at DESC,id DESC LIMIT $7 OFFSET $8",
-        )
+             FROM audit_events WHERE {AUDIT_FILTER_PREDICATE} ORDER BY occurred_at DESC,id DESC LIMIT $8 OFFSET $9",
+        ))
         .bind(workspace_id.to_string())
         .bind(filter.status.as_ref().map(|status|status.as_str()))
         .bind(filter.user_id.map(|id|id.to_string()))
         .bind(filter.application_id.map(|id|id.to_string()))
         .bind(&filter.client_type)
         .bind(filter.since.map(|time|fmt_time(&time)))
+        .bind(pattern.as_deref())
         .bind(i64::from(filter.limit)).bind(i64::from(filter.offset))
         .fetch_all(&self.pool)
         .await
@@ -1756,6 +1842,31 @@ impl DatabaseStore {
                     }),
             })
             .collect())
+    }
+
+    /// Total rows matching the same filter as `list_audit_events_filtered` so
+    /// callers can show page counts without over-fetching the event bodies.
+    pub async fn count_audit_events_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        filter: &crate::AuditFilter,
+    ) -> Result<u64, DomainError> {
+        validate_audit_filter(filter)?;
+        let pattern = audit_query_pattern(filter)?;
+        let count: i64 = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM audit_events WHERE {AUDIT_FILTER_PREDICATE}"
+        ))
+        .bind(workspace_id.to_string())
+        .bind(filter.status.as_ref().map(|status| status.as_str()))
+        .bind(filter.user_id.map(|id| id.to_string()))
+        .bind(filter.application_id.map(|id| id.to_string()))
+        .bind(&filter.client_type)
+        .bind(filter.since.map(|time| fmt_time(&time)))
+        .bind(pattern.as_deref())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(count.max(0) as u64)
     }
 
     // ------------------------------------------------------------------
@@ -1841,8 +1952,8 @@ impl DatabaseStore {
             None
         };
         sqlx::query(
-            "INSERT INTO credentials (id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at,material_owner_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,$11)",
+            "INSERT INTO credentials (id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at,material_owner_id,enabled,owner_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,$11,$12,$13)",
         )
         .bind(cred.id.to_string())
         .bind(cred.workspace_id.to_string())
@@ -1854,6 +1965,8 @@ impl DatabaseStore {
         .bind(&cred.created_by)
         .bind(fmt_time(&cred.created_at))
         .bind(fmt_time(&cred.updated_at))
+        .bind(material_owner.clone())
+        .bind(i64::from(cred.enabled))
         .bind(material_owner)
         .execute(&self.pool)
         .await
@@ -1867,7 +1980,7 @@ impl DatabaseStore {
         workspace_id: WorkspaceId,
     ) -> Result<Vec<CredentialSummary>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, workspace_id, name, kind, description, created_by, created_at, updated_at,material_owner_id
+            "SELECT id, workspace_id, name, kind, description, created_by, created_at, updated_at,material_owner_id,enabled
              FROM credentials
              WHERE workspace_id = $1
              ORDER BY created_at DESC",
@@ -1881,9 +1994,7 @@ impl DatabaseStore {
         for r in rows {
             let id_str: String = r.try_get(0).map_err(db_err)?;
             let cred_id: CredentialId = id_str.parse().map_err(|_| DomainError::internal())?;
-            let ref_count = self
-                .count_credential_references(workspace_id, cred_id)
-                .await?;
+            let usage = self.credential_usage(workspace_id, cred_id).await?;
 
             let kind_str: String = r.try_get(3).map_err(db_err)?;
             let kind = parse_credential_kind(&kind_str)?;
@@ -1900,7 +2011,8 @@ impl DatabaseStore {
                 name: r.try_get(2).map_err(db_err)?,
                 kind,
                 description: r.try_get(4).map_err(db_err)?,
-                referenced_count: ref_count,
+                enabled: r.try_get::<i64, _>(9).map_err(db_err)? != 0,
+                referenced_count: usage.total_references,
                 created_by,
                 created_at: parse_time(&r.try_get::<String, _>(6).map_err(db_err)?),
                 updated_at: parse_time(&r.try_get::<String, _>(7).map_err(db_err)?),
@@ -1915,7 +2027,7 @@ impl DatabaseStore {
         id: CredentialId,
     ) -> Result<Option<CredentialSummary>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, workspace_id, name, kind, description, created_by, created_at, updated_at,material_owner_id
+            "SELECT id, workspace_id, name, kind, description, created_by, created_at, updated_at,material_owner_id,enabled
              FROM credentials
              WHERE workspace_id = $1 AND id = $2",
         )
@@ -1929,7 +2041,7 @@ impl DatabaseStore {
             return Ok(None);
         };
 
-        let ref_count = self.count_credential_references(workspace_id, id).await?;
+        let usage = self.credential_usage(workspace_id, id).await?;
         let kind_str: String = r.try_get(3).map_err(db_err)?;
         let kind = parse_credential_kind(&kind_str)?;
         let created_by: String = r.try_get(5).map_err(db_err)?;
@@ -1945,7 +2057,8 @@ impl DatabaseStore {
             name: r.try_get(2).map_err(db_err)?,
             kind,
             description: r.try_get(4).map_err(db_err)?,
-            referenced_count: ref_count,
+            enabled: r.try_get::<i64, _>(9).map_err(db_err)? != 0,
+            referenced_count: usage.total_references,
             created_by,
             created_at: parse_time(&r.try_get::<String, _>(6).map_err(db_err)?),
             updated_at: parse_time(&r.try_get::<String, _>(7).map_err(db_err)?),
@@ -1958,7 +2071,7 @@ impl DatabaseStore {
         id: CredentialId,
     ) -> Result<Option<(Credential, CredentialData)>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at
+            "SELECT id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at, enabled
              FROM credentials
              WHERE workspace_id = $1 AND id = $2",
         )
@@ -1993,6 +2106,7 @@ impl DatabaseStore {
             workspace_id,
             name: r.try_get(2).map_err(db_err)?,
             kind,
+            enabled: r.try_get::<i64, _>(10).map_err(db_err)? != 0,
             description: r.try_get(6).map_err(db_err)?,
             created_by,
             created_at: parse_time(&r.try_get::<String, _>(8).map_err(db_err)?),
@@ -2029,7 +2143,7 @@ impl DatabaseStore {
         if let Some(user) = material_owner {
             let role =
                 crate::workspace_members::member_role_tx(&mut tx, cred.workspace_id, user).await?;
-            if role == veilway_domain::WorkspaceRole::Viewer {
+            if role == veilway_domain::WorkspaceRole::Member {
                 return Err(DomainError::capability_denied(
                     "Editing permission is required",
                 ));
@@ -2119,6 +2233,17 @@ impl DatabaseStore {
                 return Err(DomainError::not_found("credential not found"));
             }
         }
+        if let (Some(user), Some(_)) = (material_owner, new_data) {
+            workspace_security_event_tx(
+                &mut tx,
+                cred.workspace_id,
+                &user.to_string(),
+                "veilway:local",
+                "credential.rotated",
+                &format!("/api/v1/workspaces/{{slug}}/credentials/{}", cred.id),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -2133,6 +2258,76 @@ impl DatabaseStore {
             return Err(DomainError::not_found("workspace not found"));
         }
         Ok(tx)
+    }
+
+    /// Safe dependency list for a credential: applications that currently
+    /// bind it plus opaque server-side references. It never includes secret
+    /// material or configuration.
+    pub async fn credential_usage(
+        &self,
+        workspace_id: WorkspaceId,
+        id: CredentialId,
+    ) -> Result<CredentialUsage, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        credential_usage_tx(&mut tx, workspace_id, id).await
+    }
+
+    /// Disable or re-enable a workspace credential. Disabling takes effect for
+    /// the next authentication immediately; it never removes bindings or
+    /// terminates an already established upstream session.
+    pub async fn set_credential_enabled(
+        &self,
+        workspace_id: WorkspaceId,
+        id: CredentialId,
+        actor: Option<UserId>,
+        enabled: bool,
+    ) -> Result<(), DomainError> {
+        let mut tx = self.begin_credential_change(workspace_id).await?;
+        // Credential status changes affect every application bound to it, so
+        // they belong to the trusted connection-maintenance authority (owner),
+        // not to an editor's own-material rule. The legacy bootstrap identity
+        // is the platform administrator and has no membership row.
+        if let Some(actor) = actor {
+            let role =
+                crate::workspace_members::member_role_tx(&mut tx, workspace_id, actor).await?;
+            if role != veilway_domain::WorkspaceRole::Owner {
+                return Err(DomainError::capability_denied(
+                    "The workspace owner must change credential status",
+                ));
+            }
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let res = sqlx::query(
+            "UPDATE credentials SET enabled = $1, updated_at = $2, revision = revision + 1 WHERE workspace_id = $3 AND id = $4",
+        )
+        .bind(i64::from(enabled))
+        .bind(fmt_time(&now))
+        .bind(workspace_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(credential_db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::not_found("credential not found"));
+        }
+        let (subject, issuer) = match actor {
+            Some(actor) => (actor.to_string(), "veilway:local"),
+            None => ("bootstrap".to_string(), "veilway:bootstrap"),
+        };
+        workspace_security_event_tx(
+            &mut tx,
+            workspace_id,
+            &subject,
+            issuer,
+            if enabled {
+                "credential.enabled"
+            } else {
+                "credential.disabled"
+            },
+            &format!("/api/v1/workspaces/{{slug}}/credentials/{id}"),
+        )
+        .await?;
+        tx.commit().await.map_err(db_err)
     }
 
     pub async fn delete_credential(
@@ -2163,7 +2358,7 @@ impl DatabaseStore {
         if let Some(user) = user {
             let role =
                 crate::workspace_members::member_role_tx(&mut tx, workspace_id, user).await?;
-            if role == veilway_domain::WorkspaceRole::Viewer {
+            if role == veilway_domain::WorkspaceRole::Member {
                 return Err(DomainError::capability_denied(
                     "Editing permission is required",
                 ));
@@ -2185,11 +2380,9 @@ impl DatabaseStore {
                 }
             }
         }
-        let ref_count = count_references(&mut tx, workspace_id, id).await?;
-        if ref_count > 0 {
-            return Err(DomainError::conflict(format!(
-                "cannot delete credential: in use by {ref_count} application(s)"
-            )));
+        let usage = credential_usage_tx(&mut tx, workspace_id, id).await?;
+        if usage.total_references > 0 {
+            return Err(DomainError::credential_in_use(usage.total_references));
         }
         let res = sqlx::query("DELETE FROM credentials WHERE workspace_id = $1 AND id = $2")
             .bind(workspace_id.to_string())
@@ -2200,17 +2393,19 @@ impl DatabaseStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("credential not found"));
         }
+        if let Some(user) = user {
+            workspace_security_event_tx(
+                &mut tx,
+                workspace_id,
+                &user.to_string(),
+                "veilway:local",
+                "credential.deleted",
+                &format!("/api/v1/workspaces/{{slug}}/credentials/{id}"),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(())
-    }
-
-    async fn count_credential_references(
-        &self,
-        workspace_id: WorkspaceId,
-        id: CredentialId,
-    ) -> Result<usize, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        count_references(&mut tx, workspace_id, id).await
     }
 
     pub async fn resolve_credential_by_id(
@@ -2224,7 +2419,7 @@ impl DatabaseStore {
             .map_err(|_| DomainError::validation("invalid credential id"))?;
 
         let row = sqlx::query(
-            "SELECT id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at
+            "SELECT id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at, enabled
              FROM credentials
              WHERE id = $1 AND workspace_id = $2",
         )
@@ -2237,6 +2432,10 @@ impl DatabaseStore {
         let Some(r) = row else {
             return Ok(None);
         };
+
+        if r.try_get::<i64, _>(10).map_err(db_err)? == 0 {
+            return Err(DomainError::credential_disabled());
+        }
 
         let payload_b64: String = r.try_get(4).map_err(db_err)?;
         let nonce_b64: String = r.try_get(5).map_err(db_err)?;
@@ -2286,14 +2485,6 @@ impl veilway_credential::VaultCredentialResolver for DatabaseStore {
 /// Fulfil the domain audit port.
 #[async_trait]
 impl veilway_domain::AuditSink for DatabaseStore {
-    async fn record_execution(
-        &self,
-        event: AuditEvent,
-        input: &serde_json::Value,
-        output: Option<&serde_json::Value>,
-    ) -> Result<(), DomainError> {
-        self.record_execution_log(&event, input, output).await
-    }
     async fn snapshot(
         &self,
         principal: &Principal,
@@ -2336,7 +2527,7 @@ impl veilway_policy::DeployStore for DatabaseStore {
             && self.ssh_console_state(target).await?.blocks_access()
         {
             return Err(DomainError::capability_denied(
-                "SSH application requires a connection check or administrator review",
+                "SSH application requires a connection check",
             ));
         }
         Ok(target)
@@ -2387,393 +2578,6 @@ impl CapabilityStore for DatabaseStore {
         workspace_id: WorkspaceId,
     ) -> Result<Vec<Capability>, DomainError> {
         self.list_capabilities(workspace_id).await
-    }
-}
-
-/// Durable plugin lifecycle and workspace-binding storage. Runtime handles
-/// remain inside PluginHost and are never persisted.
-#[async_trait]
-impl PluginStateStore for DatabaseStore {
-    async fn insert_plugin(
-        &self,
-        manifest: &PluginManifest,
-        lifecycle: PluginLifecycle,
-        security: &PluginSecurity,
-    ) -> Result<(), DomainError> {
-        let now = fmt_time(&OffsetDateTime::now_utc());
-        let manifest_json = serde_json::to_string(manifest).map_err(|_| DomainError::internal())?;
-        let security_json = serde_json::to_string(security).map_err(|_| DomainError::internal())?;
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "INSERT INTO plugin_installations
-             (plugin_id, manifest_json, lifecycle, security_json, installed_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(&manifest.id)
-        .bind(&manifest_json)
-        .bind(lifecycle.as_str())
-        .bind(&security_json)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if let Ok(provenance) = security.verified_provenance() {
-            sqlx::query(
-                "INSERT INTO plugin_revisions
-                 (plugin_id, artifact_digest, version, manifest_json, security_json, state, activated_at, activation_sequence)
-                 VALUES ($1, $2, $3, $4, $5, 'active', $6, 1)",
-            )
-            .bind(&manifest.id)
-            .bind(&provenance.artifact_digest)
-            .bind(&manifest.version)
-            .bind(&manifest_json)
-            .bind(&security_json)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    async fn update_plugin_lifecycle(
-        &self,
-        plugin_id: &str,
-        lifecycle: PluginLifecycle,
-    ) -> Result<(), DomainError> {
-        let result = sqlx::query(
-            "UPDATE plugin_installations SET lifecycle = $1, updated_at = $2 WHERE plugin_id = $3",
-        )
-        .bind(lifecycle.as_str())
-        .bind(fmt_time(&OffsetDateTime::now_utc()))
-        .bind(plugin_id)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("plugin not found"));
-        }
-        Ok(())
-    }
-
-    async fn update_plugin_security(
-        &self,
-        plugin_id: &str,
-        security: &PluginSecurity,
-    ) -> Result<(), DomainError> {
-        let security_json = serde_json::to_string(security).map_err(|_| DomainError::internal())?;
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let result = sqlx::query(
-            "UPDATE plugin_installations SET security_json = $1, updated_at = $2 WHERE plugin_id = $3",
-        )
-        .bind(&security_json)
-        .bind(fmt_time(&OffsetDateTime::now_utc()))
-        .bind(plugin_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("plugin not found"));
-        }
-        if let Ok(provenance) = security.verified_provenance() {
-            let sequence = next_revision_sequence(&mut tx, plugin_id).await?;
-            sqlx::query("UPDATE plugin_revisions SET state = 'previous' WHERE plugin_id = $1")
-                .bind(plugin_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-            let manifest_json: String = sqlx::query_scalar(
-                "SELECT manifest_json FROM plugin_installations WHERE plugin_id = $1",
-            )
-            .bind(plugin_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            let manifest: PluginManifest =
-                serde_json::from_str(&manifest_json).map_err(|_| DomainError::internal())?;
-            sqlx::query(
-                "INSERT INTO plugin_revisions
-                 (plugin_id, artifact_digest, version, manifest_json, security_json, state, activated_at, activation_sequence)
-                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $7)
-                 ON CONFLICT(plugin_id, artifact_digest) DO UPDATE SET
-                   version = excluded.version,
-                   manifest_json = excluded.manifest_json,
-                   security_json = excluded.security_json,
-                   state = 'active',
-                   activated_at = excluded.activated_at,
-                   activation_sequence = excluded.activation_sequence",
-            )
-            .bind(plugin_id)
-            .bind(&provenance.artifact_digest)
-            .bind(&manifest.version)
-            .bind(&manifest_json)
-            .bind(&security_json)
-            .bind(fmt_time(&OffsetDateTime::now_utc()))
-            .bind(sequence)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    async fn upsert_plugin_binding(
-        &self,
-        plugin_id: &str,
-        binding: &PluginBinding,
-    ) -> Result<(), DomainError> {
-        let now = fmt_time(&OffsetDateTime::now_utc());
-        let mut tx = self.begin_credential_change(binding.workspace_id).await?;
-        validate_local_references(
-            &mut tx,
-            binding.workspace_id,
-            &serde_json::to_value(binding).map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO workspace_plugin_bindings
-             (plugin_id, workspace_id, packs, credential_refs, connections, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT(plugin_id, workspace_id) DO UPDATE SET
-                packs = excluded.packs,
-                credential_refs = excluded.credential_refs,
-                connections = excluded.connections,
-                updated_at = excluded.updated_at",
-        )
-        .bind(plugin_id)
-        .bind(binding.workspace_id.to_string())
-        .bind(serde_json::to_string(&binding.packs).map_err(|_| DomainError::internal())?)
-        .bind(serde_json::to_string(&binding.credential_refs).map_err(|_| DomainError::internal())?)
-        .bind(serde_json::to_string(&binding.connections).map_err(|_| DomainError::internal())?)
-        .bind(&now)
-        .bind(&now)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    async fn delete_plugin_binding(
-        &self,
-        plugin_id: &str,
-        workspace_id: WorkspaceId,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
-            "DELETE FROM workspace_plugin_bindings WHERE plugin_id = $1 AND workspace_id = $2",
-        )
-        .bind(plugin_id)
-        .bind(workspace_id.to_string())
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(())
-    }
-
-    async fn load_plugins(&self) -> Result<Vec<PluginSnapshot>, DomainError> {
-        let plugin_rows = sqlx::query(
-            "SELECT plugin_id, manifest_json, lifecycle, security_json
-             FROM plugin_installations ORDER BY installed_at, plugin_id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        let mut snapshots = Vec::with_capacity(plugin_rows.len());
-        for row in plugin_rows {
-            let plugin_id: String = row.get(0);
-            let manifest: PluginManifest = serde_json::from_str(&row.get::<String, _>(1))
-                .map_err(|_| DomainError::internal())?;
-            if manifest.id != plugin_id {
-                tracing::error!(%plugin_id, "stored plugin manifest id mismatch");
-                return Err(DomainError::internal());
-            }
-            let lifecycle = PluginLifecycle::parse(&row.get::<String, _>(2))
-                .ok_or_else(DomainError::internal)?;
-            let security: PluginSecurity = serde_json::from_str(&row.get::<String, _>(3))
-                .map_err(|_| DomainError::internal())?;
-            let binding_rows = sqlx::query(
-                "SELECT workspace_id, packs, credential_refs, connections
-                 FROM workspace_plugin_bindings WHERE plugin_id = $1 ORDER BY workspace_id",
-            )
-            .bind(&plugin_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
-            let mut bindings = Vec::with_capacity(binding_rows.len());
-            for binding_row in binding_rows {
-                bindings.push(PluginBinding {
-                    workspace_id: parse_id(&binding_row.get::<String, _>(0)),
-                    packs: serde_json::from_str(&binding_row.get::<String, _>(1))
-                        .map_err(|_| DomainError::internal())?,
-                    credential_refs: serde_json::from_str(&binding_row.get::<String, _>(2))
-                        .map_err(|_| DomainError::internal())?,
-                    connections: serde_json::from_str(&binding_row.get::<String, _>(3))
-                        .map_err(|_| DomainError::internal())?,
-                });
-            }
-            snapshots.push(PluginSnapshot {
-                manifest,
-                lifecycle,
-                security,
-                bindings,
-            });
-        }
-        Ok(snapshots)
-    }
-
-    async fn upgrade_plugin(
-        &self,
-        plugin_id: &str,
-        manifest: &PluginManifest,
-        security: &PluginSecurity,
-    ) -> Result<(), DomainError> {
-        let provenance = security.verified_provenance()?;
-        let manifest_json = serde_json::to_string(manifest).map_err(|_| DomainError::internal())?;
-        let security_json = serde_json::to_string(security).map_err(|_| DomainError::internal())?;
-        let mut tx = self.begin_plugin_change(plugin_id).await?;
-        let sequence = next_revision_sequence(&mut tx, plugin_id).await?;
-        // Timestamps remain descriptive; only the monotonic sequence decides
-        // the immediate predecessor, including after repeated rollbacks.
-        let now = fmt_time(&OffsetDateTime::now_utc());
-        sqlx::query("UPDATE plugin_revisions SET state = 'previous' WHERE plugin_id = $1")
-            .bind(plugin_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        sqlx::query(
-            "INSERT INTO plugin_revisions
-             (plugin_id, artifact_digest, version, manifest_json, security_json, state, activated_at, activation_sequence)
-             VALUES ($1, $2, $3, $4, $5, 'active', $6, $7)
-             ON CONFLICT(plugin_id, artifact_digest) DO UPDATE SET
-               version = excluded.version,
-               manifest_json = excluded.manifest_json,
-               security_json = excluded.security_json,
-               state = 'active',
-               activated_at = excluded.activated_at,
-               activation_sequence = excluded.activation_sequence",
-        )
-        .bind(plugin_id)
-        .bind(&provenance.artifact_digest)
-        .bind(&manifest.version)
-        .bind(&manifest_json)
-        .bind(&security_json)
-        .bind(&now)
-        .bind(sequence)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE plugin_installations
-             SET manifest_json = $1, security_json = $2, updated_at = $3
-             WHERE plugin_id = $4",
-        )
-        .bind(&manifest_json)
-        .bind(&security_json)
-        .bind(&now)
-        .bind(plugin_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
-    }
-
-    async fn previous_plugin_revision(
-        &self,
-        plugin_id: &str,
-    ) -> Result<Option<PluginRevision>, DomainError> {
-        let row = sqlx::query(
-            "SELECT manifest_json, security_json
-             FROM plugin_revisions
-             WHERE plugin_id = $1 AND state = 'previous'
-             ORDER BY activation_sequence DESC
-             LIMIT 1",
-        )
-        .bind(plugin_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.map(|row| {
-            Ok(PluginRevision {
-                manifest: serde_json::from_str(&row.get::<String, _>(0))
-                    .map_err(|_| DomainError::internal())?,
-                security: serde_json::from_str(&row.get::<String, _>(1))
-                    .map_err(|_| DomainError::internal())?,
-            })
-        })
-        .transpose()
-    }
-
-    async fn rollback_plugin(&self, plugin_id: &str) -> Result<PluginRevision, DomainError> {
-        let mut tx = self.begin_plugin_change(plugin_id).await?;
-        let sequence = next_revision_sequence(&mut tx, plugin_id).await?;
-        let now = fmt_time(&OffsetDateTime::now_utc());
-        let current: (String, String) = sqlx::query_as(
-            "SELECT manifest_json, security_json
-             FROM plugin_installations WHERE plugin_id = $1",
-        )
-        .bind(plugin_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| DomainError::not_found("plugin not found"))?;
-        let previous: (String, String, String) = sqlx::query_as(
-            "SELECT manifest_json, security_json, artifact_digest
-             FROM plugin_revisions
-             WHERE plugin_id = $1 AND state = 'previous'
-             ORDER BY activation_sequence DESC LIMIT 1",
-        )
-        .bind(plugin_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| DomainError::not_found("plugin has no previous revision"))?;
-        let current_security: PluginSecurity =
-            serde_json::from_str(&current.1).map_err(|_| DomainError::internal())?;
-        let current_digest = current_security
-            .verified_provenance()?
-            .artifact_digest
-            .clone();
-        sqlx::query(
-            "UPDATE plugin_revisions SET state = 'previous'
-             WHERE plugin_id = $1 AND artifact_digest = $2",
-        )
-        .bind(plugin_id)
-        .bind(current_digest)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE plugin_revisions SET state = 'active', activated_at = $1, activation_sequence = $2
-             WHERE plugin_id = $3 AND artifact_digest = $4",
-        )
-        .bind(&now)
-        .bind(sequence)
-        .bind(plugin_id)
-        .bind(&previous.2)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
-            "UPDATE plugin_installations
-             SET manifest_json = $1, security_json = $2, updated_at = $3
-             WHERE plugin_id = $4",
-        )
-        .bind(&previous.0)
-        .bind(&previous.1)
-        .bind(&now)
-        .bind(plugin_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(PluginRevision {
-            manifest: serde_json::from_str(&previous.0).map_err(|_| DomainError::internal())?,
-            security: serde_json::from_str(&previous.1).map_err(|_| DomainError::internal())?,
-        })
     }
 }
 
@@ -2890,23 +2694,62 @@ async fn validate_local_references(
     Ok(())
 }
 
-async fn count_references(
+/// Every server-side reference to one credential, grouped by the application
+/// that depends on it. Application bindings and legacy compatibility rows are
+/// merged by application id, so one application is counted once even while its
+/// native target projection and its generic binding both still exist.
+///
+/// Non-application references (deployment credentials and proxy rules) are counted separately: they keep the credential in use even
+/// though they cannot be presented as application names.
+pub(crate) async fn credential_usage_tx(
     tx: &mut sqlx::Transaction<'_, Any>,
     workspace_id: WorkspaceId,
     id: CredentialId,
-) -> Result<usize, DomainError> {
+) -> Result<CredentialUsage, DomainError> {
     let wanted = format!("cred_{id}");
-    let mut count = 0;
-    // Count dependent configuration rows once, including credentials on nested routes.
-    for (table, json_column) in [
-        ("ssh_targets", Some("connection_route")),
-        ("redis_targets", Some("connection")),
-        ("mysql_targets", Some("connection")),
-        ("acr_credentials", None),
-        ("proxy_rules", None),
+    let raw = id.to_string();
+    let matches = |refs: &[String]| refs.iter().any(|r| r == &wanted || r == &raw);
+    let mut applications: BTreeMap<String, CredentialUsageApplication> = BTreeMap::new();
+
+    // Application bindings are authoritative for configured
+    // applications and are also the projection of legacy applications.
+    for row in sqlx::query(
+        "SELECT DISTINCT a.id, a.name, a.type_id
+         FROM application_credential_bindings b
+         JOIN applications a ON a.id = b.application_id
+         WHERE a.workspace_id = $1 AND b.credential_ref IN ($2, $3)",
+    )
+    .bind(workspace_id.to_string())
+    .bind(&wanted)
+    .bind(&raw)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(credential_db_err)?
+    {
+        let app_id: String = row.try_get(0).map_err(db_err)?;
+        applications.insert(
+            app_id.clone(),
+            CredentialUsageApplication {
+                id: app_id.parse().map_err(|_| DomainError::internal())?,
+                name: row.try_get(1).map_err(db_err)?,
+                type_id: row.try_get(2).map_err(db_err)?,
+                shared_spaces: Vec::new(),
+            },
+        );
+    }
+
+    // Legacy targets still drive the native entry points. They may reference
+    // nested TLS/jump credentials that the generic projection does not carry,
+    // so every reference field is inspected, not only the primary one.
+    for (table, kind, name_column, json_column) in [
+        ("ssh_targets", "ssh", "name", Some("connection_route")),
+        ("redis_targets", "redis", "name", Some("connection")),
+        ("mysql_targets", "mysql", "name", Some("connection")),
+        ("acr_credentials", "deploy", "name", None),
+        ("proxy_rules", "proxy", "slug", None),
     ] {
         let query = format!(
-            "SELECT credential_ref{} FROM {table} WHERE workspace_id = $1",
+            "SELECT id, {name_column}, credential_ref{} FROM {table} WHERE workspace_id = $1",
             json_column.map(|c| format!(", {c}")).unwrap_or_default()
         );
         for row in sqlx::query(&query)
@@ -2915,24 +2758,130 @@ async fn count_references(
             .await
             .map_err(credential_db_err)?
         {
-            let mut refs = vec![row.try_get::<String, _>(0).map_err(db_err)?];
+            let row_id: String = row.try_get(0).map_err(db_err)?;
+            let name: String = row.try_get(1).map_err(db_err)?;
+            let mut refs = vec![row.try_get::<String, _>(2).map_err(db_err)?];
             if json_column.is_some() {
                 let value: serde_json::Value =
-                    serde_json::from_str(&row.try_get::<String, _>(1).map_err(db_err)?)
+                    serde_json::from_str(&row.try_get::<String, _>(3).map_err(db_err)?)
                         .map_err(|_| DomainError::internal())?;
                 local_references(&value, &mut refs);
             }
-            count += usize::from(refs.contains(&wanted));
+            if !matches(&refs) {
+                continue;
+            }
+            if applications.contains_key(&row_id) {
+                continue;
+            }
+            // Deploy credentials and proxy rules are not applications; they are
+            // counted as opaque references below.
+            if json_column.is_none() {
+                continue;
+            }
+            let projected = sqlx::query(
+                "SELECT name, type_id FROM applications WHERE workspace_id = $1 AND id = $2",
+            )
+            .bind(workspace_id.to_string())
+            .bind(&row_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(credential_db_err)?;
+            let (name, type_id) = match projected {
+                Some(app) => (
+                    app.try_get::<String, _>(0).map_err(db_err)?,
+                    app.try_get::<String, _>(1).map_err(db_err)?,
+                ),
+                None => (name, kind.to_string()),
+            };
+            applications.insert(
+                row_id.clone(),
+                CredentialUsageApplication {
+                    id: row_id.parse().map_err(|_| DomainError::internal())?,
+                    name,
+                    type_id,
+                    shared_spaces: Vec::new(),
+                },
+            );
         }
     }
-    for row in sqlx::query("SELECT credential_refs, connections FROM workspace_plugin_bindings WHERE workspace_id = $1").bind(workspace_id.to_string()).fetch_all(&mut **tx).await.map_err(credential_db_err)? {
-        let refs: serde_json::Value = serde_json::from_str(&row.try_get::<String, _>(0).map_err(db_err)?).map_err(|_| DomainError::internal())?;
-        let connections: serde_json::Value = serde_json::from_str(&row.try_get::<String, _>(1).map_err(db_err)?).map_err(|_| DomainError::internal())?;
-        let mut references = Vec::new();
-        local_references(&serde_json::json!({"credential_refs": refs, "connections": connections}), &mut references);
-        count += usize::from(references.contains(&wanted));
+
+    let mut other_reference_count = 0usize;
+    for table in ["acr_credentials", "proxy_rules"] {
+        let query = format!(
+            "SELECT COUNT(*) FROM {table} WHERE workspace_id = $1 AND credential_ref IN ($2, $3)"
+        );
+        let count: i64 = sqlx::query_scalar(&query)
+            .bind(workspace_id.to_string())
+            .bind(&wanted)
+            .bind(&raw)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(credential_db_err)?;
+        other_reference_count += count.max(0) as usize;
     }
-    Ok(count)
+    let mut applications: Vec<_> = applications.into_values().collect();
+    applications.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
+    });
+    for application in &mut applications {
+        application.shared_spaces = sqlx::query_scalar(
+            "SELECT w.display_name FROM application_shares s
+             JOIN workspaces w ON w.id = s.workspace_id
+             WHERE s.application_id = $1
+             ORDER BY w.display_name",
+        )
+        .bind(application.id.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(credential_db_err)?;
+    }
+    let total_references = applications.len() + other_reference_count;
+    Ok(CredentialUsage {
+        applications,
+        other_reference_count,
+        total_references,
+    })
+}
+
+/// Append an owner/maintainer security event inside the caller's transaction.
+/// It records only identifiers and the route: never credential material or
+/// request bodies.
+pub(crate) async fn workspace_security_event_tx(
+    tx: &mut sqlx::Transaction<'_, Any>,
+    workspace: WorkspaceId,
+    subject: &str,
+    issuer: &str,
+    action: &str,
+    route: &str,
+) -> Result<(), DomainError> {
+    sqlx::query(
+        "INSERT INTO admin_auth_events(id,issuer,subject,action,outcome,method,route,request_id,occurred_at,workspace_id)
+         VALUES($1,$2,$3,$4,'success','POST',$5,$6,$7,$8)",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(issuer)
+    .bind(subject)
+    .bind(action)
+    .bind(route)
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(time::OffsetDateTime::now_utc().unix_timestamp())
+    .bind(workspace.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+async fn count_references(
+    tx: &mut sqlx::Transaction<'_, Any>,
+    workspace_id: WorkspaceId,
+    id: CredentialId,
+) -> Result<usize, DomainError> {
+    Ok(credential_usage_tx(tx, workspace_id, id)
+        .await?
+        .total_references)
 }
 
 fn db_err(e: sqlx::Error) -> DomainError {
@@ -3100,12 +3049,6 @@ fn row_to_contract(r: sqlx::any::AnyRow) -> Result<ToolContract, DomainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use veilway_plugin::{
-        MockPluginHost, PLUGIN_API_VERSION, PluginAction, PluginActionSource, PluginPack,
-        PluginPackageProvenance, PluginPermissions, PluginRegistry, PluginSecurity,
-        PluginSecurityStatus, PluginSurface,
-    };
-
     async fn test_store() -> DatabaseStore {
         let pool = crate::connect_and_migrate("sqlite::memory:").await.unwrap();
         DatabaseStore::new(pool)
@@ -3127,30 +3070,6 @@ mod tests {
         };
         store.create_agent(&agent).await.unwrap();
         (ws, agent)
-    }
-
-    fn verified_security() -> PluginSecurity {
-        PluginSecurity {
-            status: PluginSecurityStatus::Verified,
-            provenance: Some(PluginPackageProvenance {
-                artifact_ref: "oci://registry.example.test/crm@sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
-                artifact_digest:
-                    "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-                        .into(),
-                manifest_digest:
-                    "sha256:2222222222222222222222222222222222222222222222222222222222222222"
-                        .into(),
-                runtime_digest:
-                    "sha256:3333333333333333333333333333333333333333333333333333333333333333"
-                        .into(),
-                sbom_digest:
-                    "sha256:4444444444444444444444444444444444444444444444444444444444444444"
-                        .into(),
-                signer_key_id: "test-key".into(),
-                verified_at: OffsetDateTime::now_utc(),
-            }),
-            quarantine_reason: None,
-        }
     }
 
     #[tokio::test]
@@ -3387,148 +3306,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.implementation, contract.implementation);
-    }
-
-    #[tokio::test]
-    async fn plugin_lifecycle_and_binding_roundtrip() {
-        let store = test_store().await;
-        let (workspace, _agent) = seed_workspace_agent(&store).await;
-        let manifest = PluginManifest {
-            id: "com.example.crm".into(),
-            version: "1.0.0".into(),
-            plugin_api: PLUGIN_API_VERSION.into(),
-            namespace: "crm".into(),
-            display_name: "CRM".into(),
-            publisher: "example".into(),
-            permissions: PluginPermissions::default(),
-            packs: vec![PluginPack {
-                id: "reader".into(),
-                surface: PluginSurface::Direct,
-                tools: vec!["customer.read".into()],
-            }],
-            actions: vec![PluginAction {
-                id: "customer.read".into(),
-                contract_version: 1,
-                title: "Read customer".into(),
-                description: "Read one customer".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "additionalProperties": false
-                }),
-                output_schema: serde_json::json!({"type": "object"}),
-                risk: Risk::Read,
-                side_effect: SideEffect::None,
-                idempotency: Idempotency::NaturallyIdempotent,
-                timeout_ms: 1_000,
-                max_output_bytes: 4_096,
-                resource_binding: None,
-                connector: "crm-api".into(),
-                output_profile: None,
-            }],
-        };
-        store
-            .insert_plugin(&manifest, PluginLifecycle::Installed, &verified_security())
-            .await
-            .unwrap();
-        store
-            .update_plugin_lifecycle(&manifest.id, PluginLifecycle::Enabled)
-            .await
-            .unwrap();
-        store
-            .upsert_plugin_binding(
-                &manifest.id,
-                &PluginBinding {
-                    workspace_id: workspace.id,
-                    packs: vec!["reader".into()],
-                    connections: Default::default(),
-                    credential_refs: BTreeMap::from([(
-                        "crm-account".into(),
-                        "credential-ref-only".into(),
-                    )]),
-                },
-            )
-            .await
-            .unwrap();
-        store
-            .update_plugin_lifecycle(&manifest.id, PluginLifecycle::Bound)
-            .await
-            .unwrap();
-
-        let snapshots = store.load_plugins().await.unwrap();
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].manifest.id, manifest.id);
-        assert_eq!(snapshots[0].lifecycle, PluginLifecycle::Bound);
-        assert_eq!(snapshots[0].bindings[0].workspace_id, workspace.id);
-        assert_eq!(
-            snapshots[0].bindings[0].credential_refs["crm-account"],
-            "credential-ref-only"
-        );
-
-        // A fresh registry can reconstruct the runtime-facing state from the
-        // SQLite snapshot, which is the same path used during server startup.
-        let persistent_store: std::sync::Arc<dyn PluginStateStore> =
-            std::sync::Arc::new(store.clone());
-        let restored = PluginRegistry::persistent(
-            std::sync::Arc::new(MockPluginHost::new()),
-            persistent_store,
-        );
-        restored.restore().await.unwrap();
-        assert_eq!(
-            restored.lifecycle(&manifest.id).await,
-            Some(PluginLifecycle::Bound)
-        );
-        assert_eq!(
-            restored
-                .visible_contracts(workspace.id)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let mut upgraded_manifest = manifest.clone();
-        upgraded_manifest.version = "1.1.0".into();
-        let mut upgraded_security = verified_security();
-        let provenance = upgraded_security.provenance.as_mut().unwrap();
-        provenance.artifact_digest = format!("sha256:{}", "5".repeat(64));
-        provenance.artifact_ref = format!(
-            "oci://registry.example.test/crm@{}",
-            provenance.artifact_digest
-        );
-        provenance.manifest_digest = format!("sha256:{}", "6".repeat(64));
-        provenance.runtime_digest = format!("sha256:{}", "7".repeat(64));
-        provenance.sbom_digest = format!("sha256:{}", "8".repeat(64));
-        store
-            .upgrade_plugin(&manifest.id, &upgraded_manifest, &upgraded_security)
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .previous_plugin_revision(&manifest.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .manifest
-                .version,
-            "1.0.0"
-        );
-        let rolled_back = store.rollback_plugin(&manifest.id).await.unwrap();
-        assert_eq!(rolled_back.manifest.version, "1.0.0");
-        assert_eq!(
-            store.load_plugins().await.unwrap()[0].manifest.version,
-            "1.0.0"
-        );
-
-        store
-            .delete_plugin_binding(&manifest.id, workspace.id)
-            .await
-            .unwrap();
-        store
-            .update_plugin_lifecycle(&manifest.id, PluginLifecycle::Enabled)
-            .await
-            .unwrap();
-        let snapshots = store.load_plugins().await.unwrap();
-        assert_eq!(snapshots[0].lifecycle, PluginLifecycle::Enabled);
-        assert!(snapshots[0].bindings.is_empty());
     }
 }

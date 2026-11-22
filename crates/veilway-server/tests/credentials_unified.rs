@@ -188,8 +188,6 @@ async fn fixture() -> Fixture {
     let app_executor = Arc::new(veilway_mcp::applications::ApplicationExecutor::new(
         core_executor,
         store.clone(),
-        provider.clone(),
-        runner.clone(),
     ));
     let cred_executor = Arc::new(veilway_mcp::credentials::CredentialExecutor::new(
         app_executor,
@@ -209,13 +207,7 @@ async fn fixture() -> Fixture {
         gateway,
         authorizer,
         audit,
-        proxy: Arc::new(veilway_proxy::ProxyService::new()),
         proxy_credential: provider.clone(),
-        plugins: Arc::new(veilway_plugin::PluginRegistry::new(Arc::new(
-            veilway_plugin::MockPluginHost::new(),
-        ))),
-        plugin_packages: None,
-        plugin_catalog: None,
         admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
     };
 
@@ -299,7 +291,7 @@ async fn admin_request(app: &axum::Router, method: &str, path: &str, body: Value
     )
 }
 
-async fn pair_console_device(app: &axum::Router, ids: &[&str]) -> (String, String) {
+async fn pair_console_device(app: &axum::Router, _ids: &[&str]) -> (String, String) {
     let (status,start)=device_request(app,"/api/v1/device-enrollments",json!({"workspace":"ops","device_name":"SSH test device","client_name":"codex","registration_id":uuid::Uuid::new_v4().to_string(),"public_key_jwk":agent_identity::public_jwk()}),None).await;
     assert_eq!(status, 201);
     let (_, preview) = admin_request(
@@ -316,7 +308,7 @@ async fn pair_console_device(app: &axum::Router, ids: &[&str]) -> (String, Strin
             "/api/v1/device-enrollments/{}/approve",
             start["enrollment_id"].as_str().unwrap()
         ),
-        json!({"expected_version":preview["version"],"application_ids":ids}),
+        json!({"expected_version":preview["version"]}),
     )
     .await;
     assert_eq!(status, 200);
@@ -471,29 +463,28 @@ async fn credentials_unified_end_to_end_flow() {
         assert_eq!(calls[0].2, "acr-user:acr-pass-xyz");
     }
 
-    // 8. Admin reveals secret via REST API and verifies audit event
+    // 8. Admins cannot read stored material either; rotation is the only path.
     let cred_uuid = cred_ref.trim_start_matches("cred_");
-    let (status, revealed) = admin_request(
+    let (status, refused) = admin_request(
         &fx.app,
         "POST",
         &format!("/api/v1/workspaces/ops/credentials/{cred_uuid}/reveal"),
         json!({}),
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(revealed["type"], "keypair");
-    assert_eq!(revealed["private_key"], private_key_pem);
-
+    assert_eq!(status, 403);
+    assert!(!refused.to_string().contains(private_key_pem));
+    assert!(!refused.to_string().contains("secret-key-material"));
     let audit_events = fx
         .store
         .list_admin_auth_events(None, None, 10)
         .await
         .unwrap();
     assert!(
-        audit_events
+        !audit_events
             .iter()
             .any(|e| e.action == "credential.reveal" && e.outcome == "success"),
-        "audit log must contain credential.reveal event"
+        "no successful plaintext disclosure may be recorded"
     );
 
     // 9. Deleting the credential while referenced by SSH target is rejected with 409 Conflict
@@ -569,13 +560,10 @@ async fn admin_crud_rotates_material_and_summaries_never_contain_secrets() {
         assert_eq!(status, 200);
         assert_eq!(updated["id"], summary["id"]);
         assert_eq!(updated["created_by"], summary["created_by"]);
-        let (status, revealed) =
+        let (status, refused) =
             admin_request(&fx.app, "POST", &format!("{path}/reveal"), json!({})).await;
-        assert_eq!(status, 200);
-        assert_eq!(revealed["type"], kind);
-        for (key, value) in data.as_object().unwrap() {
-            assert_eq!(&revealed[key], value);
-        }
+        assert_eq!(status, 403);
+        assert!(!refused.to_string().contains("canary"));
         let (status, _) = admin_request(&fx.app, "DELETE", &path, json!({})).await;
         assert_eq!(status, 204);
         assert_eq!(admin_request(&fx.app, "GET", &path, json!({})).await.0, 404);
@@ -590,7 +578,7 @@ async fn admin_crud_rotates_material_and_summaries_never_contain_secrets() {
             .iter()
             .filter(|e| e.action == "credential.reveal")
             .count(),
-        4
+        0
     );
     assert!(!serde_json::to_string(&events).unwrap().contains("canary"));
 }
@@ -819,7 +807,7 @@ async fn local_credentials_preserve_protocol_material_and_rotation() {
 mod routed_ssh;
 
 #[tokio::test]
-async fn ssh_console_saves_a_draft_and_detects_a_real_host_before_authorization() {
+async fn ssh_deployment_target_keeps_connection_review_and_rejects_legacy_application_invoke() {
     let fx = fixture().await;
     let network = routed_ssh::Network::start().await;
     let (status, credential) = admin_request(
@@ -880,16 +868,8 @@ async fn ssh_console_saves_a_draft_and_detects_a_real_host_before_authorization(
     let (_, token) = pair_console_device(&fx.app, &[id]).await;
     let token = token.as_str();
     let (failed, outcome) = call_tool(&fx.app, token, "applications.invoke", json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf ssh-console-live"}})).await;
-    assert!(
-        !failed,
-        "an enrolled Agent can invoke its checked application"
-    );
-    assert_eq!(outcome["exit_code"], 0);
+    assert!(failed, "Legacy SSH application execution is retired");
     assert!(!outcome.to_string().contains("ssh-password-abc"));
-    assert_eq!(
-        network.observed.lock().unwrap().command,
-        "printf ssh-console-live"
-    );
     assert_eq!(
         admin_request(
             &fx.app,
@@ -938,21 +918,9 @@ async fn ssh_console_saves_a_draft_and_detects_a_real_host_before_authorization(
         json!({}),
     )
     .await;
-    assert_eq!(checked["phase"], "review");
+    assert_eq!(checked["phase"], "ready");
     assert_eq!(checked["check_status"], "passed");
-    assert!(call_tool(&fx.app, token, "applications.invoke", json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf still-paused"}})).await.0);
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "POST",
-            "/api/v1/workspaces/ops/ssh-targets/console-host/restore-access",
-            json!({"expected_version":checked["version"]})
-        )
-        .await
-        .0,
-        200
-    );
-    assert!(!call_tool(&fx.app, token, "applications.invoke", json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf restored"}})).await.0);
+    assert!(call_tool(&fx.app, token, "applications.invoke", json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf restored"}})).await.0);
     assert_eq!(
         admin_request(
             &fx.app,
@@ -987,7 +955,7 @@ async fn ssh_console_saves_a_draft_and_detects_a_real_host_before_authorization(
     .await;
     assert_eq!(trusted["fingerprint"], network.target_pin);
     assert_eq!(trusted["check_status"], "passed");
-    assert_eq!(trusted["phase"], "review");
+    assert_eq!(trusted["phase"], "ready");
 }
 
 #[tokio::test]
@@ -1135,7 +1103,7 @@ async fn a_new_device_requires_explicit_browser_approval_before_receiving_an_ide
 }
 
 #[tokio::test]
-async fn approved_device_executes_real_ssh_and_revocation_rejects_its_existing_token() {
+async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejects_its_token() {
     let f = fixture().await;
     let network = routed_ssh::Network::start().await;
     let (_, credential) = admin_request(
@@ -1190,7 +1158,7 @@ async fn approved_device_executes_real_ssh_and_revocation_rejects_its_existing_t
             "/api/v1/device-enrollments/{}/approve",
             request["enrollment_id"].as_str().unwrap()
         ),
-        json!({"expected_version":preview["version"],"application_ids":[id]}),
+        json!({"expected_version":preview["version"]}),
     )
     .await;
     assert_eq!(status, 200);
@@ -1227,50 +1195,10 @@ async fn approved_device_executes_real_ssh_and_revocation_rejects_its_existing_t
     assert!(session["runtime_session_id"].is_string());
     let (failed,outcome)=call_tool(&f.app,token,"applications.invoke",json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf device-pairing-live"}})).await;
     assert!(
-        !failed,
-        "approved device can execute its checked SSH application"
-    );
-    assert_eq!(outcome["exit_code"], 0);
-    assert_eq!(
-        network.observed.lock().unwrap().command,
-        "printf device-pairing-live"
+        failed,
+        "Pairing cannot authorize retired SSH application execution"
     );
     assert!(!outcome.to_string().contains("ssh-password-abc"));
-    let (_, history) = admin_request(
-        &f.app,
-        "GET",
-        "/api/v1/workspaces/ops/audit-events",
-        json!(null),
-    )
-    .await;
-    let invocation = history["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["tool_name"] == "applications.invoke")
-        .unwrap();
-    let (status, content) = admin_request(
-        &f.app,
-        "GET",
-        &format!(
-            "/api/v1/workspaces/ops/audit-events/{}/content",
-            invocation["id"].as_str().unwrap()
-        ),
-        json!(null),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert!(
-        content["content"]["input"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("printf device-pairing-live")
-    );
-    let output: Value =
-        serde_json::from_str(content["content"]["output"]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(output["exit_code"], 0);
-    assert!(!content.to_string().contains("ssh-password-abc"));
-    assert!(!history.to_string().contains("printf device-pairing-live"));
     let (_, revoked) = admin_request(
         &f.app,
         "POST",

@@ -1,4 +1,5 @@
 import { readonly, shallowReactive } from 'vue'
+import { getPasskey, type RequestOptions } from './webauthn'
 
 export type AuthMode = 'bootstrap' | 'oidc' | 'local'
 export interface AdminIdentity {
@@ -6,7 +7,7 @@ export interface AdminIdentity {
   subject: string
   id?: string
   display_name: string | null
-  email?: string | null
+  username?: string | null
   role: 'platform_admin' | 'user'
 }
 interface Session {
@@ -243,7 +244,7 @@ async function refreshLocalSession(): Promise<boolean> {
 }
 
 export async function setupFirstAdmin(payload: {
-  email: string
+  username: string
   display_name: string
   password: string
 }): Promise<void> {
@@ -265,7 +266,13 @@ export async function setupFirstAdmin(payload: {
   await refreshLocalSession()
 }
 
-export async function signInWithPassword(email: string, password: string): Promise<void> {
+export type LocalSignInResult = 'ok' | 'two_factor_required'
+
+export async function signInWithPassword(
+  username: string,
+  password: string,
+  totpCode?: string,
+): Promise<LocalSignInResult> {
   if (state.status !== 'ready' || state.mode !== 'local')
     throw new Error('Local sign-in unavailable')
   const res = await fetch('/api/v1/auth/sign-in', {
@@ -273,22 +280,70 @@ export async function signInWithPassword(email: string, password: string): Promi
     credentials: 'same-origin',
     cache: 'no-store',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({
+      username,
+      password,
+      ...(totpCode ? { totp_code: totpCode } : {}),
+    }),
     signal: AbortSignal.timeout(15_000),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({}))
-    throw new Error(err?.error?.message || 'Invalid email or password')
+    if (res.status === 401 && err?.error?.code === 'TWO_FACTOR_REQUIRED' && !totpCode)
+      return 'two_factor_required'
+    throw new Error(err?.error?.message || 'Invalid username or password')
+  }
+  await refreshLocalSession()
+  return 'ok'
+}
+
+/** Passwordless sign-in with a discoverable passkey. */
+export async function signInWithPasskey(): Promise<void> {
+  if (state.status !== 'ready' || state.mode !== 'local')
+    throw new Error('Local sign-in unavailable')
+  const optionsRes = await authFetch('/api/v1/auth/passkey/options', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  if (!optionsRes.ok) {
+    const err = await optionsRes.json().catch(() => ({}))
+    throw new Error(err?.error?.message || 'Passkey sign-in is unavailable')
+  }
+  const options: unknown = await optionsRes.json()
+  if (
+    !record(options) ||
+    typeof options.ceremony_id !== 'string' ||
+    !record(options.publicKey) ||
+    typeof options.publicKey.challenge !== 'string'
+  )
+    throw new Error('The gateway returned invalid passkey options')
+  const credential = await getPasskey(options.publicKey as unknown as RequestOptions)
+  const verifyRes = await authFetch('/api/v1/auth/passkey/verify', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ceremony_id: options.ceremony_id, response: credential }),
+  })
+  if (!verifyRes.ok) {
+    const err = await verifyRes.json().catch(() => ({}))
+    throw new Error(err?.error?.message || 'Passkey sign-in failed')
   }
   await refreshLocalSession()
 }
 
-export async function registerWithInvitation(payload: {
-  invitation_token: string
-  email: string
+export interface JoinResult {
+  status: 'member' | 'pending'
+  workspace_slug: string
+  role: string
+}
+
+/** Register through an invite link: the account and the join happen together. */
+export async function registerWithJoinCode(payload: {
+  join_code: string
+  username: string
   display_name: string
   password: string
-}): Promise<void> {
+}): Promise<JoinResult | undefined> {
   if (state.status !== 'ready' || state.mode !== 'local')
     throw new Error('Registration unavailable')
   const res = await fetch('/api/v1/auth/register', {
@@ -303,11 +358,13 @@ export async function registerWithInvitation(payload: {
     const err = await res.json().catch(() => ({}))
     throw new Error(err?.error?.message || 'Failed to register invited account')
   }
+  const body: { join?: JoinResult } = await res.json().catch(() => ({}))
   await refreshLocalSession()
+  return body.join
 }
 
 export async function registerDirect(payload: {
-  email: string
+  username: string
   display_name: string
   password: string
 }): Promise<void> {

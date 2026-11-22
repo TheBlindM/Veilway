@@ -1,5 +1,7 @@
 # Agent JWT / DPoP identity 与参考客户端验收
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。本文件记录已运行的密码学、参考客户端与真实网关闭环验证。
 实现合同见 [34](34-agent-jwt-dpop-plan.md)；不能把本页的 identity/CLI 结果解释为整个
 P2-02、通用 MCP OAuth 兼容、Agent OIDC 或生产部署已完成。

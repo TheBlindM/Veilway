@@ -9,6 +9,7 @@ import BaseCheckbox from '../../src/components/base/BaseCheckbox.vue'
 import BaseSwitch from '../../src/components/base/BaseSwitch.vue'
 import BaseSegmented from '../../src/components/base/BaseSegmented.vue'
 import BaseSkeleton from '../../src/components/base/BaseSkeleton.vue'
+import BaseModal from '../../src/components/base/BaseModal.vue'
 
 describe('accessible controls', () => {
   it('associates input labels, error descriptions and caller attributes without losing validation', async () => {
@@ -111,6 +112,38 @@ describe('accessible controls', () => {
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
     await text.setValue('#ABCDEF')
     expect(wrapper.emitted('update:modelValue')).toEqual([['#abcdef']])
+  })
+
+  it('scrolls the dialog body rather than the dialog frame', () => {
+    const wrapper = mount(BaseModal, {
+      props: { open: false, title: 'Access details', description: 'Review the selection.' },
+      slots: { default: '<p>Content</p>', footer: '<button>Done</button>' },
+      global: { stubs: { teleport: true } },
+    })
+    // A scroll container on <dialog> itself puts its scrollbar over the title
+    // and the footer actions, so only the body may scroll.
+    const dialog = wrapper.get('dialog')
+    expect(dialog.classes()).toContain('overflow-hidden')
+    expect(dialog.classes()).not.toContain('overflow-y-auto')
+    expect(dialog.classes()).toContain('flex-col')
+    const body = wrapper.get('header + div')
+    expect(body.classes()).toContain('overflow-y-auto')
+    expect(body.classes()).toContain('min-h-0')
+    expect(wrapper.get('header').classes()).toContain('flex-none')
+    expect(wrapper.get('footer').classes()).toContain('flex-none')
+  })
+
+  it('hands scrolling to nested lists when the body scroll is turned off', () => {
+    const wrapper = mount(BaseModal, {
+      props: { open: false, title: 'Access details', scrollBody: false },
+      slots: { default: '<ul class="min-h-0 overflow-y-auto"><li>Session</li></ul>' },
+      global: { stubs: { teleport: true } },
+    })
+    const body = wrapper.get('header + div')
+    expect(body.classes()).toContain('overflow-hidden')
+    expect(body.classes()).toContain('flex-col')
+    expect(body.classes()).not.toContain('overflow-y-auto')
+    expect(wrapper.get('ul').classes()).toContain('overflow-y-auto')
   })
 
   it('provides a loading status without exposing decorative skeleton lines', () => {

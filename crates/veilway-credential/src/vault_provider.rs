@@ -173,9 +173,6 @@ impl CredentialProvider for VaultCredentialProvider {
     ) -> Result<OutboundResponse, DomainError> {
         let secret = self.fetch_secret(cred_ref).await?;
         match request.operation.as_str() {
-            // This operation is used only by Core-side protocol adapters such
-            // as SSH/deploy. Plugin broker validation allows `http` only, so
-            // an application plugin cannot turn this into a secret read API.
             "resolve_secret" => Ok(OutboundResponse {
                 status: 200,
                 body: serde_json::json!({ "secret": secret }),

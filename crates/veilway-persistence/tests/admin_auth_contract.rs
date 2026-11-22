@@ -27,7 +27,9 @@ async fn sqlite_auth_audit_is_persistent_bounded_and_identity_scoped() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_auth_audit_is_persistent_bounded_and_identity_scoped() {
     let postgres = postgres::Postgres::start().await;
     audit_contract(&postgres.url).await;
@@ -115,6 +117,54 @@ async fn audit_contract(url: &str) {
             .len(),
         3
     );
+
+    // Workspace-scoped activity is paged, ordered newest-first and counted
+    // independently of the rows on the requested page.
+    let workspace = veilway_domain::WorkspaceId::new();
+    for index in 0..3 {
+        let mut scoped = first.clone();
+        scoped.id = uuid::Uuid::new_v4().to_string();
+        scoped.workspace_id = Some(workspace);
+        scoped.capability_id = None;
+        scoped.action = "management_request".into();
+        scoped.occurred_at = 1_700_000_000 + index;
+        store.append_admin_auth_event(&scoped).await.unwrap();
+    }
+    assert_eq!(
+        store.count_workspace_admin_events(workspace).await.unwrap(),
+        3
+    );
+    let first_page = store
+        .list_workspace_admin_events(workspace, 2, 0)
+        .await
+        .unwrap();
+    let second_page = store
+        .list_workspace_admin_events(workspace, 2, 2)
+        .await
+        .unwrap();
+    assert_eq!(first_page.len(), 2);
+    assert_eq!(second_page.len(), 1);
+    assert!(first_page[0].occurred_at > first_page[1].occurred_at);
+    assert!(
+        first_page
+            .iter()
+            .all(|entry| second_page.iter().all(|other| other.id != entry.id))
+    );
+    assert_eq!(
+        store
+            .count_workspace_admin_events(veilway_domain::WorkspaceId::new())
+            .await
+            .unwrap(),
+        0
+    );
+    for (limit, offset) in [(0, 0), (201, 0), (10, 100_001)] {
+        assert!(
+            store
+                .list_workspace_admin_events(workspace, limit, offset)
+                .await
+                .is_err()
+        );
+    }
     pool.close().await;
 }
 
@@ -143,7 +193,9 @@ async fn sqlite_admin_sessions_rotate_revoke_and_survive_restart() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_admin_sessions_rotate_revoke_and_survive_restart() {
     let postgres = postgres::Postgres::start().await;
     session_contract(&postgres.url).await;
@@ -259,7 +311,9 @@ async fn sqlite_login_is_bound_single_use_and_persistent() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_login_is_bound_single_use_and_persistent() {
     let postgres = postgres::Postgres::start().await;
     login_contract(&postgres.url).await;
@@ -305,7 +359,9 @@ async fn sqlite_expiry_replacement_and_raw_credential_inputs_fail_closed() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_expiry_replacement_and_raw_credential_inputs_fail_closed() {
     let postgres = postgres::Postgres::start().await;
     expiry_contract(&postgres.url).await;
@@ -456,7 +512,9 @@ async fn sqlite_two_processes_cannot_consume_the_same_login() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_two_processes_cannot_consume_the_same_login() {
     let postgres = postgres::Postgres::start().await;
     process_contract(&postgres.url).await;
@@ -539,7 +597,9 @@ async fn sqlite_concurrent_subject_session_admission_never_exceeds_128() {
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_concurrent_subject_session_admission_never_exceeds_128() {
     let postgres = postgres::Postgres::start().await;
     subject_quota_contract(&postgres.url).await;
@@ -647,7 +707,9 @@ async fn sqlite_global_login_and_session_limits_hold_across_independent_pools() 
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container and creates 14096 records; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_global_login_and_session_limits_hold_across_independent_pools() {
     let postgres = postgres::Postgres::start().await;
     global_quota_contract(&postgres.url).await;
@@ -777,7 +839,9 @@ async fn sqlite_waiting_for_a_connection_cannot_extend_login_or_session_expiry()
 }
 
 #[tokio::test]
-#[ignore = "starts its own Docker PostgreSQL 17 container; run with --ignored"]
+// Obsolete PostgreSQL control-plane contract; see ADR-0023.
+#[cfg(any())]
+#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
 async fn postgres_waiting_for_a_connection_cannot_extend_login_or_session_expiry() {
     let postgres = postgres::Postgres::start().await;
     queued_expiry_contract(&postgres.url).await;

@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { workspaceRoleLabel } from '../../lib/workspace-role'
 import { computed } from 'vue'
 import { t } from '../../lib/i18n'
 import { currentWorkspace, workspaceState, selectWorkspace } from '../../app/workspace'
 import BaseIcon from '../base/BaseIcon.vue'
+import BaseSelect from '../base/BaseSelect.vue'
 
 withDefaults(defineProps<{ variant?: 'panel' | 'bar' }>(), { variant: 'panel' })
 
@@ -10,16 +12,13 @@ const selectedWorkspace = computed({
   get: () => workspaceState.slug,
   set: selectWorkspace,
 })
-const roleLabel = computed(() => {
-  const role = currentWorkspace.value?.role
-  return role === 'owner'
-    ? t('Owner')
-    : role === 'editor'
-      ? t('Editor')
-      : role === 'viewer'
-        ? t('Viewer')
-        : ''
-})
+const workspaceOptions = computed(() =>
+  workspaceState.workspaces.map((workspace) => ({
+    value: workspace.slug,
+    label: workspace.display_name,
+  })),
+)
+const roleLabel = computed(() => workspaceRoleLabel(currentWorkspace.value?.role))
 </script>
 
 <template>
@@ -35,20 +34,14 @@ const roleLabel = computed(() => {
       <p class="eyebrow mb-2 flex items-center gap-1.5">
         <BaseIcon name="layers" :size="12" />{{ t('Current workspace') }}
       </p>
-      <select
+      <BaseSelect
         v-if="workspaceState.workspaces.length > 1"
-        v-model="selectedWorkspace"
+        :model-value="workspaceState.slug"
+        :options="workspaceOptions"
         :aria-label="t('Current workspace')"
-        class="w-full rounded-md border border-line bg-surface-1 px-2 py-1.5 text-xs font-semibold text-ink"
-      >
-        <option
-          v-for="workspace in workspaceState.workspaces"
-          :key="workspace.id"
-          :value="workspace.slug"
-        >
-          {{ workspace.display_name }}
-        </option>
-      </select>
+        compact
+        @update:model-value="selectedWorkspace = String($event ?? '')"
+      />
       <p v-else class="truncate text-xs font-semibold text-ink">
         {{ currentWorkspace.display_name }}
       </p>
@@ -60,26 +53,19 @@ const roleLabel = computed(() => {
     </template>
     <template v-else>
       <span class="shrink-0 text-muted">{{ t('Current workspace') }}</span>
-      <select
+      <BaseSelect
         v-if="workspaceState.workspaces.length > 1"
-        v-model="selectedWorkspace"
+        class="min-w-0"
+        :model-value="workspaceState.slug"
+        :options="workspaceOptions"
         :aria-label="t('Current workspace')"
-        class="min-w-0 rounded-md border border-line bg-surface-1 px-2 py-1 text-ink"
-      >
-        <option
-          v-for="workspace in workspaceState.workspaces"
-          :key="workspace.id"
-          :value="workspace.slug"
-        >
-          {{ workspace.display_name }}
-        </option>
-      </select>
+        compact
+        @update:model-value="selectedWorkspace = String($event ?? '')"
+      />
       <strong v-else class="truncate">{{ currentWorkspace.display_name }}</strong>
-      <span
-        v-if="roleLabel"
-        class="ml-1 shrink-0 rounded bg-surface-3 px-2 py-1 text-xs"
-        >{{ roleLabel }}</span
-      >
+      <span v-if="roleLabel" class="ml-1 shrink-0 rounded bg-surface-3 px-2 py-1 text-xs">{{
+        roleLabel
+      }}</span>
     </template>
   </div>
 </template>

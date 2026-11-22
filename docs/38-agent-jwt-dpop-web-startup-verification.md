@@ -1,5 +1,7 @@
 # Agent JWT / DPoP Web 与启动配置验证
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite，旧 PostgreSQL 迁移与实库验收记录仅作历史参考。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。本层验证与检查点28冻结源码的统一出口已完成；下文区分测试层级与未实测边界。
 
 ## 管理员公钥绑定
@@ -63,7 +65,7 @@ OCI完整配置启动fixture遗漏新必填issuer而失败，已补共享key-rin
 78个suite合计414 passed、0 failed、57 ignored，包含剩余server目标；
 日志 `/tmp/veilway-checkpoint28-workspace-final.log`。这是整个workspace统计，不是server单crate数量；
 ignored项不视作已执行。格式、严格Clippy、credential最小feature构建及正常server依赖树检查通过，
-完整命令与分层结果见 [任务计划检查点28](04-task-plan.md#28-实施检查点2026-10-09-受控agent-jwtdpop与共享防重放)。
+完整命令与分层结果见 [原生连接运行说明](84-native-connection-operations.md)。
 
 独立只读审查确认URL/FD权限边界与GC取消路径未发现阻断项。FIFO配置提示性失败、
 GC持锁时shutdown没有专门进程测试，不将源码审查写成这些场景已实测。

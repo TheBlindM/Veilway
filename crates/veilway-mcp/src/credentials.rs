@@ -140,22 +140,6 @@ impl CredentialExecutor {
 
 #[async_trait]
 impl ActionExecutor for CredentialExecutor {
-    async fn execute_audited(
-        &self,
-        contract: &ToolContract,
-        input: &Value,
-        principal: &Principal,
-    ) -> Result<crate::executor::ExecutedAction, DomainError> {
-        if contract.name.starts_with("credentials.") {
-            return Ok(crate::executor::ExecutedAction {
-                result: self.execute(contract, input, principal).await?,
-                audit_input: None,
-            });
-        }
-        self.fallback
-            .execute_audited(contract, input, principal)
-            .await
-    }
     async fn execute(
         &self,
         contract: &ToolContract,
@@ -226,6 +210,7 @@ impl ActionExecutor for CredentialExecutor {
                 workspace_id: principal.workspace_id,
                 name: name.to_string(),
                 kind,
+                enabled: true,
                 description,
                 created_by: format!("agent:{}", principal.agent_id),
                 created_at: now,

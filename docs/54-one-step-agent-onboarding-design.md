@@ -1,5 +1,7 @@
 # 复制配置即可使用的 Agent 接入
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。状态：**SSH 首版已落地并通过真实 Agent 验证：一次 MCP 配置可授权多个应用，首次启动自动注册，运行会话按进程隔离。MySQL、Redis 和长期接入默认期限仍待实现或确认。**
 
 ## 用户目标与当前问题
@@ -18,7 +20,7 @@
 
 例如，同一工作区有开发 SSH、测试 SSH、生产 SSH：首次为一个 Agent 勾选开发与测试，只复制一份 Veilway MCP 配置。以后给它增加生产 SSH 访问权，在“管理可用应用”中调整授权即可，不新增 MCP server 条目、不重新生成身份、不再次安装插件。同一客户端的多个聊天窗口复用这份接入配置；另一台设备或需要独立授权的客户端建立另一条接入记录，可使用不同的应用集合，分别连接和撤销。
 
-应用是调用时选择的资源，使用稳定应用 ID 绑定权限与连接；多个 SSH 不对应多份 MCP 配置。沿用 [SSH 应用合同](51-ssh-application-contract.md) 中的 `applications.list` 与 `applications.invoke` 两个稳定入口，应用 ID 不固化到工具 schema 的枚举中。`applications.list` 每次按当前授权返回可访问应用及有效操作；`applications.invoke` 在执行时重新验权。增减应用只改变目录数据，不要求工具列表变化、SSE 通知或重新安装。仅工具契约本身变化时刷新工具列表；宿主若需要重连刷新，只重连已有配置，不重新复制配置。SSH 的统一应用入口已经实现；MySQL、Redis 等类型仍接入同一应用目录合同，不应为每个类型重新设计 MCP 配置。
+应用是调用时选择的资源，使用稳定应用 ID 绑定权限与连接；多个 SSH 不对应多份 MCP 配置。沿用 [原生连接运行说明](84-native-connection-operations.md) 中的 `applications.list` 与 `applications.invoke` 两个稳定入口，应用 ID 不固化到工具 schema 的枚举中。`applications.list` 每次按当前授权返回可访问应用及有效操作；`applications.invoke` 在执行时重新验权。增减应用只改变目录数据，不要求工具列表变化、SSE 通知或重新安装。仅工具契约本身变化时刷新工具列表；宿主若需要重连刷新，只重连已有配置，不重新复制配置。SSH 的统一应用入口已经实现；MySQL、Redis 等类型仍接入同一应用目录合同，不应为每个类型重新设计 MCP 配置。
 
 宿主可能仍要求用户启用 MCP、安装运行时或批准工具调用；Veilway 只消除自己的重复配置与授权步骤，不绕过宿主控制。
 

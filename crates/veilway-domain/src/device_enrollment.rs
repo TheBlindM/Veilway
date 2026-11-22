@@ -1,5 +1,5 @@
 //! Device pairing and independent installation metadata. No access credentials.
-use crate::{AgentId, CapabilityId, ClientKeyId, ConnectorId, WorkspaceId};
+use crate::{AgentId, CapabilityId, ClientKeyId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +25,6 @@ pub struct DeviceEnrollment {
     pub version: i64,
     pub created_at: i64,
     pub expires_at: i64,
-    pub application_ids: Vec<ConnectorId>,
     #[serde(default)]
     pub requested_user_id: Option<crate::UserId>,
     #[serde(default)]
@@ -58,7 +57,6 @@ pub struct Installation {
     pub client_name: String,
     pub jkt: String,
     pub public_key_jwk: serde_json::Value,
-    pub application_ids: Vec<ConnectorId>,
     pub status: InstallationStatus,
     #[serde(default)]
     pub owner_user_id: Option<crate::UserId>,

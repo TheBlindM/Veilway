@@ -1,17 +1,13 @@
-//! Optional execution content: redaction before encryption, independent of audit metadata.
+//! Access and retention for previously stored execution content.
 use crate::{DatabaseStore, workspace_members::member_role_tx};
 use aes_gcm::{
     Aes256Gcm,
     aead::{Aead, KeyInit, Payload, generic_array::GenericArray},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rand::RngCore;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Any, Row, Transaction};
-use std::sync::LazyLock;
 use veilway_domain::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,7 +60,7 @@ fn now() -> i64 {
 }
 fn role_rank(role: WorkspaceRole) -> u8 {
     match role {
-        WorkspaceRole::Viewer => 0,
+        WorkspaceRole::Member => 0,
         WorkspaceRole::Editor => 1,
         WorkspaceRole::Owner => 2,
     }
@@ -76,7 +72,7 @@ async fn policy_tx(
     let row = sqlx::query("SELECT enabled,retention_days,max_body_bytes,minimum_role FROM workspace_log_policies WHERE workspace_id=$1").bind(ws.to_string()).fetch_optional(&mut **tx).await.map_err(db)?;
     row.map(|r| {
         let role = match r.get::<String, _>("minimum_role").as_str() {
-            "viewer" => WorkspaceRole::Viewer,
+            "member" => WorkspaceRole::Member,
             "editor" => WorkspaceRole::Editor,
             "owner" => WorkspaceRole::Owner,
             _ => return Err(DomainError::internal()),
@@ -91,102 +87,6 @@ async fn policy_tx(
         Ok(p)
     })
     .unwrap_or_else(|| Ok(ExecutionLogPolicy::default()))
-}
-
-// Match whole PEM blocks and quoted values before truncation. Never truncate raw
-// strings first: doing so can leave a partial secret without its identifying suffix.
-static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
-    r#"(?i)(?:--)?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|token|authorization|cookie|set-cookie)\s*(?:[:=]|\s)\s*(?:'[^']*'|"[^"]*"|[^\s,;&]+)"#,
-    r"(?i)bearer\s+[A-Za-z0-9_.~+/=-]+",
-    r"sk-[A-Za-z0-9_-]{8,}",
-    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-    r"(?i)(?:postgres(?:ql)?|mysql|redis|https?|socks5)://[^\s/@]+:[^\s/@]+@",
-].iter().map(|p| Regex::new(p).expect("execution-log redaction pattern")).collect()
-});
-fn redact_text(text: &str) -> String {
-    PATTERNS.iter().fold(text.to_owned(), |s, p| {
-        p.replace_all(&s, "[REDACTED]").into_owned()
-    })
-}
-fn sensitive_key(key: &str) -> bool {
-    let key: String = key
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "apikey",
-        "privatekey",
-        "authorization",
-        "cookie",
-        "credential",
-    ]
-    .iter()
-    .any(|s| key.contains(s))
-        || key == "pwd"
-}
-fn redact(value: &Value, depth: usize) -> Value {
-    if depth > 32 {
-        return Value::String("[REDACTED: nesting limit]".into());
-    }
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    let value = if sensitive_key(k) {
-                        Value::String("[REDACTED]".into())
-                    } else if matches!(k.to_ascii_lowercase().as_str(), "sql" | "query") {
-                        // SQL string literals may contain PII even without a sensitive column name.
-                        static SQL_LITERAL: LazyLock<Regex> =
-                            LazyLock::new(|| Regex::new(r"'(?:''|[^'])*'").unwrap());
-                        match v.as_str() {
-                            Some(s) => Value::String(
-                                SQL_LITERAL
-                                    .replace_all(&redact_text(s), "'[REDACTED]'")
-                                    .into_owned(),
-                            ),
-                            None => redact(v, depth + 1),
-                        }
-                    } else {
-                        redact(v, depth + 1)
-                    };
-                    (redact_text(k), value)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(|v| redact(v, depth + 1)).collect()),
-        Value::String(s) => {
-            // Redis values and stdout can themselves contain JSON documents.
-            if let Ok(nested @ (Value::Object(_) | Value::Array(_))) =
-                serde_json::from_str::<Value>(s)
-            {
-                Value::String(
-                    serde_json::to_string(&redact(&nested, depth + 1)).unwrap_or_default(),
-                )
-            } else {
-                Value::String(redact_text(s))
-            }
-        }
-        _ => value.clone(),
-    }
-}
-fn body(value: &Value, limit: usize) -> LogBody {
-    let mut text = serde_json::to_string_pretty(&redact(value, 0)).unwrap_or_default();
-    let truncated = text.len() > limit;
-    if truncated {
-        let mut end = limit;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    LogBody { text, truncated }
 }
 
 impl DatabaseStore {
@@ -256,63 +156,6 @@ impl DatabaseStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        tx.commit().await.map_err(db)
-    }
-    pub async fn record_execution_log(
-        &self,
-        event: &AuditEvent,
-        input: &Value,
-        output: Option<&Value>,
-    ) -> Result<(), DomainError> {
-        self.record_audit(event).await?;
-        // Explicit operation allowlist excludes credential/config/deployment
-        // payloads. No unprojected response or HTTP headers enter this boundary.
-        if event.tool_name != "applications.invoke"
-            || !matches!(
-                input.get("operation").and_then(Value::as_str),
-                Some("ssh.exec" | "mysql.exec" | "redis.exec")
-            )
-        {
-            return Ok(());
-        }
-        let Some(master) = self.master_key.as_ref() else {
-            return Ok(());
-        };
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        crate::agent_identity::lock_guard(&mut tx).await?;
-        let policy = policy_tx(&mut tx, event.workspace_id).await?;
-        if !policy.enabled {
-            return Ok(());
-        }
-        let created = event.occurred_at.unix_timestamp();
-        let expires = created + i64::from(policy.retention_days) * 86400;
-        if expires <= now() {
-            return Ok(());
-        }
-        let content = ExecutionLog {
-            input: body(input, policy.max_body_bytes),
-            output: output.map(|v| body(v, policy.max_body_bytes)),
-            redacted: true,
-            expires_at: expires,
-        };
-        let raw = serde_json::to_vec(&content).map_err(|_| DomainError::internal())?;
-        // Domain-separated key and authenticated workspace/invocation binding.
-        let key =
-            Sha256::digest([b"veilway:execution-log:v1:".as_slice(), master.as_bytes()].concat());
-        let cipher = Aes256Gcm::new(GenericArray::from_slice(&key));
-        let mut nonce = [0; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
-        let aad = format!("{}:{}", event.workspace_id, event.id);
-        let encrypted = cipher
-            .encrypt(
-                GenericArray::from_slice(&nonce),
-                Payload {
-                    msg: &raw,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| DomainError::internal())?;
-        sqlx::query("INSERT INTO execution_logs(invocation_id,workspace_id,ciphertext,nonce,created_at,expires_at) VALUES($1,$2,$3,$4,$5,$6)").bind(event.id.to_string()).bind(event.workspace_id.to_string()).bind(STANDARD.encode(encrypted)).bind(STANDARD.encode(nonce)).bind(created).bind(expires).execute(&mut *tx).await.map_err(db)?;
         tx.commit().await.map_err(db)
     }
     pub async fn execution_log(

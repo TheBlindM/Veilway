@@ -1,11 +1,13 @@
 # Agent 短期 JWT、DPoP 与共享数据库防重放实施合同
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。状态：**检查点28已完成受控短期JWT/DPoP切片的本地统一验收**。
 按 [ADR-0007](adr/0007-agent-jwt-dpop.md) 关闭P2-02的受控客户端范围；Phase 2与整体目标仍未完成。
 冻结源码工作区回归为414 passed、0 failed、57 ignored；完整出口与首次失败记录见
-[任务计划检查点28](04-task-plan.md#28-实施检查点2026-10-09-受控agent-jwtdpop与共享防重放)。
+[原生连接运行说明](84-native-connection-operations.md)。
 
-本计划承接 [D-002 / P2-02](04-task-plan.md)，选择 D-002 允许的 audience-bound
+本计划承接 [原生连接运行说明](84-native-connection-operations.md)，选择 D-002 允许的 audience-bound
 短 JWT 路线。在现有 [audience、scope 与 TTL 合同](30-agent-session-scope-plan.md)
 之上，交付受控 Agent 客户端使用的 DPoP profile。此前 opaque bearer 的验证结果见
 [31](31-agent-session-persistence-verification.md)、[32](32-agent-session-web-verification.md)
@@ -353,7 +355,7 @@ Chromium回归。工作区默认ignored项仍为未在默认命令执行；真�
 
 本文件定义验收合同；实际测试结果以各层记录和任务计划统一出口为准，不以提案代替证据。尚未交付的 OAuth/OIDC、
 业务幂等、企业 IdP、真实通用客户端和生产多实例运维边界继续按
-[完成账本](18-completion-ledger.md) 追踪。
+[原生连接运行说明](84-native-connection-operations.md) 追踪。
 下一切片的 [Capability分钟配额合同](39-capability-quota-plan.md) 与
 [ADR-0008](adr/0008-capability-minute-quota.md) 已记录设计选择，尚不构成配额实现或验收证据。
 

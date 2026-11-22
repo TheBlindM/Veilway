@@ -1,19 +1,13 @@
 //! Veilway server: single-port gateway serving health checks, the MCP
 //! capability endpoint and the control-plane admin API.
 
-mod application_runners;
 mod config;
-mod plugin_broker;
-mod redis_protocol;
 mod seed;
 mod ssh_adapter;
 
 use std::sync::Arc;
 
-use veilway_mcp::{
-    ActionExecutor, FixedActionExecutor, McpGateway, PluginAwareCatalog, PluginAwareExecutor,
-    StoreToolCatalog, ToolCatalog,
-};
+use veilway_mcp::{ActionExecutor, FixedActionExecutor, McpGateway, StoreToolCatalog, ToolCatalog};
 use veilway_persistence::{DatabaseStore, connect_and_migrate};
 use veilway_policy::CapabilityAuthorizer;
 use veilway_transport::AppState;
@@ -46,16 +40,10 @@ async fn main() -> anyhow::Result<()> {
 
     let config = config::ServerConfig::from_env()?;
     let admin_auth = config.admin_auth.clone();
-    let plugin_policy = veilway_plugin::PluginAdmissionPolicy {
-        denied_components: config.plugin_deny_components.iter().cloned().collect(),
-        denied_vulnerability_ids: config.plugin_deny_vulnerabilities.iter().cloned().collect(),
-        deny_severity_at_or_above: config.plugin_deny_severity_at_or_above,
-    };
-
     // Persistence + migrations.
     let pool = connect_and_migrate(&config.database_url).await?;
-    let master_key = if config.dev_mode {
-        let directory = std::env::var_os("VEILWAY_DATA_DIR").map(std::path::PathBuf::from);
+    let directory = std::env::var_os("VEILWAY_DATA_DIR").map(std::path::PathBuf::from);
+    let master_key = if config.dev_mode || directory.is_some() {
         if std::env::var_os("VEILWAY_MASTER_KEY").is_some()
             || !DatabaseStore::new(pool.clone())
                 .has_encrypted_material()
@@ -95,201 +83,27 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(CapabilityAuthorizer::new(store.clone()));
     let caps: Arc<dyn veilway_policy::CapabilityStore> = store.clone();
     let contracts: Arc<dyn veilway_policy::ToolContractRegistry> = store.clone();
-    let core_catalog: Arc<dyn ToolCatalog> =
-        Arc::new(StoreToolCatalog::new(caps.clone(), contracts));
-    // One provider instance owns the configured credential backend. Plugins,
-    // the restricted proxy and Core protocol adapters all share this seam;
-    // no application-specific secret client is compiled into the server.
+    let catalog: Arc<dyn ToolCatalog> = Arc::new(StoreToolCatalog::new(caps, contracts));
     let provider: Arc<dyn veilway_credential::CredentialProvider> = Arc::new(
         veilway_credential::CompositeCredentialProvider::try_from_env()?
             .with_vault_resolver(store.clone()),
     );
-    let plugin_credential = provider.clone();
-    let plugin_broker: Arc<dyn veilway_plugin::PluginCredentialBroker> = Arc::new(
-        plugin_broker::CredentialPluginBroker::new(plugin_credential.clone()),
-    );
-    // The in-memory host is the development/conformance adapter.  Production
-    // OCI/process hosting plugs into the same registry seam without compiling
-    // application SDKs into this binary.  With no installed/bound plugins it
-    // contributes no tools.
-    let process_host = match &config.plugin_package_dir {
-        Some(directory) => {
-            veilway_plugin::ProcessPluginHost::from_directory_with_broker(directory, plugin_broker)?
-        }
-        None => veilway_plugin::ProcessPluginHost::new().with_broker(plugin_broker),
-    };
-    let process_host = if config.plugin_sandbox_mode == "container" {
-        let image = config.plugin_sandbox_image.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "VEILWAY_PLUGIN_SANDBOX_IMAGE is required when sandbox mode is container"
-            )
-        })?;
-        let mut container =
-            veilway_plugin::ContainerSandboxPolicy::new(&config.plugin_sandbox_runtime, image);
-        container.require_rootless = config.plugin_sandbox_require_rootless;
-        container.seccomp_profile = config.plugin_sandbox_seccomp_profile.clone();
-        container.apparmor_profile = config.plugin_sandbox_apparmor_profile.clone();
-        let state_dir = config.plugin_sandbox_state_dir.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "VEILWAY_PLUGIN_SANDBOX_STATE_DIR is required when sandbox mode is container"
-            )
-        })?;
-        container.verify_runtime().await?;
-        process_host
-            .with_default_sandbox(veilway_plugin::PluginSandboxPolicy {
-                container: Some(container),
-                ..Default::default()
-            })?
-            .with_container_recovery(state_dir, &config.plugin_sandbox_runtime)
-            .await?
-    } else {
-        process_host
-    };
-    let plugin_host: Arc<dyn veilway_plugin::PluginHost> = Arc::new(process_host);
-    let plugin_state_store: Arc<dyn veilway_plugin::PluginStateStore> = store.clone();
-    let plugin_registry = Arc::new(veilway_plugin::PluginRegistry::persistent(
-        plugin_host,
-        plugin_state_store,
-    ));
-    plugin_registry.restore().await?;
-    let plugin_packages: Option<Arc<dyn veilway_plugin::PluginPackageSource>> = match (
-        &config.plugin_package_dir,
-        &config.plugin_trust_keys_json,
-    ) {
-        (Some(directory), Some(keys_json)) => {
-            let encoded_keys: std::collections::BTreeMap<String, String> =
-                serde_json::from_str(keys_json).map_err(|_| {
-                    anyhow::anyhow!("VEILWAY_PLUGIN_TRUST_KEYS_JSON must be a JSON object")
-                })?;
-            let mut trust = veilway_plugin::PluginTrustStore::new();
-            for (key_id, encoded_key) in encoded_keys {
-                trust.add_base64_ed25519_key(key_id, &encoded_key)?;
-            }
-            if let Some(endpoint) = &config.plugin_registry_url {
-                let mut registry = veilway_plugin::OciRegistryConfig::new(
-                    endpoint,
-                    &config.plugin_registry_repository_prefix,
-                )
-                .allow_insecure_http(config.plugin_registry_allow_insecure_http);
-                if let Some(token) = &config.plugin_registry_bearer_token {
-                    registry = registry.with_bearer_token(token);
-                }
-                Some(Arc::new(
-                    veilway_plugin::OciRegistryPackageSource::new(directory, trust, registry)?
-                        .with_policy(plugin_policy.clone()),
-                ))
-            } else {
-                Some(Arc::new(
-                    veilway_plugin::DirectoryPluginPackageSource::new(directory, trust)?
-                        .with_policy(plugin_policy.clone()),
-                ))
-            }
-        }
-        (Some(_), None) => {
-            tracing::warn!(
-                "plugin package directory is configured without trusted publisher keys; package admission is disabled"
-            );
-            None
-        }
-        _ => None,
-    };
-    let plugin_catalog: Option<Arc<dyn veilway_plugin::PluginCatalogSource>> = match (
-        &config.plugin_catalog_path,
-        &config.plugin_catalog_url,
-        &config.plugin_catalog_oci,
-    ) {
-        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
-            anyhow::bail!("local, HTTPS and OCI catalog sources are mutually exclusive")
-        }
-        (Some(path), None, None) => Some(Arc::new(
-            veilway_plugin::JsonPluginCatalogSource::from_path(path)?,
-        )),
-        (None, Some(_), None) | (None, None, Some(_)) => {
-            let keys_json = config
-                .plugin_catalog_trust_keys_json
-                .as_ref()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "VEILWAY_PLUGIN_CATALOG_TRUST_KEYS_JSON is required for remote catalogs"
-                    )
-                })?;
-            let encoded_keys: std::collections::BTreeMap<String, String> =
-                serde_json::from_str(keys_json).map_err(|_| {
-                    anyhow::anyhow!("VEILWAY_PLUGIN_CATALOG_TRUST_KEYS_JSON must be a JSON object")
-                })?;
-            if encoded_keys.is_empty() {
-                anyhow::bail!("remote catalog requires a trusted signer");
-            }
-            let mut trust = veilway_plugin::PluginTrustStore::new();
-            for (key_id, encoded_key) in encoded_keys {
-                trust.add_base64_ed25519_key(key_id, &encoded_key)?;
-            }
-            if let Some(oci) = &config.plugin_catalog_oci {
-                let registry = oci
-                    .registry
-                    .clone()
-                    .allow_insecure_http(config.plugin_catalog_allow_insecure_http);
-                Some(Arc::new(
-                    veilway_plugin::SignedOciPluginCatalogSource::new(
-                        registry,
-                        &oci.reference,
-                        trust,
-                    )
-                    .await?,
-                ))
-            } else {
-                let url = config
-                    .plugin_catalog_url
-                    .as_ref()
-                    .expect("remote source checked above");
-                Some(Arc::new(
-                    veilway_plugin::SignedHttpPluginCatalogSource::new(
-                        url,
-                        trust,
-                        config.plugin_catalog_allow_insecure_http,
-                    )
-                    .await?,
-                ))
-            }
-        }
-        (None, None, None) => None,
-    };
-    let plugin_source: Arc<dyn veilway_plugin::PluginActionSource> = plugin_registry.clone();
-    let catalog: Arc<dyn ToolCatalog> = Arc::new(PluginAwareCatalog::new(
-        core_catalog,
-        plugin_source.clone(),
-        caps,
-    ));
     let ssh_runner = Arc::new(ssh_adapter::RusshRunnerAdapter::new(Arc::new(
         veilway_ssh::RusshExecutor::new().with_credential_provider(provider.clone()),
     )));
     let core_executor: Arc<dyn ActionExecutor> = Arc::new(
         FixedActionExecutor::new(provider.clone())
             .with_deploy(store.clone())
-            .with_ssh_runner(ssh_runner.clone()),
+            .with_ssh_runner(ssh_runner),
     );
-    let redis_runner = Arc::new(application_runners::RedisRunnerAdapter::new(
-        provider.clone(),
-    ));
-    let mysql_runner = Arc::new(application_runners::MysqlRunnerAdapter::new(
-        provider.clone(),
-    ));
-    let core_executor = Arc::new(
-        veilway_mcp::applications::ApplicationExecutor::new(
-            core_executor,
-            store.clone(),
-            provider.clone(),
-            ssh_runner,
-        )
-        .with_redis_runner(redis_runner)
-        .with_mysql_runner(mysql_runner),
-    );
-    let core_executor = Arc::new(veilway_mcp::credentials::CredentialExecutor::new(
+    let core_executor = Arc::new(veilway_mcp::applications::ApplicationExecutor::new(
         core_executor,
         store.clone(),
     ));
-    let executor: Arc<dyn ActionExecutor> =
-        Arc::new(PluginAwareExecutor::new(core_executor, plugin_source));
+    let executor = Arc::new(veilway_mcp::credentials::CredentialExecutor::new(
+        core_executor,
+        store.clone(),
+    ));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
 
     let gateway = Arc::new(McpGateway::new(
@@ -299,7 +113,6 @@ async fn main() -> anyhow::Result<()> {
         audit.clone(),
     ));
 
-    let proxy = Arc::new(veilway_proxy::ProxyService::new());
     let proxy_credential = provider.clone();
 
     let state = AppState {
@@ -307,11 +120,7 @@ async fn main() -> anyhow::Result<()> {
         gateway,
         authorizer,
         audit,
-        proxy,
         proxy_credential,
-        plugins: plugin_registry,
-        plugin_packages,
-        plugin_catalog,
         admin_auth,
         agent_auth: config.agent_auth,
     };
@@ -327,7 +136,11 @@ async fn main() -> anyhow::Result<()> {
     if let Some(dir) = &web_dist {
         tracing::info!(dir = %dir.display(), "serving admin SPA");
     }
-    let app = veilway_transport::build_router_with_web(state, web_dist);
+    let ssh_host_key = veilway_transport::SshHostKey::load(
+        directory.as_deref().unwrap_or_else(|| std::path::Path::new(".veilway")),
+    )?;
+    let app = veilway_transport::build_router_with_web(state, web_dist)
+        .layer(axum::Extension(ssh_host_key));
 
     let listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
     tracing::info!(addr = %config.listen_addr, "veilway listening");

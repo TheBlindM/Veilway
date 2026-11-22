@@ -20,7 +20,7 @@ pub(super) async fn oidc_app(fixture: &provider::Fixture) -> (axum::Router, Arc<
         },
     )
     .unwrap();
-    let (app, store, _) = app_with_auth(None, None, None, auth).await;
+    let (app, store) = app_with_auth(None, auth).await;
     (app, store)
 }
 
@@ -517,7 +517,7 @@ async fn https_public_origin_sets_secure_host_only_cookies() {
         },
     )
     .unwrap();
-    let (app, _, _) = app_with_auth(None, None, None, auth).await;
+    let (app, _) = app_with_auth(None, auth).await;
     let login = request(&app, "GET", "/api/v1/auth/login", &[], Value::Null).await;
     assert_eq!(login.status(), 302);
     let cookie = login.headers()["set-cookie"].to_str().unwrap();

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { t, formatDateTime } from '../../lib/i18n'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, ApiError, type AuditEvent } from '../../lib/api'
 import BaseCard from '../../components/base/BaseCard.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
+import BasePagination from '../../components/base/BasePagination.vue'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseInput from '../../components/base/BaseInput.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
@@ -14,9 +15,15 @@ import BaseIcon from '../../components/base/BaseIcon.vue'
 
 const props = defineProps<{ slug: string }>()
 
+const PAGE_SIZE = 50
+
 const events = ref<AuditEvent[]>([])
+const total = ref(0)
+const page = ref(1)
 const loading = ref(true)
 const error = ref('')
+let request = 0
+let searchTimer: ReturnType<typeof setTimeout> | undefined
 
 const searchQuery = ref('')
 const statusFilter = ref<'all' | 'success' | 'denied' | 'error'>('all')
@@ -28,37 +35,75 @@ const detailsOpen = computed({
   },
 })
 
-const filteredEvents = computed(() => {
-  const query = searchQuery.value.trim().toLowerCase()
-  return events.value.filter((e) => {
-    if (statusFilter.value !== 'all' && e.status !== statusFilter.value) return false
-    if (!query) return true
-    return (
-      e.tool_name.toLowerCase().includes(query) ||
-      (e.error_code && e.error_code.toLowerCase().includes(query)) ||
-      (e.connector_ref && e.connector_ref.toLowerCase().includes(query))
-    )
-  })
-})
+const hasFilters = computed(() => statusFilter.value !== 'all' || Boolean(searchQuery.value.trim()))
 
 async function load() {
+  const current = ++request
   loading.value = true
   error.value = ''
   try {
-    const res = await api.listAuditEvents(props.slug, 100)
-    events.value = res.events
-  } catch (e) {
-    error.value = e instanceof ApiError ? `${e.code}: ${e.message}` : 'failed to load audit events'
+    const query = searchQuery.value.trim()
+    const result = await api.listFilteredAuditEvents(props.slug, {
+      limit: PAGE_SIZE,
+      offset: (page.value - 1) * PAGE_SIZE,
+      ...(statusFilter.value !== 'all' ? { status: statusFilter.value } : {}),
+      ...(query ? { q: query } : {}),
+    })
+    if (current !== request) return
+    events.value = result.events
+    total.value = result.total
+  } catch (cause) {
+    if (current === request)
+      error.value =
+        cause instanceof ApiError
+          ? `${cause.code}: ${cause.message}`
+          : 'failed to load audit events'
   } finally {
-    loading.value = false
+    if (current === request) loading.value = false
   }
 }
+
+function changePage(next: number) {
+  page.value = next
+  void load()
+}
+
+// Search runs on the server so it covers the whole audit history, not only the
+// rows currently rendered; the delay keeps typing from issuing one request per
+// keystroke.
+watch(searchQuery, () => {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    page.value = 1
+    void load()
+  }, 300)
+})
+
+watch(statusFilter, () => {
+  page.value = 1
+  void load()
+})
+
+watch(
+  () => props.slug,
+  () => {
+    page.value = 1
+    selectedEvent.value = null
+    searchQuery.value = ''
+    statusFilter.value = 'all'
+    void load()
+  },
+)
+
+onMounted(load)
+onBeforeUnmount(() => {
+  request++
+  if (searchTimer) clearTimeout(searchTimer)
+})
 
 function fmtTime(iso: string) {
   return formatDateTime(iso)
 }
-
-onMounted(load)
 </script>
 
 <template>
@@ -69,13 +114,7 @@ onMounted(load)
     >
       {{ t('← Back to workspace') }}
     </RouterLink>
-    <BasePageHeader
-      :title="t('Usage & audit')"
-      :description="
-        t('Every invocation, decision and outcome. Only metadata — secrets stay private.')
-      "
-      :eyebrow="t('Workspace activity')"
-    >
+    <BasePageHeader :title="t('Usage & audit')">
       <template #actions>
         <BaseButton variant="secondary" :loading="loading" @click="load">
           <BaseIcon name="refresh" :size="15" />
@@ -106,7 +145,7 @@ onMounted(load)
             "
             @click="statusFilter = 'all'"
           >
-            {{ t('All') }} ({{ events.length }})
+            {{ t('All') }}
           </button>
           <button
             type="button"
@@ -147,22 +186,14 @@ onMounted(load)
         </div>
       </div>
 
-      <div v-if="loading" class="py-10 text-center text-sm text-muted">{{ t('Loading…') }}</div>
+      <div v-if="loading && !events.length" class="py-10 text-center text-sm text-muted">
+        {{ t('Loading…') }}
+      </div>
       <div v-else-if="error" class="py-10 text-center text-sm text-danger">
         {{ t(error) }}
       </div>
-      <EmptyState
-        v-else-if="events.length === 0"
-        :title="t('No invocations yet')"
-        :hint="
-          t('Once an agent calls a tool through the MCP gateway, the audit trail appears here.')
-        "
-      />
-      <EmptyState
-        v-else-if="filteredEvents.length === 0"
-        :title="t('No matching records')"
-        :hint="t('Try adjusting your search query or status filter.')"
-      />
+      <EmptyState v-else-if="total === 0 && !hasFilters" :title="t('No invocations yet')" />
+      <EmptyState v-else-if="total === 0" :title="t('No matching records')" />
       <div v-else class="overflow-x-auto">
         <table class="w-full text-left text-sm">
           <thead>
@@ -184,7 +215,7 @@ onMounted(load)
           </thead>
           <tbody class="divide-y divide-line">
             <tr
-              v-for="e in filteredEvents"
+              v-for="e in events"
               :key="e.id"
               class="cursor-pointer transition hover:bg-surface-2"
               @click="selectedEvent = e"
@@ -227,6 +258,16 @@ onMounted(load)
           </tbody>
         </table>
       </div>
+      <BasePagination
+        v-if="total > 0"
+        :page="page"
+        :total="total"
+        :page-size="PAGE_SIZE"
+        :loading="loading"
+        :label="t('Audit log pagination')"
+        class="mt-4"
+        @update:page="changePage"
+      />
     </BaseCard>
 
     <!-- Invocation Details Modal -->
@@ -269,7 +310,12 @@ onMounted(load)
           <div class="rounded-lg border border-line bg-surface-1 p-3">
             <span class="text-muted">{{ t('Data Transferred') }}</span>
             <p class="mt-1 font-mono text-ink">
-              {{ selectedEvent.bytes_in }} B in / {{ selectedEvent.bytes_out }} B out
+              {{
+                t('{sent} B in / {received} B out', {
+                  sent: selectedEvent.bytes_in,
+                  received: selectedEvent.bytes_out,
+                })
+              }}
             </p>
           </div>
         </div>

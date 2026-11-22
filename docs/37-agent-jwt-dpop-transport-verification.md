@@ -1,5 +1,7 @@
 # Agent JWT / DPoP transport 与独立持久化审查记录
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。范围对应 `docs/34-agent-jwt-dpop-plan.md`。本记录区分实际执行的测试与只读代码审查；不以代码审查替代数据库或密码学测试。
 
 ## 实际执行

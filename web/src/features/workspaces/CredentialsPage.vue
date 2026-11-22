@@ -1,14 +1,27 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { currentWorkspace, workspaceState } from '../../app/workspace'
+import {
+  currentWorkspace,
+  personalWorkspace,
+  refreshWorkspaces,
+  workspaceState,
+} from '../../app/workspace'
+import { authState } from '../../lib/auth-session'
 import { api, type SshTarget } from '../../lib/api'
 import { t } from '../../lib/i18n'
+import BaseButton from '../../components/base/BaseButton.vue'
+import BaseFeedback from '../../components/base/BaseFeedback.vue'
+import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
+import EmptyState from '../../components/base/EmptyState.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
 import CredentialsCard from './CredentialsCard.vue'
+const credentialWorkspace = computed(() =>
+  authState.mode === 'local' ? personalWorkspace.value : currentWorkspace.value,
+)
 const targets = ref<SshTarget[]>([])
 let generation = 0
 watch(
-  currentWorkspace,
+  credentialWorkspace,
   async (workspace) => {
     const version = ++generation
     targets.value = []
@@ -29,13 +42,25 @@ const linked = computed(() =>
 <template>
   <div class="page-container">
     <BasePageHeader
-      :title="t('Credentials')"
-      :description="t('Reusable credentials for the current workspace.')"
+      :title="t('My credentials')"
+      :description="t('Store and reuse credentials across your applications.')"
     />
-    <p v-if="workspaceState.loading" class="text-muted">{{ t('Loading…') }}</p>
-    <template v-else-if="currentWorkspace"
-      ><CredentialsCard :key="currentWorkspace.slug" :slug="currentWorkspace.slug" />
-      <section class="mt-6 rounded-xl border border-line bg-surface-1 p-5">
+    <BaseSkeleton v-if="workspaceState.loading" class="base-card p-6" :label="t('Loading…')" />
+    <BaseFeedback v-else-if="workspaceState.error" tone="danger">
+      {{ t(workspaceState.error) }}
+      <template #actions>
+        <BaseButton size="sm" variant="secondary" @click="refreshWorkspaces">{{
+          t('Try again')
+        }}</BaseButton>
+      </template>
+    </BaseFeedback>
+    <template v-else-if="credentialWorkspace"
+      ><CredentialsCard
+        :key="credentialWorkspace.slug"
+        :slug="credentialWorkspace.slug"
+        :heading="false"
+      />
+      <section v-if="targets.length" class="mt-6 rounded-xl border border-line bg-surface-1 p-5">
         <h2 class="mb-4 text-sm font-semibold">{{ t('Application credential bindings') }}</h2>
         <ul class="divide-y divide-line">
           <li
@@ -50,11 +75,10 @@ const linked = computed(() =>
             ><code class="break-all text-muted">{{ target.credential_ref }}</code>
           </li>
         </ul>
-        <p v-if="!targets.length" class="text-xs text-muted">{{ t('No applications yet') }}</p>
       </section></template
     >
-    <p v-else class="text-muted">
-      {{ t(workspaceState.error || 'Create a workspace in settings to get started.') }}
-    </p>
+    <EmptyState v-else icon="key" :title="t('No workspace yet')">
+      <RouterLink to="/workspaces" class="console-action-link">{{ t('Shared spaces') }}</RouterLink>
+    </EmptyState>
   </div>
 </template>

@@ -1,5 +1,7 @@
 # 启动门禁、代理审批和交付入口
 
+> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、测试和部署记录不是当前支持承诺或待办。上游 PostgreSQL 应用代理不受影响。
+
 日期：2026-10-09。对应 P0-02、P1-01/05、P2-01/03、P8-05 的部分要求。
 这里记录可复查的范围；不把静态 bootstrap token 视为生产 OIDC，也不把审批拒绝视为完整审批流程。
 

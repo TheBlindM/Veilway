@@ -8,45 +8,62 @@
 _Avoid_: Client（过于宽泛）、User（与实际发起调用的 runtime 混淆）
 
 **Agent 接入端（Agent Integration）**：代表 Agent 与 Veilway 建立并使用受授权访问的客户端侧集成。它不拥有上游长期凭据，也不能自行扩大授权范围。
-_Avoid_: Plugin（不加限定时专指 Veilway 服务端应用扩展）、Agent（执行任务的主体，不等同于接入组件）
+_Avoid_: Agent（执行任务的主体，不等同于接入组件）
 
-**设备登记申请（Device Enrollment）**：由客户端发起、等待浏览器批准的限时申请。它绑定该网关和工作区中的设备公钥及登记事务，没有默认资源权限；批准后须由原客户端证明私钥持有并消费，才能成为正式设备身份。
+以下设备概念采用已确认的首版目标，见 [ADR-0021](docs/adr/0021-account-bound-agent-access.md)。
+
+**设备登记申请（Device Enrollment）**：客户端为某个网关账号提交、绑定设备公钥并等待浏览器批准的限时申请。批准后，原客户端证明持有对应私钥并消费申请，获得设备身份。
 _Avoid_: Installation（申请不等于已登记设备）、Agent Connection（开发期旧接入模型已移除）、Approval（不同于单次业务操作放行）
 
-**设备身份（Installation）**：客户端在某个 Gateway 与 Workspace 中完成登记后的持久签名身份及显式资源授权。它有独立公钥和批准人，可持续有效直到撤销或明确到期；多个 Agent 窗口复用同一设备身份，各自建立运行会话。
-_Avoid_: 硬件身份（私钥可复制，不证明不可克隆的物理机器）、在线状态（身份有效不代表进程在线）、Plugin Installation（服务端扩展安装）
+**设备身份（Installation）**：客户端完成登记后绑定网关与用户账号的持久签名身份，有效期持续至撤销或到期。Agent 用它代表该账号访问当前获准使用的个人应用和共享应用。
+_Avoid_: 硬件身份（私钥可复制，不证明不可克隆的物理机器）、在线状态（身份有效不代表进程在线）
 
 **配对凭据（Device Credential）**：用于原客户端消费和恢复设备登记申请的短期、高熵、发送方绑定凭据。浏览器展示的公开配对码仅定位申请，不具有此凭据的签名和消费能力。完成登记后不再保存配对凭据。
 _Avoid_: Client Key（新接入不发长期 client key）、上游凭证（SSH 密码等只在网关）、公开配对码（不能换设备身份）
 
-**设备批准人（Device Approver）**：在浏览器中明确批准设备及资源范围的已认证管理员。P0 使用现有平台管理员，不表示已建立工作区成员角色，也不认证设备 hostname 所称的本机操作者。
-_Avoid_: 设备所有者（P0 未证明成员归属）、本机用户（客户端展示名不可信）
+**设备批准人（Device Approver）**：在浏览器中以目标账号确认设备登记申请的已认证用户。
+_Avoid_: 空间所有者（空间管理角色）、本机用户（客户端展示名不可信）
 
 **Agent 运行会话（Agent Runtime Session）**：某个设备身份下的一次独立客户端进程使用周期。运行会话关联短期 JWT 授权上下文，续期不会改变运行会话；进程正常退出可结束自己的会话，设备撤销结束该设备的全部会话。
 _Avoid_: Agent Session（短期授权上下文）、MCP Session（协议状态）、在线状态（last-seen 不是心跳在线证明）
 
-**Workspace**：资源、策略和审计归属的隔离项目范围。
-_Avoid_: Tenant（除非明确讨论平台级租户）、Project（在业务 action 中可能只是某种资源）
+**连接会话（Connection Session）**：通过网关为一次应用访问建立的一条上游连接，从准入到关闭。会话关联发起用户、设备、应用与授权来源。
+_Avoid_: Agent Session（授权上下文）、MCP Session（协议状态）、Invocation（一次工具调用）
 
-**用户（User）**：独立登录并承担工作区操作责任的人类身份，可参加多个工作区；用户身份不等同于其 Agent 或设备身份。
+**个人作用域（Personal Scope）**：用户个人应用、凭证、策略和审计的默认归属。用户登录后可以直接在此配置个人应用。
+_Avoid_: 个人工作区（默认产品不展示为空间）、组织（不是组织层）、当前空间（个人作用域不是共享空间）
+
+**共享空间（Shared Space）**：用户为协作显式创建的空间；只有共享空间有成员、所有者/编辑者/成员角色、邀请码、加入审批和共享审计。默认不创建，空间只为共享而存在；共享空间不拥有资源，应用/凭证通过共享关系进入空间，不复制上游秘密；共享整个应用，不配置空间或成员的操作子集。
+_Avoid_: Workspace（实现术语可保留，但产品对用户称共享空间）、Tenant（除非明确讨论平台级租户）、个人区（个人作用域不是共享空间）
+
+**资源共享（Resource Share）**：把用户拥有的应用或凭证显式共享到一个或多个共享空间的关系；同一条资源可同时共享到多个空间，取消一个空间的共享不影响其他空间或个人使用，不复制资源或秘密。
+_Avoid_: 归属转移（改变所有者，不是共享）、资源副本（共享不复制）、跨空间授权（空间成员权限不等于资源所有权）
+
+**用户（User）**：独立登录并承担操作责任的人类身份，拥有个人作用域并可参加多个共享空间；用户身份不等同于其 Agent 或设备身份。
 _Avoid_: Agent（代用户执行的 runtime）、设备（持久安装实例）、共享管理员令牌（无法区分操作人）
 
-**工作区成员（Workspace Member）**：用户参与特定工作区的授权关系，确定其在该工作区中的管理权限上限；同一用户在不同工作区可有不同权限。
-_Avoid_: 平台管理员（平台级治理身份）、设备授权（具体应用操作许可）、当前工作区（仅浏览范围）
+**共享空间成员（Workspace Member）**：用户参与特定共享空间的授权关系。所有有效成员都可以使用空间中的应用，包括写数据库和执行 SSH；成员、编辑者、所有者区分的是应用配置和空间管理权限。编辑者可以新增、绑定和编辑应用；所有者额外管理成员与空间。个人作用域不使用成员关系。
+_Avoid_: 平台管理员（平台级治理身份）、设备授权（具体应用操作许可）、当前共享空间（仅浏览范围）
 
-**共享工作区（Shared Workspace）**：多个获邀成员共同使用的同一个工作区；分享成员访问不改变其中应用和凭证的归属，也不复制上游秘密。
-_Avoid_: 新建副本（没有复制资源）、跨工作区资源共享（不同归属间的另一种关系）、公开空间（共享不等于匿名开放）
+**通行密钥（Passkey）**：绑定本地人类账户的 WebAuthn 公钥凭据，由设备上的认证器保存私钥并执行用户验证；网关只保存公钥、凭据标识和签名计数器。Passkey 登录同时证明设备持有与用户在场，因此本身满足第二因素。
+_Avoid_: 密码（无需密码不等同于无认证）、设备身份（Agent 安装实例与人类账户凭据不同）、指纹（仅为一种用户验证方式）
 
-**工作区邀请（Workspace Invitation）**：由有权管理成员的用户发出、用于接受指定工作区及权限的限时邀请；接受邀请建立成员关系，不直接授予设备或全部应用操作权限。
-_Avoid_: 设备配对码（用于登记安装实例）、应用访问凭据（邀请不能调用应用）
+**两步验证（Two-Step Verification）**：本地账户在密码之外要求的短期一次性验证码，当前由 TOTP 实现；启用不等于所有登录路径都必须再次输入验证码，Passkey 登录以自身因素替代。
+_Avoid_: 双因素认证（本版本只有 TOTP 一种第二因素）、登录验证码（恢复代码不是 TOTP）
 
-**工作区管理权限（Workspace Management Permission）**：成员查看或维护工作区及应用配置的权限。它与通过 Agent 实际调用上游的操作授权分别决定，不能用可编辑配置推导出可执行任意命令。
+**恢复代码（Recovery Code）**：当本地账户无法使用认证器时，可一次性替代 TOTP 验证码的高熵备用代码；只保存哈希，使用或重新生成后旧代码失效。
+_Avoid_: 密码重置链接（不是自助重置密码）、邀请码（用于加入共享空间）、备份密钥（不产生新的 TOTP 种子）
+
+**共享空间加入（Workspace Join）**：接受邀请码或申请获批后建立成员关系。成员可用自己已登记的设备访问空间里的应用。
+_Avoid_: 设备配对码（用于登记安装实例）、设备凭据（成员资格不替代设备登记）、邮箱邀请（本版本不收集邮箱、不发送邮件）
+
+**共享空间管理权限（Workspace Management Permission）**：成员可以使用共享空间中的应用，编辑者可以维护应用与连接配置，所有者额外管理成员及空间。设备登记和应用的连接校验继续约束实际调用，不再另设成员逐操作授权。
 _Avoid_: Agent Capability（实际操作授予）、凭证明文权限（秘密披露须独立控制）
 
-**当前工作区（Current Workspace）**：管理员当前浏览与管理应用、凭证、Agent 接入及访问记录的工作区范围。切换该范围不改变资源归属，也不改变任何 Agent 已获得的授权。
-_Avoid_: Agent Workspace（Agent 已授权的工作区不是管理员当前选择）、全局授权（选择管理范围不授予访问权）
+**当前共享空间（Current Workspace）**：用户正在控制台浏览或管理的共享空间。Agent 可访问的应用由其账号的当前权限决定。
+_Avoid_: Agent Workspace（接入绑定账号）、全局授权（浏览空间是控制台操作）
 
-**Agent Session**：绑定 Agent、Workspace、Run、Audience、入口 Scope 和有效期的一次短期授权上下文。
+**Agent Session**：绑定调用主体、Run、Audience、入口 Scope 和有效期的一次短期授权上下文。设备会话的应用访问由账号当前权限决定。
 _Avoid_: Token（凭证载体，不是授权上下文）、MCP Session（协议会话）
 
 **Audience**：由运营配置固定的 Veilway 资源标识；签发和消费 Agent Session 时都必须精确匹配。
@@ -64,7 +81,7 @@ _Avoid_: Permission（粒度过泛）、Role（可能包含多项 capability 的
 **Capability Pack**：围绕一个工作目标、可绑定到 Agent Session 的有限 Tool/Resource 集合。
 _Avoid_: Tool Group（容易被误解为只做 UI 分组）、All Tools（违反最小可见面）
 
-**Principal**：经过身份验证、可交给策略求值的调用主体及其 workspace/run 上下文。
+**Principal**：经过身份验证、可交给策略求值的调用主体及其授权上下文。
 _Avoid_: Account（同时可能指上游账号或管理员账号）
 
 ## MCP surface
@@ -76,7 +93,7 @@ _Avoid_: Command（SSH 命令是操作输入，不等同于 Tool 契约）、Fun
 _Avoid_: Tool Config（容易包含内部 connector 或 credential 配置）
 
 **Resource**：通过受控 URI 读取的、可复用的业务上下文或状态快照；读取 Resource 本身也需要授权。
-_Avoid_: URL（Veilway Resource URI 不是任意网络地址）、File（不等同于工作区文件）
+_Avoid_: URL（Veilway Resource URI 不是任意网络地址）、File（不等同于作用域文件）
 
 **Prompt**：可选的参数化工作流模板，用于帮助 Agent 组织任务；Prompt 不授予 Capability，也不承载 secret。
 _Avoid_: Instruction（容易与系统指令或 policy 混淆）
@@ -85,23 +102,26 @@ _Avoid_: Instruction（容易与系统指令或 policy 混淆）
 _Avoid_: Request（只描述 transport 层消息，缺少授权和执行语义）
 
 **Result Projection**：将内部执行结果转换成 Tool Contract 声明的最小、结构化、脱敏 MCP 结果的过程。
-_Avoid_: Passthrough（Veilway 不透传上游结果）
+_Avoid_: Passthrough（原生应用流量的转发是独立路径）
 
 ## Upstream and governance
 
-**应用（Application）**：由用户命名、关联具体上游连接及访问策略的访问入口，例如“开发 MySQL”或“生产 Redis”。应用是用户管理和授权访问的对象，不等同于提供接入能力的 Plugin。
-_Avoid_: Plugin（可复用的服务端扩展）、Upstream（上游系统本身，不包含 Veilway 中的访问配置）
+**应用（Application）**：原生连接类型的配置实例，例如“开发 MySQL”。由用户拥有，具有独立身份、上游连接、凭据绑定和访问授权，可共享到零个或多个共享空间。
+_Avoid_: Upstream（上游系统本身）
+
+**应用类型（Application Type）**：内建的可复用定义，描述连接信息、凭据角色和连接检测。每种类型使用统一的连接准入、路由和访问记录。
+_Avoid_: 应用实例（具有独立连接与授权的配置对象）
+
+**应用凭据绑定（Application Credential Binding）**：将同一作用域内的凭据关联到某个应用所需身份角色的关系，例如将数据库账号凭据绑定到“生产 PostgreSQL”。该关系限定应用实现可使用哪些凭据，不授予 Agent 读取凭据的权限。
+_Avoid_: 凭据所有权转移（凭据仍可独立管理和复用）、Agent 授权（允许调用应用不等于读取秘密）
 
 **应用草稿（Application Draft）**：已保存连接配置、尚未完成首次可用性检测的应用；首次检测失败后仍可修正并重试，通过前不可授予 Agent 访问。草稿不是未保存的表单，也不代表已有应用暂时无法连接。
 _Avoid_: 已连接（保存不证明连接可用）、已授权（检测通过不等于授予 Agent 访问）、离线应用（运行时不可达不等于草稿）
 
-**应用待复核（Application Review Pending）**：已建立访问关系的应用因更换主机或登录账号而暂停新调用的状态；连接检测通过后，须由管理员确认恢复仍有效的原有 Agent 访问。它不代表撤销 Agent 接入，也不等同于普通连接故障。
-_Avoid_: 已撤销（暂停应用调用不终止接入关系）、连接失败（身份变化复核与网络故障不同）、自动恢复（检测通过本身不恢复访问）
-
 **应用访问策略（Application Access Policy）**：用户为某个应用设定的可访问资源与允许操作的规则。Agent 通过该应用执行操作时仍须具备相应授权，且不能超出上游账号的实际权限。
 _Avoid_: Approval（单次 Invocation 的额外放行，不是应用的常设访问配置）、入口 Scope（只允许进入某类网关入口）
 
-**SSH 目标（SSH Target）**：在某个 Workspace 内登记、可授予 Agent 访问的远端主机与账号组合。它确定网关连接的身份和位置，实际操作权限受该远端账号约束。
+**SSH 目标（SSH Target）**：由用户登记、可授予 Agent 访问的远端主机与账号组合，可共享到零个或多个共享空间。它确定网关连接的身份和位置，实际操作权限受该远端账号约束。
 _Avoid_: Deploy Target（误将主机限定为部署用途）、SSH Jump Host（连接途经的跳板，不等同于获准执行命令的目标）
 
 **SSH 主机信任（SSH Host Trust）**：将特定 SSH 连接目标与获信任的服务器公钥身份固定关联的关系；首次记录后的连接必须匹配该身份，身份更换须由管理员明确更新信任。首次信任不等于主机身份已获独立验证，也不表示账号认证成功或 Agent 已获访问授权。
@@ -110,20 +130,14 @@ _Avoid_: 登录凭证（用于证明账号身份）、连接成功（不等于�
 **Connector**：代表某类上游系统或协议、并在 Capability 约束下执行受控操作的适配器。
 _Avoid_: Provider（可能指凭据提供方或 SaaS 厂商）、Proxy（Connector 不一定是网络代理）
 
-**Plugin**：可独立安装、启用、升级和停用，并向 Veilway 提供一组受控 Connector、Tool、Resource 或 Prompt 的服务端应用扩展。
-_Avoid_: Application（用户创建的具体上游访问入口）、Module（Veilway 内部代码模块，不代表可部署扩展）、Agent 接入端（位于客户端侧，承担不同职责）
-
-**Plugin Manifest**：描述 Plugin 身份、版本、权限、契约、资源、网络范围和 capability pack 的可验证公开清单；不包含 secret。
-_Avoid_: Plugin Config（运行时配置，不是扩展身份和能力声明）
-
-**Plugin Binding**：把已启用 Plugin 绑定到某个 Workspace、Credential Reference、egress policy 和 Capability Pack 的授权关系。
-_Avoid_: Installation（安装不等于对 agent 开放）、Connection（只描述某个上游身份）
-
-**凭证（Credential）**：在某个 Workspace 内登记、由用户配置或由 Agent 封存登记的独立身份凭据实体。它拥有稳定标识，可被多个应用或目标复用绑定；其真实敏感密文在 Core 信任域内安全加密存储，不向 Agent 暴露明文。
+**凭证（Credential）**：由用户拥有、由用户配置或由 Agent 封存登记的独立身份凭据实体，可被多个应用或目标复用绑定，并可随应用或独立共享到共享空间。凭据由 Veilway 受控保存，其明文由网关用于该应用的上游认证，但不向 Agent 披露。
 _Avoid_: Secret（密文字节本身，而非凭据实体）、Password（仅为具体凭证类型之一，不能概括整体）
 
 **Credential Reference**：指向受控凭证实体的内部引用；应用配置、连接定义与策略仅持有此引用，不持有敏感密文字节。
 _Avoid_: Secret、Credential（在代码和配置中混淆引用与实体时）
+
+**凭证状态（Credential Status）**：凭证启用或停用的管理状态。停用保留全部绑定与引用，但拒绝新的认证解析；原生连接发现凭据停用后会结束会话。上游密码和令牌由上游系统管理。
+_Avoid_: 已删除（绑定仍在）、已撤销授权（凭证状态不撤销应用使用授权）、连接失败（上游网络错误与行政状态不同）
 
 **Approval**：对已授权但有额外风险或副作用的 Invocation 进行的、带过期时间的显式放行。Veilway 当前不实现统一审批工作流，`approval_required` 只表示静态拒绝（[ADR-0016](docs/adr/0016-no-unified-approval-idempotency.md)）。
 _Avoid_: Confirmation（UI 交互词，不能表达策略状态）

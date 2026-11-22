@@ -304,8 +304,6 @@ impl CredentialProvider for InfisicalCredentialProvider {
             .await
             .map_err(|_| backend_error())??;
         match request.operation.as_str() {
-            // This is a privileged Core adapter operation. The plugin broker
-            // denies it before reaching any credential provider.
             "resolve_secret" => Ok(OutboundResponse {
                 status: 200,
                 body: serde_json::json!({"secret": secret}),
