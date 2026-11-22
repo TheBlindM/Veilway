@@ -53,6 +53,12 @@
 - MySQL、PostgreSQL 和 Redis 应用默认启用并校验上游 TLS。关闭「使用 TLS」时，上游必须允许该账号使用非 TLS 连接，SSH 路由照常生效。MySQL 使用 `caching_sha2_password` 完整认证时，在应用中填入已确认的 MySQL 服务端 RSA 公钥（PEM）。
 - HTTP 应用通过上游地址的 `http://` 或 `https://` 选择是否使用 TLS。私有 CA 和客户端证书适用于 HTTPS 上游。
 
+## SSH 交互终端
+
+通过 CLI 或 MCP 打开 SSH 隧道后，在本机终端使用返回的 OpenSSH 配置和端口运行 `ssh -F <ssh_config_path> -t -p <port> veilway@127.0.0.1`。目标机处理终端、交互命令及 sudo 密码验证。用户可在终端自行输入密码。
+
+附带命令时启动一次 exec，`-t` 仍可为该命令请求 PTY。网关转发目标的请求结果、终端尺寸、数据和退出状态。日志记录连接会话元数据。空闲期限、会话寿命和撤权同样适用于交互终端。
+
 ## SSH 主机身份
 
 网关在 `VEILWAY_DATA_DIR`（默认 `.veilway`）自动创建并读取 Ed25519 主机密钥 `ssh-host-key`。

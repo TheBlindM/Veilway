@@ -1,6 +1,6 @@
 use super::*;
 use russh::{
-    CryptoVec, Disconnect,
+    CryptoVec, Disconnect, Sig,
     keys::{HashAlg, PrivateKeyWithHashAlg},
 };
 use tokio::{io::duplex, net::TcpListener, time::timeout};
@@ -14,6 +14,12 @@ enum End {
     Exit,
     Disconnect,
     Limit,
+    Shell,
+    PtyExec,
+    PtyDenied,
+    ShellDenied,
+    HalfClose,
+    DeferredExec,
 }
 
 struct Upstream(End);
@@ -41,23 +47,87 @@ impl server::Handler for Upstream {
         Ok(true)
     }
 
+    async fn pty_request(
+        &mut self,
+        id: russh::ChannelId,
+        term: &str,
+        columns: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if matches!(self.0, End::Shell | End::PtyExec)
+            && (term, columns, rows) == ("xterm", 103, 29)
+        {
+            session.channel_success(id)
+        } else {
+            session.channel_failure(id)
+        }
+    }
+
+    async fn shell_request(
+        &mut self,
+        id: russh::ChannelId,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if matches!(self.0, End::ShellDenied) {
+            session.channel_failure(id)?;
+            return session.close(id);
+        }
+        session.data(id, CryptoVec::from_slice(b"terminal ready\n"))?;
+        session.channel_success(id)
+    }
+
+    async fn signal(
+        &mut self,
+        id: russh::ChannelId,
+        signal: Sig,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        session.exit_signal_request(id, signal, false, "", "")?;
+        session.close(id)
+    }
+
     async fn exec_request(
         &mut self,
         id: russh::ChannelId,
         _: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if matches!(self.0, End::DeferredExec) {
+            return session.data(id, CryptoVec::from_slice(b"waiting for input\n"));
+        }
         session.channel_success(id)?;
+        if matches!(self.0, End::HalfClose) {
+            return session.eof(id);
+        }
         if matches!(self.0, End::Disconnect) {
             return session.disconnect(Disconnect::ByApplication, "", "");
         }
         session.data(id, CryptoVec::from_slice(b"public-fixture-"))?;
         session.data(id, CryptoVec::from_slice(b"secret\n"))?;
         session.extended_data(id, 1, CryptoVec::from_slice(b"fixture stderr"))?;
-        if matches!(self.0, End::Exit) {
+        if matches!(self.0, End::Exit | End::PtyExec | End::PtyDenied) {
             session.exit_status_request(id, 7)?;
         }
         session.close(id)
+    }
+    async fn data(
+        &mut self,
+        id: russh::ChannelId,
+        data: &[u8],
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if data == b"ready" && matches!(self.0, End::HalfClose | End::DeferredExec) {
+            if matches!(self.0, End::DeferredExec) {
+                session.channel_success(id)?;
+            }
+            session.exit_status_request(id, 19)?;
+            session.close(id)?;
+        }
+        Ok(())
     }
 }
 
@@ -113,6 +183,86 @@ async fn explicit_nonzero_exit_is_forwarded_alongside_output() {
     assert_output(&messages);
 }
 
+#[tokio::test]
+async fn interactive_shell_relays_replies_in_order_and_passes_signals() {
+    let (reason, messages, _) = exercise_relay(End::Shell).await;
+    assert_eq!(reason, "closed");
+    assert!(
+        matches!(messages.as_slice(), [
+        ChannelMsg::Success,
+        ChannelMsg::Success,
+        ChannelMsg::Data { data },
+        ChannelMsg::ExitSignal { signal_name: Sig::INT, .. },
+        ChannelMsg::Eof,
+        ..
+    ] if data.as_ref() == b"terminal ready\n"),
+        "{messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn pty_reply_does_not_overwrite_following_exec_reply() {
+    for (end, accepts_pty) in [(End::PtyExec, true), (End::PtyDenied, false)] {
+        let (reason, messages, _) = exercise_relay(end).await;
+        assert_eq!(reason, "closed");
+        let expected = if accepts_pty {
+            ChannelMsg::Success
+        } else {
+            ChannelMsg::Failure
+        };
+        assert!(
+            matches!(messages.as_slice(), [first, ChannelMsg::Success, ..]
+            if std::mem::discriminant(first) == std::mem::discriminant(&expected))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|msg| matches!(msg, ChannelMsg::ExitStatus { exit_status: 7 }))
+        );
+        assert_output(&messages);
+    }
+}
+
+#[tokio::test]
+async fn shell_rejection_reaches_the_client() {
+    let (reason, messages, running) = exercise_relay(End::ShellDenied).await;
+    assert_eq!(reason, "ssh_shell_rejected");
+    assert!(!running);
+    assert!(matches!(messages.first(), Some(ChannelMsg::Failure)));
+}
+
+#[tokio::test]
+async fn exec_can_exchange_data_before_the_reply() {
+    let (reason, messages, _) = exercise_relay(End::DeferredExec).await;
+    assert_eq!(reason, "closed");
+    assert!(
+        matches!(messages.as_slice(), [
+        ChannelMsg::Data { data },
+        ChannelMsg::Success,
+        ChannelMsg::ExitStatus { exit_status: 19 },
+        ..
+    ] if data.as_ref() == b"waiting for input\n"),
+        "{messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn upstream_eof_leaves_the_client_free_to_send_input() {
+    let (reason, messages, _) = exercise_relay(End::HalfClose).await;
+    assert_eq!(reason, "closed");
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [
+                ChannelMsg::Success,
+                ChannelMsg::Eof,
+                ChannelMsg::ExitStatus { exit_status: 19 },
+            ]
+        ),
+        "{messages:?}"
+    );
+}
+
 fn assert_output(messages: &[ChannelMsg]) {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -159,7 +309,8 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
         let gateway_key = key();
         let public = gateway_key.public_key().clone();
         let (sender, receiver) = oneshot::channel();
-        let handler = Downstream { identity: id_key.public_key().clone(), channel: Some(sender) };
+        let (request_replies, mut requests) = mpsc::channel(1);
+        let handler = Downstream { identity: id_key.public_key().clone(), channel: Some(sender), channel_id: None, request_replies, pty: false };
         let (server_io, client_io) = duplex(64 * 1024);
         let config = Arc::new(server::Config { keys: vec![gateway_key], ..Default::default() });
         let (running_server, client) = tokio::join!(
@@ -186,16 +337,38 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
             operations: vec![], policy: Default::default(), config_version: 1, connection_state: Default::default(),
             legacy_kind: None, owner_user_id: None, created_by: None, created_at: now, updated_at: now,
         };
-        channel.exec(true, "fixture").await.unwrap();
-        let reason = relay(&application, &frontend, id, &mut input, &output, &mut command).await;
+        if matches!(end, End::Shell | End::PtyExec | End::PtyDenied) {
+            channel.request_pty(true, "xterm", 103, 29, 0, 0, &[]).await.unwrap();
+        }
+        if matches!(end, End::Shell | End::ShellDenied) {
+            channel.request_shell(true).await.unwrap();
+        } else {
+            channel.exec(true, "fixture").await.unwrap();
+        }
+        let collect = tokio::spawn(async move {
+            let mut messages = vec![];
+            while let Some(message) = channel.wait().await {
+                if matches!(
+                    (end, &message),
+                    (End::HalfClose, ChannelMsg::Eof)
+                        | (End::DeferredExec, ChannelMsg::Data { .. })
+                ) {
+                    channel.data(&b"ready"[..]).await.unwrap();
+                }
+                if matches!((end, &message), (End::Shell, ChannelMsg::Data { .. })) {
+                    channel.signal(Sig::INT).await.unwrap();
+                }
+                messages.push(message);
+            }
+            messages
+        });
+        let reason = relay(&application, &frontend, id, &mut input, &output, &mut requests, &mut command).await;
+        drop(requests);
         output.close().await.unwrap();
         let running = command.running;
         drop(command);
         cleaned.await.unwrap();
-        let mut messages = vec![];
-        while let Some(message) = channel.wait().await {
-            messages.push(message);
-        }
+        let messages = collect.await.unwrap();
         upstream_task.abort();
         server_task.abort();
         (reason, messages, running)
