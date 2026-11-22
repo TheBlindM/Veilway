@@ -288,7 +288,6 @@ async function sshIdentity(hostKey) {
       "  BatchMode yes",
       "  ControlMaster no",
       "  ForwardAgent no",
-      "  ClearAllForwardings yes",
       "",
     ].join("\n"), { mode: 0o600, flag: "wx" });
     return { publicKey, config, dispose };

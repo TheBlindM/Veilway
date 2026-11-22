@@ -59,6 +59,11 @@
 
 附带命令时启动一次 exec，`-t` 仍可为该命令请求 PTY。网关转发目标的请求结果、终端尺寸、数据和退出状态。日志记录连接会话元数据。空闲期限、会话寿命和撤权同样适用于交互终端。
 
+一条连接可同时承载多个 shell、exec 或子系统通道，OpenSSH 可通过 `ControlMaster` 复用连接。环境变量由目标机的 `AcceptEnv` 规则决定。SFTP 和默认使用 SFTP 的 OpenSSH SCP 可以使用同一套隧道参数，客户端用 `-P` 指定本地端口。
+
+- 应用开启「按字节透传 SSH 命令输出」后，exec 的 stdout 和 stderr 按原始字节转发，适用于 `scp -O`、rsync 等在 exec 上传输二进制协议的客户端。此模式对命令输出使用流量背压与会话期限，不执行每流输出上限或凭据文本遮蔽。子系统的数据始终按原始字节转发。
+- 应用开启「允许 SSH 本地端口转发」后，OpenSSH 可使用 `-L`、`-D`、`-W`。转发由已验证的目标 sshd 建立，并受目标的 `AllowTcpForwarding`、`PermitOpen` 和账号权限约束。
+
 ## SSH 主机身份
 
 网关在 `VEILWAY_DATA_DIR`（默认 `.veilway`）自动创建并读取 Ed25519 主机密钥 `ssh-host-key`。
@@ -82,7 +87,7 @@ HTTP 请求另外记录配置路由标识、认证方式、上游状态码、完
 | HTTP/1.1 | Node.js 26.3.1 fetch。HTTPS 上游的 Header、Bearer、Query、Basic 与 mTLS，Basic+mTLS 经 HTTPS CONNECT，1 MiB 上传下载，返回状态、重定向、提前截断、凭据回显及等待响应头时撤权。共享访问由真实 MCP stdio 本地端口发起。 |
 | Redis 7.0.15 | redis-cli RESP2/RESP3、AUTH、HELLO AUTH、SELECT、pipeline、1 MiB 响应、上游 TLS、命名 ACL、HTTP CONNECT、错误握手、TLS/认证超时、凭据轮换、共享撤回及设备撤销。 |
 | PostgreSQL 17.4 | psql 及 Node.js pg 8.16.3，SCRAM 与上游 TLS，事务、NULL、预编译、COPY 和大结果。应用限额为一条时仍可取消。验证两个集群上的并发取消、跨应用隔离和切换目标后旧键失效。 |
-| SSH | 系统 OpenSSH 通过 MCP 隧道执行无 PTY 的命令。验证入口覆盖临时客户端密钥、固定网关公钥、上游密码和私钥、代理和双跳、stdin EOF、stdout/stderr、退出状态及运行中撤权。 |
+| SSH | 系统 OpenSSH 通过 MCP 隧道运行 shell、命令和子系统。验收涵盖多会话、SFTP/SCP、本地和动态端口转发、sudo、密码和私钥、SSH 跳板、stdin EOF、stdout/stderr、退出状态及运行中撤权。 |
 | 网关 TLS | 同机独立 HTTPS 入口转发到真实网关，验证证书、DPoP 目标、Host、WSS、断网和新连接恢复。 |
 
 真实协议测试入口为 [Agent 原生连接 fixture](../tools/agent-dpop-client/test/mysql-tunnel-fixture-live.mjs)。共享 HTTP 验收可执行 `make shared-space-live-check`。按需要单独开启 `VEILWAY_TEST_MYSQL_ROUTES`、`VEILWAY_TEST_MYSQL_JUMPS`、`VEILWAY_TEST_MYSQL_JUMP_BOUNDARIES`、`VEILWAY_TEST_MYSQL_BUDGETS`、`VEILWAY_TEST_HTTP_NATIVE`、`VEILWAY_TEST_HTTP_ROUTED`、`VEILWAY_TEST_NATIVE_SSH` 或 `VEILWAY_TEST_REMOTE_EDGE`。与 `VEILWAY_TEST_NATIVE_SSH=1` 同时设置 `VEILWAY_TEST_LONG_IDLE_SSH=1` 可验证真实 OpenSSH 经 CONNECT 和两跳静默 121 秒后仍能返回结果。设置 `VEILWAY_TEST_SSHD` 为本机 `sshd` 的绝对路径，可在 SSH 验收中加入真实 OpenSSH 服务端。Redis 和 PostgreSQL 分别通过 `VEILWAY_REDIS_BASEDIR` 和 `VEILWAY_POSTGRES_BASEDIR` 指向本地隔离测试二进制。PostgreSQL 双集群回归单独开启 `VEILWAY_TEST_POSTGRES_CUTOVER`。拨号层的解析变化回归可执行 `cargo test -p veilway-connect --locked prepared_route_dials_original_address_after_dns_changes`。

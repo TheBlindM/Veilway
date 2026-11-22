@@ -1247,6 +1247,8 @@
   "connection target address is reserved": "目标地址在网关的受保护范围内，请使用可连接的 SSH 主机地址。",
   "SSH authentication": "SSH 认证方式",
   "Maximum bytes per command output stream": "每个命令输出流的字节数上限",
+  "Pass through SSH command output as bytes": "按字节透传 SSH 命令输出",
+  "Allow local SSH port forwarding": "允许 SSH 本地端口转发",
   "Upstream scheme": "上游协议",
   "Proxy credentials": "代理凭证",
   "Proxy private CA": "代理的私有 CA 证书",

@@ -3,7 +3,10 @@
 //! broker trust domain and every SSH hop requires a pinned host key.
 
 mod address_policy;
+mod ssh_close;
 pub use address_policy::ConnectionAddressPolicy;
+use ssh_close::PeerClosures;
+pub use ssh_close::SshPeerClose;
 
 use base64::Engine;
 use russh::{
@@ -25,7 +28,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use veilway_credential::{CredentialProvider, CredentialRef, OutboundRequest};
 use veilway_domain::{
     ConnectionProxy, ConnectionRoute, ConnectionStage, DomainError, ErrorCode, NetworkEndpoint,
@@ -111,11 +114,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AbortableStream<S> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
-type PinnedSession = (
-    client::Handle<PinnedHostKey>,
-    StreamAbort,
-    watch::Receiver<Option<russh::ChannelId>>,
-);
+type PinnedSession = (client::Handle<PinnedHostKey>, StreamAbort, PeerClosures);
 
 fn unavailable(message: impl Into<String>) -> DomainError {
     DomainError::new(ErrorCode::UpstreamUnavailable, message)
@@ -125,7 +124,7 @@ struct PinnedHostKey {
     fingerprint: String,
     rejected: Option<oneshot::Sender<Algorithm>>,
     mismatched: Arc<std::sync::atomic::AtomicBool>,
-    peer_closed: watch::Sender<Option<russh::ChannelId>>,
+    peer_closed: PeerClosures,
 }
 
 struct DiscoveredHostKey(Arc<std::sync::Mutex<Option<String>>>);
@@ -304,8 +303,14 @@ impl client::Handler for PinnedHostKey {
         id: russh::ChannelId,
         _: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        self.peer_closed.send_replace(Some(id));
+        self.peer_closed.closed(id);
         Ok(())
+    }
+}
+
+impl Drop for PinnedHostKey {
+    fn drop(&mut self) {
+        self.peer_closed.mark_disconnected();
     }
 }
 
@@ -316,12 +321,12 @@ async fn connect_pinned(
     rejected: Option<oneshot::Sender<Algorithm>>,
 ) -> Result<PinnedSession, DomainError> {
     let mismatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (peer_closed, close_events) = watch::channel(None);
+    let close_events = PeerClosures::default();
     let handler = PinnedHostKey {
         fingerprint: pin.into(),
         rejected,
         mismatched: mismatched.clone(),
-        peer_closed,
+        peer_closed: close_events.clone(),
     };
     let (stream, abort) = AbortableStream::new(stream);
     let handle = client::connect_stream(Arc::new(config), stream, handler)
@@ -448,7 +453,7 @@ fn format_ssh_auth_failure(
 pub struct SshConnection {
     handle: Option<client::Handle<PinnedHostKey>>,
     redaction_values: Vec<String>,
-    close_events: watch::Receiver<Option<russh::ChannelId>>,
+    close_events: PeerClosures,
     _abort: StreamAbort,
 }
 
@@ -558,15 +563,32 @@ impl SshConnection {
             })
     }
 
-    /// For the single-channel SSH tunnel, call after the channel reader ends.
-    /// russh drops its channel sender before it calls the close handler. Wait
-    /// for that notification or for the handler to drop on transport loss.
-    pub async fn channel_closed_by_peer(&self, id: russh::ChannelId) -> bool {
-        self.close_events
-            .clone()
-            .wait_for(|closed| *closed == Some(id))
+    pub async fn open_tunnel_session(
+        &self,
+    ) -> Result<(russh::Channel<client::Msg>, SshPeerClose), DomainError> {
+        let opening = self.close_events.opening();
+        let channel = self.open_session().await?;
+        let peer_close = opening.track(channel.id());
+        Ok((channel, peer_close))
+    }
+
+    pub async fn wait_for_disconnect(&self) {
+        self.close_events.wait_for_disconnect().await;
+    }
+
+    /// Open a TCP forwarding channel on the authenticated target SSH server.
+    pub async fn open_direct_tcpip(
+        &self,
+        host: String,
+        port: u32,
+        originator: String,
+        originator_port: u32,
+    ) -> Result<russh::Channel<client::Msg>, russh::Error> {
+        self.handle
+            .as_ref()
+            .ok_or(russh::Error::Disconnect)?
+            .channel_open_direct_tcpip(host, port, originator, originator_port)
             .await
-            .is_ok()
     }
 
     pub async fn open_command(self: &Arc<Self>) -> Result<ActiveSshCommand, DomainError> {

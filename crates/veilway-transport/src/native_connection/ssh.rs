@@ -1,5 +1,12 @@
-use std::{collections::VecDeque, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use russh::{
     Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, MethodKind, MethodSet, client,
     keys::{Algorithm, PrivateKey, PublicKey},
@@ -7,10 +14,10 @@ use russh::{
 };
 use tokio::{
     io::DuplexStream,
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     time::Instant,
 };
-use veilway_connect::{SshConnection, SshOutputFilter};
+use veilway_connect::{SshConnection, SshOutputFilter, SshPeerClose};
 use veilway_domain::*;
 use zeroize::Zeroizing;
 
@@ -52,6 +59,8 @@ pub(crate) fn declaration() -> ApplicationType {
         ("host_key_sha256".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":128,"title":"SSH host key SHA256 fingerprint"})),
         ("authentication".into(), serde_json::json!({"type":"string","enum":["password","private_key"],"default":"private_key","title":"SSH authentication"})),
         ("max_output_bytes".into(), serde_json::json!({"type":"integer","minimum":1024,"maximum":65536,"default":65536,"title":"Maximum bytes per command output stream"})),
+        ("stream_exec_output".into(), serde_json::json!({"type":"boolean","default":false,"title":"Pass through SSH command output as bytes"})),
+        ("allow_tcp_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow local SSH port forwarding"})),
     ]);
     selected
         .ui
@@ -242,11 +251,35 @@ pub(super) fn parse_identity(value: &str) -> Option<PublicKey> {
 
 struct Downstream {
     identity: PublicKey,
-    channel: Option<oneshot::Sender<Channel<server::Msg>>>,
-    channel_id: Option<russh::ChannelId>,
+    authenticated: Option<oneshot::Sender<()>>,
+    open_sessions: mpsc::Sender<OpenSession>,
+    direct_tcpip: Option<mpsc::Sender<DirectTcpip>>,
+    channels: HashMap<russh::ChannelId, ChannelRequests>,
+}
+
+struct DirectTcpip {
+    channel: Channel<server::Msg>,
+    host: String,
+    port: u32,
+    originator: String,
+    originator_port: u32,
+    accepted: oneshot::Sender<bool>,
+}
+
+struct OpenSession {
+    channel: Channel<server::Msg>,
+    requests: mpsc::Receiver<oneshot::Sender<bool>>,
+    accepted: oneshot::Sender<bool>,
+}
+
+struct ChannelRequests {
     request_replies: mpsc::Sender<oneshot::Sender<bool>>,
     pty: bool,
 }
+
+const MAX_SESSION_CHANNELS: usize = 32;
+// russh keeps its packet loop in the handler while it waits for a channel reply.
+const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Downstream {
     async fn reply_to_request(
@@ -254,13 +287,14 @@ impl Downstream {
         channel: russh::ChannelId,
         session: &mut server::Session,
     ) -> Result<bool, russh::Error> {
-        if self.channel_id != Some(channel) {
+        let Some(requests) = self.channels.get(&channel) else {
             return Ok(false);
-        }
+        };
         // russh queues the ChannelMsg before this callback. Keep the callback
         // pending so a subsequent request cannot overwrite its want-reply bit.
         let (reply, result) = oneshot::channel();
-        let accepted = self.request_replies.send(reply).await.is_ok() && result.await == Ok(true);
+        let accepted =
+            requests.request_replies.send(reply).await.is_ok() && result.await == Ok(true);
         if accepted {
             session.channel_success(channel)?;
         } else {
@@ -297,20 +331,45 @@ impl server::Handler for Downstream {
         Ok(self.authenticate(user, key))
     }
 
+    async fn auth_succeeded(&mut self, _: &mut server::Session) -> Result<(), Self::Error> {
+        if let Some(authenticated) = self.authenticated.take() {
+            let _ = authenticated.send(());
+        }
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<server::Msg>,
         _: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        let id = channel.id();
-        let opened = self
-            .channel
-            .take()
-            .is_some_and(|sender| sender.send(channel).is_ok());
-        if opened {
-            self.channel_id = Some(id);
+        if self.channels.len() == MAX_SESSION_CHANNELS {
+            return Ok(false);
         }
-        Ok(opened)
+        let id = channel.id();
+        let (request_replies, requests) = mpsc::channel(1);
+        let (accepted, reply) = oneshot::channel();
+        if self
+            .open_sessions
+            .send(OpenSession {
+                channel,
+                requests,
+                accepted,
+            })
+            .await
+            .is_err()
+            || reply.await != Ok(true)
+        {
+            return Ok(false);
+        }
+        self.channels.insert(
+            id,
+            ChannelRequests {
+                request_replies,
+                pty: false,
+            },
+        );
+        Ok(true)
     }
 
     async fn channel_close(
@@ -318,10 +377,32 @@ impl server::Handler for Downstream {
         channel: russh::ChannelId,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if self.channel_id == Some(channel) {
-            self.channel_id = None;
-        }
+        self.channels.remove(&channel);
         Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<server::Msg>,
+        host: &str,
+        port: u32,
+        originator: &str,
+        originator_port: u32,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        let Some(forward) = &self.direct_tcpip else {
+            return Ok(false);
+        };
+        let (accepted, reply) = oneshot::channel();
+        let request = DirectTcpip {
+            channel,
+            host: host.into(),
+            port,
+            originator: originator.into(),
+            originator_port,
+            accepted,
+        };
+        Ok(forward.send(request).await.is_ok() && reply.await == Ok(true))
     }
 
     async fn pty_request(
@@ -335,7 +416,11 @@ impl server::Handler for Downstream {
         _: &[(russh::Pty, u32)],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        self.pty |= self.reply_to_request(channel, session).await?;
+        if self.reply_to_request(channel, session).await?
+            && let Some(requests) = self.channels.get_mut(&channel)
+        {
+            requests.pty = true;
+        }
         Ok(())
     }
 
@@ -354,7 +439,11 @@ impl server::Handler for Downstream {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         // Keep plain exec streaming stdin while the upstream reply is pending.
-        if self.pty {
+        if self
+            .channels
+            .get(&channel)
+            .is_some_and(|requests| requests.pty)
+        {
             self.reply_to_request(channel, session).await?;
         }
         Ok(())
@@ -366,7 +455,17 @@ impl server::Handler for Downstream {
         _: &str,
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        session.channel_failure(channel)
+        self.reply_to_request(channel, session).await.map(|_| ())
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _: &str,
+        _: &str,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.reply_to_request(channel, session).await.map(|_| ())
     }
 }
 
@@ -374,8 +473,19 @@ struct UpstreamCommand {
     reader: Option<ChannelReadHalf>,
     writer: Option<ChannelWriteHalf<client::Msg>>,
     connection: Arc<SshConnection>,
+    peer_close: SshPeerClose,
     running: bool,
-    cleanup: Option<oneshot::Sender<()>>,
+    cleanup: Arc<CleanupSignal>,
+}
+
+struct CleanupSignal(Option<oneshot::Sender<()>>);
+
+impl Drop for CleanupSignal {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            let _ = cleanup.send(());
+        }
+    }
 }
 
 impl Drop for UpstreamCommand {
@@ -385,10 +495,10 @@ impl Drop for UpstreamCommand {
         };
         let connection = self.connection.clone();
         let running = self.running;
-        let cleanup = self.cleanup.take();
+        let cleanup = self.cleanup.clone();
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(3), async {
-                if running {
+            if running {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
                     writer.signal(russh::Sig::TERM).await?;
                     while let Some(message) = reader.wait().await {
                         if matches!(
@@ -400,14 +510,13 @@ impl Drop for UpstreamCommand {
                             break;
                         }
                     }
-                }
-                writer.close().await
-            })
-            .await;
-            drop(connection);
-            if let Some(cleanup) = cleanup {
-                let _ = cleanup.send(());
+                    Ok::<_, russh::Error>(())
+                })
+                .await;
             }
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
+            drop(connection);
+            drop(cleanup);
         });
     }
 }
@@ -426,8 +535,11 @@ pub(super) async fn serve(
     cleanup: oneshot::Sender<()>,
     record_established: impl Future<Output = Result<(), &'static str>>,
 ) -> &'static str {
-    let (sender, receiver) = oneshot::channel();
-    let (request_replies, mut requests) = mpsc::channel(1);
+    let cleanup = Arc::new(CleanupSignal(Some(cleanup)));
+    let (authenticated, auth_result) = oneshot::channel();
+    let (open_sessions, mut incoming) = mpsc::channel(1);
+    let (direct, mut forwards) = mpsc::channel(1);
+    let direct_tcpip = (application.config["allow_tcp_forwarding"] == true).then_some(direct);
     let handshake = tokio::time::timeout_at(
         deadline,
         server::run_stream(
@@ -435,10 +547,10 @@ pub(super) async fn serve(
             client,
             Downstream {
                 identity: admission.identity,
-                channel: Some(sender),
-                channel_id: None,
-                request_replies,
-                pty: false,
+                authenticated: Some(authenticated),
+                open_sessions,
+                direct_tcpip,
+                channels: HashMap::new(),
             },
         ),
     )
@@ -449,76 +561,197 @@ pub(super) async fn serve(
         Err(_) => return "authentication_timeout",
     };
     let frontend = server.handle();
-    let serve_channel = async {
-        let mut deadline_reason = "authentication_timeout";
-        let (channel, connection, upstream) = match tokio::time::timeout_at(deadline, async {
-            let channel = receiver.await.map_err(|_| "ssh_authentication_failed")?;
-            deadline_reason = "upstream_timeout";
-            let connection = connect(state, application, true)
-                .await
-                .map_err(|error| super::upstream_failure_reason(&error, "ssh_upstream_failed"))?;
-            let upstream = connection
-                .open_session()
-                .await
-                .map_err(|_| "ssh_channel_open_failed")?;
-            deadline_reason = "audit_write_failed";
-            record_established.await?;
-            Ok::<_, &'static str>((channel, Arc::new(connection), upstream))
-        })
-        .await
-        {
-            Ok(Ok(channel)) => channel,
+    let mut deadline_reason = "authentication_timeout";
+    let connect_target = tokio::time::timeout_at(deadline, async {
+        auth_result.await.map_err(|_| "ssh_authentication_failed")?;
+        deadline_reason = "upstream_timeout";
+        let connection = connect(state, application, true)
+            .await
+            .map_err(|error| super::upstream_failure_reason(&error, "ssh_upstream_failed"))?;
+        deadline_reason = "audit_write_failed";
+        record_established.await?;
+        Ok::<_, &'static str>(Arc::new(connection))
+    });
+    let connection = tokio::select! {
+        biased;
+        result = connect_target => match result {
+            Ok(Ok(opened)) => opened,
             Ok(Err(reason)) => return reason,
             Err(_) => return deadline_reason,
-        };
-        let id = channel.id();
-        let (mut input, output) = channel.split();
-        let (reader, writer) = upstream.split();
-        let mut command = UpstreamCommand {
-            reader: Some(reader),
-            writer: Some(writer),
-            connection,
-            running: false,
-            cleanup: Some(cleanup),
-        };
-        let outcome = relay(
-            application,
-            &frontend,
-            id,
-            &mut input,
-            &output,
-            &mut requests,
-            &mut command,
-        )
-        .await;
-        // Release any callback still waiting on the request queue before
-        // asking the SSH server to flush its final messages.
-        drop(requests);
-        let _ = output.close().await;
-        if !matches!(
-            outcome,
-            "closed" | "ssh_exit_unknown" | "ssh_shell_rejected" | "ssh_exec_rejected"
-        ) {
-            return outcome;
-        }
-        // Keep reading through the peer's close so queued output and the exit message
-        // reach OpenSSH before the enclosing WebSocket is closed.
-        let _ = tokio::time::timeout(Duration::from_secs(1), async {
-            while input.wait().await.is_some() {}
-        })
-        .await;
-        outcome
+        },
+        _ = &mut server => return "client_closed",
     };
-    tokio::select! {
-        biased;
-        result = serve_channel => result,
-        _ = &mut server => "client_closed",
+
+    let forward_limit = Semaphore::new(MAX_SESSION_CHANNELS);
+    let mut channels = FuturesUnordered::new();
+    let mut forwarding = FuturesUnordered::new();
+    let mut outcome = "client_closed";
+    loop {
+        tokio::select! {
+            biased;
+            Some(reason) = channels.next() => {
+                match reason {
+                    "upstream_transport_error" => return reason,
+                    "client_closed" => {}
+                    reason => outcome = reason,
+                }
+            }
+            _ = &mut server => return outcome,
+            _ = connection.wait_for_disconnect() => return "upstream_transport_error",
+            Some(open) = incoming.recv() => {
+                channels.push(serve_session(application, &frontend, open, connection.clone(), cleanup.clone()));
+            }
+            Some(open) = forwards.recv() => {
+                if let Ok(permit) = forward_limit.try_acquire() {
+                    forwarding.push(serve_direct_tcpip(&connection, open, permit));
+                }
+            }
+            Some(()) = forwarding.next() => {}
+        }
     }
+}
+
+async fn serve_session(
+    application: &Application,
+    frontend: &server::Handle,
+    open: OpenSession,
+    connection: Arc<SshConnection>,
+    cleanup: Arc<CleanupSignal>,
+) -> &'static str {
+    let OpenSession {
+        channel,
+        mut requests,
+        accepted,
+    } = open;
+    let (upstream, peer_close) = {
+        let upstream = connection.open_tunnel_session();
+        tokio::pin!(upstream);
+        match tokio::time::timeout(CHANNEL_REPLY_TIMEOUT, &mut upstream).await {
+            Ok(Ok(upstream)) => upstream,
+            Ok(Err(_)) => {
+                let _ = accepted.send(false);
+                return "ssh_channel_open_failed";
+            }
+            Err(_) => {
+                let _ = accepted.send(false);
+                if let Ok((channel, _)) = upstream.await {
+                    let _ = channel.close().await;
+                }
+                return "ssh_channel_open_failed";
+            }
+        }
+    };
+    let id = channel.id();
+    let (mut input, output) = channel.split();
+    let (reader, writer) = upstream.split();
+    let mut command = UpstreamCommand {
+        reader: Some(reader),
+        writer: Some(writer),
+        connection,
+        peer_close,
+        running: false,
+        cleanup,
+    };
+    if accepted.send(true).is_err() {
+        return "client_closed";
+    }
+    let reason = relay(
+        application,
+        frontend,
+        id,
+        &mut input,
+        &output,
+        &mut requests,
+        &mut command,
+    )
+    .await;
+    // Release any pending handler callback before flushing final channel messages.
+    drop(requests);
+    let _ = output.close().await;
+    reason
+}
+
+async fn serve_direct_tcpip(
+    connection: &SshConnection,
+    open: DirectTcpip,
+    _permit: tokio::sync::SemaphorePermit<'_>,
+) {
+    let upstream =
+        connection.open_direct_tcpip(open.host, open.port, open.originator, open.originator_port);
+    tokio::pin!(upstream);
+    let upstream = match tokio::time::timeout(CHANNEL_REPLY_TIMEOUT, &mut upstream).await {
+        Ok(Ok(channel)) => channel,
+        Ok(Err(_)) => {
+            let _ = open.accepted.send(false);
+            return;
+        }
+        Err(_) => {
+            let _ = open.accepted.send(false);
+            // russh can receive a late confirmation for an open already sent.
+            // Keep ownership of the request until any resulting channel is closed.
+            if let Ok(channel) = upstream.await {
+                let _ = channel.close().await;
+            }
+            return;
+        }
+    };
+    if open.accepted.send(true).is_err() {
+        let _ = upstream.close().await;
+        return;
+    }
+    let (mut downstream_rx, downstream_tx) = open.channel.split();
+    let (mut upstream_rx, upstream_tx) = upstream.split();
+    let mut upstream_tx = DirectTcpipWriter(Some(upstream_tx));
+    tokio::select! {
+        _ = relay_tcpip(&mut downstream_rx, upstream_tx.0.as_ref().expect("active TCP channel")) => {}
+        _ = relay_tcpip(&mut upstream_rx, &downstream_tx) => {}
+    }
+    let _ = downstream_tx.close().await;
+    if let Some(writer) = upstream_tx.0.as_ref()
+        && writer.close().await.is_ok()
+    {
+        upstream_tx.0 = None;
+    }
+}
+
+struct DirectTcpipWriter(Option<ChannelWriteHalf<client::Msg>>);
+
+impl Drop for DirectTcpipWriter {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
+            });
+        }
+    }
+}
+
+async fn relay_tcpip<T: From<(russh::ChannelId, ChannelMsg)> + Send + Sync + 'static>(
+    reader: &mut ChannelReadHalf,
+    writer: &ChannelWriteHalf<T>,
+) -> Result<(), russh::Error> {
+    while let Some(message) = reader.wait().await {
+        match message {
+            ChannelMsg::Data { data } => writer.data(&data[..]).await?,
+            ChannelMsg::Eof => writer.eof().await?,
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Program {
+    #[default]
+    Exec,
+    Shell,
+    Subsystem,
 }
 
 #[derive(Default)]
 struct SessionStart {
-    shell: bool,
+    program: Program,
     pty: bool,
     pending_output: VecDeque<ChannelMsg>,
     pending_bytes: usize,
@@ -530,8 +763,12 @@ async fn request_accepted(
 ) -> Result<bool, &'static str> {
     // A target may send output before acknowledging a request. Preserve it
     // until the downstream reply is sent, with a bound on startup buffering.
+    let deadline = Instant::now() + CHANNEL_REPLY_TIMEOUT;
     loop {
-        match reader.wait().await {
+        match tokio::time::timeout_at(deadline, reader.wait())
+            .await
+            .map_err(|_| "ssh_channel_reply_timeout")?
+        {
             Some(ChannelMsg::Success) => return Ok(true),
             Some(ChannelMsg::Failure) => return Ok(false),
             Some(
@@ -552,7 +789,7 @@ async fn request_accepted(
                 }
                 start.pending_output.push_back(message);
             }
-            Some(ChannelMsg::Close) | None => return Err("upstream_transport_error"),
+            Some(ChannelMsg::Close) | None => return Err("ssh_startup_channel_closed"),
             Some(_) => {}
         }
     }
@@ -569,7 +806,7 @@ async fn start_session(
 ) -> Result<SessionStart, &'static str> {
     let mut start = SessionStart::default();
     loop {
-        let (shell, sent) = match input.wait().await {
+        let (program, sent) = match input.wait().await {
             Some(ChannelMsg::RequestPty {
                 term,
                 col_width,
@@ -604,15 +841,7 @@ async fn start_session(
                 {
                     return Err("ssh_pty_failed");
                 }
-                start.pty = request_accepted(reader, &mut start)
-                    .await
-                    .map_err(|reason| {
-                        if reason == "upstream_transport_error" {
-                            "ssh_pty_failed"
-                        } else {
-                            reason
-                        }
-                    })?;
+                start.pty = request_accepted(reader, &mut start).await?;
                 let _ = reply.send(start.pty);
                 continue;
             }
@@ -631,11 +860,33 @@ async fn start_session(
                 }
                 continue;
             }
-            Some(ChannelMsg::RequestShell { .. }) => (true, writer.request_shell(true).await),
+            Some(ChannelMsg::SetEnv {
+                variable_name,
+                variable_value,
+                ..
+            }) => {
+                let Some(reply) = requests.recv().await else {
+                    return Err("client_closed");
+                };
+                writer
+                    .set_env(true, variable_name, variable_value)
+                    .await
+                    .map_err(|_| "ssh_input_error")?;
+                let accepted = request_accepted(reader, &mut start).await?;
+                let _ = reply.send(accepted);
+                continue;
+            }
+            Some(ChannelMsg::RequestShell { .. }) => {
+                (Program::Shell, writer.request_shell(true).await)
+            }
+            Some(ChannelMsg::RequestSubsystem { name, .. }) => (
+                Program::Subsystem,
+                writer.request_subsystem(true, name).await,
+            ),
             Some(ChannelMsg::Exec { command, .. })
                 if !command.is_empty() && command.len() <= 8192 && !command.contains(&0) =>
             {
-                (false, writer.exec(true, command).await)
+                (Program::Exec, writer.exec(true, command).await)
             }
             Some(ChannelMsg::Exec { .. }) => {
                 if start.pty {
@@ -651,8 +902,8 @@ async fn start_session(
             Some(_) => continue,
             None => return Err("client_closed"),
         };
-        start.shell = shell;
-        let reply = if shell || start.pty {
+        start.program = program;
+        let reply = if program != Program::Exec || start.pty {
             let Some(reply) = requests.recv().await else {
                 return Err("client_closed");
             };
@@ -661,10 +912,10 @@ async fn start_session(
             None
         };
         if sent.is_err() {
-            return Err(if shell {
-                "ssh_shell_failed"
-            } else {
-                "ssh_exec_failed"
+            return Err(match program {
+                Program::Shell => "ssh_shell_failed",
+                Program::Exec => "ssh_exec_failed",
+                Program::Subsystem => "ssh_subsystem_failed",
             });
         }
         *running = true;
@@ -679,10 +930,10 @@ async fn start_session(
             false => {
                 *running = false;
                 let _ = reply.send(false);
-                return Err(if shell {
-                    "ssh_shell_rejected"
-                } else {
-                    "ssh_exec_rejected"
+                return Err(match program {
+                    Program::Shell => "ssh_shell_rejected",
+                    Program::Exec => "ssh_exec_rejected",
+                    Program::Subsystem => "ssh_subsystem_rejected",
                 });
             }
         }
@@ -704,9 +955,8 @@ async fn relay(
     let Some(writer) = upstream.writer.as_ref() else {
         return "ssh_channel_open_failed";
     };
-    let upstream_id = writer.id();
     let SessionStart {
-        shell,
+        program,
         pty,
         mut pending_output,
         ..
@@ -722,6 +972,13 @@ async fn relay(
     .await
     {
         Ok(mode) => mode,
+        Err("ssh_startup_channel_closed") => {
+            if upstream.peer_close.received().await {
+                upstream.running = false;
+                return "ssh_channel_closed";
+            }
+            return "upstream_transport_error";
+        }
         Err(reason) => return reason,
     };
     let upload = async {
@@ -744,12 +1001,14 @@ async fn relay(
                         .await
                 }
                 ChannelMsg::Signal { signal } => writer.signal(signal).await,
-                ChannelMsg::Exec { .. } if !pty => {
-                    let _ = frontend.channel_failure(id).await;
-                    return "ssh_exec_rejected";
-                }
+                ChannelMsg::Exec { .. } if !pty => frontend
+                    .channel_failure(id)
+                    .await
+                    .map_err(|_| russh::Error::SendError),
                 ChannelMsg::RequestPty { .. }
                 | ChannelMsg::RequestShell { .. }
+                | ChannelMsg::RequestSubsystem { .. }
+                | ChannelMsg::SetEnv { .. }
                 | ChannelMsg::Exec { .. } => {
                     if let Some(reply) = requests.recv().await {
                         let _ = reply.send(false);
@@ -765,15 +1024,22 @@ async fn relay(
         "client_closed"
     };
     let download = async {
-        let limit = application.config["max_output_bytes"]
-            .as_u64()
-            .unwrap_or(65536);
+        let stream_exec_output =
+            program == Program::Exec && application.config["stream_exec_output"] == true;
+        let limit = (program == Program::Exec && !stream_exec_output).then(|| {
+            application.config["max_output_bytes"]
+                .as_u64()
+                .unwrap_or(65536)
+        });
         let mut bytes = [0u64; 2];
-        let mut filters = Some([
-            upstream.connection.output_filter(),
-            upstream.connection.output_filter(),
-        ]);
-        let mut exec_reply_pending = !shell && !pty;
+        let mut filters = (program != Program::Subsystem && !stream_exec_output).then(|| {
+            [
+                upstream.connection.output_filter(),
+                upstream.connection.output_filter(),
+            ]
+        });
+        let mut exec_reply_pending = program == Program::Exec && !pty;
+        let mut received_eof = false;
         let mut terminal = None;
         let mut clean_close = false;
         loop {
@@ -797,10 +1063,16 @@ async fn relay(
                     return "ssh_exec_rejected";
                 }
                 ChannelMsg::Eof => {
+                    if received_eof {
+                        continue;
+                    }
+                    received_eof = true;
                     if let Some(filters) = filters.take()
-                        && (flush_output(filters, output).await.is_err()
-                            || output.eof().await.is_err())
+                        && flush_output(filters, output).await.is_err()
                     {
+                        return "client_closed";
+                    }
+                    if output.eof().await.is_err() {
                         return "client_closed";
                     }
                 }
@@ -810,23 +1082,26 @@ async fn relay(
                         ChannelMsg::ExtendedData { data, .. } => (true, data),
                         _ => unreachable!(),
                     };
-                    let Some(filters) = filters.as_mut() else {
+                    if received_eof {
                         continue;
-                    };
-                    if !shell {
+                    }
+                    if let Some(limit) = limit {
                         bytes[usize::from(stderr)] += data.len() as u64;
                         if bytes[usize::from(stderr)] > limit {
                             return "output_limit";
                         }
                     }
-                    let filtered = filters[usize::from(stderr)].filter(&data);
-                    if filtered.is_empty() {
+                    let filtered = filters
+                        .as_mut()
+                        .map(|filters| filters[usize::from(stderr)].filter(&data));
+                    let data = filtered.as_deref().unwrap_or(&data);
+                    if data.is_empty() {
                         continue;
                     }
                     let result = if stderr {
-                        output.extended_data(1, &filtered[..]).await
+                        output.extended_data(1, data).await
                     } else {
-                        output.data(&filtered[..]).await
+                        output.data(data).await
                     };
                     if result.is_err() {
                         return "client_closed";
@@ -843,15 +1118,10 @@ async fn relay(
                 _ => {}
             }
         }
-        let clean_close = clean_close
-            || upstream
-                .connection
-                .channel_closed_by_peer(upstream_id)
-                .await;
+        let clean_close = clean_close || upstream.peer_close.received().await;
         if clean_close {
             upstream.running = false;
         }
-        let received_eof = filters.is_none();
         if let Some(filters) = filters
             && flush_output(filters, output).await.is_err()
         {

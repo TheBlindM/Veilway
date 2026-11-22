@@ -18,8 +18,11 @@ enum End {
     PtyExec,
     PtyDenied,
     ShellDenied,
+    ShellClosedBeforeReply,
     HalfClose,
     DeferredExec,
+    Subsystem,
+    StreamExec,
 }
 
 struct Upstream(End);
@@ -76,6 +79,9 @@ impl server::Handler for Upstream {
             session.channel_failure(id)?;
             return session.close(id);
         }
+        if matches!(self.0, End::ShellClosedBeforeReply) {
+            return session.close(id);
+        }
         session.data(id, CryptoVec::from_slice(b"terminal ready\n"))?;
         session.channel_success(id)
     }
@@ -112,6 +118,21 @@ impl server::Handler for Upstream {
         if matches!(self.0, End::Exit | End::PtyExec | End::PtyDenied) {
             session.exit_status_request(id, 7)?;
         }
+        session.close(id)
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: russh::ChannelId,
+        name: &str,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if name != "sftp" {
+            return session.channel_failure(id);
+        }
+        session.channel_success(id)?;
+        session.data(id, CryptoVec::from_slice(b"\x00public-fixture-secret\xff"))?;
+        session.exit_status_request(id, 0)?;
         session.close(id)
     }
     async fn data(
@@ -232,6 +253,14 @@ async fn shell_rejection_reaches_the_client() {
 }
 
 #[tokio::test]
+async fn shell_channel_close_before_reply_is_not_transport_loss() {
+    let (reason, messages, running) = exercise_relay(End::ShellClosedBeforeReply).await;
+    assert_eq!(reason, "ssh_channel_closed");
+    assert!(!running);
+    assert!(matches!(messages.first(), Some(ChannelMsg::Failure)));
+}
+
+#[tokio::test]
 async fn exec_can_exchange_data_before_the_reply() {
     let (reason, messages, _) = exercise_relay(End::DeferredExec).await;
     assert_eq!(reason, "closed");
@@ -261,6 +290,25 @@ async fn upstream_eof_leaves_the_client_free_to_send_input() {
         ),
         "{messages:?}"
     );
+}
+
+#[tokio::test]
+async fn subsystem_and_configured_exec_preserve_binary_streams() {
+    for (mode, expected) in [
+        (End::Subsystem, &b"\x00public-fixture-secret\xff"[..]),
+        (End::StreamExec, &b"public-fixture-secret\n"[..]),
+    ] {
+        let (_, messages, _) = exercise_relay(mode).await;
+        let output: Vec<_> = messages
+            .iter()
+            .flat_map(|message| match message {
+                ChannelMsg::Data { data } => data.as_ref(),
+                _ => &[],
+            })
+            .copied()
+            .collect();
+        assert_eq!(output, expected);
+    }
 }
 
 fn assert_output(messages: &[ChannelMsg]) {
@@ -303,14 +351,14 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
                 &target, &ConnectionRoute::default(), &pin, "fixture", FIXTURE_PASSWORD,
             ).await.unwrap()
         );
-        let (reader, writer) = connection.open_session().await.unwrap().split();
+        let (upstream, peer_close) = connection.open_tunnel_session().await.unwrap();
+        let (reader, writer) = upstream.split();
 
         let id_key = key();
         let gateway_key = key();
         let public = gateway_key.public_key().clone();
-        let (sender, receiver) = oneshot::channel();
-        let (request_replies, mut requests) = mpsc::channel(1);
-        let handler = Downstream { identity: id_key.public_key().clone(), channel: Some(sender), channel_id: None, request_replies, pty: false };
+        let (open_sessions, mut incoming) = mpsc::channel(1);
+        let handler = Downstream { identity: id_key.public_key().clone(), authenticated: None, open_sessions, direct_tcpip: None, channels: HashMap::new() };
         let (server_io, client_io) = duplex(64 * 1024);
         let config = Arc::new(server::Config { keys: vec![gateway_key], ..Default::default() });
         let (running_server, client) = tokio::join!(
@@ -322,17 +370,24 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
         let server_task = tokio::spawn(running_server);
         let mut client = client.unwrap();
         assert!(client.authenticate_publickey("veilway", PrivateKeyWithHashAlg::new(Arc::new(id_key), None)).await.unwrap().success());
-        let mut channel = client.channel_open_session().await.unwrap();
-        let downstream = receiver.await.unwrap();
+        let (channel, (downstream, mut requests)) = tokio::join!(client.channel_open_session(), async {
+            let OpenSession { channel, requests, accepted } = incoming.recv().await.unwrap();
+            accepted.send(true).unwrap();
+            (channel, requests)
+        });
+        let mut channel = channel.unwrap();
         let id = downstream.id();
         let (mut input, output) = downstream.split();
         let (cleanup, cleaned) = oneshot::channel();
-        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, running: false, cleanup: Some(cleanup) };
+        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, peer_close, running: false, cleanup: Arc::new(CleanupSignal(Some(cleanup))) };
         let now = time::OffsetDateTime::now_utc();
         let application = Application {
             id: ConnectorId::new(), workspace_id: WorkspaceId::new(), name: "fixture".into(),
             type_id: TYPE.into(), config_schema_version: 1,
-            config: serde_json::json!({"max_output_bytes": if matches!(end, End::Limit) { 1 } else { 65536 }}),
+            config: serde_json::json!({
+                "max_output_bytes": if matches!(end, End::Limit | End::Subsystem | End::StreamExec) { 1 } else { 65536 },
+                "stream_exec_output": matches!(end, End::StreamExec),
+            }),
             credential_bindings: Default::default(), network_bindings: Default::default(),
             operations: vec![], policy: Default::default(), config_version: 1, connection_state: Default::default(),
             legacy_kind: None, owner_user_id: None, created_by: None, created_at: now, updated_at: now,
@@ -340,8 +395,10 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
         if matches!(end, End::Shell | End::PtyExec | End::PtyDenied) {
             channel.request_pty(true, "xterm", 103, 29, 0, 0, &[]).await.unwrap();
         }
-        if matches!(end, End::Shell | End::ShellDenied) {
+        if matches!(end, End::Shell | End::ShellDenied | End::ShellClosedBeforeReply) {
             channel.request_shell(true).await.unwrap();
+        } else if matches!(end, End::Subsystem) {
+            channel.request_subsystem(true, "sftp").await.unwrap();
         } else {
             channel.exec(true, "fixture").await.unwrap();
         }
