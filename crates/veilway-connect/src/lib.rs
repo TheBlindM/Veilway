@@ -3,17 +3,14 @@
 //! broker trust domain and every SSH hop requires a pinned host key.
 
 mod address_policy;
-mod ssh_close;
 pub use address_policy::ConnectionAddressPolicy;
-use ssh_close::PeerClosures;
-pub use ssh_close::SshPeerClose;
 
 use base64::Engine;
 use russh::{
     MethodKind, MethodSet, client,
     keys::{
         Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
-        decode_secret_key,
+        PublicKeyOrCertificate, decode_secret_key,
         ssh_key::{Fingerprint, Kdf, certificate::CertType},
     },
 };
@@ -28,7 +25,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use veilway_credential::{CredentialProvider, CredentialRef, OutboundRequest};
 use veilway_domain::{
     ConnectionProxy, ConnectionRoute, ConnectionStage, DomainError, ErrorCode, NetworkEndpoint,
@@ -114,7 +111,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AbortableStream<S> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
-type PinnedSession = (client::Handle<PinnedHostKey>, StreamAbort, PeerClosures);
+type PinnedSession = (
+    client::Handle<PinnedHostKey>,
+    StreamAbort,
+    watch::Receiver<()>,
+);
 
 fn unavailable(message: impl Into<String>) -> DomainError {
     DomainError::new(ErrorCode::UpstreamUnavailable, message)
@@ -124,13 +125,19 @@ struct PinnedHostKey {
     fingerprint: String,
     rejected: Option<oneshot::Sender<Algorithm>>,
     mismatched: Arc<std::sync::atomic::AtomicBool>,
-    peer_closed: PeerClosures,
+    _alive: watch::Sender<()>,
 }
 
 struct DiscoveredHostKey(Arc<std::sync::Mutex<Option<String>>>);
 impl client::Handler for DiscoveredHostKey {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            return Ok(false);
+        };
         if let Ok(mut result) = self.0.lock() {
             *result = Some(key.fingerprint(HashAlg::Sha256).to_string());
         }
@@ -286,7 +293,13 @@ async fn decode_certificate(
 impl client::Handler for PinnedHostKey {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            return Ok(false);
+        };
         let matches = key.fingerprint(HashAlg::Sha256).to_string() == self.fingerprint;
         if !matches {
             self.mismatched
@@ -297,21 +310,6 @@ impl client::Handler for PinnedHostKey {
         }
         Ok(matches)
     }
-
-    async fn channel_close(
-        &mut self,
-        id: russh::ChannelId,
-        _: &mut client::Session,
-    ) -> Result<(), Self::Error> {
-        self.peer_closed.closed(id);
-        Ok(())
-    }
-}
-
-impl Drop for PinnedHostKey {
-    fn drop(&mut self) {
-        self.peer_closed.mark_disconnected();
-    }
 }
 
 async fn connect_pinned(
@@ -321,12 +319,12 @@ async fn connect_pinned(
     rejected: Option<oneshot::Sender<Algorithm>>,
 ) -> Result<PinnedSession, DomainError> {
     let mismatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let close_events = PeerClosures::default();
+    let (alive, disconnected) = watch::channel(());
     let handler = PinnedHostKey {
         fingerprint: pin.into(),
         rejected,
         mismatched: mismatched.clone(),
-        peer_closed: close_events.clone(),
+        _alive: alive,
     };
     let (stream, abort) = AbortableStream::new(stream);
     let handle = client::connect_stream(Arc::new(config), stream, handler)
@@ -339,7 +337,7 @@ async fn connect_pinned(
                 unavailable("SSH handshake failed").at_connection_stage(ConnectionStage::Handshake)
             }
         })?;
-    Ok((handle, abort, close_events))
+    Ok((handle, abort, disconnected))
 }
 
 async fn connect_pinned_with_retry<S, F>(
@@ -453,7 +451,7 @@ fn format_ssh_auth_failure(
 pub struct SshConnection {
     handle: Option<client::Handle<PinnedHostKey>>,
     redaction_values: Vec<String>,
-    close_events: PeerClosures,
+    disconnected: watch::Receiver<()>,
     _abort: StreamAbort,
 }
 
@@ -496,11 +494,11 @@ impl SshConnection {
             }
             None
         };
-        let (handle, abort, close_events) = handshake.await?;
+        let (handle, abort, disconnected) = handshake.await?;
         let mut connection = Self {
             handle: Some(handle),
             redaction_values,
-            close_events,
+            disconnected,
             _abort: abort,
         };
         let handle = connection
@@ -563,17 +561,8 @@ impl SshConnection {
             })
     }
 
-    pub async fn open_tunnel_session(
-        &self,
-    ) -> Result<(russh::Channel<client::Msg>, SshPeerClose), DomainError> {
-        let opening = self.close_events.opening();
-        let channel = self.open_session().await?;
-        let peer_close = opening.track(channel.id());
-        Ok((channel, peer_close))
-    }
-
     pub async fn wait_for_disconnect(&self) {
-        self.close_events.wait_for_disconnect().await;
+        let _ = self.disconnected.clone().changed().await;
     }
 
     /// Open a TCP forwarding channel on the authenticated target SSH server.

@@ -1,5 +1,6 @@
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::{
-    Channel, ChannelId, CryptoVec,
+    Channel, ChannelId,
     keys::{
         Algorithm, Certificate, HashAlg, PrivateKey, PublicKey, ssh_key::certificate::CertType,
     },
@@ -56,11 +57,11 @@ impl server::Handler for Handler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         self.observed.lock().unwrap().key_auth_count += 1;
         Ok(
-            if user == "deploy" && self.accepted_key.as_ref() == Some(key) {
+            if user == "deploy" && self.accepted_key.as_ref() == Some(key.public_key) {
                 server::Auth::Accept
             } else {
                 server::Auth::reject()
@@ -95,9 +96,13 @@ impl server::Handler for Handler {
     async fn channel_open_session(
         &mut self,
         _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(self.forward_to.is_none())
+    ) -> Result<(), Self::Error> {
+        if self.forward_to.is_none() {
+            reply.accept().await;
+        }
+        Ok(())
     }
     async fn exec_request(
         &mut self,
@@ -127,8 +132,8 @@ impl server::Handler for Handler {
             return Ok(());
         }
         let echoed = self.observed.lock().unwrap().stdin.clone();
-        session.data(channel, CryptoVec::from_slice(&echoed))?;
-        session.data(channel, CryptoVec::from_slice(&self.additional_output))?;
+        session.data(channel, echoed)?;
+        session.data(channel, self.additional_output.clone())?;
         session.eof(channel)?;
         session.exit_status_request(channel, self.observed.lock().unwrap().exit_status)?;
         session.close(channel)?;
@@ -157,21 +162,23 @@ impl server::Handler for Handler {
         port: u32,
         _: &str,
         _: u32,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         if !self
             .forward_to
             .as_ref()
             .is_some_and(|e| e.host == host && u32::from(e.port) == port)
         {
-            return Ok(false);
+            return Ok(());
         }
         let mut upstream = TcpStream::connect((host, port as u16)).await?;
+        reply.accept().await;
         tokio::spawn(async move {
             let mut stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
         });
-        Ok(true)
+        Ok(())
     }
 }
 async fn ssh(
@@ -181,7 +188,7 @@ async fn ssh(
     additional_output: Vec<u8>,
     accepted_ca: Option<PublicKey>,
 ) -> (NetworkEndpoint, String, JoinHandle<()>) {
-    let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
     let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
     let config = Arc::new(server::Config {
         keys: vec![key],

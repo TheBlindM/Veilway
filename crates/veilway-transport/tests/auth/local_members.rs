@@ -1,5 +1,6 @@
 use super::*;
 use axum::{body::Body, http::Request};
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 async fn call(
     app: &axum::Router,
     method: &str,
@@ -1530,9 +1531,11 @@ async fn failed_ssh_check_preserves_the_jump_diagnostic_in_application_details()
     let jump_port = jump.local_addr().unwrap().port();
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_port = target.local_addr().unwrap().port();
-    let key =
-        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::Algorithm::Ed25519)
-            .unwrap();
+    let key = russh::keys::PrivateKey::random(
+        &mut UnwrapErr(getrandom::SysRng),
+        russh::keys::Algorithm::Ed25519,
+    )
+    .unwrap();
     let config = Arc::new(russh::server::Config {
         keys: vec![key],
         ..Default::default()

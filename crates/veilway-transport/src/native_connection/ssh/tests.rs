@@ -1,6 +1,7 @@
 use super::*;
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::{
-    CryptoVec, Disconnect, Sig,
+    Disconnect, Sig,
     keys::{HashAlg, PrivateKeyWithHashAlg},
 };
 use tokio::{io::duplex, net::TcpListener, time::timeout};
@@ -45,9 +46,11 @@ impl server::Handler for Upstream {
     async fn channel_open_session(
         &mut self,
         _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -82,7 +85,7 @@ impl server::Handler for Upstream {
         if matches!(self.0, End::ShellClosedBeforeReply) {
             return session.close(id);
         }
-        session.data(id, CryptoVec::from_slice(b"terminal ready\n"))?;
+        session.data(id, b"terminal ready\n".as_slice())?;
         session.channel_success(id)
     }
 
@@ -103,7 +106,7 @@ impl server::Handler for Upstream {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         if matches!(self.0, End::DeferredExec) {
-            return session.data(id, CryptoVec::from_slice(b"waiting for input\n"));
+            return session.data(id, b"waiting for input\n".as_slice());
         }
         session.channel_success(id)?;
         if matches!(self.0, End::HalfClose) {
@@ -112,9 +115,9 @@ impl server::Handler for Upstream {
         if matches!(self.0, End::Disconnect) {
             return session.disconnect(Disconnect::ByApplication, "", "");
         }
-        session.data(id, CryptoVec::from_slice(b"public-fixture-"))?;
-        session.data(id, CryptoVec::from_slice(b"secret\n"))?;
-        session.extended_data(id, 1, CryptoVec::from_slice(b"fixture stderr"))?;
+        session.data(id, b"public-fixture-".as_slice())?;
+        session.data(id, b"secret\n".as_slice())?;
+        session.extended_data(id, 1, b"fixture stderr".as_slice())?;
         if matches!(self.0, End::Exit | End::PtyExec | End::PtyDenied) {
             session.exit_status_request(id, 7)?;
         }
@@ -131,7 +134,7 @@ impl server::Handler for Upstream {
             return session.channel_failure(id);
         }
         session.channel_success(id)?;
-        session.data(id, CryptoVec::from_slice(b"\x00public-fixture-secret\xff"))?;
+        session.data(id, b"\x00public-fixture-secret\xff".as_slice())?;
         session.exit_status_request(id, 0)?;
         session.close(id)
     }
@@ -156,8 +159,14 @@ struct TestClient(PublicKey);
 
 impl client::Handler for TestClient {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
-        Ok(self.0.key_data() == key.key_data())
+    async fn check_server_key(
+        &mut self,
+        key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(
+            matches!(key, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. }
+            if self.0.key_data() == key.key_data()),
+        )
     }
 }
 
@@ -286,6 +295,7 @@ async fn upstream_eof_leaves_the_client_free_to_send_input() {
                 ChannelMsg::Success,
                 ChannelMsg::Eof,
                 ChannelMsg::ExitStatus { exit_status: 19 },
+                ChannelMsg::Close,
             ]
         ),
         "{messages:?}"
@@ -331,9 +341,95 @@ fn assert_output(messages: &[ChannelMsg]) {
     assert_eq!(stderr, b"fixture stderr");
 }
 
+async fn downstream_fixture() -> (
+    client::Handle<TestClient>,
+    server::RunningSession<Downstream>,
+    mpsc::Receiver<OpenSession>,
+) {
+    let key = || PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+    let identity = key();
+    let host_key = key();
+    let public = host_key.public_key().clone();
+    let (open_sessions, incoming) = mpsc::channel(MAX_SESSION_CHANNELS);
+    let handler = Downstream {
+        identity: identity.public_key().clone(),
+        authenticated: None,
+        open_sessions,
+        direct_tcpip: None,
+        channels: HashMap::new(),
+    };
+    let (server_io, client_io) = duplex(64 * 1024);
+    let config = Arc::new(server::Config {
+        keys: vec![host_key],
+        ..Default::default()
+    });
+    let (server, client) = tokio::join!(
+        server::run_stream(config, server_io, handler),
+        client::connect_stream(
+            Arc::new(client::Config::default()),
+            client_io,
+            TestClient(public)
+        ),
+    );
+    let mut client = client.unwrap();
+    let auth = client
+        .authenticate_publickey(
+            "veilway",
+            PrivateKeyWithHashAlg::new(Arc::new(identity), None),
+        )
+        .await
+        .unwrap();
+    assert!(auth.success());
+    (client, server.unwrap(), incoming)
+}
+
+#[tokio::test]
+async fn pending_open_allows_sibling_data_and_peer_initiated_close() {
+    timeout(Duration::from_secs(5), async {
+        let (client, server, mut incoming) = downstream_fixture().await;
+        let server_task = tokio::spawn(server);
+        let (first, downstream) = tokio::join!(client.channel_open_session(), async {
+            let OpenSession {
+                channel,
+                requests,
+                reply,
+            } = incoming.recv().await.unwrap();
+            reply.accept().await;
+            (channel, requests)
+        });
+        let mut first = first.unwrap();
+        let (mut downstream, _requests) = downstream;
+
+        let (second, ()) = tokio::join!(client.channel_open_session(), async {
+            let pending = incoming.recv().await.unwrap();
+            downstream
+                .data_bytes(b"still working".as_slice())
+                .await
+                .unwrap();
+            assert!(matches!(first.wait().await, Some(ChannelMsg::Data { data })
+                if data.as_ref() == b"still working"));
+            first.close().await.unwrap();
+            assert!(matches!(downstream.wait().await, Some(ChannelMsg::Close)));
+            pending
+                .reply
+                .reject(russh::ChannelOpenFailure::ConnectFailed)
+                .await;
+        });
+        assert!(matches!(
+            second,
+            Err(russh::Error::ChannelOpenFailure(
+                russh::ChannelOpenFailure::ConnectFailed
+            ))
+        ));
+        server_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
 async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
     timeout(Duration::from_secs(5), async {
-        let key = || PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).unwrap();
+        let key = || PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
         let upstream_key = key();
         let pin = upstream_key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -351,35 +447,22 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
                 &target, &ConnectionRoute::default(), &pin, "fixture", FIXTURE_PASSWORD,
             ).await.unwrap()
         );
-        let (upstream, peer_close) = connection.open_tunnel_session().await.unwrap();
+        let upstream = connection.open_session().await.unwrap();
         let (reader, writer) = upstream.split();
 
-        let id_key = key();
-        let gateway_key = key();
-        let public = gateway_key.public_key().clone();
-        let (open_sessions, mut incoming) = mpsc::channel(1);
-        let handler = Downstream { identity: id_key.public_key().clone(), authenticated: None, open_sessions, direct_tcpip: None, channels: HashMap::new() };
-        let (server_io, client_io) = duplex(64 * 1024);
-        let config = Arc::new(server::Config { keys: vec![gateway_key], ..Default::default() });
-        let (running_server, client) = tokio::join!(
-            server::run_stream(config, server_io, handler),
-            client::connect_stream(Arc::new(client::Config::default()), client_io, TestClient(public)),
-        );
-        let running_server = running_server.unwrap();
+        let (client, running_server, mut incoming) = downstream_fixture().await;
         let frontend = running_server.handle();
         let server_task = tokio::spawn(running_server);
-        let mut client = client.unwrap();
-        assert!(client.authenticate_publickey("veilway", PrivateKeyWithHashAlg::new(Arc::new(id_key), None)).await.unwrap().success());
         let (channel, (downstream, mut requests)) = tokio::join!(client.channel_open_session(), async {
-            let OpenSession { channel, requests, accepted } = incoming.recv().await.unwrap();
-            accepted.send(true).unwrap();
+            let OpenSession { channel, requests, reply } = incoming.recv().await.unwrap();
+            reply.accept().await;
             (channel, requests)
         });
         let mut channel = channel.unwrap();
         let id = downstream.id();
         let (mut input, output) = downstream.split();
         let (cleanup, cleaned) = oneshot::channel();
-        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, peer_close, running: false, cleanup: Arc::new(CleanupSignal(Some(cleanup))) };
+        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, running: false, cleanup: Arc::new(CleanupSignal(Some(cleanup))) };
         let now = time::OffsetDateTime::now_utc();
         let application = Application {
             id: ConnectorId::new(), workspace_id: WorkspaceId::new(), name: "fixture".into(),

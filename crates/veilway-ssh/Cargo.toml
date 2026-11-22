@@ -14,10 +14,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-russh = "0.54"
-russh-keys = "0.49"
+russh.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom.workspace = true
 time.workspace = true

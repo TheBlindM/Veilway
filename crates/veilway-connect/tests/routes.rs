@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::{
     Channel,
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey},
@@ -202,14 +203,14 @@ impl server::Handler for JumpHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         let expected = PublicKey::from_openssh(
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea",
         )?;
         self.auth_calls.fetch_add(1, Ordering::SeqCst);
         Ok(
-            if user == "deploy" && key.key_data() == expected.key_data() {
+            if user == "deploy" && key.public_key.key_data() == expected.key_data() {
                 server::Auth::Accept
             } else {
                 server::Auth::Reject {
@@ -224,9 +225,11 @@ impl server::Handler for JumpHandler {
     async fn channel_open_session(
         &mut self,
         _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn channel_open_direct_tcpip(
@@ -236,24 +239,26 @@ impl server::Handler for JumpHandler {
         port: u32,
         _: &str,
         _: u32,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         if host != self.allowed.host || port != u32::from(self.allowed.port) {
-            return Ok(false);
+            return Ok(());
         }
         let mut upstream = TcpStream::connect((host, port as u16)).await?;
+        reply.accept().await;
         tokio::spawn(async move {
             let mut stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
         });
-        Ok(true)
+        Ok(())
     }
 }
 
 async fn jump_server(
     allowed: NetworkEndpoint,
 ) -> (SshJumpHost, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
     jump_server_with_keys(allowed, vec![key], 0, Arc::new(AtomicUsize::new(0))).await
 }
 
@@ -318,9 +323,9 @@ async fn a_second_jump_retries_on_a_new_channel_without_reauthenticating_its_par
     let (second, second_auth, second_task) = jump_server_with_keys(
         target.clone(),
         vec![
-            PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap(),
+            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap(),
             PrivateKey::random(
-                &mut rand_core::OsRng,
+                &mut UnwrapErr(getrandom::SysRng),
                 Algorithm::Ecdsa {
                     curve: EcdsaCurve::NistP256,
                 },
@@ -401,9 +406,9 @@ async fn ssh_reports_private_key_input_errors_before_authenticating() {
         port: 1,
     })
     .await;
-    let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
     let encrypted = key
-        .encrypt(&mut rand_core::OsRng, "fixture-passphrase")
+        .encrypt(&mut UnwrapErr(getrandom::SysRng), "fixture-passphrase")
         .unwrap();
     let unencrypted_bundle = serde_json::json!({
         "private_key_pem": key.to_openssh(Default::default()).unwrap().as_str(),

@@ -1,5 +1,6 @@
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::{
-    Channel, ChannelId, CryptoVec,
+    Channel, ChannelId,
     keys::{Algorithm, HashAlg, PrivateKey},
     server,
 };
@@ -33,9 +34,11 @@ impl server::Handler for DeployServer {
     async fn channel_open_session(
         &mut self,
         _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
     async fn exec_request(
         &mut self,
@@ -62,7 +65,7 @@ impl server::Handler for DeployServer {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         let output = self.observed.lock().unwrap().stdin.clone();
-        session.data(channel, CryptoVec::from_slice(&output))?;
+        session.data(channel, output)?;
         // EOF may precede exit status on real servers. The client must wait
         // for status/close, while removing any echoed credential bytes.
         session.eof(channel)?;
@@ -74,7 +77,7 @@ impl server::Handler for DeployServer {
 
 #[tokio::test]
 async fn deployment_uses_channel_stdin_and_scrubs_echoed_credentials() {
-    let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+    let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
     let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
     let config = Arc::new(server::Config {
         keys: vec![key],

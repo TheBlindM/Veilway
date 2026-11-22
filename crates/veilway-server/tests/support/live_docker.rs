@@ -1,8 +1,8 @@
 //! Explicit opt-in external boundary: actual Docker and an authenticated registry.
 //! Every resource is disposable, randomly named and owned by this fixture.
-use rand_core::RngCore;
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::{
-    Channel, ChannelId, CryptoVec,
+    Channel, ChannelId,
     keys::{Algorithm, HashAlg, PrivateKey},
     server,
 };
@@ -19,7 +19,7 @@ use veilway_domain::{DomainError, NetworkEndpoint};
 
 fn random_secret() -> String {
     let mut bytes = [0; 24];
-    rand_core::OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("fixture entropy");
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -463,11 +463,14 @@ impl server::Handler for Handler {
     async fn channel_open_session(
         &mut self,
         _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
-        let allowed = !self.opened;
-        self.opened = true;
-        Ok(allowed)
+    ) -> Result<(), Self::Error> {
+        if !self.opened {
+            self.opened = true;
+            reply.accept().await;
+        }
+        Ok(())
     }
     async fn exec_request(
         &mut self,
@@ -530,8 +533,8 @@ impl server::Handler for Handler {
             )
             .args(["-c", &script]);
         let result = output(shell, Some(&self.input)).await;
-        session.data(channel, CryptoVec::from_slice(&result.stdout))?;
-        session.extended_data(channel, 1, CryptoVec::from_slice(&result.stderr))?;
+        session.data(channel, result.stdout)?;
+        session.extended_data(channel, 1, result.stderr)?;
         session.exit_status_request(channel, result.status.code().unwrap_or(255) as u32)?;
         session.eof(channel)?;
         session.close(channel)?;
@@ -558,7 +561,7 @@ impl Target {
         let wrapper = directory.path().join("docker");
         std::fs::write(&wrapper, b"#!/bin/sh\nset -eu\n[ \"$1\" = --config ] || exit 98\nprintf '%s\\n' \"$2\" >> \"$VEILWAY_TEST_CONFIG_LOG\"\nexec \"$VEILWAY_TEST_DOCKER_RUNTIME\" --host \"$VEILWAY_TEST_DOCKER_ENDPOINT\" \"$@\"\n").unwrap();
         std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
         let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let config = Arc::new(server::Config {
             keys: vec![key],

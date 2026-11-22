@@ -23,6 +23,7 @@ mod ssh_adapter;
 #[path = "mcp/scoped_cancellation.rs"]
 mod scoped_cancellation;
 
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -1396,7 +1397,7 @@ async fn agent_deploys_through_proxy_and_jump_and_rejects_changed_target_key() {
 #[tokio::test]
 async fn agent_deploys_to_a_key_only_ssh_target_without_exposing_private_material() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+        let key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
         let private = key.to_openssh(Default::default()).unwrap();
         let network = routed_ssh::Network::start_with_private_key(key.public_key().clone()).await;
         unsafe {
@@ -1430,8 +1431,8 @@ async fn agent_deploys_to_a_key_only_ssh_target_without_exposing_private_materia
 #[tokio::test]
 async fn agent_deploys_with_separate_private_keys_on_target_and_jump() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let target_key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
-        let jump_key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+        let target_key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
+        let jump_key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
         let network = routed_ssh::Network::start_with_target_and_jump_keys(target_key.public_key().clone(), jump_key.public_key().clone()).await;
         unsafe {
             std::env::set_var("VEILWAY_SECRET__SSH_KEY_TARGET_VIA_JUMP", target_key.to_openssh(Default::default()).unwrap().as_str());
@@ -1468,7 +1469,7 @@ async fn agent_deploys_with_separate_private_keys_on_target_and_jump() {
 #[tokio::test]
 async fn agent_never_sends_a_private_key_as_a_misconfigured_password() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+        let key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
         let private = key.to_openssh(Default::default()).unwrap();
         let network = routed_ssh::Network::start_with_private_key(key.public_key().clone()).await;
         unsafe {
@@ -1497,9 +1498,9 @@ async fn agent_never_sends_a_private_key_as_a_misconfigured_password() {
 #[tokio::test]
 async fn agent_rejects_invalid_private_keys_without_password_fallback() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        let key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
-        let wrong_key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
-        let encrypted = key.encrypt(&mut rand_core::OsRng, "test-only-passphrase").unwrap();
+        let key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
+        let wrong_key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
+        let encrypted = key.encrypt(&mut UnwrapErr(getrandom::SysRng), "test-only-passphrase").unwrap();
         let network = routed_ssh::Network::start_with_private_key(key.public_key().clone()).await;
         let executor = Arc::new(veilway_ssh::RusshExecutor::new());
         let fx = fixture_with_runner(Some(Arc::new(ssh_adapter::RusshRunnerAdapter::new(executor)))).await;
@@ -1540,16 +1541,16 @@ async fn agent_rejects_invalid_private_keys_without_password_fallback() {
 #[tokio::test]
 async fn agent_deploys_with_encrypted_private_keys_on_target_and_jump() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        let target_key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
-        let jump_key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+        let target_key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
+        let jump_key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
         let target_phrase = "target-encrypted-test-passphrase";
         let jump_phrase = "jump-encrypted-test-passphrase";
         let target_bundle = json!({
-            "private_key_pem": target_key.encrypt(&mut rand_core::OsRng, target_phrase).unwrap().to_openssh(Default::default()).unwrap().as_str(),
+            "private_key_pem": target_key.encrypt(&mut UnwrapErr(getrandom::SysRng), target_phrase).unwrap().to_openssh(Default::default()).unwrap().as_str(),
             "passphrase": target_phrase
         }).to_string();
         let jump_bundle = json!({
-            "private_key_pem": jump_key.encrypt(&mut rand_core::OsRng, jump_phrase).unwrap().to_openssh(Default::default()).unwrap().as_str(),
+            "private_key_pem": jump_key.encrypt(&mut UnwrapErr(getrandom::SysRng), jump_phrase).unwrap().to_openssh(Default::default()).unwrap().as_str(),
             "passphrase": jump_phrase
         }).to_string();
         let network = routed_ssh::Network::start_with_target_and_jump_keys(target_key.public_key().clone(), jump_key.public_key().clone()).await;
@@ -1593,10 +1594,10 @@ async fn agent_deploys_with_encrypted_private_keys_on_target_and_jump() {
 #[tokio::test]
 async fn agent_never_sends_encrypted_key_bundles_as_passwords() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+        let key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
         let phrase = "bundle-misconfiguration-passphrase";
         let bundle = json!({
-            "private_key_pem": key.encrypt(&mut rand_core::OsRng, phrase).unwrap().to_openssh(Default::default()).unwrap().as_str(),
+            "private_key_pem": key.encrypt(&mut UnwrapErr(getrandom::SysRng), phrase).unwrap().to_openssh(Default::default()).unwrap().as_str(),
             "passphrase": phrase
         }).to_string();
         let network = routed_ssh::Network::start_with_private_key(key.public_key().clone()).await;
@@ -1624,9 +1625,9 @@ async fn agent_never_sends_encrypted_key_bundles_as_passwords() {
 #[tokio::test]
 async fn agent_scrubs_encrypted_key_components_from_ssh_output() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        let key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+        let key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
         let phrase = "encrypted-key-output-passphrase";
-        let pem = key.encrypt(&mut rand_core::OsRng, phrase).unwrap().to_openssh(Default::default()).unwrap();
+        let pem = key.encrypt(&mut UnwrapErr(getrandom::SysRng), phrase).unwrap().to_openssh(Default::default()).unwrap();
         let bundle = json!({"private_key_pem": pem.as_str(), "passphrase": phrase}).to_string();
         let network = routed_ssh::Network::start_with_private_key_and_output(
             key.public_key().clone(), format!("\n{phrase}\n{}\n{bundle}\nfinished", pem.as_str()).into_bytes()
@@ -1656,9 +1657,9 @@ async fn agent_scrubs_encrypted_key_components_from_ssh_output() {
 async fn agent_rejects_invalid_encrypted_key_bundles_before_authentication() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         use russh::keys::ssh_key::{Cipher, Kdf};
-        let key = russh::keys::PrivateKey::random(&mut rand_core::OsRng, russh::keys::Algorithm::Ed25519).unwrap();
+        let key = russh::keys::PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), russh::keys::Algorithm::Ed25519).unwrap();
         let phrase = "strict-key-bundle-passphrase";
-        let pem = key.encrypt(&mut rand_core::OsRng, phrase).unwrap().to_openssh(Default::default()).unwrap();
+        let pem = key.encrypt(&mut UnwrapErr(getrandom::SysRng), phrase).unwrap().to_openssh(Default::default()).unwrap();
         // Valid but intentionally disallowed KDF parameters. These would
         // authenticate successfully if validation silently accepted them.
         let excessive_rounds = key.encrypt_with(Cipher::Aes256Ctr, Kdf::Bcrypt { salt: vec![42; 16], rounds: 65 }, 19, phrase).unwrap().to_openssh(Default::default()).unwrap();
@@ -1708,10 +1709,10 @@ async fn agent_rejects_invalid_encrypted_key_bundles_before_authentication() {
 async fn agent_deploys_to_a_certificate_only_ssh_target() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         use russh::keys::{Algorithm, HashAlg, PrivateKey, ssh_key::certificate::{Builder, CertType}};
-        let ca = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
-        let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+        let ca = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let mut builder = Builder::new_with_random_nonce(&mut rand_core::OsRng, key.public_key().key_data().clone(), now - 60, now + 3600).unwrap();
+        let mut builder = Builder::new_with_random_nonce(&mut UnwrapErr(getrandom::SysRng), key.public_key().key_data().clone(), now - 60, now + 3600).unwrap();
         builder.cert_type(CertType::User).unwrap().valid_principal("deploy").unwrap().key_id("agent-target-test").unwrap();
         let certificate = builder.sign(&ca).unwrap().to_openssh().unwrap();
         let bundle = json!({
@@ -1748,7 +1749,7 @@ async fn agent_deploys_to_a_certificate_only_ssh_target() {
             assert_eq!(observed.stdin, b"acr-pass-xyz");
         }
         let encrypted_bundle = json!({
-            "private_key_pem": key.encrypt(&mut rand_core::OsRng, "target-certificate-passphrase").unwrap().to_openssh(Default::default()).unwrap().as_str(),
+            "private_key_pem": key.encrypt(&mut UnwrapErr(getrandom::SysRng), "target-certificate-passphrase").unwrap().to_openssh(Default::default()).unwrap().as_str(),
             "certificate_openssh": certificate, "ca_key_sha256": ca.public_key().fingerprint(HashAlg::Sha256).to_string(),
             "passphrase": "target-certificate-passphrase"
         });
@@ -1771,9 +1772,9 @@ async fn agent_deploys_to_a_certificate_only_ssh_target() {
             assert_eq!(observed.auth_count, 0);
         }
         // Final target and jump have distinct certificate authorities/keys.
-        let jump_ca = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
-        let jump_key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
-        let mut builder = Builder::new_with_random_nonce(&mut rand_core::OsRng, jump_key.public_key().key_data().clone(), now - 60, now + 3600).unwrap();
+        let jump_ca = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let jump_key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let mut builder = Builder::new_with_random_nonce(&mut UnwrapErr(getrandom::SysRng), jump_key.public_key().key_data().clone(), now - 60, now + 3600).unwrap();
         builder.cert_type(CertType::User).unwrap().valid_principal("deploy").unwrap();
         let jump_bundle = json!({
             "private_key_pem": jump_key.to_openssh(Default::default()).unwrap().as_str(),
@@ -1830,13 +1831,13 @@ async fn agent_deploys_to_a_certificate_only_ssh_target() {
 async fn agent_rejects_invalid_certificates_without_authentication_fallback() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         use russh::keys::{Algorithm, HashAlg, PrivateKey, ssh_key::certificate::{Builder, CertType}};
-        let ca = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
-        let other_ca = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
-        let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
-        let other_key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+        let ca = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let other_ca = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let other_key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let cert = |issuer: &PrivateKey, subject: &PrivateKey, principal: &str, kind: CertType, after, before| {
-            let mut builder = Builder::new_with_random_nonce(&mut rand_core::OsRng, subject.public_key().key_data().clone(), after, before).unwrap();
+            let mut builder = Builder::new_with_random_nonce(&mut UnwrapErr(getrandom::SysRng), subject.public_key().key_data().clone(), after, before).unwrap();
             builder.cert_type(kind).unwrap().valid_principal(principal).unwrap();
             builder.sign(issuer).unwrap().to_openssh().unwrap()
         };
@@ -1896,7 +1897,7 @@ async fn agent_rejects_invalid_certificates_without_authentication_fallback() {
         assert_eq!(network.observed.lock().unwrap().cert_auth_count, 1);
         // Local trust must not strip critical options or bypass an upstream
         // server which rejects an unrecognized certificate restriction.
-        let mut builder = Builder::new_with_random_nonce(&mut rand_core::OsRng, key.public_key().key_data().clone(), now - 60, now + 3600).unwrap();
+        let mut builder = Builder::new_with_random_nonce(&mut UnwrapErr(getrandom::SysRng), key.public_key().key_data().clone(), now - 60, now + 3600).unwrap();
         builder.cert_type(CertType::User).unwrap().valid_principal("deploy").unwrap().critical_option("unknown-policy@veilway.test", "deny").unwrap();
         let mut restricted = bundle.clone();
         restricted["certificate_openssh"] = json!(builder.sign(&ca).unwrap().to_openssh().unwrap());

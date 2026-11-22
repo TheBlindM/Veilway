@@ -1,3 +1,4 @@
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -17,7 +18,7 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     time::Instant,
 };
-use veilway_connect::{SshConnection, SshOutputFilter, SshPeerClose};
+use veilway_connect::{SshConnection, SshOutputFilter};
 use veilway_domain::*;
 use zeroize::Zeroizing;
 
@@ -196,7 +197,7 @@ impl SshHostKey {
         let key = match read_key() {
             Ok(key) => key,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let key = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519)
+                let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519)
                     .map_err(io::Error::other)?;
                 let encoded = key
                     .to_openssh(Default::default())
@@ -263,13 +264,13 @@ struct DirectTcpip {
     port: u32,
     originator: String,
     originator_port: u32,
-    accepted: oneshot::Sender<bool>,
+    reply: server::ChannelOpenHandle,
 }
 
 struct OpenSession {
     channel: Channel<server::Msg>,
     requests: mpsc::Receiver<oneshot::Sender<bool>>,
-    accepted: oneshot::Sender<bool>,
+    reply: server::ChannelOpenHandle,
 }
 
 struct ChannelRequests {
@@ -318,17 +319,17 @@ impl server::Handler for Downstream {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::PublicKeyOffer<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        Ok(self.authenticate(user, key))
+        Ok(self.authenticate(user, key.public_key))
     }
 
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
-        Ok(self.authenticate(user, key))
+        Ok(self.authenticate(user, key.public_key))
     }
 
     async fn auth_succeeded(&mut self, _: &mut server::Session) -> Result<(), Self::Error> {
@@ -341,35 +342,39 @@ impl server::Handler for Downstream {
     async fn channel_open_session(
         &mut self,
         channel: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
-        if self.channels.len() == MAX_SESSION_CHANNELS {
-            return Ok(false);
+    ) -> Result<(), Self::Error> {
+        // A refused channel has no peer close event. Reclaim entries whose
+        // receiver has already gone away before admitting another open.
+        self.channels
+            .retain(|_, requests| !requests.request_replies.is_closed());
+        if self.channels.len() >= MAX_SESSION_CHANNELS {
+            reply
+                .reject(russh::ChannelOpenFailure::ResourceShortage)
+                .await;
+            return Ok(());
         }
         let id = channel.id();
         let (request_replies, requests) = mpsc::channel(1);
-        let (accepted, reply) = oneshot::channel();
         if self
             .open_sessions
-            .send(OpenSession {
+            .try_send(OpenSession {
                 channel,
                 requests,
-                accepted,
+                reply,
             })
-            .await
-            .is_err()
-            || reply.await != Ok(true)
+            .is_ok()
         {
-            return Ok(false);
+            self.channels.insert(
+                id,
+                ChannelRequests {
+                    request_replies,
+                    pty: false,
+                },
+            );
         }
-        self.channels.insert(
-            id,
-            ChannelRequests {
-                request_replies,
-                pty: false,
-            },
-        );
-        Ok(true)
+        Ok(())
     }
 
     async fn channel_close(
@@ -388,21 +393,20 @@ impl server::Handler for Downstream {
         port: u32,
         originator: &str,
         originator_port: u32,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
-        let Some(forward) = &self.direct_tcpip else {
-            return Ok(false);
-        };
-        let (accepted, reply) = oneshot::channel();
-        let request = DirectTcpip {
-            channel,
-            host: host.into(),
-            port,
-            originator: originator.into(),
-            originator_port,
-            accepted,
-        };
-        Ok(forward.send(request).await.is_ok() && reply.await == Ok(true))
+    ) -> Result<(), Self::Error> {
+        if let Some(forward) = &self.direct_tcpip {
+            let _ = forward.try_send(DirectTcpip {
+                channel,
+                host: host.into(),
+                port,
+                originator: originator.into(),
+                originator_port,
+                reply,
+            });
+        }
+        Ok(())
     }
 
     async fn pty_request(
@@ -473,7 +477,6 @@ struct UpstreamCommand {
     reader: Option<ChannelReadHalf>,
     writer: Option<ChannelWriteHalf<client::Msg>>,
     connection: Arc<SshConnection>,
-    peer_close: SshPeerClose,
     running: bool,
     cleanup: Arc<CleanupSignal>,
 }
@@ -537,8 +540,8 @@ pub(super) async fn serve(
 ) -> &'static str {
     let cleanup = Arc::new(CleanupSignal(Some(cleanup)));
     let (authenticated, auth_result) = oneshot::channel();
-    let (open_sessions, mut incoming) = mpsc::channel(1);
-    let (direct, mut forwards) = mpsc::channel(1);
+    let (open_sessions, mut incoming) = mpsc::channel(MAX_SESSION_CHANNELS);
+    let (direct, mut forwards) = mpsc::channel(MAX_SESSION_CHANNELS);
     let direct_tcpip = (application.config["allow_tcp_forwarding"] == true).then_some(direct);
     let handshake = tokio::time::timeout_at(
         deadline,
@@ -621,20 +624,20 @@ async fn serve_session(
     let OpenSession {
         channel,
         mut requests,
-        accepted,
+        reply,
     } = open;
-    let (upstream, peer_close) = {
-        let upstream = connection.open_tunnel_session();
+    let upstream = {
+        let upstream = connection.open_session();
         tokio::pin!(upstream);
         match tokio::time::timeout(CHANNEL_REPLY_TIMEOUT, &mut upstream).await {
             Ok(Ok(upstream)) => upstream,
             Ok(Err(_)) => {
-                let _ = accepted.send(false);
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
                 return "ssh_channel_open_failed";
             }
             Err(_) => {
-                let _ = accepted.send(false);
-                if let Ok((channel, _)) = upstream.await {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                if let Ok(channel) = upstream.await {
                     let _ = channel.close().await;
                 }
                 return "ssh_channel_open_failed";
@@ -648,13 +651,10 @@ async fn serve_session(
         reader: Some(reader),
         writer: Some(writer),
         connection,
-        peer_close,
         running: false,
         cleanup,
     };
-    if accepted.send(true).is_err() {
-        return "client_closed";
-    }
+    reply.accept().await;
     let reason = relay(
         application,
         frontend,
@@ -681,12 +681,18 @@ async fn serve_direct_tcpip(
     tokio::pin!(upstream);
     let upstream = match tokio::time::timeout(CHANNEL_REPLY_TIMEOUT, &mut upstream).await {
         Ok(Ok(channel)) => channel,
-        Ok(Err(_)) => {
-            let _ = open.accepted.send(false);
+        Ok(Err(error)) => {
+            let reason = match error {
+                russh::Error::ChannelOpenFailure(reason) => reason,
+                _ => russh::ChannelOpenFailure::ConnectFailed,
+            };
+            open.reply.reject(reason).await;
             return;
         }
         Err(_) => {
-            let _ = open.accepted.send(false);
+            open.reply
+                .reject(russh::ChannelOpenFailure::ConnectFailed)
+                .await;
             // russh can receive a late confirmation for an open already sent.
             // Keep ownership of the request until any resulting channel is closed.
             if let Ok(channel) = upstream.await {
@@ -695,10 +701,7 @@ async fn serve_direct_tcpip(
             return;
         }
     };
-    if open.accepted.send(true).is_err() {
-        let _ = upstream.close().await;
-        return;
-    }
+    open.reply.accept().await;
     let (mut downstream_rx, downstream_tx) = open.channel.split();
     let (mut upstream_rx, upstream_tx) = upstream.split();
     let mut upstream_tx = DirectTcpipWriter(Some(upstream_tx));
@@ -789,7 +792,8 @@ async fn request_accepted(
                 }
                 start.pending_output.push_back(message);
             }
-            Some(ChannelMsg::Close) | None => return Err("ssh_startup_channel_closed"),
+            Some(ChannelMsg::Close) => return Err("ssh_channel_closed"),
+            None => return Err("upstream_transport_error"),
             Some(_) => {}
         }
     }
@@ -972,12 +976,9 @@ async fn relay(
     .await
     {
         Ok(mode) => mode,
-        Err("ssh_startup_channel_closed") => {
-            if upstream.peer_close.received().await {
-                upstream.running = false;
-                return "ssh_channel_closed";
-            }
-            return "upstream_transport_error";
+        Err("ssh_channel_closed") => {
+            upstream.running = false;
+            return "ssh_channel_closed";
         }
         Err(reason) => return reason,
     };
@@ -1118,7 +1119,6 @@ async fn relay(
                 _ => {}
             }
         }
-        let clean_close = clean_close || upstream.peer_close.received().await;
         if clean_close {
             upstream.running = false;
         }

@@ -10,7 +10,7 @@ veilway-domain.workspace = true
 veilway-credential.workspace = true
 tokio = { workspace = true, features = ["net"] }
 base64.workspace = true
-russh = "0.54"
+russh.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
@@ -20,6 +20,6 @@ zeroize = "1"
 
 [dev-dependencies]
 async-trait = "0.1"
-rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom.workspace = true
 rcgen = "0.13"
 tokio = { workspace = true, features = ["test-util"] }

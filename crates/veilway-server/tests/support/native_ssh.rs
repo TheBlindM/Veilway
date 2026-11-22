@@ -1,5 +1,6 @@
 //! Opt-in native OpenSSH target. No system config, user keys or service is changed.
 //! The Docker boundary is a controlled blocking executable, not a real daemon.
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use std::{
     os::unix::fs::PermissionsExt,
@@ -47,8 +48,8 @@ impl Target {
             user.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         );
-        let host = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
-        let key = PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap();
+        let host = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
         let host_path = dir.join("host_key");
         std::fs::write(
             &host_path,

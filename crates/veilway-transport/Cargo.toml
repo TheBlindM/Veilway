@@ -30,6 +30,7 @@ tracing.workspace = true
 argon2.workspace = true
 base64.workspace = true
 rand.workspace = true
+getrandom.workspace = true
 subtle.workspace = true
 sha2.workspace = true
 sha1 = "0.10"
@@ -49,7 +50,7 @@ hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 memchr = "2"
-russh = "0.54"
+russh.workspace = true
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
