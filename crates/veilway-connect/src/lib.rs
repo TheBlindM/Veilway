@@ -3,7 +3,10 @@
 //! broker trust domain and every SSH hop requires a pinned host key.
 
 mod address_policy;
+mod ssh_forwarding;
 pub use address_policy::ConnectionAddressPolicy;
+use ssh_forwarding::ForwardedChannels;
+pub use ssh_forwarding::{SshForwardedChannel, SshForwardedKind};
 
 use base64::Engine;
 use russh::{
@@ -25,7 +28,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use veilway_credential::{CredentialProvider, CredentialRef, OutboundRequest};
 use veilway_domain::{
     ConnectionProxy, ConnectionRoute, ConnectionStage, DomainError, ErrorCode, NetworkEndpoint,
@@ -115,6 +118,7 @@ type PinnedSession = (
     client::Handle<PinnedHostKey>,
     StreamAbort,
     watch::Receiver<()>,
+    Arc<ForwardedChannels>,
 );
 
 fn unavailable(message: impl Into<String>) -> DomainError {
@@ -126,6 +130,24 @@ struct PinnedHostKey {
     rejected: Option<oneshot::Sender<Algorithm>>,
     mismatched: Arc<std::sync::atomic::AtomicBool>,
     _alive: watch::Sender<()>,
+    forwarded: Arc<ForwardedChannels>,
+}
+
+impl PinnedHostKey {
+    fn offer_forwarded(
+        &self,
+        kind: SshForwardedKind,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+    ) {
+        if let Some(ingress) = self.forwarded.get() {
+            let _ = ingress.try_send(SshForwardedChannel {
+                kind,
+                channel,
+                reply,
+            });
+        }
+    }
 }
 
 struct DiscoveredHostKey(Arc<std::sync::Mutex<Option<String>>>);
@@ -310,6 +332,70 @@ impl client::Handler for PinnedHostKey {
         }
         Ok(matches)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        address: &str,
+        port: u32,
+        originator: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.offer_forwarded(
+            SshForwardedKind::Tcp {
+                address: address.into(),
+                port,
+                originator: originator.into(),
+                originator_port,
+            },
+            channel,
+            reply,
+        );
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        path: &str,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.offer_forwarded(SshForwardedKind::Streamlocal(path.into()), channel, reply);
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.offer_forwarded(SshForwardedKind::Agent, channel, reply);
+        Ok(())
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        originator: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.offer_forwarded(
+            SshForwardedKind::X11 {
+                originator: originator.into(),
+                originator_port,
+            },
+            channel,
+            reply,
+        );
+        Ok(())
+    }
 }
 
 async fn connect_pinned(
@@ -320,11 +406,13 @@ async fn connect_pinned(
 ) -> Result<PinnedSession, DomainError> {
     let mismatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (alive, disconnected) = watch::channel(());
+    let forwarded = Arc::new(ForwardedChannels::new());
     let handler = PinnedHostKey {
         fingerprint: pin.into(),
         rejected,
         mismatched: mismatched.clone(),
         _alive: alive,
+        forwarded: forwarded.clone(),
     };
     let (stream, abort) = AbortableStream::new(stream);
     let handle = client::connect_stream(Arc::new(config), stream, handler)
@@ -337,7 +425,7 @@ async fn connect_pinned(
                 unavailable("SSH handshake failed").at_connection_stage(ConnectionStage::Handshake)
             }
         })?;
-    Ok((handle, abort, disconnected))
+    Ok((handle, abort, disconnected, forwarded))
 }
 
 async fn connect_pinned_with_retry<S, F>(
@@ -452,6 +540,7 @@ pub struct SshConnection {
     handle: Option<client::Handle<PinnedHostKey>>,
     redaction_values: Vec<String>,
     disconnected: watch::Receiver<()>,
+    forwarded: Arc<ForwardedChannels>,
     _abort: StreamAbort,
 }
 
@@ -494,11 +583,12 @@ impl SshConnection {
             }
             None
         };
-        let (handle, abort, disconnected) = handshake.await?;
+        let (handle, abort, disconnected, forwarded) = handshake.await?;
         let mut connection = Self {
             handle: Some(handle),
             redaction_values,
             disconnected,
+            forwarded,
             _abort: abort,
         };
         let handle = connection
@@ -578,6 +668,45 @@ impl SshConnection {
             .ok_or(russh::Error::Disconnect)?
             .channel_open_direct_tcpip(host, port, originator, originator_port)
             .await
+    }
+
+    pub async fn open_direct_streamlocal(
+        &self,
+        path: String,
+    ) -> Result<russh::Channel<client::Msg>, russh::Error> {
+        self.ssh_handle()?
+            .channel_open_direct_streamlocal(path)
+            .await
+    }
+
+    pub async fn listen_tcp(&self, address: &str, port: u32) -> Result<u32, russh::Error> {
+        self.ssh_handle()?.tcpip_forward(address, port).await
+    }
+
+    pub async fn cancel_tcp_listener(&self, address: &str, port: u32) -> Result<(), russh::Error> {
+        self.ssh_handle()?.cancel_tcpip_forward(address, port).await
+    }
+
+    pub async fn listen_streamlocal(&self, path: &str) -> Result<(), russh::Error> {
+        self.ssh_handle()?.streamlocal_forward(path).await
+    }
+
+    pub async fn cancel_streamlocal_listener(&self, path: &str) -> Result<(), russh::Error> {
+        self.ssh_handle()?.cancel_streamlocal_forward(path).await
+    }
+
+    /// Register the sole receiver for opens initiated by the target on this
+    /// authenticated connection. Other connections, including jumps, refuse them.
+    pub fn receive_forwarded_channels(
+        &self,
+        capacity: usize,
+    ) -> Option<mpsc::Receiver<SshForwardedChannel>> {
+        let (sender, receiver) = mpsc::channel(capacity);
+        self.forwarded.set(sender).ok().map(|()| receiver)
+    }
+
+    fn ssh_handle(&self) -> Result<&client::Handle<PinnedHostKey>, russh::Error> {
+        self.handle.as_ref().ok_or(russh::Error::Disconnect)
     }
 
     pub async fn open_command(self: &Arc<Self>) -> Result<ActiveSshCommand, DomainError> {

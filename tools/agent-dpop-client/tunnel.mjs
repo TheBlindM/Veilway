@@ -283,7 +283,8 @@ async function sshIdentity(hostKey) {
       `  UserKnownHostsFile ${quotePath(knownHosts)}`,
       "  GlobalKnownHostsFile none",
       `  IdentityFile ${quotePath(identity)}`,
-      "  IdentityAgent none",
+      // IdentitiesOnly limits login to the tunnel key while preserving the
+      // user's SSH_AUTH_SOCK for an explicit OpenSSH -A request.
       "  IdentitiesOnly yes",
       "  BatchMode yes",
       "  ControlMaster no",

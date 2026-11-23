@@ -26,6 +26,11 @@ use crate::{AppState, connection_budget::ConnectionLimits, native_routing};
 
 use crate::native_connection;
 
+mod forwarding;
+use forwarding::{
+    Destination, DirectOpen, Forwarding, Listener, ListenerRequest, Policy, SessionForwards,
+};
+
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +67,10 @@ pub(crate) fn declaration() -> ApplicationType {
         ("max_output_bytes".into(), serde_json::json!({"type":"integer","minimum":1024,"maximum":65536,"default":65536,"title":"Maximum bytes per command output stream"})),
         ("stream_exec_output".into(), serde_json::json!({"type":"boolean","default":false,"title":"Pass through SSH command output as bytes"})),
         ("allow_tcp_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow local SSH port forwarding"})),
+        ("allow_remote_tcp_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow remote SSH port forwarding"})),
+        ("allow_streamlocal_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SSH Unix socket forwarding"})),
+        ("allow_agent_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SSH agent forwarding"})),
+        ("allow_x11_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SSH X11 forwarding"})),
     ]);
     selected
         .ui
@@ -254,17 +263,10 @@ struct Downstream {
     identity: PublicKey,
     authenticated: Option<oneshot::Sender<()>>,
     open_sessions: mpsc::Sender<OpenSession>,
-    direct_tcpip: Option<mpsc::Sender<DirectTcpip>>,
+    direct: mpsc::Sender<DirectOpen>,
+    listeners: mpsc::Sender<ListenerRequest>,
+    forwarding: Policy,
     channels: HashMap<russh::ChannelId, ChannelRequests>,
-}
-
-struct DirectTcpip {
-    channel: Channel<server::Msg>,
-    host: String,
-    port: u32,
-    originator: String,
-    originator_port: u32,
-    reply: server::ChannelOpenHandle,
 }
 
 struct OpenSession {
@@ -283,25 +285,40 @@ const MAX_SESSION_CHANNELS: usize = 32;
 const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Downstream {
+    async fn request_result(&self, channel: russh::ChannelId) -> bool {
+        let Some(requests) = self.channels.get(&channel) else {
+            return false;
+        };
+        // russh queues the ChannelMsg before this callback. Keep the callback
+        // pending so a subsequent request cannot overwrite its want-reply bit.
+        let (reply, result) = oneshot::channel();
+        requests.request_replies.send(reply).await.is_ok() && result.await == Ok(true)
+    }
+
     async fn reply_to_request(
         &self,
         channel: russh::ChannelId,
         session: &mut server::Session,
     ) -> Result<bool, russh::Error> {
-        let Some(requests) = self.channels.get(&channel) else {
-            return Ok(false);
-        };
-        // russh queues the ChannelMsg before this callback. Keep the callback
-        // pending so a subsequent request cannot overwrite its want-reply bit.
-        let (reply, result) = oneshot::channel();
-        let accepted =
-            requests.request_replies.send(reply).await.is_ok() && result.await == Ok(true);
+        let accepted = self.request_result(channel).await;
         if accepted {
             session.channel_success(channel)?;
         } else {
             session.channel_failure(channel)?;
         }
         Ok(accepted)
+    }
+
+    async fn listener_request(&self, listener: Listener, listen: bool) -> Option<Listener> {
+        let (reply, result) = oneshot::channel();
+        self.listeners
+            .try_send(ListenerRequest {
+                listener,
+                listen,
+                reply,
+            })
+            .ok()?;
+        result.await.ok().flatten()
     }
 
     fn authenticate(&self, user: &str, key: &PublicKey) -> server::Auth {
@@ -396,17 +413,111 @@ impl server::Handler for Downstream {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if let Some(forward) = &self.direct_tcpip {
-            let _ = forward.try_send(DirectTcpip {
+        if self.forwarding.local_tcp {
+            let _ = self.direct.try_send(DirectOpen {
                 channel,
-                host: host.into(),
-                port,
-                originator: originator.into(),
-                originator_port,
+                destination: Destination::Tcp {
+                    host: host.into(),
+                    port,
+                    originator: originator.into(),
+                    originator_port,
+                },
                 reply,
             });
         }
         Ok(())
+    }
+
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        channel: Channel<server::Msg>,
+        path: &str,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        if self.forwarding.streamlocal {
+            let _ = self.direct.try_send(DirectOpen {
+                channel,
+                destination: Destination::Streamlocal(path.into()),
+                reply,
+            });
+        }
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        if self.forwarding.remote_tcp
+            && let Some(Listener::Tcp(_, allocated)) = self
+                .listener_request(Listener::Tcp(address.into(), *port), true)
+                .await
+        {
+            *port = allocated;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(self.forwarding.remote_tcp
+            && self
+                .listener_request(Listener::Tcp(address.into(), port), false)
+                .await
+                .is_some())
+    }
+
+    async fn streamlocal_forward(
+        &mut self,
+        path: &str,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(self.forwarding.streamlocal
+            && self
+                .listener_request(Listener::Streamlocal(path.into()), true)
+                .await
+                .is_some())
+    }
+
+    async fn cancel_streamlocal_forward(
+        &mut self,
+        path: &str,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(self.forwarding.streamlocal
+            && self
+                .listener_request(Listener::Streamlocal(path.into()), false)
+                .await
+                .is_some())
+    }
+
+    async fn agent_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        // russh writes the channel reply from this return value.
+        Ok(self.request_result(channel).await)
+    }
+
+    async fn x11_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _: bool,
+        _: &str,
+        _: &str,
+        _: u32,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.reply_to_request(channel, session).await.map(|_| ())
     }
 
     async fn pty_request(
@@ -478,6 +589,7 @@ struct UpstreamCommand {
     writer: Option<ChannelWriteHalf<client::Msg>>,
     connection: Arc<SshConnection>,
     running: bool,
+    forwarding: SessionForwards,
     cleanup: Arc<CleanupSignal>,
 }
 
@@ -541,8 +653,9 @@ pub(super) async fn serve(
     let cleanup = Arc::new(CleanupSignal(Some(cleanup)));
     let (authenticated, auth_result) = oneshot::channel();
     let (open_sessions, mut incoming) = mpsc::channel(MAX_SESSION_CHANNELS);
-    let (direct, mut forwards) = mpsc::channel(MAX_SESSION_CHANNELS);
-    let direct_tcpip = (application.config["allow_tcp_forwarding"] == true).then_some(direct);
+    let (direct, mut direct_opens) = mpsc::channel(MAX_SESSION_CHANNELS);
+    let (listeners, listener_requests) = mpsc::channel(1);
+    let policy = Policy::for_application(application);
     let handshake = tokio::time::timeout_at(
         deadline,
         server::run_stream(
@@ -552,7 +665,9 @@ pub(super) async fn serve(
                 identity: admission.identity,
                 authenticated: Some(authenticated),
                 open_sessions,
-                direct_tcpip,
+                direct,
+                listeners,
+                forwarding: policy,
                 channels: HashMap::new(),
             },
         ),
@@ -585,9 +700,16 @@ pub(super) async fn serve(
         _ = &mut server => return "client_closed",
     };
 
+    let Some(mut target_opens) = connection.receive_forwarded_channels(MAX_SESSION_CHANNELS) else {
+        return "ssh_upstream_failed";
+    };
+    let forwards = Forwarding::default();
+    let control = forwards.control(&connection, listener_requests);
+    tokio::pin!(control);
     let forward_limit = Semaphore::new(MAX_SESSION_CHANNELS);
     let mut channels = FuturesUnordered::new();
-    let mut forwarding = FuturesUnordered::new();
+    let mut direct_channels = FuturesUnordered::new();
+    let mut reverse_channels = FuturesUnordered::new();
     let mut outcome = "client_closed";
     loop {
         tokio::select! {
@@ -601,15 +723,22 @@ pub(super) async fn serve(
             }
             _ = &mut server => return outcome,
             _ = connection.wait_for_disconnect() => return "upstream_transport_error",
+            reason = &mut control => return reason,
+            Some(()) = direct_channels.next() => {}
+            Some(()) = reverse_channels.next() => {}
             Some(open) = incoming.recv() => {
-                channels.push(serve_session(application, &frontend, open, connection.clone(), cleanup.clone()));
+                channels.push(serve_session(application, &frontend, open, connection.clone(), cleanup.clone(), forwards.session(policy)));
             }
-            Some(open) = forwards.recv() => {
+            Some(open) = direct_opens.recv() => {
                 if let Ok(permit) = forward_limit.try_acquire() {
-                    forwarding.push(serve_direct_tcpip(&connection, open, permit));
+                    direct_channels.push(forwarding::serve_direct(&connection, open, permit));
                 }
             }
-            Some(()) = forwarding.next() => {}
+            Some(open) = target_opens.recv() => {
+                if let Ok(permit) = forward_limit.try_acquire() {
+                    reverse_channels.push(forwards.serve_reverse(&frontend, open, permit));
+                }
+            }
         }
     }
 }
@@ -620,6 +749,7 @@ async fn serve_session(
     open: OpenSession,
     connection: Arc<SshConnection>,
     cleanup: Arc<CleanupSignal>,
+    forwarding: SessionForwards,
 ) -> &'static str {
     let OpenSession {
         channel,
@@ -652,6 +782,7 @@ async fn serve_session(
         writer: Some(writer),
         connection,
         running: false,
+        forwarding,
         cleanup,
     };
     reply.accept().await;
@@ -669,79 +800,6 @@ async fn serve_session(
     drop(requests);
     let _ = output.close().await;
     reason
-}
-
-async fn serve_direct_tcpip(
-    connection: &SshConnection,
-    open: DirectTcpip,
-    _permit: tokio::sync::SemaphorePermit<'_>,
-) {
-    let upstream =
-        connection.open_direct_tcpip(open.host, open.port, open.originator, open.originator_port);
-    tokio::pin!(upstream);
-    let upstream = match tokio::time::timeout(CHANNEL_REPLY_TIMEOUT, &mut upstream).await {
-        Ok(Ok(channel)) => channel,
-        Ok(Err(error)) => {
-            let reason = match error {
-                russh::Error::ChannelOpenFailure(reason) => reason,
-                _ => russh::ChannelOpenFailure::ConnectFailed,
-            };
-            open.reply.reject(reason).await;
-            return;
-        }
-        Err(_) => {
-            open.reply
-                .reject(russh::ChannelOpenFailure::ConnectFailed)
-                .await;
-            // russh can receive a late confirmation for an open already sent.
-            // Keep ownership of the request until any resulting channel is closed.
-            if let Ok(channel) = upstream.await {
-                let _ = channel.close().await;
-            }
-            return;
-        }
-    };
-    open.reply.accept().await;
-    let (mut downstream_rx, downstream_tx) = open.channel.split();
-    let (mut upstream_rx, upstream_tx) = upstream.split();
-    let mut upstream_tx = DirectTcpipWriter(Some(upstream_tx));
-    tokio::select! {
-        _ = relay_tcpip(&mut downstream_rx, upstream_tx.0.as_ref().expect("active TCP channel")) => {}
-        _ = relay_tcpip(&mut upstream_rx, &downstream_tx) => {}
-    }
-    let _ = downstream_tx.close().await;
-    if let Some(writer) = upstream_tx.0.as_ref()
-        && writer.close().await.is_ok()
-    {
-        upstream_tx.0 = None;
-    }
-}
-
-struct DirectTcpipWriter(Option<ChannelWriteHalf<client::Msg>>);
-
-impl Drop for DirectTcpipWriter {
-    fn drop(&mut self) {
-        if let Some(writer) = self.0.take() {
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
-            });
-        }
-    }
-}
-
-async fn relay_tcpip<T: From<(russh::ChannelId, ChannelMsg)> + Send + Sync + 'static>(
-    reader: &mut ChannelReadHalf,
-    writer: &ChannelWriteHalf<T>,
-) -> Result<(), russh::Error> {
-    while let Some(message) = reader.wait().await {
-        match message {
-            ChannelMsg::Data { data } => writer.data(&data[..]).await?,
-            ChannelMsg::Eof => writer.eof().await?,
-            ChannelMsg::Close => break,
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -804,10 +862,10 @@ async fn start_session(
     id: russh::ChannelId,
     input: &mut ChannelReadHalf,
     requests: &mut mpsc::Receiver<oneshot::Sender<bool>>,
-    reader: &mut ChannelReadHalf,
-    writer: &ChannelWriteHalf<client::Msg>,
-    running: &mut bool,
+    upstream: &mut UpstreamCommand,
 ) -> Result<SessionStart, &'static str> {
+    let reader = upstream.reader.as_mut().ok_or("ssh_channel_open_failed")?;
+    let writer = upstream.writer.as_ref().ok_or("ssh_channel_open_failed")?;
     let mut start = SessionStart::default();
     loop {
         let (program, sent) = match input.wait().await {
@@ -880,6 +938,50 @@ async fn start_session(
                 let _ = reply.send(accepted);
                 continue;
             }
+            Some(ChannelMsg::AgentForward { .. }) => {
+                let reply = requests.recv().await.ok_or("client_closed")?;
+                let mut accepted = false;
+                if upstream.forwarding.agent_available() {
+                    writer
+                        .agent_forward(true)
+                        .await
+                        .map_err(|_| "ssh_input_error")?;
+                    accepted = request_accepted(reader, &mut start).await?;
+                    if accepted {
+                        upstream.forwarding.enable_agent();
+                    }
+                }
+                let _ = reply.send(accepted);
+                continue;
+            }
+            Some(ChannelMsg::RequestX11 {
+                single_connection,
+                x11_authentication_protocol,
+                x11_authentication_cookie,
+                x11_screen_number,
+                ..
+            }) => {
+                let reply = requests.recv().await.ok_or("client_closed")?;
+                let mut accepted = false;
+                if upstream.forwarding.x11_available() {
+                    writer
+                        .request_x11(
+                            true,
+                            single_connection,
+                            x11_authentication_protocol,
+                            x11_authentication_cookie,
+                            x11_screen_number,
+                        )
+                        .await
+                        .map_err(|_| "ssh_input_error")?;
+                    accepted = request_accepted(reader, &mut start).await?;
+                    if accepted {
+                        upstream.forwarding.enable_x11();
+                    }
+                }
+                let _ = reply.send(accepted);
+                continue;
+            }
             Some(ChannelMsg::RequestShell { .. }) => {
                 (Program::Shell, writer.request_shell(true).await)
             }
@@ -922,7 +1024,7 @@ async fn start_session(
                 Program::Subsystem => "ssh_subsystem_failed",
             });
         }
-        *running = true;
+        upstream.running = true;
         let Some(reply) = reply else {
             return Ok(start);
         };
@@ -932,7 +1034,7 @@ async fn start_session(
                 return Ok(start);
             }
             false => {
-                *running = false;
+                upstream.running = false;
                 let _ = reply.send(false);
                 return Err(match program {
                     Program::Shell => "ssh_shell_rejected",
@@ -953,34 +1055,21 @@ async fn relay(
     requests: &mut mpsc::Receiver<oneshot::Sender<bool>>,
     upstream: &mut UpstreamCommand,
 ) -> &'static str {
-    let Some(reader) = upstream.reader.as_mut() else {
-        return "ssh_channel_open_failed";
-    };
-    let Some(writer) = upstream.writer.as_ref() else {
-        return "ssh_channel_open_failed";
-    };
     let SessionStart {
         program,
         pty,
         mut pending_output,
         ..
-    } = match start_session(
-        frontend,
-        id,
-        input,
-        requests,
-        reader,
-        writer,
-        &mut upstream.running,
-    )
-    .await
-    {
+    } = match start_session(frontend, id, input, requests, upstream).await {
         Ok(mode) => mode,
         Err("ssh_channel_closed") => {
             upstream.running = false;
             return "ssh_channel_closed";
         }
         Err(reason) => return reason,
+    };
+    let Some((reader, writer)) = upstream.reader.as_mut().zip(upstream.writer.as_ref()) else {
+        return "ssh_channel_open_failed";
     };
     let upload = async {
         let mut eof = false;
@@ -1010,6 +1099,8 @@ async fn relay(
                 | ChannelMsg::RequestShell { .. }
                 | ChannelMsg::RequestSubsystem { .. }
                 | ChannelMsg::SetEnv { .. }
+                | ChannelMsg::AgentForward { .. }
+                | ChannelMsg::RequestX11 { .. }
                 | ChannelMsg::Exec { .. } => {
                     if let Some(reply) = requests.recv().await {
                         let _ = reply.send(false);

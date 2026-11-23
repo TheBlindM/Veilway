@@ -63,6 +63,10 @@
 
 - 应用开启「按字节透传 SSH 命令输出」后，exec 的 stdout 和 stderr 按原始字节转发，适用于 `scp -O`、rsync 等在 exec 上传输二进制协议的客户端。此模式对命令输出使用流量背压与会话期限，不执行每流输出上限或凭据文本遮蔽。子系统的数据始终按原始字节转发。
 - 应用开启「允许 SSH 本地端口转发」后，OpenSSH 可使用 `-L`、`-D`、`-W`。转发由已验证的目标 sshd 建立，并受目标的 `AllowTcpForwarding`、`PermitOpen` 和账号权限约束。
+- 「允许 SSH 远程端口转发」支持 `-R`，包括让目标 sshd 分配端口的 `-R 0:客户端可达地址:服务端口`。OpenSSH 收到实际端口后可以用 `ControlMaster` 管理转发。反向监听位于最终目标，绑定范围由其 `GatewayPorts` 和 `PermitListen` 决定。
+- 「允许 SSH Unix 套接字转发」支持 `-L` 连接目标 socket 和 `-R` 在目标创建 socket 监听。目标的 `AllowStreamLocalForwarding`、文件权限和路径规则均有效。
+- 「允许 SSH 密钥代理转发」支持 `-A`。目标会话可通过客户端的 `ssh-agent` 请求签名。「允许 SSH X11 转发」支持 `-X` 和 `-Y`，需要客户端 X 服务及目标 sshd 的 X11 支持。
+- 远程端口、Unix 套接字、密钥代理和 X11 转发默认关闭。开启后使用新 SSH 连接加载配置。
 
 ## SSH 主机身份
 
@@ -87,7 +91,7 @@ HTTP 请求另外记录配置路由标识、认证方式、上游状态码、完
 | HTTP/1.1 | Node.js 26.3.1 fetch。HTTPS 上游的 Header、Bearer、Query、Basic 与 mTLS，Basic+mTLS 经 HTTPS CONNECT，1 MiB 上传下载，返回状态、重定向、提前截断、凭据回显及等待响应头时撤权。共享访问由真实 MCP stdio 本地端口发起。 |
 | Redis 7.0.15 | redis-cli RESP2/RESP3、AUTH、HELLO AUTH、SELECT、pipeline、1 MiB 响应、上游 TLS、命名 ACL、HTTP CONNECT、错误握手、TLS/认证超时、凭据轮换、共享撤回及设备撤销。 |
 | PostgreSQL 17.4 | psql 及 Node.js pg 8.16.3，SCRAM 与上游 TLS，事务、NULL、预编译、COPY 和大结果。应用限额为一条时仍可取消。验证两个集群上的并发取消、跨应用隔离和切换目标后旧键失效。 |
-| SSH | 系统 OpenSSH 通过 MCP 隧道运行 shell、命令和子系统。验收涵盖多会话、SFTP/SCP、本地和动态端口转发、sudo、密码和私钥、SSH 跳板、stdin EOF、stdout/stderr、退出状态及运行中撤权。 |
+| SSH | 系统 OpenSSH 通过 MCP 隧道运行 shell、命令和子系统。验收涵盖多会话、SFTP/SCP、本地与远程端口转发、Unix 套接字、密钥代理、X11、sudo、密码和私钥、SSH 跳板、stdin EOF、stdout/stderr、退出状态及运行中撤权。 |
 | 网关 TLS | 同机独立 HTTPS 入口转发到真实网关，验证证书、DPoP 目标、Host、WSS、断网和新连接恢复。 |
 
 真实协议测试入口为 [Agent 原生连接 fixture](../tools/agent-dpop-client/test/mysql-tunnel-fixture-live.mjs)。共享 HTTP 验收可执行 `make shared-space-live-check`。按需要单独开启 `VEILWAY_TEST_MYSQL_ROUTES`、`VEILWAY_TEST_MYSQL_JUMPS`、`VEILWAY_TEST_MYSQL_JUMP_BOUNDARIES`、`VEILWAY_TEST_MYSQL_BUDGETS`、`VEILWAY_TEST_HTTP_NATIVE`、`VEILWAY_TEST_HTTP_ROUTED`、`VEILWAY_TEST_NATIVE_SSH` 或 `VEILWAY_TEST_REMOTE_EDGE`。与 `VEILWAY_TEST_NATIVE_SSH=1` 同时设置 `VEILWAY_TEST_LONG_IDLE_SSH=1` 可验证真实 OpenSSH 经 CONNECT 和两跳静默 121 秒后仍能返回结果。设置 `VEILWAY_TEST_SSHD` 为本机 `sshd` 的绝对路径，可在 SSH 验收中加入真实 OpenSSH 服务端。Redis 和 PostgreSQL 分别通过 `VEILWAY_REDIS_BASEDIR` 和 `VEILWAY_POSTGRES_BASEDIR` 指向本地隔离测试二进制。PostgreSQL 双集群回归单独开启 `VEILWAY_TEST_POSTGRES_CUTOVER`。拨号层的解析变化回归可执行 `cargo test -p veilway-connect --locked prepared_route_dials_original_address_after_dns_changes`。

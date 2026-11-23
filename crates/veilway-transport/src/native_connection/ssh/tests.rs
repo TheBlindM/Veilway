@@ -28,6 +28,8 @@ enum End {
 
 struct Upstream(End);
 
+const FORWARDED_PORT: u32 = 28439;
+
 impl server::Handler for Upstream {
     type Error = russh::Error;
 
@@ -51,6 +53,28 @@ impl server::Handler for Upstream {
     ) -> Result<(), Self::Error> {
         reply.accept().await;
         Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        if address == "localhost" && *port == 0 {
+            *port = FORWARDED_PORT;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        address: &str,
+        port: u32,
+        _: &mut server::Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(address == "localhost" && port == FORWARDED_PORT)
     }
 
     async fn pty_request(
@@ -341,21 +365,25 @@ fn assert_output(messages: &[ChannelMsg]) {
     assert_eq!(stderr, b"fixture stderr");
 }
 
-async fn downstream_fixture() -> (
+async fn downstream_fixture(policy: Policy) -> (
     client::Handle<TestClient>,
     server::RunningSession<Downstream>,
     mpsc::Receiver<OpenSession>,
+    mpsc::Receiver<ListenerRequest>,
 ) {
     let key = || PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
     let identity = key();
     let host_key = key();
     let public = host_key.public_key().clone();
     let (open_sessions, incoming) = mpsc::channel(MAX_SESSION_CHANNELS);
+    let (listeners, listener_requests) = mpsc::channel(1);
     let handler = Downstream {
         identity: identity.public_key().clone(),
         authenticated: None,
         open_sessions,
-        direct_tcpip: None,
+        direct: mpsc::channel(1).0,
+        listeners,
+        forwarding: policy,
         channels: HashMap::new(),
     };
     let (server_io, client_io) = duplex(64 * 1024);
@@ -380,13 +408,13 @@ async fn downstream_fixture() -> (
         .await
         .unwrap();
     assert!(auth.success());
-    (client, server.unwrap(), incoming)
+    (client, server.unwrap(), incoming, listener_requests)
 }
 
 #[tokio::test]
 async fn pending_open_allows_sibling_data_and_peer_initiated_close() {
     timeout(Duration::from_secs(5), async {
-        let (client, server, mut incoming) = downstream_fixture().await;
+        let (client, server, mut incoming, _requests) = downstream_fixture(Policy::default()).await;
         let server_task = tokio::spawn(server);
         let (first, downstream) = tokio::join!(client.channel_open_session(), async {
             let OpenSession {
@@ -427,30 +455,87 @@ async fn pending_open_allows_sibling_data_and_peer_initiated_close() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn remote_tcp_reports_the_target_allocated_port_and_cancel_result() {
+    timeout(Duration::from_secs(5), async {
+        let (target, target_task) = upstream_fixture(End::Exit).await;
+        let (client, server, _incoming, requests) = downstream_fixture(Policy {
+            remote_tcp: true,
+            ..Policy::default()
+        })
+        .await;
+        let server_task = tokio::spawn(server);
+        let control_task =
+            tokio::spawn(async move { Forwarding::default().control(&target, requests).await });
+
+        assert!(matches!(
+            client.tcpip_forward("localhost", FORWARDED_PORT).await,
+            Err(russh::Error::RequestDenied)
+        ));
+        let actual = client.tcpip_forward("localhost", 0).await.unwrap();
+        assert_eq!(actual, FORWARDED_PORT);
+        client
+            .cancel_tcpip_forward("localhost", actual)
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.cancel_tcpip_forward("localhost", actual).await,
+            Err(russh::Error::RequestDenied)
+        ));
+
+        control_task.abort();
+        server_task.abort();
+        target_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+async fn upstream_fixture(end: End) -> (Arc<SshConnection>, tokio::task::JoinHandle<()>) {
+    let upstream_key =
+        PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+    let pin = upstream_key
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = NetworkEndpoint {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+    };
+    let task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let config = Arc::new(server::Config {
+            keys: vec![upstream_key],
+            ..Default::default()
+        });
+        let _ = server::run_stream(config, socket, Upstream(end))
+            .await
+            .unwrap()
+            .await;
+    });
+    let connection = Arc::new(
+        ConnectionDialer::default()
+            .connect_ssh_password(
+                &target,
+                &ConnectionRoute::default(),
+                &pin,
+                "fixture",
+                FIXTURE_PASSWORD,
+            )
+            .await
+            .unwrap(),
+    );
+    (connection, task)
+}
+
 async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
     timeout(Duration::from_secs(5), async {
-        let key = || PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
-        let upstream_key = key();
-        let pin = upstream_key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = NetworkEndpoint {
-            host: "127.0.0.1".into(),
-            port: listener.local_addr().unwrap().port(),
-        };
-        let upstream_task = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let config = Arc::new(server::Config { keys: vec![upstream_key], ..Default::default() });
-            let _ = server::run_stream(config, socket, Upstream(end)).await.unwrap().await;
-        });
-        let connection = Arc::new(
-            ConnectionDialer::default().connect_ssh_password(
-                &target, &ConnectionRoute::default(), &pin, "fixture", FIXTURE_PASSWORD,
-            ).await.unwrap()
-        );
+        let (connection, upstream_task) = upstream_fixture(end).await;
         let upstream = connection.open_session().await.unwrap();
         let (reader, writer) = upstream.split();
 
-        let (client, running_server, mut incoming) = downstream_fixture().await;
+        let (client, running_server, mut incoming, _requests) = downstream_fixture(Policy::default()).await;
         let frontend = running_server.handle();
         let server_task = tokio::spawn(running_server);
         let (channel, (downstream, mut requests)) = tokio::join!(client.channel_open_session(), async {
@@ -462,7 +547,7 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
         let id = downstream.id();
         let (mut input, output) = downstream.split();
         let (cleanup, cleaned) = oneshot::channel();
-        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, running: false, cleanup: Arc::new(CleanupSignal(Some(cleanup))) };
+        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, running: false, forwarding: SessionForwards::default(), cleanup: Arc::new(CleanupSignal(Some(cleanup))) };
         let now = time::OffsetDateTime::now_utc();
         let application = Application {
             id: ConnectorId::new(), workspace_id: WorkspaceId::new(), name: "fixture".into(),
