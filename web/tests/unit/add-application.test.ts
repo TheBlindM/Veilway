@@ -1,15 +1,18 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
-import Modal from '../../src/features/applications/NewApplicationModal.vue'
-import { clearWorkspaces, refreshWorkspaces, selectWorkspace } from '../../src/app/workspace'
+import { DOMWrapper, enableAutoUnmount, mount, flushPromises } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import ApplicationsPage from '../../src/features/applications/ApplicationsPage.vue'
+import { clearWorkspaces, refreshWorkspaces } from '../../src/app/workspace'
 import { clearToken, setToken } from '../../src/lib/api'
+
+enableAutoUnmount(afterEach)
 
 afterEach(() => {
   clearWorkspaces()
   clearToken()
   vi.unstubAllGlobals()
 })
-it('adds an existing personal application to the selected space without moving or copying it', async () => {
+it('adds multiple personal applications to the selected space from the same dialog', async () => {
   clearWorkspaces()
   setToken('fixture')
   HTMLDialogElement.prototype.showModal = function () {
@@ -19,7 +22,18 @@ it('adds an existing personal application to the selected space without moving o
     this.removeAttribute('open')
   }
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} })
+  const team = { id: 'team', slug: 'team', display_name: 'Team', role: 'editor' as const }
   const writes: Array<{ path: string; body: unknown }> = []
+  const personalApplications = [
+    { id: 'my-api', name: 'My API' },
+    { id: 'my-other-api', name: 'My other API' },
+  ].map((app) => ({
+    ...app,
+    type_id: 'http-tunnel',
+    operations: ['http.request'],
+    policy: { enabled: true, max_duration_seconds: 30 },
+  }))
+  const sharedApplications = new Set<string>()
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string, init?: RequestInit) => {
@@ -27,44 +41,62 @@ it('adds an existing personal application to the selected space without moving o
         return new Response(
           JSON.stringify([
             { id: 'personal', slug: 'ws-personal', display_name: 'Personal', role: 'owner' },
-            { id: 'team', slug: 'team', display_name: 'Team', role: 'editor' },
+            team,
           ]),
         )
       if (path.endsWith('/shares')) {
         writes.push({ path, body: JSON.parse(String(init?.body)) })
+        sharedApplications.add(path.split('/').slice(-2)[0])
         return new Response('{}')
       }
       if (path === '/api/v1/workspaces/ws-personal/applications')
+        return new Response(JSON.stringify(personalApplications))
+      if (path === '/api/v1/workspaces/team/applications')
         return new Response(
-          JSON.stringify([
-            {
-              id: 'my-api',
-              name: 'My API',
-              type_id: 'http',
-              operations: ['http.request'],
-              policy: { enabled: true, max_duration_seconds: 30 },
-            },
-          ]),
+          JSON.stringify(
+            personalApplications
+              .filter((app) => sharedApplications.has(app.id))
+              .map((app) => ({ ...app, shared: true })),
+          ),
         )
-      if (path === '/api/v1/workspaces/team/applications') return new Response('[]')
+      if (path.endsWith('/application-groups')) return new Response('[]')
       throw new Error('Unexpected API ' + path)
     }),
   )
   await refreshWorkspaces()
-  selectWorkspace('team')
-  const wrapper = mount(Modal, {
-    props: { modelValue: false },
-    global: { stubs: { teleport: true } },
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:pathMatch(.*)*', component: ApplicationsPage }],
   })
-  await wrapper.setProps({ modelValue: true })
+  await router.push('/workspaces/team')
+  const wrapper = mount(ApplicationsPage, {
+    props: { embedded: true, workspace: team },
+    global: { plugins: [router] },
+  })
   await flushPromises()
-  expect(wrapper.text()).toContain('My API')
   await wrapper
     .findAll('button')
-    .find((button) => button.text() === 'Add to space')!
+    .find((button) => button.text() === 'Add application')!
     .trigger('click')
   await flushPromises()
-  expect(writes).toEqual([{ path: '/api/v1/workspaces/team/applications/my-api/shares', body: {} }])
-  expect(wrapper.emitted('saved')).toHaveLength(1)
-  wrapper.unmount()
+
+  const body = new DOMWrapper(document.body)
+  const dialog = body.get('dialog[open]')
+  for (const { name } of personalApplications) {
+    const row = dialog.findAll('li').find((item) => item.text().includes(name))!
+    await row.get('button').trigger('click')
+    await flushPromises()
+    expect(dialog.attributes('open')).toBeDefined()
+    expect(dialog.text()).not.toContain(name)
+  }
+  expect(dialog.text()).toContain('No applications to add')
+  await dialog.get('button[aria-label="Close Add application"]').trigger('click')
+  await flushPromises()
+  expect(body.find('dialog[open]').exists()).toBe(false)
+  expect(wrapper.text()).toContain('My API')
+  expect(wrapper.text()).toContain('My other API')
+  expect(writes).toEqual([
+    { path: '/api/v1/workspaces/team/applications/my-api/shares', body: {} },
+    { path: '/api/v1/workspaces/team/applications/my-other-api/shares', body: {} },
+  ])
 })

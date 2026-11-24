@@ -58,7 +58,7 @@ function changeStage(value: 'existing' | 'new') {
   stage.value = value
   void nextTick(() => stageHeading.value?.focus())
 }
-function saved(result: ApplicationSaveOutcome | 'shared', applicationId: string) {
+function saved(result: ApplicationSaveOutcome, applicationId: string) {
   open.value = false
   emit('saved', result, applicationId)
 }
@@ -96,7 +96,9 @@ async function add(app: ApplicationSummary) {
   error.value = ''
   try {
     await api.createApplicationShare(workspace.slug, app.id)
-    if (version === generation) saved('shared', app.id)
+    if (version !== generation) return
+    applications.value = applications.value.filter((candidate) => candidate.id !== app.id)
+    emit('saved', 'shared', app.id)
   } catch (cause) {
     if (version === generation)
       error.value = cause instanceof ApiError ? cause.message : t('Unable to add application.')

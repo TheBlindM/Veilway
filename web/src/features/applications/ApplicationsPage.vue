@@ -671,7 +671,6 @@ async function newApplicationSaved(
   result: ApplicationSaveOutcome | 'shared',
   applicationId: string,
 ) {
-  newApplicationOpen.value = false
   clearFilters()
   notice.value = creationNotice(result, applicationId)
   await load()
