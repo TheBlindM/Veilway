@@ -116,8 +116,9 @@ try {
   openssl('x509', '-req', '-in', csr, '-CA', ca, '-CAkey', caKey, '-CAcreateserial', '-out', cert, '-extfile', extensions, '-days', '1');
   const tlsCa = await readFile(ca, 'utf8');
   const upstreamSecret = randomBytes(32).toString('hex');
-  let stored = 'initial', upstreamWrites = 0;
+  let stored = 'initial', upstreamWrites = 0, upstreamRequests = 0;
   const upstreamPort = await listen(https.createServer({ key: await readFile(key), cert: await readFile(cert) }, async (req, res) => {
+    upstreamRequests++;
     if (req.headers['x-api-key'] !== upstreamSecret) { res.writeHead(401); return res.end('{}'); }
     if (!req.url.startsWith('/qa')) { res.writeHead(404); return res.end('{}'); }
     if (req.url === '/qa/upstream-error') {
@@ -251,11 +252,16 @@ try {
 
   const open = (client, applicationId, shareId) => client.call('veilway.tunnel.open',
     { application_id: applicationId, ...(shareId ? { share_id: shareId } : {}) });
+  async function tunnelAuthorization(tunnel) {
+    const config = await readFile(tunnel.parameters.client_config_path, 'utf8');
+    return /^header = "Authorization: (Bearer [A-Za-z0-9_-]{43})"\s*$/.exec(config)?.[1];
+  }
   async function invoke(client, applicationId, shareId, body) {
     const tunnel = value(await open(client, applicationId, shareId));
     try {
       const response = await fetch(tunnel.url + '/qa/state', { signal: AbortSignal.timeout(5000),
-        ...(body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+        headers: { authorization: await tunnelAuthorization(tunnel), 'content-type': 'application/json' },
+        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
       assert.equal(response.status, 200);
       return await response.json();
     } finally { value(await client.call('veilway.tunnel.close', { handle: tunnel.handle })); }
@@ -279,10 +285,30 @@ try {
   assert.deepEqual(await invoke(editorDevice.client, app.id, firstShare.id), { value: expected });
   const memberMembership = members.find(m => m.user.id === member.user.id);
   const observed = value(await open(memberDevice.client, app.id, firstShare.id));
-  const upstreamError = await fetch(observed.url + '/qa/upstream-error', { signal: AbortSignal.timeout(5000) });
+  const observedAuthorization = await tunnelAuthorization(observed);
+  assert.ok(observedAuthorization);
+  const beforeUnauthorized = upstreamRequests;
+  const unauthorized = await fetch(observed.url + '/qa/state', { signal: AbortSignal.timeout(5000) });
+  assert.equal(unauthorized.status, 401);
+  const badAuthorization = await fetch(observed.url + '/qa/state', {
+    headers: { authorization: 'Bearer wrong' }, signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(badAuthorization.status, 401);
+  const secondListener = value(await open(memberDevice.client, app.id, firstShare.id));
+  try {
+    const crossListener = await fetch(observed.url + '/qa/state', {
+      headers: { authorization: await tunnelAuthorization(secondListener) }, signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(crossListener.status, 401);
+  } finally {
+    value(await memberDevice.client.call('veilway.tunnel.close', { handle: secondListener.handle }));
+  }
+  assert.equal(upstreamRequests, beforeUnauthorized);
+  check('HTTP rejects missing, incorrect and cross-listener credentials before sending upstream requests');
+  const upstreamError = await fetch(observed.url + '/qa/upstream-error', { headers: { authorization: observedAuthorization }, signal: AbortSignal.timeout(5000) });
   assert.equal(upstreamError.status, 418);
   assert.equal(await upstreamError.text(), 'upstream response');
-  const proxyError = await fetch(observed.url + '/qa/state', { method: 'PUT', signal: AbortSignal.timeout(5000) });
+  const proxyError = await fetch(observed.url + '/qa/state', { method: 'PUT', headers: { authorization: observedAuthorization }, signal: AbortSignal.timeout(5000) });
   assert.equal(proxyError.status, 403);
   const { error: proxyFailure } = await proxyError.json();
   assert.equal(proxyFailure.code, 'CAPABILITY_DENIED');
@@ -295,7 +321,7 @@ try {
   const active = net.connect(observed.port, observed.host);
   const activeClosed = once(active, 'close', { signal: AbortSignal.timeout(10000) });
   activeClosed.catch(() => {});
-  active.write('GET /qa/state HTTP/1.1\r\nHost: localhost\r\n\r\n');
+  active.write(`GET /qa/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: ${observedAuthorization}\r\n\r\n`);
   await once(active, 'data', { signal: AbortSignal.timeout(5000) });
   active.resume();
   await request(owner, `${team}/members/${member.user.id}`, 'DELETE', { version: memberMembership.version }, 204);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -22,7 +23,8 @@ async function fixture(t, upgrade) {
         session_token: "fixture.session.token", audience: "fixture",
       }));
     } else if (request.url.endsWith("/connection")) {
-      response.end(JSON.stringify({ application_id: id, protocol: "redis", source: { kind: "personal" } }));
+      response.end(JSON.stringify({ application_id: id, protocol: "redis", source: { kind: "personal" },
+        parameters: { password_required: true } }));
     } else {
       response.end("{}");
     }
@@ -100,6 +102,25 @@ test("tunnel retries the nonce challenge once and reports only safe admission di
   const logs = stderr.mock.calls.map(call => call.arguments.join("")).join("");
   assert.ok(logs.includes(requestId));
   assert.doesNotMatch(logs, /fixture-secret|forged log/);
+});
+
+test("tunnel passes only a verifier and removes the private client config on close", async (t) => {
+  const verifiers = [];
+  const { tunnels, listener } = await fixture(t, (request, socket) => {
+    verifiers.push(request.headers["veilway-tunnel-verifier"]);
+    rejectUpgrade(socket, "400 Bad Request", { error: { code: "VALIDATION_FAILED" } });
+  });
+  const path = listener.parameters.client_config_path;
+  const secret = (await readFile(path, "utf8")).trim();
+  const hash = createHash("sha256").update(secret).digest();
+  const verifier = createHash("sha256").update(hash).digest("base64url");
+  if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.ok(!JSON.stringify(listener).includes(secret));
+  await collect(listener);
+  await collect(listener);
+  assert.deepEqual(verifiers, [verifier, verifier]);
+  await tunnels.close(listener.handle);
+  await assert.rejects(readFile(path), { code: "ENOENT" });
 });
 
 test("an incomplete rejection body falls back to the HTTP status and request ID", async (t) => {

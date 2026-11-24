@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use veilway_connect::{ConnectionDialer, ConnectionPlan, ConnectionStream};
 use zeroize::Zeroizing;
 
+use super::client_auth::ClientVerifier;
 use super::upstream::{Identity, Target};
 
 const SSL_REQUEST: u32 = 80_877_103;
@@ -192,6 +193,26 @@ pub(super) async fn upstream(
     Err(invalid())
 }
 
+async fn verify_client(
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    verifier: &ClientVerifier,
+) -> io::Result<bool> {
+    client.write_all(b"R\0\0\0\x08\0\0\0\x03").await?;
+    client.flush().await?;
+    if client.read_u8().await? != b'p' {
+        return Ok(false);
+    }
+    let length = client.read_u32().await? as usize;
+    if !(5..=256).contains(&length) {
+        return Ok(false);
+    }
+    let mut password = Zeroizing::new(vec![0; length - 4]);
+    client.read_exact(&mut password).await?;
+    Ok(password
+        .strip_suffix(&[0])
+        .is_some_and(|secret| verifier.matches_password(secret)))
+}
+
 async fn open_stream(
     target: &Target,
     dialer: &ConnectionDialer,
@@ -293,7 +314,7 @@ impl super::tcp::Protocol for Postgres {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"user": "veilway", "password_required": false, "sslmode": "disable", "gssencmode": "disable"})
+        serde_json::json!({"user": "veilway", "password_required": true, "sslmode": "disable", "gssencmode": "disable"})
     }
 
     fn separate_startup_budget(&self) -> bool {
@@ -334,6 +355,7 @@ impl super::tcp::Protocol for Postgres {
                         app.id,
                         app.config_version,
                         startup.share,
+                        startup.verifier,
                     )
                     .ok_or_else(|| {
                         veilway_domain::DomainError::capability_denied(
@@ -353,6 +375,12 @@ impl super::tcp::Protocol for Postgres {
                 return Ok(None);
             }
             Frontend::Startup(name) => {
+                if !verify_client(client, startup.verifier)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Err(super::client_auth::rejected());
+                }
                 startup.acquire_relay()?;
                 name
             }
@@ -382,6 +410,7 @@ impl super::tcp::Protocol for Postgres {
                     application: app.id,
                     config_version: app.config_version,
                     share: startup.share,
+                    verifier: startup.verifier.clone(),
                     ended: tokio::sync::watch::channel(false).0,
                 });
             ready.response[offset..offset + 8].copy_from_slice(registration.key());

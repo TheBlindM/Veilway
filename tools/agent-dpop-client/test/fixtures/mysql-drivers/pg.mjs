@@ -3,7 +3,7 @@ import { connect } from "node:net";
 import pg from "pg";
 import { setTimeout as delay } from "node:timers/promises";
 const options = { host: "127.0.0.1", port: Number(process.argv[2]), user: "veilway",
-  database: "ignored", password: "", ssl: false, connectionTimeoutMillis: 5000 };
+  database: "ignored", ssl: false, connectionTimeoutMillis: 5000 };
 const client = new pg.Client(options);
 async function cancelAfterSession(processId, secretKey) {
   const packet = Buffer.alloc(16);

@@ -199,7 +199,7 @@ export async function runDeviceStdio(auth) {
   const tunnelTools = [
     {
       name: "veilway.tunnel.open",
-      description: "Open a local loopback listener for a native application from applications.list. Pass share_id for a shared source.",
+      description: "Open a local loopback listener for an application from applications.list. Pass share_id for a shared source. Use the returned private client configuration path with the native client.",
       inputSchema: { type: "object", additionalProperties: false, required: ["application_id"],
         properties: { application_id: { type: "string" }, share_id: { type: "string" } } },
     },

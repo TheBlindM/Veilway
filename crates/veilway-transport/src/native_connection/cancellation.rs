@@ -1,3 +1,4 @@
+use super::client_auth::ClientVerifier;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -16,6 +17,7 @@ pub(crate) struct CancelTarget {
     pub(super) application: ConnectorId,
     pub(super) config_version: u64,
     pub(super) share: Option<ApplicationShareId>,
+    pub(super) verifier: ClientVerifier,
     pub(super) ended: tokio::sync::watch::Sender<bool>,
 }
 
@@ -55,6 +57,7 @@ impl CancelRegistry {
         application: ConnectorId,
         config_version: u64,
         share: Option<ApplicationShareId>,
+        verifier: &ClientVerifier,
     ) -> Option<CancelTarget> {
         self.0
             .lock()
@@ -65,6 +68,7 @@ impl CancelRegistry {
                     && entry.application == application
                     && entry.config_version == config_version
                     && entry.share == share
+                    && &entry.verifier == verifier
             })
             .cloned()
     }

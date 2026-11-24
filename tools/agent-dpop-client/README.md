@@ -118,6 +118,11 @@ It removes its gateway, devices and data when it exits.
 `--share <share-id>`，也可通过 `veilway.tunnel.open` 的 `share_id` 参数指定。
 MCP 返回的 `handle` 可交给同一进程的 `veilway.tunnel.close`。
 
+每个监听器有独立的临时客户端凭据。SSH 继续使用 `parameters.ssh_config_path`，
+其他协议使用 `parameters.client_config_path`。CLI 启动时也会打印配置路径。
+关闭隧道会断开活跃连接并清理配置。使用保护该文件的本机账号运行客户端，
+并把本机明文回环链路限制在可信环境中。升级后需同时使用支持本机鉴权的网关和 Agent。
+
 连接失败时，终端的 stderr 会显示网关可提供的原因及请求或连接编号。使用 MCP 时，可调用
 `veilway.tunnel.list` 查看当前进程中每个隧道最近一次失败的 `last_failure`，用其中的
 `connection_id` 在有权限的控制台查看连接记录。意外断网时客户端只能报告传输中断。
@@ -125,9 +130,9 @@ HTTP 客户端可从网关错误响应读取 `error.request_id` 和 `error.detai
 
 | 协议与实测版本 | 本地客户端参数 |
 | --- | --- |
-| Redis 7.0.15，redis-cli RESP2 / RESP3 | `redis-cli -2 -h 127.0.0.1 -p <port>` 或 `redis-cli -3`，使用网关提供的端口，客户端凭据留空。上游使用验证过的 TLS 和 ACL 凭据。 |
-| PostgreSQL 17.4，psql / Node.js pg 8.16.3 | `psql "host=127.0.0.1 port=<port> user=veilway dbname=local sslmode=disable gssencmode=disable"`。使用应用绑定的数据库，上游使用 TLS 与 SCRAM。 |
-| HTTP/1.1，Node.js 26 的 fetch | 请求 CLI 或 MCP 返回的本地 URL。固定上游 HTTPS 支持 Header、Bearer、Query、Basic 和客户端证书。 |
+| Redis 7.0.15，redis-cli RESP2 / RESP3 | `REDISCLI_AUTH="$(cat '<client_config_path>')" redis-cli -3 -h 127.0.0.1 -p <port>`。RESP2 用 `-2`。 |
+| PostgreSQL 17.4，psql / Node.js pg 8.16.3 | `PGPASSFILE='<client_config_path>' psql "host=127.0.0.1 port=<port> user=veilway dbname=local sslmode=disable gssencmode=disable"`。 |
+| HTTP/1.1，curl / HTTP SDK | `curl --config '<client_config_path>' 'http://127.0.0.1:<port>/<path>'`。SDK 每次请求都需设置配置中的 Authorization 头。保持自动跟随重定向关闭。 |
 | SSH，OpenSSH 客户端 | 用 `ssh -F <ssh_config_path> -T -p <port> veilway@127.0.0.1 <command>`。MCP 返回 `parameters.ssh_config_path`，CLI 在启动时打印该路径。 |
 
 HTTP 请求默认上限 8 MiB，响应默认 32 MiB。响应只支持 identity 编码。
@@ -149,23 +154,25 @@ ssh -F <ssh_config_path> -t -p <port> veilway@127.0.0.1
 
 在个人作用域创建 MySQL 原生连接应用，绑定含上游用户名的密码凭据，启用应用并执行连接检查。私有证书需要在应用配置提供 CA PEM。应用标识可从应用详情 URL 或 API 响应取得。
 
-在已配对设备运行 `veilway tunnel <application-id>`，将实际输出的端口填入连接参数。以下组合已用 MySQL 8.4.11 通过真实网关和上游 TLS 验证。
+在已配对设备运行 `veilway tunnel <application-id>`，使用其打印的客户端配置路径。
 
 ```sh
-mysql --protocol=TCP --host=127.0.0.1 --port=54321 --user=veilway --skip-password --ssl-mode=DISABLED
+mysql --defaults-file='<client_config_path>' --protocol=TCP --ssl-mode=DISABLED
 ```
 
 所有者可在控制台将 MySQL 应用共享到多个空间。成员的已有设备会在 `applications.list` 中发现同一应用及其 `connection_sources`。共享空间应用卡会展示带来源的命令 `veilway tunnel <application-id> --share <share-id>`。个人来源直接使用应用 ID。连接记录同时保存实际执行用户、设备、资源所有者和所选来源。
 
-回环端口可被本机其他进程访问，用完按 Ctrl+C 关闭。客户端到本地端口使用 MySQL 明文协议。生产接入通过 WSS 到网关，网关使用独立的已验证 TLS 连接到 MySQL。
+网关通过 MySQL 的 `caching_sha2_password` 挑战验证本机客户端。业务数据在本机段仍走回环，跨机器经 WSS 到网关。网关使用独立的上游 TLS 和数据库凭据。用完按 Ctrl+C 关闭。
 
 
 | 客户端 | 本地连接参数 |
 | --- | --- |
 | mysql 8.4.11 | 使用上面的命令 |
-| Node.js mysql2 3.24.6 | `{ host: "127.0.0.1", port, user: "veilway", password: "", compress: false }` |
-| Python MySQL Connector/Python 9.7.0 | `mysql.connector.connect(host="127.0.0.1", port=port, user="veilway", password="", ssl_disabled=True, use_pure=True, compress=False)` |
-| SQLAlchemy 2.0.49 + PyMySQL 1.1.2 | `create_engine(URL.create("mysql+pymysql", username="veilway", password="", host="127.0.0.1", port=port), connect_args={"ssl_disabled": True})` |
+| Node.js mysql2 3.24.6 | `{ host: "127.0.0.1", port, user: "veilway", password, compress: false }` |
+| Python MySQL Connector/Python 9.7.0 | `mysql.connector.connect(host="127.0.0.1", port=port, user="veilway", password=password, ssl_disabled=True, use_pure=True, compress=False)` |
+| SQLAlchemy 2.0.49 + PyMySQL 1.1.2 | `create_engine(URL.create("mysql+pymysql", username="veilway", password=password, host="127.0.0.1", port=port), connect_args={"ssl_disabled": True})` |
+
+SDK 的 `password` 从上述客户端配置的 `password` 字段读取。避免将凭据传给模型或放在命令行参数中。
 
 如需显式选择数据库，将数据库名填入驱动的 `database` 参数。mysql2 使用 `execute()`，Connector/Python 使用 `cursor(prepared=True)` 来发送服务端预编译语句。mysql2 的多语句结果需要应用显式设置 `multipleStatements: true`。
 

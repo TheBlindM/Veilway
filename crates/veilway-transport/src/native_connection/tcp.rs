@@ -10,7 +10,9 @@ use crate::{
     connection_budget::{ConnectionBudget, Permit},
 };
 
-use super::{CancelRegistry, mysql, postgres, redis, upstream::Target};
+use super::{
+    CancelRegistry, client_auth::ClientVerifier, mysql, postgres, redis, upstream::Target,
+};
 
 pub(super) type Stream = Box<dyn ConnectionStream>;
 
@@ -24,6 +26,7 @@ pub(super) struct Upstream<'a> {
 pub(super) struct Startup<'a> {
     pub upstream: Upstream<'a>,
     pub principal: &'a Principal,
+    pub verifier: &'a ClientVerifier,
     pub share: Option<ApplicationShareId>,
     pub cancellations: &'a CancelRegistry,
     pub budget: &'a ConnectionBudget,
@@ -93,7 +96,7 @@ pub(super) fn for_type(type_id: &str) -> Option<Box<dyn Protocol>> {
     match type_id {
         mysql::TYPE => Some(Box::new(mysql::MySql::default())),
         postgres::TYPE => Some(Box::new(postgres::Postgres::default())),
-        redis::TYPE => Some(Box::new(redis::Redis)),
+        redis::TYPE => Some(Box::new(redis::Redis::default())),
         _ => None,
     }
 }

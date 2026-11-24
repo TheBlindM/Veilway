@@ -58,6 +58,6 @@ const direct = await exercise({
   port: Number(directPort), user: "veilway_fixture", password: process.env.VEILWAY_TEST_MYSQL_PASSWORD,
   ssl: { ca: await readFile(caPath, "utf8"), verifyIdentity: true },
 }, "direct");
-const tunneled = await exercise({ port: Number(tunnelPort), user: "veilway" }, "tunnel");
+const tunneled = await exercise({ port: Number(tunnelPort), user: "veilway", password: process.env.VEILWAY_TEST_TUNNEL_PASSWORD }, "tunnel");
 assert.deepEqual(tunneled, direct);
 console.log("PASS: mysql2 prepared SQL, multi-results, transactions, session state, pool reuse and typed rows");

@@ -18,14 +18,14 @@ const exited = once(child, "exit");
 let output = "";
 child.stderr.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
 try {
-  const port = await new Promise((resolve, reject) => {
+  const [port, clientConfig] = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("Tunnel did not start")), 10000);
     child.stdout.setEncoding("utf8").on("data", (chunk) => {
       output += chunk;
-      const result = /127\.0\.0\.1:(\d+)/.exec(output);
+      const result = /127\.0\.0\.1:(\d+).*client config: ([^\r\n]+)\)\r?\n/.exec(output);
       if (result) {
         clearTimeout(timer);
-        resolve(result[1]);
+        resolve(result.slice(1));
       }
     });
     exited.then(([code]) => {
@@ -35,19 +35,19 @@ try {
   });
   const mysql = process.env.VEILWAY_TEST_MYSQL_BIN || "mysql";
   const args = [
-    "--no-defaults", "--protocol=TCP", "--host=127.0.0.1", `--port=${port}`,
+    `--defaults-file=${clientConfig}`, "--protocol=TCP", "--host=127.0.0.1", `--port=${port}`,
     "--user=veilway", "--ssl-mode=DISABLED", "--batch", "--skip-column-names",
     "--connect-timeout=5", "-e", "SELECT 42, CONNECTION_ID()",
   ];
   const options = { env: { PATH: env.PATH }, encoding: "utf8", timeout: 15000 };
-  const run = () => execFileSync(mysql, [...args, "--skip-password"], options).trim().split("\t");
+  const run = () => execFileSync(mysql, args, options).trim().split("\t");
   const first = run();
   const second = run();
   assert.equal(first[0], "42");
   assert.equal(second[0], "42");
   assert.notEqual(first[1], second[1], "each TCP client gets its own MySQL connection");
   const wrongLogin = spawnSync(mysql, [...args, "--password=invalid-local-password"], options);
-  assert.equal(wrongLogin.status, 1, "a nonempty local password must be rejected");
+  assert.equal(wrongLogin.status, 1, "an incorrect local password must be rejected");
   assert.match(wrongLogin.stderr, /Veilway MySQL connection failed/);
 
   const unfinished = connect(Number(port), "127.0.0.1");

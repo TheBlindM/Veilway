@@ -1,6 +1,7 @@
 //! Session lifecycle for gateway-owned connections.
 
 mod cancellation;
+mod client_auth;
 mod http;
 mod postgres;
 pub(crate) use cancellation::CancelRegistry;
@@ -347,7 +348,7 @@ pub(crate) async fn describe(
         let key = host_key.ok_or_else(|| fail(unavailable()))?;
         ("ssh", key.parameters())
     } else {
-        ("http", json!({"tls":"disabled","password_required":false}))
+        ("http", json!({"tls":"disabled","authentication":"bearer"}))
     };
     Ok(axum::Json(json!({
         "application_id": id,
@@ -387,7 +388,9 @@ pub(crate) async fn open(
     let target = target(&access.application).map_err(fail)?;
     let limits = ConnectionLimits::for_application(&access.application);
     let adapter = match access.application.type_id.as_str() {
-        HTTP_TYPE => Adapter::Http,
+        HTTP_TYPE => {
+            Adapter::Http(client_auth::ClientVerifier::from_upgrade(&headers).map_err(fail)?)
+        }
         ssh::TYPE => {
             let host_key = host_key.ok_or_else(|| fail(unavailable()))?.0;
             let mut values = headers.get_all(ssh::IDENTITY_HEADER).iter();
@@ -403,10 +406,13 @@ pub(crate) async fn open(
                 })?;
             Adapter::Ssh(ssh::Admission { host_key, identity })
         }
-        type_id => Adapter::Tcp(tcp::for_type(type_id).ok_or_else(|| fail(unavailable()))?),
+        type_id => Adapter::Tcp(
+            tcp::for_type(type_id).ok_or_else(|| fail(unavailable()))?,
+            client_auth::ClientVerifier::from_upgrade(&headers).map_err(fail)?,
+        ),
     };
     let protocol = adapter.name();
-    let permit = if matches!(&adapter, Adapter::Tcp(tcp) if tcp.separate_startup_budget()) {
+    let permit = if matches!(&adapter, Adapter::Tcp(tcp, _) if tcp.separate_startup_budget()) {
         budget.acquire_postgres_startup(access.user_id, principal.agent_id, id)
     } else {
         budget.acquire(access.user_id, principal.agent_id, id, limits.maximum)
@@ -470,16 +476,16 @@ struct NativeSession {
 }
 
 enum Adapter {
-    Tcp(Box<dyn tcp::Protocol>),
-    Http,
+    Tcp(Box<dyn tcp::Protocol>, client_auth::ClientVerifier),
+    Http(client_auth::ClientVerifier),
     Ssh(ssh::Admission),
 }
 
 impl Adapter {
     fn name(&self) -> &'static str {
         match self {
-            Self::Tcp(adapter) => adapter.name(),
-            Self::Http => "http",
+            Self::Tcp(adapter, _) => adapter.name(),
+            Self::Http(_) => "http",
             Self::Ssh(_) => "ssh",
         }
     }
@@ -622,99 +628,117 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
             }
             adapter => adapter,
         };
-        let Adapter::Tcp(mut adapter) = adapter else {
-            let service = hyper::service::service_fn(
-                |request: hyper::Request<hyper::body::Incoming>| async {
-                    let request_id = InvocationId::new();
-                    let mut request_audit = Some(http::RequestAudit::start(
-                        &state,
-                        event.clone(),
-                        &app,
-                        request_id,
-                    ));
-                    let result = async {
-                        if access.invalidated().await.is_some() {
-                            return Err(DomainError::capability_denied(
-                                "HTTP application access expired",
-                            ));
+        let (mut adapter, verifier) = match adapter {
+            Adapter::Tcp(adapter, verifier) => (adapter, verifier),
+            Adapter::Ssh(_) => unreachable!("SSH is handled above"),
+            Adapter::Http(verifier) => {
+                let service = hyper::service::service_fn(
+                    |request: hyper::Request<hyper::body::Incoming>| async {
+                        let request_id = InvocationId::new();
+                        let mut request_audit =
+                            http::RequestAudit::start(&state, event.clone(), &app, request_id);
+                        if !verifier.matches_http(request.headers()) {
+                            request_audit.rejected(ErrorCode::AuthRequired);
+                            return Ok::<_, std::convert::Infallible>(
+                                axum::response::IntoResponse::into_response((
+                                    axum::http::StatusCode::UNAUTHORIZED,
+                                    [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+                                )),
+                            );
                         }
-                        let mut material = state.store.application_secret_material(&app).await?;
-                        let plan = http::RequestPlan::build(
-                            &app,
-                            &target.endpoint,
-                            request.method(),
-                            request.uri(),
-                            request.headers(),
-                            material.remove("primary"),
-                        )?;
-                        let dialer = native_routing::dialer(&state, app.workspace_id).await?;
-                        let stream = tokio::time::timeout(
-                            limits.authentication,
-                            http::connect(&app, &target, &dialer, material.remove("tls_client")),
-                        )
-                        .await
-                        .map_err(|_| {
-                            unavailable().at_connection_stage(ConnectionStage::Timeout)
-                        })??;
-                        http::forward(
-                            request,
-                            plan,
-                            stream,
-                            app.config["max_request_bytes"]
-                                .as_u64()
-                                .unwrap_or(8 * 1024 * 1024) as usize,
-                            app.config["max_response_bytes"]
-                                .as_u64()
-                                .unwrap_or(32 * 1024 * 1024) as usize,
-                            limits.lifetime,
-                            &mut request_audit,
-                        )
-                        .await
-                    }
-                    .await;
-                    let response = match result {
-                        Ok(response) => response,
-                        Err(error) => {
-                            if let Some(audit) = &mut request_audit {
-                                audit.rejected(error.code);
+                        let mut request_audit = Some(request_audit);
+                        let result = async {
+                            if access.invalidated().await.is_some() {
+                                return Err(DomainError::capability_denied(
+                                    "HTTP application access expired",
+                                ));
                             }
-                            let failure = ApiError::new(error, request_id.to_string());
-                            let mut details = failure
-                                .details
-                                .as_deref()
-                                .cloned()
-                                .unwrap_or_else(|| json!({}));
-                            details["connection_id"] = json!(session);
-                            axum::response::IntoResponse::into_response(
-                                failure.with_details(details),
+                            let mut material =
+                                state.store.application_secret_material(&app).await?;
+                            let plan = http::RequestPlan::build(
+                                &app,
+                                &target.endpoint,
+                                request.method(),
+                                request.uri(),
+                                request.headers(),
+                                material.remove("primary"),
+                            )?;
+                            let dialer = native_routing::dialer(&state, app.workspace_id).await?;
+                            let stream = tokio::time::timeout(
+                                limits.authentication,
+                                http::connect(
+                                    &app,
+                                    &target,
+                                    &dialer,
+                                    material.remove("tls_client"),
+                                ),
                             )
+                            .await
+                            .map_err(|_| {
+                                unavailable().at_connection_stage(ConnectionStage::Timeout)
+                            })??;
+                            http::forward(
+                                request,
+                                plan,
+                                stream,
+                                app.config["max_request_bytes"]
+                                    .as_u64()
+                                    .unwrap_or(8 * 1024 * 1024)
+                                    as usize,
+                                app.config["max_response_bytes"]
+                                    .as_u64()
+                                    .unwrap_or(32 * 1024 * 1024)
+                                    as usize,
+                                limits.lifetime,
+                                &mut request_audit,
+                            )
+                            .await
                         }
-                    };
-                    Ok::<_, std::convert::Infallible>(response)
-                },
-            );
-            let mut recorded = event.clone();
-            recorded.id = InvocationId::new();
-            recorded.tool_name = "http.connection.established".into();
-            recorded.occurred_at = time::OffsetDateTime::now_utc();
-            if state.audit.record(recorded).await.is_err() {
-                tracing::warn!(
-                    failures = state.store.record_connection_audit_failure(),
-                    "HTTP connection establishment write failed"
+                        .await;
+                        let response = match result {
+                            Ok(response) => response,
+                            Err(error) => {
+                                if let Some(audit) = &mut request_audit {
+                                    audit.rejected(error.code);
+                                }
+                                let failure = ApiError::new(error, request_id.to_string());
+                                let mut details = failure
+                                    .details
+                                    .as_deref()
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                details["connection_id"] = json!(session);
+                                axum::response::IntoResponse::into_response(
+                                    failure.with_details(details),
+                                )
+                            }
+                        };
+                        Ok::<_, std::convert::Infallible>(response)
+                    },
                 );
-                return "audit_write_failed";
+                let mut recorded = event.clone();
+                recorded.id = InvocationId::new();
+                recorded.tool_name = "http.connection.established".into();
+                recorded.occurred_at = time::OffsetDateTime::now_utc();
+                if state.audit.record(recorded).await.is_err() {
+                    tracing::warn!(
+                        failures = state.store.record_connection_audit_failure(),
+                        "HTTP connection establishment write failed"
+                    );
+                    return "audit_write_failed";
+                }
+                established = true;
+                return match hyper::server::conn::http1::Builder::new()
+                    .max_buf_size(32 * 1024)
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(limits.authentication)
+                    .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service)
+                    .await
+                {
+                    Ok(_) => "closed",
+                    Err(_) => "http_transport_error",
+                };
             }
-            established = true;
-            return match hyper::server::conn::http1::Builder::new()
-                .max_buf_size(32 * 1024)
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(limits.authentication)
-                .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service)
-                .await
-            {
-                Ok(_) => "closed",
-                Err(_) => "http_transport_error",
-            };
         };
         let authentication = tokio::time::timeout_at(deadline, async {
             if state
@@ -740,6 +764,7 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
                             dialer: &dialer,
                         },
                         principal: &principal,
+                        verifier: &verifier,
                         share,
                         cancellations: &cancellations,
                         budget: &budget,
@@ -805,7 +830,8 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
                     Ok(Err(error))
                         if matches!(
                             error.code,
-                            ErrorCode::UpstreamUnavailable
+                            ErrorCode::AuthRequired
+                                | ErrorCode::UpstreamUnavailable
                                 | ErrorCode::CapabilityDenied
                                 | ErrorCode::RateLimited
                         ) =>

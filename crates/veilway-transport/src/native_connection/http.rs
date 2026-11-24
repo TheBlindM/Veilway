@@ -277,6 +277,7 @@ impl RequestPlan {
                 name,
                 "authorization"
                     | "proxy-authorization"
+                    | super::client_auth::VERIFIER_HEADER
                     | "cookie"
                     | "dpop"
                     | "host"

@@ -237,14 +237,19 @@ try {
   })).body;
   await request(`/device-enrollments/${enrollment.id}/approve`, { ...account, method: "POST", body: { expected_version: enrollment.version } });
   assert.equal(await pair.done, 0, pair.output);
+  const localAddress = output => /127\.0\.0\.1:(\d+).*client config: ([^\r\n]+)\)\r?\n/.exec(output)?.slice(1);
+  const localPassword = async configPath => /^password=(.+)$/m.exec(await readFile(configPath, "utf8"))?.[1];
+  const localAuthorization = async configPath => /^header = "Authorization: (Bearer [A-Za-z0-9_-]{43})"/.exec(await readFile(configPath, "utf8"))?.[1];
+  const redisPassword = async configPath => (await readFile(configPath, "utf8")).trim();
+  const redisAuth = password => `*2\r\n$4\r\nAUTH\r\n$${password.length}\r\n${password}\r\n`;
   async function withTunnel(id, run, { agentEnv = env, share } = {}) {
     const tunnel = child(process.execPath, [agent, "tunnel", id, ...(share ? ["--share", share] : [])], agentEnv);
     try {
-      const port = await until(() => {
+      const [port, clientConfig] = await until(() => {
         if (tunnel.proc.exitCode !== null) throw new Error(tunnel.output);
-        return /127\.0\.0\.1:(\d+)/.exec(tunnel.output)?.[1];
+        return localAddress(tunnel.output);
       });
-      await run(port);
+      await run(port, clientConfig);
       assert.ok(!tunnel.output.includes(secret));
     } catch (error) {
       throw new Error(`Local connection fixture failed for ${id}: ${tunnel.output}`, { cause: error });
@@ -282,6 +287,7 @@ try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await new Promise((resolve, reject) => {
         const headers = accessToken ? {
+          ...(options.withoutVerifier ? {} : { "Veilway-Tunnel-Verifier": randomBytes(32).toString("base64url") }),
           ...options.headers,
           Authorization: `DPoP ${accessToken}`,
           DPoP: createProof(config.privateKey, { method: "GET", url: options.proofUrl || target, nonce, accessToken }),
@@ -322,6 +328,7 @@ try {
     assert.equal(await upgradeStatus(endpoint(randomUUID()), deviceConfig, session.session_token), 403);
     assert.equal(await upgradeStatus(endpoint(untrusted.id), deviceConfig, session.session_token), 403);
     assert.equal(await upgradeStatus(endpoint(app.id) + "?host=other.invalid", deviceConfig, session.session_token), 400);
+    assert.equal(await upgradeStatus(endpoint(app.id), deviceConfig, session.session_token, { withoutVerifier: true }), 400);
     if (process.env.VEILWAY_TEST_REMOTE_EDGE === "1") {
       const target = endpoint(app.id);
       const forwarded = { Forwarded: "proto=https;host=other.invalid", "X-Forwarded-Host": "other.invalid" };
@@ -364,17 +371,17 @@ try {
     assert.ok(!JSON.stringify(events).includes("SELECT 42"));
   } finally { audit.close(); }
   if (process.env.VEILWAY_TEST_REMOTE_EDGE === "1") {
-    await withTunnel(app.id, async port => {
+    await withTunnel(app.id, async (port, clientConfig) => {
       const hold = child(process.execPath,
         [join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/hold.mjs"), port],
-        { PATH: process.env.PATH }, 30000);
+        { PATH: process.env.PATH, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) }, 30000);
       try {
         await until(() => hold.output.includes("connected"));
         assert.equal(await Promise.race([hold.done, delay(16500, "live")]), "live");
         for (const socket of sockets) socket.destroy();
         assert.equal(await Promise.race([hold.done, delay(5000, "still open")]), 0, hold.output);
-        const fresh = child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${port}`,
-          "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", "SELECT 45"],
+        const fresh = child(mysql, [`--defaults-file=${clientConfig}`, "--host=127.0.0.1", `--port=${port}`,
+          "--user=veilway", "--ssl-mode=DISABLED", "-NBe", "SELECT 45"],
         { PATH: process.env.PATH }, 12000);
         assert.equal(await fresh.done, 0, fresh.output);
         assert.equal(fresh.output.trim().split("\n").at(-1), "45");
@@ -461,9 +468,9 @@ try {
       const query = async share => {
         const tunnel = child(process.execPath, [agent, "tunnel", app.id, "--share", share], memberEnv);
         try {
-          const port = await until(() => /127\.0\.0\.1:(\d+)/.exec(tunnel.output)?.[1]);
-          const query = child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${port}`,
-            "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", "SELECT 43"],
+          const [port, clientConfig] = await until(() => localAddress(tunnel.output));
+          const query = child(mysql, [`--defaults-file=${clientConfig}`, "--host=127.0.0.1", `--port=${port}`,
+            "--user=veilway", "--ssl-mode=DISABLED", "-NBe", "SELECT 43"],
           { PATH: process.env.PATH }, 12000);
           assert.equal(await query.done, 0, query.output);
           assert.equal(query.output.trim().split("\n").at(-1), "43");
@@ -471,10 +478,10 @@ try {
       };
       async function holdSharedConnection(share) {
         const tunnel = child(process.execPath, [agent, "tunnel", app.id, "--share", share], memberEnv);
-        const port = await until(() => /127\.0\.0\.1:(\d+)/.exec(tunnel.output)?.[1]);
+        const [port, clientConfig] = await until(() => localAddress(tunnel.output));
         const client = child(process.execPath, [
           join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/hold.mjs"), port,
-        ], { PATH: process.env.PATH }, 15000);
+        ], { PATH: process.env.PATH, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) }, 15000);
         await until(() => client.output.includes("connected"));
         client.done.finally(() => stop(tunnel));
         return client;
@@ -500,11 +507,11 @@ try {
           assert.ok((await adapter.call("tools/list")).tools.some(tool => tool.name === "veilway.tunnel.open"));
           const opened = await adapter.tool("veilway.tunnel.open", { application_id: sameName.id });
           assert.equal(opened.host, "127.0.0.1");
-          assert.equal(opened.parameters.password_required, false);
+          assert.equal(opened.parameters.password_required, true);
           assert.equal(opened.source.kind, "personal");
           const queryAtPort = async () => {
-            const query = child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${opened.port}`,
-              "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", "SELECT CONNECTION_ID()"],
+            const query = child(mysql, [`--defaults-file=${opened.parameters.client_config_path}`, "--host=127.0.0.1", `--port=${opened.port}`,
+              "--user=veilway", "--ssl-mode=DISABLED", "-NBe", "SELECT CONNECTION_ID()"],
             { PATH: process.env.PATH }, 12000);
             assert.equal(await query.done, 0, query.output);
             return query.output.trim().split("\n").at(-1);
@@ -648,9 +655,9 @@ try {
         WHEN NEW.connection_phase = '${phase}'
         BEGIN SELECT RAISE(FAIL, 'fixture audit unavailable'); END`);
       try {
-        await withTunnel(app.id, async port => {
-          const query = child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${port}`,
-            "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", "SELECT 44"],
+        await withTunnel(app.id, async (port, clientConfig) => {
+          const query = child(mysql, [`--defaults-file=${clientConfig}`, "--host=127.0.0.1", `--port=${port}`,
+            "--user=veilway", "--ssl-mode=DISABLED", "-NBe", "SELECT 44"],
           { PATH: process.env.PATH }, 12000);
           assert.equal(await query.done, expectedCode, query.output);
         });
@@ -701,8 +708,8 @@ try {
         pauseAt: phase, onPaused: () => { paused = true; } }, async port => {
         const target = (await create(`QA revoke during ${phase}`, { ...config, port, tls_ca_pem: caPem })).body;
         await request(prefix + `/applications/${target.id}/check`, { ...account, method: "POST", body: {} });
-        await withTunnel(target.id, async localPort => {
-          const client = child(process.execPath, [ping, localPort], { PATH: process.env.PATH }, 10000);
+        await withTunnel(target.id, async (localPort, clientConfig) => {
+          const client = child(process.execPath, [ping, localPort], { PATH: process.env.PATH, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) }, 10000);
           try {
             await until(() => paused, 5000);
             await request(prefix + `/applications/${target.id}/policy`, {
@@ -748,9 +755,9 @@ try {
           },
         })).body;
         await request(prefix + `/applications/${routed.id}/check`, { ...account, method: "POST", body: {} });
-        await withTunnel(routed.id, async localPort => {
-          const query = () => child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${localPort}`,
-            "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", "SELECT 45"],
+        await withTunnel(routed.id, async (localPort, clientConfig) => {
+          const query = () => child(mysql, [`--defaults-file=${clientConfig}`, "--host=127.0.0.1", `--port=${localPort}`,
+            "--user=veilway", "--ssl-mode=DISABLED", "-NBe", "SELECT 45"],
           { PATH: process.env.PATH }, 12000);
           const success = query();
           assert.equal(await success.done, 0, success.output);
@@ -827,10 +834,10 @@ try {
       if (expectedError) assert.match(checked.body.error.message, expectedError);
       if (expectedCode === 200 && jumpMatrix) {
         if (settings.tls === false) sql("FLUSH PRIVILEGES;");
-        await withTunnel(routed.id, async port => {
+        await withTunnel(routed.id, async (port, clientConfig) => {
           const statement = settings.tls === false ? "SELECT 46; SHOW SESSION STATUS LIKE 'Ssl_cipher'" : "SELECT 46";
-          const query = child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${port}`,
-            "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", statement],
+          const query = child(mysql, [`--defaults-file=${clientConfig}`, "--host=127.0.0.1", `--port=${port}`,
+            "--user=veilway", "--ssl-mode=DISABLED", "-NBe", statement],
           { PATH: process.env.PATH }, 12000);
           assert.equal(await query.done, 0, query.output);
           const expected = settings.tls === false ? ["46", "Ssl_cipher"] : ["46"];
@@ -870,10 +877,10 @@ try {
       await jump(dbPort, async (second, disconnect) => {
         await jump(second.endpoint.port, async first => {
           const routed = await testChain("Active SSH jump chain", [first, second], null);
-          await withTunnel(routed.id, async port => {
+          await withTunnel(routed.id, async (port, clientConfig) => {
             const hold = join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/hold.mjs");
             async function interrupted(change) {
-              const client = child(process.execPath, [hold, port], process.env, 10000);
+              const client = child(process.execPath, [hold, port], { ...process.env, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) }, 10000);
               try {
                 await until(() => client.output.includes("connected"));
                 await change();
@@ -896,11 +903,11 @@ try {
         await jump(second.endpoint.port, async (first, _disconnect, firstActive) => {
           const routed = await testChain("MySQL SSH jump failure boundaries", [first, second], null, 200,
             { connect_timeout_seconds: 3 });
-          await withTunnel(routed.id, async port => {
+          await withTunnel(routed.id, async (port, clientConfig) => {
             const clean = () => [firstActive(), secondActive()].every(hop => hop.sessions === 0 && hop.streams === 0);
             await until(clean, 5000);
-            const query = () => child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${port}`,
-              "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", "SELECT 46"],
+            const query = () => child(mysql, [`--defaults-file=${clientConfig}`, "--host=127.0.0.1", `--port=${port}`,
+              "--user=veilway", "--ssl-mode=DISABLED", "-NBe", "SELECT 46"],
             { PATH: process.env.PATH }, 8000);
             mode = "reject";
             const rejected = query();
@@ -940,10 +947,10 @@ try {
     const control = (path, method, body, code = 200) => request(appPath + path, { ...account, method, body, code });
     const policy = enabled => control("/policy", "PUT", { enabled, max_duration_seconds: 30 }, 204);
     await control("/check", "POST", {});
-    await withTunnel(limited.id, async port => {
+    await withTunnel(limited.id, async (port, clientConfig) => {
       const nativeQuery = async () => {
-        const query = child(mysql, ["--no-defaults", "--host=127.0.0.1", `--port=${port}`,
-          "--user=veilway", "--skip-password", "--ssl-mode=DISABLED", "-NBe", "SELECT 49"],
+        const query = child(mysql, [`--defaults-file=${clientConfig}`, "--host=127.0.0.1", `--port=${port}`,
+          "--user=veilway", "--ssl-mode=DISABLED", "-NBe", "SELECT 49"],
         { PATH: process.env.PATH }, 5000);
         assert.equal(await query.done, 0, query.output);
         assert.equal(query.output.trim().split("\n").at(-1), "49");
@@ -962,7 +969,7 @@ try {
         .some(row => row.close_reason === "authentication_failed"));
       const hold = join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/hold.mjs");
       for (const revoke of [false, true]) {
-        const client = child(process.execPath, [hold, port], { PATH: process.env.PATH }, 10000);
+        const client = child(process.execPath, [hold, port], { PATH: process.env.PATH, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) }, 10000);
         try {
           await until(() => client.output.includes("connected"));
           if (revoke) {
@@ -990,8 +997,8 @@ try {
       ]) {
         const limited = (await create(name, { ...config, tls_ca_pem: caPem, max_connections: 1, ...settings })).body;
         await request(prefix + `/applications/${limited.id}/check`, { ...account, method: "POST", body: {} });
-        await withTunnel(limited.id, async port => {
-          const client = child(process.execPath, [join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/hold.mjs"), port], { PATH: process.env.PATH }, 7000);
+        await withTunnel(limited.id, async (port, clientConfig) => {
+          const client = child(process.execPath, [join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/hold.mjs"), port], { PATH: process.env.PATH, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) }, 7000);
           await until(() => client.output.includes("connected"));
           let rejection;
           assert.equal(await upgradeStatus(endpoint(limited.id), deviceConfig, session.session_token,
@@ -1066,16 +1073,16 @@ try {
     const plain = await redisApp("Redis without TLS", aclPassword, 200, {
       username: "fixture_acl", roots: null, config: { port: redisPlainPort, tls: false },
     });
-    await withTunnel(plain.id, async port => {
-      const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", port, "PING"], { PATH: process.env.PATH }, 5000);
+    await withTunnel(plain.id, async (port, clientConfig) => {
+      const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", port, "PING"], { PATH: process.env.PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 5000);
       assert.equal(await client.done, 0, client.output);
       assert.equal(client.output.trim(), "PONG");
     });
     const redis = await redisApp("Native Redis", password, 200);
-    await withTunnel(redis.id, async port => {
+    await withTunnel(redis.id, async (port, clientConfig) => {
       async function cli(mode, ...args) {
         const client = child(join(redisBin, "redis-cli"), [mode, "-h", "127.0.0.1", "-p", port, "--raw", ...args],
-          { PATH: process.env.PATH }, 12000);
+          { PATH: process.env.PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 12000);
         assert.equal(await client.done, 0, client.output);
         return client.output.trim();
       }
@@ -1100,10 +1107,10 @@ try {
           return answer;
         } finally { socket.destroy(); }
       }
-      await pipeline([["AUTH", ""], ["PING"], ["PING"]], "+OK\r\n", "+PONG\r\n+PONG\r\n");
-      await pipeline([["HELLO", "2", "AUTH", "default", ""], ["PING"]], "*", "+PONG\r\n");
-      await pipeline([["HELLO", "3", "AUTH", "default", ""], ["PING"]], "%", "+PONG\r\n");
-      const output = await pipeline([["EVAL", "return string.rep('y',1048576)", "0"], ["PING"]], "$1048576\r\n", "+PONG\r\n");
+      await pipeline([["AUTH", await redisPassword(clientConfig)], ["PING"], ["PING"]], "+OK\r\n", "+PONG\r\n+PONG\r\n");
+      await pipeline([["HELLO", "2", "AUTH", "default", await redisPassword(clientConfig)], ["PING"]], "*", "+PONG\r\n");
+      await pipeline([["HELLO", "3", "AUTH", "default", await redisPassword(clientConfig)], ["PING"]], "%", "+PONG\r\n");
+      const output = await pipeline([["AUTH", await redisPassword(clientConfig)], ["EVAL", "return string.rep('y',1048576)", "0"], ["PING"]], "+OK\r\n$1048576\r\n", "+PONG\r\n");
       assert.ok(output.includes("y".repeat(1048576)));
       if (process.env.VEILWAY_TEST_REDIS_BOUNDARIES === "1") {
         const socket = connect(Number(port), "127.0.0.1");
@@ -1111,7 +1118,7 @@ try {
         socket.write("*0\r\n");
         let reply = "";
         for await (const chunk of socket) reply += chunk.toString();
-        assert.match(reply, /^-ERR Invalid Veilway Redis handshake/);
+        assert.match(reply, /^-ERR Veilway: Tunnel client authentication failed/);
       }
     });
     if (process.env.VEILWAY_TEST_REDIS_BOUNDARIES === "1") {
@@ -1151,8 +1158,8 @@ try {
         const routed = await redisApp("Redis via CONNECT", aclPassword, 200, { username: "fixture_acl",
           config: { route: JSON.stringify({ proxy: { url: `http://127.0.0.1:${port}` } }), max_connections: 1 },
           bindings: { route_proxy: `cred_${proxy.id}` } });
-        await withTunnel(routed.id, async localPort => {
-          const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", localPort, "PING"], { PATH: process.env.PATH }, 5000);
+        await withTunnel(routed.id, async (localPort, clientConfig) => {
+          const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", localPort, "PING"], { PATH: process.env.PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 5000);
           assert.equal(await client.done, 0, client.output);
           assert.equal(client.output.trim(), "PONG");
         });
@@ -1160,15 +1167,15 @@ try {
       console.log("PASS: Redis rejects a malformed local handshake, closes stalled upstream TLS/AUTH, and connects through HTTP CONNECT");
     }
     const acl = await redisApp("Named Redis ACL user", aclPassword, 200, { username: "fixture_acl" });
-    await withTunnel(acl.id, async port => {
+    await withTunnel(acl.id, async (port, clientConfig) => {
       const socket = connect(Number(port), "127.0.0.1");
       let answer = "";
       socket.on("data", chunk => { answer += chunk.toString(); });
       socket.on("error", () => {});
       const closed = new Promise(resolve => socket.once("close", () => resolve(true)));
       try {
-        socket.write("*1\r\n$4\r\nPING\r\n");
-        await until(() => answer === "+PONG\r\n");
+        socket.write(redisAuth(await redisPassword(clientConfig)) + "*1\r\n$4\r\nPING\r\n");
+        await until(() => answer === "+OK\r\n+PONG\r\n");
         await request(prefix + `/credentials/${acl.credentialId}`, {
           ...account, method: "PUT", body: { data: { username: "fixture_acl", password: aclPassword } },
         });
@@ -1188,15 +1195,15 @@ try {
       const shares = scope + `/applications/${acl.id}/shares`;
       async function revokeLink(change) {
         const share = (await request(shares, { ...account, method: "POST", code: 201, body: {} })).body;
-        await withTunnel(acl.id, async port => {
+        await withTunnel(acl.id, async (port, clientConfig) => {
           const socket = connect(Number(port), "127.0.0.1");
           let reply = "";
           socket.on("data", chunk => { reply += chunk.toString(); });
           socket.on("error", () => {});
           const closed = new Promise(resolve => socket.once("close", () => resolve(true)));
           try {
-            socket.write("*1\r\n$4\r\nPING\r\n");
-            await until(() => reply === "+PONG\r\n", 5000);
+            socket.write(redisAuth(await redisPassword(clientConfig)) + "*1\r\n$4\r\nPING\r\n");
+            await until(() => reply === "+OK\r\n+PONG\r\n", 5000);
             await change(share.id);
             assert.equal(await Promise.race([closed, delay(5000, false)]), true);
           } finally { socket.destroy(); }
@@ -1265,7 +1272,7 @@ try {
           try {
             firstTunnel = await openTunnel(pgAuth, pg.id);
             secondTunnel = await openTunnel(pgAuth, second.id);
-            await verifyPgCutover(firstTunnel.describe().port, secondTunnel.describe().port, {
+            await verifyPgCutover(firstTunnel.describe(), secondTunnel.describe(), {
               async changeTarget() {
                 await request(prefix + `/applications/${pg.id}`, { ...account, method: "PATCH", body: {
                   config: replacementConfig, expected_config_version: 1,
@@ -1296,8 +1303,8 @@ try {
           },
         })).body;
         await request(prefix + `/applications/${untrustedPg.id}/check`, { ...account, method: "POST", code: 502, body: {} });
-        await withTunnel(pg.id, async port => {
-          const driver = child(process.execPath, [join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/pg.mjs"), port], system, 20000);
+        await withTunnel(pg.id, async (port, clientConfig) => {
+          const driver = child(process.execPath, [join(root, "tools/agent-dpop-client/test/fixtures/mysql-drivers/pg.mjs"), port], { ...system, PGPASSFILE: clientConfig }, 20000);
           assert.equal(await driver.done, 0, driver.output);
           const payload = Buffer.from("user\0veilway\0database\0ignored\0\0");
           const startup = Buffer.alloc(8 + payload.length);
@@ -1317,6 +1324,13 @@ try {
             socket.write(Buffer.concat([requests, startup.subarray(0, 2)]));
             await delay(15);
             socket.write(startup.subarray(2));
+            await until(() => reply.includes(Buffer.from([82, 0, 0, 0, 8, 0, 0, 0, 3])));
+            const password = Buffer.from((await readFile(clientConfig, "utf8")).trim().split(":").at(-1) + "\0");
+            const passwordPacket = Buffer.alloc(5 + password.length);
+            passwordPacket[0] = 112;
+            passwordPacket.writeUInt32BE(4 + password.length, 1);
+            password.copy(passwordPacket, 5);
+            socket.write(passwordPacket);
             await until(() => reply.includes(Buffer.from([90, 0, 0, 0, 5, 73])), 5000);
             assert.equal(reply.subarray(0, 2).toString(), "NN");
           } finally { socket.destroy(); }
@@ -1330,19 +1344,20 @@ try {
             },
           })).body;
           await request(prefix + `/applications/${limited.id}/check`, { ...account, method: "POST", body: {} });
-          await withTunnel(limited.id, async port => {
+          await withTunnel(limited.id, async (port, clientConfig) => {
             const args = [`host=127.0.0.1 port=${port} user=veilway dbname=local sslmode=disable gssencmode=disable`, "-XAqt"];
+            const clientEnv = { ...system, PGPASSFILE: clientConfig };
             const copy = child(join(bin, "psql"), [...args, "-c", "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
-              "-c", "COPY (SELECT generate_series(1,3)) TO STDOUT"], system, 12000);
+              "-c", "COPY (SELECT generate_series(1,3)) TO STDOUT"], clientEnv, 12000);
             assert.equal(await copy.done, 0, copy.output);
             assert.equal(copy.output.trim(), `${tls ? "t" : "f"}\n1\n2\n3`);
-            const live = child(join(bin, "psql"), args, system, 25000, "pipe");
+            const live = child(join(bin, "psql"), args, clientEnv, 25000, "pipe");
             try {
               live.proc.stdin.write("SELECT pg_backend_pid();\nSELECT pg_sleep(12);\n");
               const waiting = "SELECT count(*) FROM pg_stat_activity WHERE state='active' AND query='SELECT pg_sleep(12);'";
               await until(() => execFileSync(join(bin, "psql"), [...directArgs, "-c", waiting],
                 { env: system, encoding: "utf8", timeout: 2500 }).trim() === "1", 10000);
-              const extra = child(join(bin, "psql"), [...args, "-c", "SELECT 1"], system, 5000);
+              const extra = child(join(bin, "psql"), [...args, "-c", "SELECT 1"], clientEnv, 5000);
               assert.notEqual(await extra.done, 0);
               assert.match(extra.output, /connection budget reached/);
               live.proc.kill("SIGINT");
@@ -1461,10 +1476,11 @@ try {
       if (httpNative) {
         for (const authentication of ["header", "bearer", "query"]) {
           const app = await httpApp(authentication, tokenId);
-          await withTunnel(app.id, async port => {
+          await withTunnel(app.id, async (port, clientConfig) => {
             const url = `http://127.0.0.1:${port}`;
+            const authorization = await localAuthorization(clientConfig);
             const get = (path, options = {}) => fetch(url + path,
-              { redirect: "manual", signal: AbortSignal.timeout(8000), ...options });
+              { redirect: "manual", signal: AbortSignal.timeout(8000), ...options, headers: { ...options.headers, authorization } });
             assert.equal(await (await get("/allowed/ok", { headers: { authorization: "Bearer caller-token", "x-service-token": "caller-token" } })).text(), "ok");
             assert.equal((await get("/elsewhere")).status, 403);
             if (authentication === "header") {
@@ -1492,8 +1508,8 @@ try {
         }
         await httpApp("basic", basicId, null, 502);
         const secured = await httpApp("basic", basicId, identityId);
-        await withTunnel(secured.id, async port => {
-          const reply = await fetch(`http://127.0.0.1:${port}/allowed/ok`, { signal: AbortSignal.timeout(8000) });
+        await withTunnel(secured.id, async (port, clientConfig) => {
+          const reply = await fetch(`http://127.0.0.1:${port}/allowed/ok`, { headers: { authorization: await localAuthorization(clientConfig) }, signal: AbortSignal.timeout(8000) });
           assert.equal(await reply.text(), "ok");
         });
         const records = fixtureDatabase(storage, { readOnly: true });
@@ -1518,8 +1534,8 @@ try {
             route: JSON.stringify({ proxy: { url: `https://127.0.0.1:${port}` } }),
             bindings: { route_proxy: `cred_${proxyPasswordId}`, route_proxy_ca: `cred_${proxyCaId}` },
           });
-          await withTunnel(routed.id, async port => {
-            const response = await fetch(`http://127.0.0.1:${port}/allowed/ok`, { signal: AbortSignal.timeout(8000) });
+          await withTunnel(routed.id, async (port, clientConfig) => {
+            const response = await fetch(`http://127.0.0.1:${port}/allowed/ok`, { headers: { authorization: await localAuthorization(clientConfig) }, signal: AbortSignal.timeout(8000) });
             assert.equal(await response.text(), "ok");
           });
         });
@@ -1866,17 +1882,17 @@ try {
         assert.equal(result.status, scenario === "unknown" ? 502 : 200, scenario);
         if (scenario === "unknown") assert.equal(body.error.code, "UPSTREAM_UNAVAILABLE");
         if (scenario === "switch") {
-          await withTunnel(upstream.id, async port => {
-            const ping = child(process.execPath, [join(fixtureDir, "ping.mjs"), port], { PATH: process.env.PATH }, 10000);
+          await withTunnel(upstream.id, async (port, clientConfig) => {
+            const ping = child(process.execPath, [join(fixtureDir, "ping.mjs"), port], { PATH: process.env.PATH, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) }, 10000);
             assert.equal(await ping.done, 0, ping.output);
           });
         }
       });
     }
     console.log("PASS: fragmented greeting and TLS auth packets, coalesced fast-auth reply, auth switch through a native client, unknown plugin and upstream compression flags");
-    await withTunnel(app.id, async port => {
+    await withTunnel(app.id, async (port, clientConfig) => {
       const args = [String(dbPort), port, ca];
-      const testEnv = { PATH: process.env.PATH, VEILWAY_TEST_MYSQL_PASSWORD: secret };
+      const testEnv = { PATH: process.env.PATH, VEILWAY_TEST_MYSQL_PASSWORD: secret, VEILWAY_TEST_TUNNEL_PASSWORD: await localPassword(clientConfig) };
       const node = child(process.execPath, [join(fixtureDir, "node.mjs"), ...args], testEnv, 60000);
       const python = child(process.env.VEILWAY_TEST_PYTHON || "python3",
         [join(fixtureDir, "python.py"), ...args], testEnv, 60000);

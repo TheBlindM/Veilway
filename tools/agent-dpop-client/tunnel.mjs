@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import WebSocket from "ws";
 import { createProof, diagnosticId, gatewayError, gatewayFailure, requestSession, requestWithDpop } from "./client.mjs";
+import { windowsAcl } from "./local-identity.mjs";
 
 const MAX_DATA = 16 * 1024;
 const MAX_CLIENTS = 64;
@@ -42,7 +43,7 @@ async function upgradeRejection(response) {
   return error;
 }
 
-function upgrade(url, config, token, nonce, signal, sshPublicKey) {
+function upgrade(url, config, token, nonce, signal, identity) {
   // DPoP binds the HTTP GET that performs the WebSocket upgrade.
   const proof = createProof(config.privateKey, {
     method: "GET", url: url.href, nonce, accessToken: token,
@@ -53,7 +54,9 @@ function upgrade(url, config, token, nonce, signal, sshPublicKey) {
     const socket = new WebSocket(wsUrl, {
       headers: {
         Authorization: `DPoP ${token}`, DPoP: proof,
-        ...(sshPublicKey && { "Veilway-SSH-Public-Key": sshPublicKey }),
+        ...(identity.publicKey
+          ? { "Veilway-SSH-Public-Key": identity.publicKey }
+          : { "Veilway-Tunnel-Verifier": identity.verifier }),
       },
       ca: config.ca, followRedirects: false, perMessageDeflate: false,
       maxPayload: MAX_DATA + 1, handshakeTimeout: 10000, signal,
@@ -151,7 +154,7 @@ function closeFailure(status, reason, connectionId, downstreamEof) {
   };
 }
 
-async function relay(client, config, id, share, signal, sshPublicKey, reportFailure) {
+async function relay(client, config, id, share, signal, identity, reportFailure) {
   const session = await requestSession({ ...config, signal, nonceCache: {} }, {});
   if (client.destroyed) {
     await closeRuntime(config, session);
@@ -160,8 +163,8 @@ async function relay(client, config, id, share, signal, sshPublicKey, reportFail
   const endSession = () => closeRuntime(config, session);
   client.once("close", endSession);
   const url = applicationUrl(config, id, "tunnel", share);
-  let result = await upgrade(url, config, session.session_token, undefined, signal, sshPublicKey);
-  if (result.nonce) result = await upgrade(url, config, session.session_token, result.nonce, signal, sshPublicKey);
+  let result = await upgrade(url, config, session.session_token, undefined, signal, identity);
+  if (result.nonce) result = await upgrade(url, config, session.session_token, result.nonce, signal, identity);
   const ws = result.socket;
   if (signal.aborted) {
     ws.terminate();
@@ -298,6 +301,36 @@ async function sshIdentity(hostKey) {
   }
 }
 
+async function passwordIdentity(protocol) {
+  const directory = await mkdtemp(join(tmpdir(), "veilway-tunnel-"));
+  const dispose = () => rm(directory, { recursive: true, force: true });
+  try {
+    if (process.platform === "win32") await windowsAcl(directory, true);
+    const secret = randomBytes(32).toString("base64url");
+    const hash = createHash("sha256").update(secret).digest();
+    const verifier = createHash("sha256").update(hash).digest("base64url");
+    hash.fill(0);
+    const config = join(directory, {
+      mysql: "mysql.cnf", postgres: "pgpass", redis: "redis-password", http: "curl.conf",
+    }[protocol]);
+    return {
+      verifier, config, dispose,
+      async configure(port) {
+        const contents = {
+          mysql: `[client]\nhost=127.0.0.1\nport=${port}\nuser=veilway\npassword=${secret}\n`,
+          postgres: `127.0.0.1:${port}:*:veilway:${secret}\n`,
+          redis: `${secret}\n`,
+          http: `header = "Authorization: Bearer ${secret}"\n`,
+        }[protocol];
+        await writeFile(config, contents, { mode: 0o600, flag: "wx" });
+      },
+    };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
 export async function openTunnel(auth, id, share) {
   if (!isTunnelId(id) || (share !== undefined && !isTunnelId(share))) {
     throw new Error("Invalid application or share ID.");
@@ -321,7 +354,15 @@ export async function openTunnel(auth, id, share) {
     await closeRuntime(config, session);
   }
 
-  const ssh = metadata.protocol === "ssh" ? await sshIdentity(metadata.parameters?.host_key) : undefined;
+  const isSsh = metadata.protocol === "ssh";
+  if (!isSsh && (metadata.protocol === "http"
+    ? metadata.parameters?.authentication !== "bearer"
+    : metadata.parameters?.password_required !== true)) {
+    throw new Error("Upgrade the Veilway gateway to use authenticated local tunnels.");
+  }
+  const identity = isSsh
+    ? await sshIdentity(metadata.parameters?.host_key)
+    : await passwordIdentity(metadata.protocol);
   const clients = new Set();
   let lastFailure;
   const reportFailure = (failure) => {
@@ -341,7 +382,7 @@ export async function openTunnel(auth, id, share) {
       if (!client.readableEnded || !client.writableFinished) controller.abort();
       clients.delete(client);
     });
-    relay(client, config, id, share, controller.signal, ssh?.publicKey, reportFailure).catch((error) => {
+    relay(client, config, id, share, controller.signal, identity, reportFailure).catch((error) => {
       if (!controller.signal.aborted) {
         reportFailure(gatewayFailure(error) ?? { message: "Could not connect to the Veilway gateway." });
       }
@@ -351,12 +392,14 @@ export async function openTunnel(auth, id, share) {
   try {
     listener.listen(0, "127.0.0.1");
     await once(listener, "listening");
+    await identity.configure?.(listener.address().port);
   } catch (error) {
     listener.close();
-    await ssh?.dispose();
+    for (const client of clients) client.destroy();
+    await identity.dispose();
     throw error;
   }
-  const finished = once(listener, "close").then(() => ssh?.dispose());
+  const finished = once(listener, "close").then(() => identity.dispose());
   let stopping = false;
   const close = () => {
     if (!stopping) {
@@ -373,7 +416,9 @@ export async function openTunnel(auth, id, share) {
       return {
         handle: listenerId, application_id: metadata.application_id, source: metadata.source,
         protocol: metadata.protocol, host: "127.0.0.1", port,
-        parameters: ssh ? { username: "veilway", ssh_config_path: ssh.config } : metadata.parameters,
+        parameters: isSsh
+          ? { username: "veilway", ssh_config_path: identity.config }
+          : { ...metadata.parameters, client_config_path: identity.config },
         ...(lastFailure && { last_failure: lastFailure }),
         ...(metadata.protocol === "http" ? { url: `http://127.0.0.1:${port}` } : {}), active_clients: clients.size, max_clients: MAX_CLIENTS,
       };
@@ -428,7 +473,7 @@ export async function runTunnel(auth, id, share) {
     } else {
       const description = { redis: "Redis", mysql: "MySQL", postgres: "PostgreSQL", http: "HTTP" }[protocol];
       const user = ["mysql","postgres"].includes(protocol) ? "user veilway, " : "";
-      process.stdout.write(`${description} listening at 127.0.0.1:${port} (${user}no password, local TLS disabled, ${share ? `share ${share}` : "personal scope"})\n`);
+      process.stdout.write(`${description} listening at 127.0.0.1:${port} (${user}client config: ${parameters.client_config_path})\n`);
     }
     await tunnel.finished;
   } finally {

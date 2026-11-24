@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import pg from "pg";
 
-function client(port) {
+async function client(tunnel) {
+  const { port, parameters } = tunnel;
+  const password = (await readFile(parameters.client_config_path, "utf8")).trim().split(":").at(-1);
   return new pg.Client({ host: "127.0.0.1", port: Number(port), user: "veilway", database: "local",
-    password: "", ssl: false, connectionTimeoutMillis: 5000, query_timeout: 8000 });
+    password, ssl: false, connectionTimeoutMillis: 5000, query_timeout: 8000 });
 }
 
 function startQuery(connection) {
@@ -30,9 +33,11 @@ async function sendCancel(port, [processId, secretKey]) {
   } finally { socket.destroy(); }
 }
 
-export async function verifyPgCutover(firstPort, secondPort, { changeTarget, queriesRunning }) {
-  const first = client(firstPort);
-  const second = client(secondPort);
+export async function verifyPgCutover(firstTunnel, secondTunnel, { changeTarget, queriesRunning }) {
+  const { port: firstPort } = firstTunnel;
+  const { port: secondPort } = secondTunnel;
+  const first = await client(firstTunnel);
+  const second = await client(secondTunnel);
   const clients = [first, second];
   for (const connection of clients) connection.on("error", () => {});
   const cluster = async connection => (await connection.query("SHOW cluster_name")).rows[0].cluster_name;
@@ -64,7 +69,7 @@ export async function verifyPgCutover(firstPort, secondPort, { changeTarget, que
     const retiring = assert.rejects(startQuery(first), /terminat|closed|connection/i);
     await changeTarget();
     await retiring;
-    const replacement = client(firstPort);
+    const replacement = await client(firstTunnel);
     clients.push(replacement);
     replacement.on("error", () => {});
     await replacement.connect();

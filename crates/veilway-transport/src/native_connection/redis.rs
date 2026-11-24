@@ -4,7 +4,7 @@ use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use veilway_connect::{ConnectionDialer, ConnectionStream};
 use veilway_domain::CredentialData;
 use zeroize::Zeroizing;
@@ -126,78 +126,58 @@ pub(super) async fn connect(
     Ok(stream)
 }
 
-pub(super) async fn finish(
-    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    upstream: &mut (impl AsyncWrite + Unpin),
-) -> io::Result<()> {
-    for _ in 0..8 {
-        let header = line(client, COMMAND_LINE_MAX).await?;
-        if header.first() != Some(&b'*') {
-            let name = header
-                .split(|value| value.is_ascii_whitespace())
-                .next()
-                .unwrap_or_default();
-            if name.eq_ignore_ascii_case(b"AUTH") || name.eq_ignore_ascii_case(b"HELLO") {
-                return Err(invalid());
-            }
-            upstream.write_all(&header).await?;
-            return upstream.flush().await;
-        }
-        let count = number(&header, b'*', 1_048_576)?;
-        if count == 0 {
-            return Err(invalid());
-        }
-        let (size, name) = bulk(client, COMMAND_LINE_MAX).await?;
-        if !name.eq_ignore_ascii_case(b"HELLO") && !name.eq_ignore_ascii_case(b"AUTH") {
-            upstream.write_all(&header).await?;
-            upstream.write_all(&size).await?;
-            upstream.write_all(&name).await?;
-            upstream.write_all(b"\r\n").await?;
-            return upstream.flush().await;
-        }
-        if count > 8 {
-            return Err(invalid());
-        }
-        let mut args = Vec::new();
-        for _ in 1..count {
-            args.push(Zeroizing::new(bulk(client, HANDSHAKE_ARG_MAX).await?.1));
-        }
-        if name.eq_ignore_ascii_case(b"AUTH") {
-            if !matches!(args.len(), 1..=2)
-                || !args.last().is_some_and(|password| password.is_empty())
-            {
-                return Err(invalid());
-            }
-            client.write_all(b"+OK\r\n").await?;
-            client.flush().await?;
-            continue;
-        }
-        let mut outbound = vec![name.as_slice()];
-        if let Some(version) = args.first() {
-            outbound.push(version.as_slice());
-        }
-        let mut index = 1;
-        while index < args.len() {
-            if args[index].eq_ignore_ascii_case(b"AUTH") {
-                if index + 2 >= args.len() || !args[index + 2].is_empty() {
-                    return Err(invalid());
-                }
-                index += 3;
-            } else if args[index].eq_ignore_ascii_case(b"SETNAME") && index + 1 < args.len() {
-                outbound.push(args[index].as_slice());
-                outbound.push(args[index + 1].as_slice());
-                index += 2;
-            } else {
-                return Err(invalid());
-            }
-        }
-        upstream.write_all(&command(&outbound)).await?;
-        return upstream.flush().await;
+async fn local_login(
+    client: &mut (impl AsyncRead + Unpin),
+    verifier: &super::client_auth::ClientVerifier,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let header = line(client, COMMAND_LINE_MAX).await?;
+    let count = number(&header, b'*', 8)?;
+    if count < 2 {
+        return Err(invalid());
     }
-    Err(invalid())
+    let (_, name) = bulk(client, COMMAND_LINE_MAX).await?;
+    let mut args = Vec::new();
+    for _ in 1..count {
+        args.push(Zeroizing::new(bulk(client, HANDSHAKE_ARG_MAX).await?.1));
+    }
+    if name.eq_ignore_ascii_case(b"AUTH")
+        && matches!(args.len(), 1..=2)
+        && args
+            .last()
+            .is_some_and(|password| verifier.matches_password(password))
+    {
+        return Ok(None);
+    }
+    if !name.eq_ignore_ascii_case(b"HELLO") || !matches!(args[0].as_slice(), b"2" | b"3") {
+        return Err(invalid());
+    }
+    let mut outbound = vec![name.as_slice(), args[0].as_slice()];
+    let mut authenticated = false;
+    let mut index = 1;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"AUTH") && !authenticated && index + 2 < args.len() {
+            authenticated = verifier.matches_password(&args[index + 2]);
+            if !authenticated {
+                return Err(invalid());
+            }
+            index += 3;
+        } else if args[index].eq_ignore_ascii_case(b"SETNAME") && index + 1 < args.len() {
+            outbound.extend([args[index].as_slice(), args[index + 1].as_slice()]);
+            index += 2;
+        } else {
+            return Err(invalid());
+        }
+    }
+    if !authenticated {
+        return Err(invalid());
+    }
+    Ok(Some(command(&outbound)))
 }
 
-pub(super) struct Redis;
+#[derive(Default)]
+pub(super) struct Redis {
+    hello: Option<Zeroizing<Vec<u8>>>,
+}
 
 impl Redis {
     async fn upstream(
@@ -228,7 +208,7 @@ impl super::tcp::Protocol for Redis {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"password_required": false, "tls": "disabled", "resp_versions": [2, 3]})
+        serde_json::json!({"password_required": true, "tls": "disabled", "resp_versions": [2, 3]})
     }
 
     async fn check(
@@ -241,9 +221,12 @@ impl super::tcp::Protocol for Redis {
 
     async fn authenticate(
         &mut self,
-        _: &mut tokio::io::DuplexStream,
+        client: &mut tokio::io::DuplexStream,
         startup: super::tcp::Startup<'_>,
     ) -> Result<Option<super::tcp::Stream>, veilway_domain::DomainError> {
+        self.hello = local_login(client, startup.verifier)
+            .await
+            .map_err(|_| super::client_auth::rejected())?;
         Self::upstream(startup.upstream).await.map(Some)
     }
 
@@ -253,20 +236,19 @@ impl super::tcp::Protocol for Redis {
         upstream: &mut super::tcp::Stream,
         deadline: tokio::time::Instant,
     ) -> Result<(), &'static str> {
-        match tokio::time::timeout_at(deadline, finish(client, upstream)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => {
-                let _ = client
-                    .write_all(b"-ERR Invalid Veilway Redis handshake; use no local password\r\n")
-                    .await;
-                Err("client_authentication_failed")
-            }
-            Err(_) => {
-                let _ = client
-                    .write_all(b"-ERR Veilway Redis handshake timed out\r\n")
-                    .await;
-                Err("client_authentication_timeout")
-            }
+        if let Some(hello) = self.hello.take() {
+            tokio::time::timeout_at(deadline, async {
+                upstream.write_all(&hello).await?;
+                upstream.flush().await
+            })
+            .await
+            .map_err(|_| "upstream_timeout")?
+            .map_err(|_| "upstream_transport_error")
+        } else {
+            client
+                .write_all(b"+OK\r\n")
+                .await
+                .map_err(|_| "client_error")
         }
     }
 

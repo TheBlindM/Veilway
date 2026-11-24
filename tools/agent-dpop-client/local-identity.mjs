@@ -40,7 +40,7 @@ export function defaultStateDirectory() {
     "veilway",
   );
 }
-async function windowsAcl(path, create, isDirectory = true) {
+export async function windowsAcl(path, create, isDirectory = true) {
   const script = create
     ? `
     $ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User;

@@ -95,5 +95,5 @@ def orm(port, user, password, ca):
 direct, tunnel, ca = sys.argv[1:]
 for driver in (connector, orm):
     expected = driver(int(direct), "veilway_fixture", os.environ["VEILWAY_TEST_MYSQL_PASSWORD"], ca)
-    assert driver(int(tunnel), "veilway", "", None) == expected
+    assert driver(int(tunnel), "veilway", os.environ["VEILWAY_TEST_TUNNEL_PASSWORD"], None) == expected
     print(f"PASS: {driver.__name__} transactions, session state and typed rows")

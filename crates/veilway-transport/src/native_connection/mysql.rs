@@ -27,6 +27,8 @@ use super::{
 };
 
 const MAX_HANDSHAKE_PACKET: usize = 65536;
+// The local greeting is sent before dialing. Use the common packet formats on
+// both legs, including classic EOF packets and unextended OK packets.
 const SUPPORTED: Flags = Flags::CLIENT_LONG_PASSWORD
     .union(Flags::CLIENT_FOUND_ROWS)
     .union(Flags::CLIENT_LONG_FLAG)
@@ -38,9 +40,7 @@ const SUPPORTED: Flags = Flags::CLIENT_LONG_PASSWORD
     .union(Flags::CLIENT_MULTI_RESULTS)
     .union(Flags::CLIENT_PS_MULTI_RESULTS)
     .union(Flags::CLIENT_PLUGIN_AUTH)
-    .union(Flags::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA)
-    .union(Flags::CLIENT_SESSION_TRACK)
-    .union(Flags::CLIENT_DEPRECATE_EOF);
+    .union(Flags::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA);
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unsupported MySQL handshake")
@@ -159,12 +159,69 @@ impl UpstreamSecurity {
     }
 }
 
+struct LocalLogin {
+    flags: Flags,
+    collation: u8,
+    max_packet: u32,
+    database: Option<Vec<u8>>,
+}
+
+async fn local_login(
+    client: &mut tokio::io::DuplexStream,
+    sequence: &mut u8,
+    verifier: &super::client_auth::ClientVerifier,
+) -> io::Result<LocalLogin> {
+    let mut nonce = [0; 20];
+    getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+    for byte in &mut nonce {
+        if *byte == 0 {
+            *byte = 1;
+        }
+    }
+    let capabilities = SUPPORTED.bits().to_le_bytes();
+    let mut greeting = b"\x0a8.4.0-Veilway\0".to_vec();
+    greeting.extend_from_slice(&0u32.to_le_bytes());
+    greeting.extend_from_slice(&nonce[..8]);
+    greeting.push(0);
+    greeting.extend_from_slice(&capabilities[..2]);
+    greeting.extend_from_slice(&[45, 2, 0]);
+    greeting.extend_from_slice(&capabilities[2..]);
+    greeting.extend_from_slice(&[21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    greeting.extend_from_slice(&nonce[8..]);
+    greeting.extend_from_slice(b"\0caching_sha2_password\0");
+    write_packet(client, sequence, &greeting).await?;
+
+    let mut packet = Zeroizing::new(read_packet(client, sequence).await?);
+    let flags = Flags::from_bits_retain(u32::from_le_bytes(
+        packet
+            .get(..4)
+            .ok_or_else(invalid)?
+            .try_into()
+            .map_err(|_| invalid())?,
+    ));
+    // Connect attributes are optional metadata and are never relayed.
+    packet[..4].copy_from_slice(&(flags - Flags::CLIENT_CONNECT_ATTRS).bits().to_le_bytes());
+    let login: HandshakeResponse = ParseBuf(&packet).parse(()).map_err(|_| invalid())?;
+    if !login
+        .capabilities()
+        .contains(Flags::CLIENT_PROTOCOL_41 | Flags::CLIENT_PLUGIN_AUTH)
+        || !verifier.matches_mysql(login.scramble_buf(), &nonce)
+    {
+        return Err(invalid());
+    }
+    Ok(LocalLogin {
+        flags: login.capabilities() & SUPPORTED,
+        collation: login.collation(),
+        max_packet: u32::from_le_bytes(packet[4..8].try_into().map_err(|_| invalid())?),
+        database: login.db_name().map(<[u8]>::to_vec),
+    })
+}
+
 async fn authenticate(
     target: &Target,
     config: &serde_json::Value,
     identity: Identity,
-    mut client: Option<&mut (impl AsyncRead + AsyncWrite + Unpin)>,
-    client_seq: &mut u8,
+    login: Option<LocalLogin>,
     dialer: &ConnectionDialer,
 ) -> io::Result<Authenticated> {
     let security = UpstreamSecurity::prepare(target, config)?;
@@ -198,59 +255,12 @@ async fn authenticate(
         .database
         .as_ref()
         .map(|name| name.as_bytes().to_vec());
-    if let Some(client) = client.as_mut() {
-        let mut frontend = greeting.clone();
-        let cap_offset = greeting[1..]
-            .iter()
-            .position(|&byte| byte == 0)
-            .map(|offset| offset + 15)
-            .ok_or_else(invalid)?;
-        let parts = available.bits().to_le_bytes();
-        frontend
-            .get_mut(cap_offset..cap_offset + 2)
-            .ok_or_else(invalid)?
-            .copy_from_slice(&parts[..2]);
-        frontend
-            .get_mut(cap_offset + 5..cap_offset + 7)
-            .ok_or_else(invalid)?
-            .copy_from_slice(&parts[2..]);
-        write_packet(*client, client_seq, &frontend).await?;
-        let mut client_response = Zeroizing::new(read_packet(*client, client_seq).await?);
-        // Connect attributes are optional metadata and are never relayed.
-        // Native clients may set the bit even if the greeting omits it.
-        let flags_field: [u8; 4] = client_response
-            .get(..4)
-            .ok_or_else(invalid)?
-            .try_into()
-            .map_err(|_| invalid())?;
-        let login_flags = Flags::from_bits_retain(u32::from_le_bytes(flags_field));
-        client_response[..4].copy_from_slice(
-            &(login_flags - Flags::CLIENT_CONNECT_ATTRS)
-                .bits()
-                .to_le_bytes(),
-        );
-        let login: HandshakeResponse = ParseBuf(&client_response).parse(()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid local MySQL handshake response",
-            )
-        })?;
-        if !matches!(login.scramble_buf(), [] | [0])
-            || !login
-                .capabilities()
-                .contains(Flags::CLIENT_PROTOCOL_41 | Flags::CLIENT_PLUGIN_AUTH)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported local MySQL login",
-            ));
-        }
-        flags = (login.capabilities() & available) | required;
-        collation = login.collation();
-        max_packet = u32::from_le_bytes(client_response[4..8].try_into().map_err(|_| invalid())?);
-        if let Some(requested) = login.db_name() {
-            // The upstream account remains authoritative for database access.
-            database = Some(requested.to_vec());
+    if let Some(login) = login {
+        flags = (login.flags & available) | required;
+        collation = login.collation;
+        max_packet = login.max_packet;
+        if login.database.is_some() {
+            database = login.database;
         }
     }
     flags.set(Flags::CLIENT_CONNECT_WITH_DB, database.is_some());
@@ -361,7 +371,7 @@ impl super::tcp::Protocol for MySql {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"user": "veilway", "password_required": false, "tls": "disabled", "compression": false})
+        serde_json::json!({"user": "veilway", "password_required": true, "tls": "disabled", "compression": false})
     }
 
     async fn check(
@@ -373,8 +383,7 @@ impl super::tcp::Protocol for MySql {
             upstream.target,
             &upstream.application.config,
             identity,
-            None::<&mut tokio::io::DuplexStream>,
-            &mut 0,
+            None,
             upstream.dialer,
         )
         .await
@@ -387,6 +396,9 @@ impl super::tcp::Protocol for MySql {
         client: &mut tokio::io::DuplexStream,
         startup: super::tcp::Startup<'_>,
     ) -> Result<Option<super::tcp::Stream>, veilway_domain::DomainError> {
+        let login = local_login(client, &mut self.sequence, startup.verifier)
+            .await
+            .map_err(|_| super::client_auth::rejected())?;
         let upstream = startup.upstream;
         let identity = super::upstream::identity(upstream.state, upstream.application)
             .await
@@ -395,8 +407,7 @@ impl super::tcp::Protocol for MySql {
             upstream.target,
             &upstream.application.config,
             identity,
-            Some(client),
-            &mut self.sequence,
+            Some(login),
             upstream.dialer,
         )
         .await
@@ -404,8 +415,6 @@ impl super::tcp::Protocol for MySql {
             tracing::debug!(
                 kind = ?error.kind(),
                 phase = match error.to_string().as_str() {
-                    "invalid local MySQL handshake response" => "client_login_decode",
-                    "unsupported local MySQL login" => "client_login_capabilities",
                     "upstream MySQL rejected authentication" => "upstream_authentication",
                     _ => "connection",
                 },
@@ -426,6 +435,9 @@ impl super::tcp::Protocol for MySql {
         _: &mut super::tcp::Stream,
         _: tokio::time::Instant,
     ) -> Result<(), &'static str> {
+        write_packet(client, &mut self.sequence, &[0x01, 0x03])
+            .await
+            .map_err(|_| "client_error")?;
         write_packet(client, &mut self.sequence, &self.response)
             .await
             .map_err(|_| "client_error")
