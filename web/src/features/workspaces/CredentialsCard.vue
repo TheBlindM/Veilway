@@ -301,19 +301,6 @@ async function copyText(text: string, fieldName: string) {
   }
 }
 
-function kindTone(kind: CredentialKind): 'neutral' | 'success' | 'warning' | 'danger' {
-  switch (kind) {
-    case 'password':
-      return 'neutral'
-    case 'keypair':
-      return 'success'
-    case 'token':
-      return 'warning'
-    case 'certificate':
-      return 'danger'
-  }
-}
-
 function kindLabel(kind: CredentialKind): string {
   switch (kind) {
     case 'password':
@@ -324,6 +311,8 @@ function kindLabel(kind: CredentialKind): string {
       return t('Token')
     case 'certificate':
       return t('Certificate')
+    case 'ssh_ca':
+      return t('SSH CA (Vault)')
   }
 }
 
@@ -387,32 +376,35 @@ watch(
         class="flex flex-col gap-3 py-3 sm:flex-row sm:items-start sm:justify-between"
       >
         <div class="min-w-0 space-y-1.5">
-          <div class="flex flex-wrap items-center gap-2">
+          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
             <span class="font-mono text-sm font-semibold text-ink">{{ cred.name }}</span>
-            <BaseTag :tone="kindTone(cred.kind)">{{ kindLabel(cred.kind) }}</BaseTag>
-            <BaseTag :tone="cred.enabled ? 'success' : 'warning'">
+            <span class="text-xs font-medium text-muted">{{ kindLabel(cred.kind) }}</span>
+            <BaseTag dot :tone="cred.enabled ? 'success' : 'warning'">
               {{ t(cred.enabled ? 'Active' : 'Disabled') }}
             </BaseTag>
-            <button
-              type="button"
-              class="inline-flex max-w-full min-w-0 items-center gap-1 truncate rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:text-ink"
-              :title="t('Copy reference: cred_{id}', { id: cred.id })"
-              @click="copyText(`cred_${cred.id}`, `ref-${cred.id}`)"
-            >
-              <span class="truncate">cred_{{ cred.id }}</span>
-              <span v-if="copiedField === `ref-${cred.id}`" class="text-ok font-sans text-[10px]">
-                ({{ t('Copied') }})
-              </span>
-            </button>
           </div>
           <p v-if="cred.description" class="text-xs text-muted">
             {{ cred.description }}
           </p>
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
+          <div
+            class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs tabular-nums text-muted"
+          >
+            <button
+              type="button"
+              class="inline-flex max-w-full min-w-0 items-center gap-1 truncate rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-muted transition-colors duration-150 hover:text-ink"
+              :title="t('Copy reference: cred_{id}', { id: cred.id })"
+              @click="copyText(`cred_${cred.id}`, `ref-${cred.id}`)"
+            >
+              <span class="truncate">cred_{{ cred.id }}</span>
+              <span v-if="copiedField === `ref-${cred.id}`" class="font-sans text-xs text-ok">
+                ({{ t('Copied') }})
+              </span>
+            </button>
+            <span aria-hidden="true">·</span>
             <span>{{ t('Created by:') }} {{ principalLabel(cred.created_by, memberNames) }}</span>
-            <span>·</span>
+            <span aria-hidden="true">·</span>
             <span>{{ t('Created:') }} {{ formatDateTime(cred.created_at) }}</span>
-            <span>·</span>
+            <span aria-hidden="true">·</span>
             <span>
               {{
                 t(cred.referenced_count === 1 ? '{count} reference' : '{count} references', {
@@ -423,7 +415,7 @@ watch(
           </div>
         </div>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-2 sm:mt-0">
+        <div class="flex shrink-0 flex-wrap items-center gap-1 sm:mt-0">
           <BaseButton size="sm" variant="ghost" @click="openUsageModal(cred)">{{
             t('Usage')
           }}</BaseButton>
@@ -444,7 +436,8 @@ watch(
           </BaseButton>
           <BaseButton
             size="sm"
-            variant="danger"
+            variant="ghost"
+            class="hover:!bg-danger/10 hover:!text-danger"
             v-if="
               ownsWorkspace ||
               (canEditWorkspace &&
@@ -530,7 +523,7 @@ watch(
               class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm"
             >
               <p class="text-ink">{{ dependent.name }}</p>
-              <p class="mt-0.5 font-mono text-[11px] text-muted">{{ dependent.type_id }}</p>
+              <p class="mt-0.5 font-mono text-xs text-muted">{{ dependent.type_id }}</p>
               <p v-if="dependent.shared_spaces?.length" class="mt-1 text-xs text-muted">
                 {{ t('Shared into') }}: {{ dependent.shared_spaces.join(', ') }}
               </p>

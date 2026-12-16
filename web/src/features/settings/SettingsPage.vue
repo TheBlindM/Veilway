@@ -10,6 +10,7 @@ import { useTheme } from '../../lib/theme'
 import { authState } from '../../lib/auth-session'
 import { api } from '../../lib/api'
 import { RouterLink } from 'vue-router'
+import SecretBackendsCard from './SecretBackendsCard.vue'
 
 const { preference, resolved, setTheme } = useTheme()
 const themeGroup = useId()
@@ -35,7 +36,12 @@ const sections = computed(() => [
   { id: 'settings-account', label: 'Account security' },
   { id: 'settings-appearance', label: 'Appearance' },
   { id: 'settings-language', label: 'Language' },
-  ...(isAdmin.value ? [{ id: 'settings-platform', label: 'Platform settings' }] : []),
+  ...(isAdmin.value
+    ? [
+        { id: 'settings-secret-backends', label: 'Secret backends' },
+        { id: 'settings-platform', label: 'Platform settings' },
+      ]
+    : []),
 ])
 
 async function fetchSettings() {
@@ -150,7 +156,7 @@ onBeforeUnmount(() => sectionObserver?.disconnect())
                   aria-hidden="true"
                 >
                   <span class="theme-preview-sidebar space-y-2 p-1.5"
-                    ><span class="block h-1.5 w-2/3 rounded bg-[#7696f5]" /><span
+                    ><span class="block h-1.5 w-2/3 rounded bg-[var(--color-ink)]" /><span
                       class="block h-1 rounded bg-[var(--preview-ink)]" /><span
                       class="block h-1 w-2/3 rounded bg-[var(--preview-ink)]"
                   /></span>
@@ -193,6 +199,7 @@ onBeforeUnmount(() => sectionObserver?.disconnect())
         <BaseCard id="settings-language" :title="t('Language')">
           <LocaleSwitcher />
         </BaseCard>
+        <SecretBackendsCard v-if="isAdmin" />
         <BaseCard v-if="isAdmin" id="settings-platform" :title="t('User registration')">
           <div class="space-y-4">
             <BaseSwitch

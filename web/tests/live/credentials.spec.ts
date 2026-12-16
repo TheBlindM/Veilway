@@ -101,7 +101,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     const id: string = summaries[0].id
     expect(JSON.stringify(summaries)).not.toContain(password)
     expect(await readFile(join(directory, 'gateway.db'), 'utf8')).not.toContain(password)
-    expect((await stat(join(directory, '.veilway/master.key'))).mode & 0o777).toBe(0o600)
+    await expect(stat(join(directory, '.veilway/master.key'))).rejects.toThrow()
     // Bind two distinct nodes to the same credential, then validate reference protection.
     for (const name of ['node-one', 'node-two']) {
       expect(

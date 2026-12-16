@@ -482,3 +482,80 @@ it('clears an abandoned secret form and ignores a late create response after swi
   expect((wrapper.get('input[type="password"]').element as HTMLInputElement).value).toBe('')
   wrapper.unmount()
 })
+
+it('creates a Vault SSH CA credential using configured backend summaries', async () => {
+  let postBody: Record<string, unknown> | null = null
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/workspaces/test-space/credentials') {
+        if (init?.method === 'POST') {
+          postBody = JSON.parse(String(init.body))
+          return json(
+            {
+              id: '01931234-5678-7000-8000-000000000099',
+              name: 'vault-ssh-deploy',
+              kind: 'ssh_ca',
+              description: '5m Vault SSH CA',
+              enabled: true,
+              referenced_count: 0,
+              created_by: 'user:admin',
+              created_at: '2026-10-10T12:00:00Z',
+              updated_at: '2026-10-10T12:00:00Z',
+            },
+            201,
+          )
+        }
+        return json(sampleCredentials)
+      }
+      if (path === '/api/v1/secret-backends/summary') {
+        return json([
+          {
+            id: '01931234-5678-7000-8000-000000000055',
+            name: 'vault-prod',
+            backend_type: 'vault',
+          },
+        ])
+      }
+      return json([], 404)
+    }),
+  )
+
+  const wrapper = mountCredentials('test-space')
+  await flushPromises()
+  await wrapper
+    .findAll('button')
+    .find((b) => b.text() === 'New credential')!
+    .trigger('click')
+
+  const sshCaRadio = wrapper
+    .findAll('input[type="radio"]')
+    .find((r) => (r.element as HTMLInputElement).value === 'ssh_ca')
+  await sshCaRadio!.setValue(true)
+  await flushPromises()
+
+  await wrapper
+    .get('input[placeholder="For example, production login"]')
+    .setValue('vault-ssh-deploy')
+  await wrapper.get('input[placeholder="deploy"]').setValue('ops-role')
+  await wrapper
+    .get('input[placeholder="SHA256:..."]')
+    .setValue('SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU')
+  await wrapper.get('form').trigger('submit.prevent')
+  await flushPromises()
+
+  expect(postBody).toEqual({
+    name: 'vault-ssh-deploy',
+    kind: 'ssh_ca',
+    description: undefined,
+    data: {
+      type: 'ssh_ca',
+      backend: 'vault-prod',
+      mount: 'ssh',
+      role: 'ops-role',
+      ca_key_sha256: 'SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU',
+    },
+  })
+  expect(wrapper.text()).toContain('vault-ssh-deploy')
+  expect(wrapper.text()).toContain('SSH CA (Vault)')
+})

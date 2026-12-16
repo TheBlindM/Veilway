@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { api, ApiError, type CredentialSummary, type CredentialKind } from '../../lib/api'
+import {
+  api,
+  ApiError,
+  type CredentialSummary,
+  type CredentialKind,
+  type SecretBackendSummary,
+} from '../../lib/api'
 import { t } from '../../lib/i18n'
 import { personalWorkspace } from '../../app/workspace'
 import { authState } from '../../lib/auth-session'
@@ -23,7 +29,7 @@ const props = withDefaults(
   }>(),
   {
     editing: null,
-    acceptedKinds: () => ['password', 'keypair', 'token', 'certificate'],
+    acceptedKinds: () => ['password', 'keypair', 'token', 'certificate', 'ssh_ca'],
     initialName: '',
     initialUsername: '',
     submitLabel: 'Create',
@@ -56,12 +62,20 @@ const formClientCert = ref('')
 const formCertPrivateKey = ref('')
 const formCaCert = ref('')
 
+// Dynamic SSH CA (Vault / OpenBao) fields
+const formSshCaBackend = ref('')
+const formSshCaMount = ref('ssh')
+const formSshCaRole = ref('')
+const formSshCaPin = ref('')
+const secretBackends = ref<SecretBackendSummary[]>([])
+
 const kindOptions = computed(() =>
   [
     { value: 'password', label: t('Password') },
     { value: 'keypair', label: t('Keypair') },
     { value: 'token', label: t('Token') },
     { value: 'certificate', label: t('Certificate') },
+    { value: 'ssh_ca', label: t('SSH CA (Vault)') },
   ].filter((option) => props.acceptedKinds.includes(option.value as CredentialKind)),
 )
 
@@ -78,8 +92,30 @@ function resetCreateForm() {
   formClientCert.value = ''
   formCertPrivateKey.value = ''
   formCaCert.value = ''
+  formSshCaBackend.value = secretBackends.value[0]?.name ?? ''
+  formSshCaMount.value = 'ssh'
+  formSshCaRole.value = ''
+  formSshCaPin.value = ''
   createError.value = ''
 }
+
+async function loadBackendSummaries() {
+  if (!open.value || formKind.value !== 'ssh_ca') return
+  const list = await api.listSecretBackendSummaries().catch(() => [])
+  secretBackends.value = list
+  if (!formSshCaBackend.value.trim() && list.length > 0) {
+    formSshCaBackend.value = list[0].name
+  }
+}
+
+watch(
+  () => [open.value, formKind.value] as const,
+  ([isOpen, kind]) => {
+    if (isOpen && kind === 'ssh_ca') {
+      void loadBackendSummaries()
+    }
+  },
+)
 
 watch(
   () => [open.value, props.slug, props.editing] as const,
@@ -159,6 +195,18 @@ async function handleCreate() {
       client_cert: formClientCert.value.trim(),
       private_key: formCertPrivateKey.value.trim(),
       ca_cert: formCaCert.value.trim() || undefined,
+    }
+  } else if (writeMaterial && formKind.value === 'ssh_ca') {
+    if (!formSshCaBackend.value.trim() || !formSshCaRole.value.trim()) {
+      createError.value = t('Secret backend and SSH CA role are required.')
+      return
+    }
+    data = {
+      type: 'ssh_ca',
+      backend: formSshCaBackend.value.trim(),
+      mount: formSshCaMount.value.trim() || 'ssh',
+      role: formSshCaRole.value.trim(),
+      ca_key_sha256: formSshCaPin.value.trim() || undefined,
     }
   }
 
@@ -271,6 +319,7 @@ async function handleCreate() {
               :label="t('Password')"
               type="password"
               placeholder="••••••••••••"
+              :hint="t('Supports Vault references: secret://backend/mount/path#field')"
               required
             />
           </template>
@@ -311,6 +360,7 @@ async function handleCreate() {
               :label="t('Token secret')"
               type="password"
               placeholder="ghp_xxxxxxxxxxxx"
+              :hint="t('Supports Vault references: secret://backend/mount/path#field')"
               required
             />
           </template>
@@ -347,6 +397,64 @@ async function handleCreate() {
               :label="t('CA certificate (optional)')"
               placeholder="-----BEGIN CERTIFICATE-----&#10;..."
               :rows="3"
+            />
+          </template>
+
+          <!-- Dynamic SSH CA (Vault / OpenBao) Fields -->
+          <template v-else-if="formKind === 'ssh_ca'">
+            <p class="rounded-lg border border-line bg-surface-2 p-3 text-xs text-muted">
+              {{
+                t(
+                  'No SSH private key is stored. Each connection generates an ephemeral Ed25519 key in memory and signs a 5-minute user certificate via Vault / OpenBao.',
+                )
+              }}
+            </p>
+            <div v-if="secretBackends.length > 0" class="flex flex-wrap items-center gap-1.5">
+              <span class="text-xs text-muted">{{ t('Configured backends:') }}</span>
+              <button
+                v-for="backend in secretBackends"
+                :key="backend.id"
+                type="button"
+                class="rounded-md border px-2 py-0.5 text-xs font-medium transition"
+                :class="
+                  formSshCaBackend === backend.name
+                    ? 'border-accent bg-accent-dim text-accent'
+                    : 'border-line bg-surface-1 text-ink hover:bg-surface-2'
+                "
+                @click="formSshCaBackend = backend.name"
+              >
+                {{ backend.name }} ({{ backend.backend_type }})
+              </button>
+            </div>
+            <BaseInput
+              v-model="formSshCaBackend"
+              :label="t('Secret backend name')"
+              placeholder="vault-prod"
+              required
+            />
+            <div class="grid gap-3 sm:grid-cols-2">
+              <BaseInput
+                v-model="formSshCaMount"
+                :label="t('SSH secrets engine mount')"
+                placeholder="ssh"
+                required
+              />
+              <BaseInput
+                v-model="formSshCaRole"
+                :label="t('SSH CA signing role')"
+                placeholder="deploy"
+                required
+              />
+            </div>
+            <BaseInput
+              v-model="formSshCaPin"
+              :label="t('Expected CA public key SHA256 (optional)')"
+              placeholder="SHA256:..."
+              :hint="
+                t(
+                  'Pin the signing CA fingerprint so certificates from an unexpected issuer are rejected locally.',
+                )
+              "
             />
           </template>
         </template>
