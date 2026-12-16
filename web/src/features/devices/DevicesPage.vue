@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   currentWorkspace,
   personalWorkspace,
@@ -9,21 +10,24 @@ import {
 import { api, ApiError, type Installation, type DeviceRuntimeSession } from '../../lib/api'
 import { authState } from '../../lib/auth-session'
 import { t, formatDateTime } from '../../lib/i18n'
-import { principalLabel, shortId } from '../../lib/principal'
+import { shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
-import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
+import DeviceCard from './DeviceCard.vue'
+
+const router = useRouter()
 const deviceWorkspace = computed(() =>
   authState.mode === 'local' ? personalWorkspace.value : currentWorkspace.value,
 )
 const devices = ref<Installation[]>([]),
   sessions = ref<DeviceRuntimeSession[]>([]),
   memberNames = ref<Record<string, string>>({})
+const quickPairCode = ref('')
 const loading = ref(false),
   busy = ref(false),
   error = ref(''),
@@ -49,14 +53,35 @@ const revokeOpen = computed({
 })
 let generation = 0,
   detailGeneration = 0
-function expired(device: Installation) {
-  return device.expires_at !== null && device.expires_at * 1000 <= Date.now()
-}
+const deviceGroups = computed(() => {
+  const active: Installation[] = []
+  const history: Installation[] = []
+  const now = Date.now() / 1000
+  for (const device of devices.value) {
+    if (device.status === 'revoked' || (device.expires_at !== null && device.expires_at <= now)) {
+      history.push(device)
+    } else {
+      active.push(device)
+    }
+  }
+  return { active, history }
+})
 function canRevoke(device: Installation) {
   return authState.mode !== 'local' || device.owner_user_id === authState.user?.subject
 }
 const time = (value: number | null) =>
   value === null ? t('Never') : formatDateTime(new Date(value * 1000).toISOString())
+
+function submitQuickPair() {
+  const cleaned = quickPairCode.value.trim().toUpperCase()
+  if (!cleaned) {
+    void router.push('/device')
+    return
+  }
+  quickPairCode.value = ''
+  void router.push({ path: '/device', hash: `#code=${cleaned}` })
+}
+
 async function load() {
   const workspace = deviceWorkspace.value,
     version = ++generation
@@ -165,6 +190,35 @@ async function revoke() {
         </RouterLink>
       </template>
     </BasePageHeader>
+
+    <!-- Inline Quick-Pair Bar when devices exist (saves a full page hop) -->
+    <form
+      v-if="deviceWorkspace && devices.length && !loading"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-1 px-5 py-3.5"
+      @submit.prevent="submitQuickPair"
+    >
+      <div class="min-w-0">
+        <p class="text-sm font-semibold text-ink">{{ t('Quick-approve a pairing request') }}</p>
+        <p class="mt-0.5 text-xs text-muted">
+          {{ t('Paste the 8-character pairing code shown in your Agent terminal.') }}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          v-model="quickPairCode"
+          type="text"
+          maxlength="16"
+          autocomplete="off"
+          placeholder="ABCD-1234"
+          :aria-label="t('Pairing code')"
+          class="base-input h-9 w-36 rounded-lg border border-line bg-surface-2 px-3 font-mono text-sm tracking-wider"
+        />
+        <BaseButton type="submit" size="sm" :disabled="!quickPairCode.trim()">
+          {{ t('Review request') }}
+        </BaseButton>
+      </div>
+    </form>
+
     <BaseFeedback v-if="notice" class="mb-4">{{ t(notice) }}</BaseFeedback>
     <BaseFeedback v-if="error || listError || workspaceState.error" class="mb-4" tone="danger">
       {{ t(error || listError || workspaceState.error) }}
@@ -198,84 +252,51 @@ async function revoke() {
         to="/agents"
         class="console-action-link console-action-link--primary mt-2"
       >
-        <BaseIcon name="monitor" :size="16" />{{ t('MCP configuration') }}
+        <BaseIcon name="terminal" :size="16" />{{ t('MCP configuration') }}
       </RouterLink>
     </EmptyState>
-    <div v-if="devices.length && !loading" class="card-grid">
-      <article
-        v-for="device in devices"
-        :key="device.id"
-        class="rounded-xl border border-line bg-surface-1 p-5"
-      >
-        <div class="flex justify-between gap-3">
-          <div class="min-w-0">
-            <h2 class="card-title">{{ device.device_name }}</h2>
-            <p class="mt-1 text-xs text-muted">{{ device.client_name }}</p>
+    <template v-if="!loading && !workspaceState.loading">
+      <div v-if="deviceGroups.active.length" class="card-grid">
+        <DeviceCard
+          v-for="device in deviceGroups.active"
+          :key="device.id"
+          :device="device"
+          :member-names="memberNames"
+          :busy="busy"
+          :can-revoke="canRevoke(device)"
+          @details="manage(device)"
+          @revoke="revoking = device"
+        />
+      </div>
+      <EmptyState
+        v-else-if="deviceGroups.history.length && !listError && !workspaceState.error"
+        icon="shield"
+        :title="t('No active devices')"
+      />
+      <details v-if="deviceGroups.history.length" class="console-disclosure mt-5 bg-surface-1">
+        <summary>
+          {{ t('Registration history ({count})', { count: deviceGroups.history.length }) }}
+          <BaseIcon name="chevron" :size="14" class="disclosure-chevron" />
+        </summary>
+        <div class="disclosure-content">
+          <div class="card-grid">
+            <DeviceCard
+              v-for="device in deviceGroups.history"
+              :key="device.id"
+              :device="device"
+              :member-names="memberNames"
+              :busy="busy"
+              historical
+              @details="manage(device)"
+            />
           </div>
-          <BaseTag :tone="device.status === 'revoked' || expired(device) ? 'neutral' : 'success'">
-            {{
-              t(
-                device.status === 'revoked'
-                  ? 'Revoked'
-                  : expired(device)
-                    ? 'Expired'
-                    : 'Registered',
-              )
-            }}
-          </BaseTag>
         </div>
-        <dl class="my-5 grid grid-cols-[auto_1fr] gap-x-5 gap-y-2 text-xs">
-          <dt class="text-muted">{{ t('Approved by') }}</dt>
-          <dd class="truncate" :title="device.approved_by.subject">
-            {{
-              principalLabel(
-                device.approved_by.issuer === 'veilway:bootstrap'
-                  ? 'bootstrap'
-                  : device.approved_by.subject,
-                memberNames,
-              )
-            }}
-          </dd>
-          <dt class="text-muted">{{ t('Created') }}</dt>
-          <dd>{{ time(device.created_at) }}</dd>
-          <dt class="text-muted">{{ t('Last seen') }}</dt>
-          <dd>{{ time(device.last_seen_at) }}</dd>
-          <dt class="text-muted">{{ t('Access lifetime') }}</dt>
-          <dd>{{ device.expires_at === null ? t('Until revoked') : time(device.expires_at) }}</dd>
-          <dt class="text-muted">{{ t('Applications') }}</dt>
-          <dd>
-            {{
-              t(
-                authState.mode === 'local'
-                  ? 'Applications available to this account'
-                  : 'All applications in this space',
-              )
-            }}
-          </dd>
-        </dl>
-        <p class="mb-4 flex items-center gap-1.5 text-[11px] text-muted">
-          <span>{{ t('Device ID') }}</span>
-          <code class="font-mono" :title="device.id">{{ shortId(device.id) }}</code>
-        </p>
-        <div class="flex flex-wrap gap-3 border-t border-line pt-3">
-          <BaseButton size="sm" variant="secondary" :disabled="busy" @click="manage(device)">{{
-            t('Device details')
-          }}</BaseButton
-          ><BaseButton
-            v-if="canRevoke(device) && device.status === 'active' && !expired(device)"
-            size="sm"
-            variant="ghost"
-            :disabled="busy"
-            @click="revoking = device"
-            >{{ t('Revoke') }}</BaseButton
-          >
-        </div>
-      </article>
-    </div>
+      </details>
+    </template>
     <BaseModal
       v-model="detailOpen"
+      variant="drawer"
       :title="editing?.device_name || t('Device details')"
-      size="xl"
       :scroll-body="false"
     >
       <template v-if="editing"
@@ -299,7 +320,7 @@ async function revoke() {
           <ul class="min-h-0 divide-y divide-line overflow-y-auto overscroll-contain pr-1.5">
             <li v-for="run in sessions" :key="run.id" class="py-3 text-xs">
               <strong>{{ run.client_type }}</strong
-              ><span class="float-right text-muted"
+              ><span class="float-right tabular-nums text-muted"
                 >{{ t(run.ended_at === null ? 'Last activity' : 'Ended') }}
                 {{ time(run.ended_at || run.last_seen_at) }}</span
               >

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { workspaceRoleLabel } from '../../lib/workspace-role'
 import { t, formatDateTime } from '../../lib/i18n'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   api,
   describeApiError,
@@ -61,6 +61,8 @@ const requestQuery = ref('')
 const deciding = ref('')
 
 const copied = ref('')
+let loadGeneration = 0
+let copyTimer: ReturnType<typeof setTimeout> | undefined
 
 const currentUserId = computed(() => authState.user?.id || authState.user?.subject || '')
 const isOwner = computed(() => {
@@ -137,6 +139,11 @@ function syncForms() {
 }
 
 watch(open, (value) => {
+  loadGeneration++
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = undefined
+  }
   if (!value) return
   tab.value = 'basic'
   error.value = ''
@@ -151,29 +158,40 @@ watch(open, (value) => {
   void loadData()
 })
 
+onBeforeUnmount(() => {
+  loadGeneration++
+  if (copyTimer) clearTimeout(copyTimer)
+})
+
 async function loadData() {
-  if (!props.slug || !open.value) return
+  const slug = props.slug
+  if (!slug || !open.value) return
+  const version = ++loadGeneration
   loading.value = true
   error.value = ''
   try {
-    members.value = await api.listWorkspaceMembers(props.slug)
+    const loadedMembers = await api.listWorkspaceMembers(slug)
+    if (version !== loadGeneration) return
+    members.value = loadedMembers
     if (!isOwner.value) {
       tab.value = 'members'
       return
     }
     const [storedProfile, storedSettings, pending] = await Promise.all([
-      api.getWorkspaceProfile(props.slug),
-      api.getJoinSettings(props.slug),
-      api.listJoinRequests(props.slug).catch(() => []),
+      api.getWorkspaceProfile(slug),
+      api.getJoinSettings(slug),
+      api.listJoinRequests(slug).catch(() => []),
     ])
+    if (version !== loadGeneration) return
     profile.value = storedProfile
     settings.value = storedSettings
     requests.value = pending
     syncForms()
   } catch (cause) {
-    error.value = describeApiError(cause, 'Failed to load shared space settings')
+    if (version === loadGeneration)
+      error.value = describeApiError(cause, 'Failed to load shared space settings')
   } finally {
-    loading.value = false
+    if (version === loadGeneration) loading.value = false
   }
 }
 
@@ -237,8 +255,10 @@ async function copy(value: string, key: string) {
   try {
     await navigator.clipboard.writeText(value)
     copied.value = key
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
       if (copied.value === key) copied.value = ''
+      copyTimer = undefined
     }, 2500)
   } catch {
     /* clipboard might be restricted */

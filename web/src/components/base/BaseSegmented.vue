@@ -29,7 +29,7 @@ const id = useId()
           :disabled="option.disabled"
         />
         <span
-          class="pointer-events-none block rounded-md px-4 py-2 text-sm text-muted transition peer-checked:bg-surface-1 peer-checked:text-accent peer-checked:shadow-sm peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
+          class="pointer-events-none block rounded-md px-4 py-2 text-sm text-muted transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] peer-checked:bg-surface-1 peer-checked:font-medium peer-checked:text-accent peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent"
           >{{ option.label }}</span
         >
       </label>

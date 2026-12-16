@@ -66,16 +66,34 @@ export function connectionDiagnostic(cause: unknown): ConnectionDiagnostic {
       ? connection.jump
       : undefined
   const message = error?.message || t('Connection check failed.')
-  let label = stage ? t(stages[stage][0]) : localizeDiagnostic(message).label
+  const specificConnect =
+    stage === 'connect' && /connection refused/i.test(message)
+      ? ([
+          'The target port refused the connection.',
+          'The host is online, but nothing is listening on this port (or a firewall actively rejected it). Check the port number and target service.',
+        ] as const)
+      : stage === 'connect' && /network or host is unreachable/i.test(message)
+        ? ([
+            'No route to the target host.',
+            'The gateway network cannot route to this address. Check the IP address or configure a proxy / SSH jump host.',
+          ] as const)
+        : undefined
+  let label = specificConnect
+    ? t(specificConnect[0])
+    : stage
+      ? t(stages[stage][0])
+      : localizeDiagnostic(message).label
   if (jump) label = t('SSH jump {number} · {reason}', { number: jump, reason: label })
   return {
     label,
     advice:
       error?.code === 'CREDENTIAL_DISABLED'
         ? t('Enable the credential or select an enabled credential, then try again.')
-        : stage
-          ? t(stages[stage][1])
-          : t('Check the connection settings and try again.'),
+        : specificConnect
+          ? t(specificConnect[1])
+          : stage
+            ? t(stages[stage][1])
+            : t('Check the connection settings and try again.'),
     technical: message,
     requestId: error?.requestId,
     stage,

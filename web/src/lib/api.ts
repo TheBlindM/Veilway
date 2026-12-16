@@ -191,6 +191,10 @@ export interface ExecutionLogPolicy {
   retention_days: number
   max_body_bytes: number
   minimum_role: 'owner' | 'editor' | 'member'
+  record_protocol_activity?: boolean
+  record_terminal_output?: boolean
+  backpressure_mode?: 'best_effort' | 'strict'
+  max_summary_bytes?: number
 }
 export interface ExecutionLogContent {
   input: { text: string; truncated: boolean }
@@ -198,10 +202,171 @@ export interface ExecutionLogContent {
   redacted: boolean
   expires_at: number
 }
+export interface SessionRecordingSummary {
+  id: string
+  session_id: string
+  kind: 'activity' | 'terminal'
+  channel_label?: string | null
+  format: string
+  size_bytes: number
+  item_count: number
+  duration_ms: number
+  started_at: string
+  ended_at?: string | null
+  expires_at: number
+}
+export type SessionActivityPayload =
+  | {
+      kind: 'mysql_query'
+      sql: string
+      truncated: boolean
+      database?: string | null
+      status: string
+      affected_rows?: number | null
+      error_code?: number | null
+      error_message?: string | null
+      latency_ms?: number | null
+    }
+  | {
+      kind: 'mysql_init_db'
+      database: string
+      status: string
+      error_code?: number | null
+      latency_ms?: number | null
+    }
+  | {
+      kind: 'mysql_stmt_prepare'
+      stmt_id?: number | null
+      sql: string
+      truncated: boolean
+      status: string
+      error_code?: number | null
+      latency_ms?: number | null
+    }
+  | {
+      kind: 'mysql_stmt_execute'
+      stmt_id: number
+      sql?: string | null
+      truncated: boolean
+      status: string
+      affected_rows?: number | null
+      error_code?: number | null
+      error_message?: string | null
+      latency_ms?: number | null
+    }
+  | { kind: 'mysql_stmt_close'; stmt_id: number }
+  | { kind: 'mysql_reset_connection'; status: string; latency_ms?: number | null }
+  | {
+      kind: 'postgres_query'
+      sql: string
+      truncated: boolean
+      status: string
+      command_tag?: string | null
+      error_code?: string | null
+      error_message?: string | null
+      latency_ms?: number | null
+    }
+  | { kind: 'postgres_parse'; statement_name: string; sql: string; truncated: boolean }
+  | {
+      kind: 'postgres_execute'
+      portal_name: string
+      statement_name?: string | null
+      sql?: string | null
+      truncated: boolean
+      status: string
+      command_tag?: string | null
+      error_code?: string | null
+      error_message?: string | null
+      latency_ms?: number | null
+    }
+  | { kind: 'postgres_close'; target_kind: string; name: string }
+  | {
+      kind: 'redis_command'
+      command: string
+      key?: string | null
+      arg_count: number
+      preview: string
+      redacted: boolean
+      truncated: boolean
+      status: string
+      error_message?: string | null
+      latency_ms?: number | null
+    }
+  | {
+      kind: 'http_request'
+      method: string
+      path: string
+      route_id: string
+      authentication: string
+      status?: number | null
+      outcome: string
+      bytes_in: number
+      bytes_out: number
+      latency_ms: number
+    }
+  | {
+      kind: 'ssh_exec'
+      channel_id: number
+      command: string
+      truncated: boolean
+      pty: boolean
+      exit_status?: number | null
+      exit_signal?: string | null
+      bytes_out: number
+      latency_ms: number
+    }
+  | {
+      kind: 'ssh_shell'
+      channel_id: number
+      recording_id?: string | null
+      term: string
+      cols: number
+      rows: number
+      exit_status?: number | null
+      exit_signal?: string | null
+      duration_ms: number
+    }
+  | {
+      kind: 'ssh_subsystem'
+      channel_id: number
+      name: string
+      exit_status?: number | null
+      exit_signal?: string | null
+      duration_ms: number
+    }
+  | { kind: 'ssh_forwarding'; direction: string; destination: string }
+  | { kind: 'observer_degraded'; reason: string }
+
+export type SessionActivityEvent = {
+  seq: number
+  occurred_at_ms: number
+  protocol: string
+} & SessionActivityPayload
+
+export interface SessionActivitiesPage {
+  session_id: string
+  total: number
+  offset: number
+  limit: number
+  expires_at: number | null
+  events: SessionActivityEvent[]
+}
+
+export type TerminalFrame =
+  | { type: 'header'; cols: number; rows: number; term: string; timestamp: number }
+  | { type: 'output'; t: number; stream: number; data: string }
+  | { type: 'resize'; t: number; cols: number; rows: number }
+
+export interface TerminalRecordingPayload {
+  recording: SessionRecordingSummary
+  frames: TerminalFrame[]
+}
+
 export interface ConnectionAuditRecord {
   context: AuditContext & {
     connection: NativeConnectionAuditContext
   }
+  protocol?: string
   device_id: string
   started_at: string
   established_at: string | null
@@ -210,7 +375,13 @@ export interface ConnectionAuditRecord {
   duration_ms: number | null
   bytes_in: number | null
   bytes_out: number | null
-  status: 'closed' | 'failed' | 'end_unknown'
+  status: 'active' | 'closed' | 'failed' | 'end_unknown'
+  activity_count?: number
+  dropped_events?: number
+  observer_degraded?: boolean
+  has_recording?: boolean
+  recording_bytes?: number
+  recordings?: SessionRecordingSummary[]
 }
 
 export interface AuditEvent {
@@ -282,6 +453,7 @@ export interface SshConsoleState {
   check_status: 'never' | 'passed' | 'failed'
   fingerprint: string
   checked_at: number | null
+  latency_ms?: number
   error: string | null
 }
 export interface SshConsoleApplication extends SshTarget {
@@ -410,7 +582,13 @@ export interface ApplicationTypeView {
 
 export type ApplicationConnectionState =
   | { state: 'draft' }
-  | { state: 'connected'; checked_config_version: number; checked_at: string; message?: string }
+  | {
+      state: 'connected'
+      checked_config_version: number
+      checked_at: string
+      latency_ms?: number
+      message?: string
+    }
   | {
       state: 'failed'
       checked_config_version: number
@@ -470,8 +648,12 @@ export interface AgentRuntimeSettings {
   public_origin: string
   audience: string
   runtime_package_url: string
+  launcher_package_url?: string
   runtime_version: string
   export_ready: boolean
+  ca_cert_pem?: string
+  ca_cert_sha256?: string
+  ca_cert_url?: string
 }
 export interface DeviceApprover {
   issuer: string
@@ -530,7 +712,69 @@ export interface CreateSshTargetInput {
   description?: string
 }
 
-export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate'
+export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca'
+
+export type SecretBackendType = 'vault' | 'openbao'
+
+export type VaultAuthConfig =
+  | {
+      method: 'token'
+      token?: string
+    }
+  | {
+      method: 'approle'
+      role_id: string
+      secret_id?: string
+      mount?: string
+    }
+  | {
+      method: 'kubernetes'
+      role: string
+      mount?: string
+    }
+
+export interface SecretBackend {
+  id: string
+  name: string
+  backend_type: SecretBackendType
+  address: string
+  namespace?: string | null
+  auth: VaultAuthConfig
+  ca_cert_pem?: string | null
+  tls_skip_verify: boolean
+  allowed_paths: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface SecretBackendSummary {
+  id: string
+  name: string
+  backend_type: SecretBackendType
+}
+
+export interface SecretBackendInput {
+  name: string
+  backend_type: SecretBackendType
+  address: string
+  namespace?: string | null
+  auth: VaultAuthConfig
+  ca_cert_pem?: string | null
+  tls_skip_verify?: boolean
+  allowed_paths?: string[]
+}
+
+export interface SecretBackendHealth {
+  healthy: boolean
+  error?: string
+}
+
+export interface SecretRefTestResult {
+  ok: boolean
+  backend: string
+  field: string
+  non_empty: boolean
+}
 
 export interface CredentialSummary {
   material_owner_id?: string | null
@@ -581,6 +825,13 @@ export type CredentialData =
       private_key: string
       ca_cert?: string
     }
+  | {
+      type: 'ssh_ca'
+      backend: string
+      mount?: string
+      role: string
+      ca_key_sha256?: string
+    }
 
 export interface CreateCredentialInput {
   name: string
@@ -595,12 +846,18 @@ export interface UpdateCredentialInput {
   data?: Record<string, unknown>
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const authentication = captureAuthentication(method)
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
     redirect: 'error',
+    ...(signal ? { signal } : {}),
     headers: {
       'content-type': 'application/json',
       ...authentication.headers,
@@ -648,6 +905,27 @@ export const api = {
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))}`,
     ),
+  getConnectionSession: (slug: string, id: string) =>
+    request<ConnectionAuditRecord>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(id)}`,
+    ),
+  listConnectionSessionActivities: (
+    slug: string,
+    id: string,
+    filter: { offset?: number; limit?: number } = {},
+  ) =>
+    request<SessionActivitiesPage>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(id)}/activities?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))}`,
+    ),
+  getTerminalRecording: (slug: string, sessionId: string, recordingId: string) =>
+    request<TerminalRecordingPayload>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}`,
+    ),
+  terminalRecordingCastUrl: (slug: string, sessionId: string, recordingId: string) =>
+    `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}/cast`,
   listFilteredAuditEvents: (slug: string, filter: Record<string, string | number>) =>
     request<{ events: AuditEvent[]; total: number }>(
       'GET',
@@ -678,22 +956,11 @@ export const api = {
     ),
 
   listSshTargets: (slug: string) =>
-    request<SshTarget[]>('GET', `/api/v1/workspaces/${slug}/ssh-targets`),
+    request<SshTarget[]>('GET', `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets`),
   listSshConsoleApplications: (slug: string) =>
     request<SshConsoleApplication[]>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-console`,
-    ),
-  checkSshApplication: (
-    slug: string,
-    name: string,
-    expected_version?: number,
-    replace_host_trust = false,
-  ) =>
-    request<SshConsoleState>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets/${encodeURIComponent(name)}/check`,
-      { expected_version, replace_host_trust },
     ),
   listConfigurationEvents: (slug: string, limit = 20, offset = 0) =>
     request<{ events: ConfigurationEvent[]; total: number }>(
@@ -704,6 +971,13 @@ export const api = {
     request<ApplicationSummary[]>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications`,
+    ),
+  measureApplicationLatencies: (slug: string, ids: string[], signal: AbortSignal) =>
+    request<Record<string, number | null>>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/latencies`,
+      { ids },
+      signal,
     ),
   listApplicationGroups: (slug: string) =>
     request<ApplicationGroupSummary[]>(
@@ -1026,4 +1300,23 @@ export const api = {
   getSystemSettings: () => request<SystemSettings>('GET', '/api/v1/settings'),
   updateSystemSettings: (data: SystemSettings) =>
     request<SystemSettings>('PUT', '/api/v1/settings', data),
+  listSecretBackends: () => request<SecretBackend[]>('GET', '/api/v1/secret-backends'),
+  listSecretBackendSummaries: () =>
+    request<SecretBackendSummary[]>('GET', '/api/v1/secret-backends/summary'),
+  getSecretBackend: (id: string) =>
+    request<SecretBackend>('GET', `/api/v1/secret-backends/${encodeURIComponent(id)}`),
+  createSecretBackend: (input: SecretBackendInput) =>
+    request<SecretBackend>('POST', '/api/v1/secret-backends', input),
+  updateSecretBackend: (id: string, input: SecretBackendInput) =>
+    request<SecretBackend>('PUT', `/api/v1/secret-backends/${encodeURIComponent(id)}`, input),
+  deleteSecretBackend: (id: string) =>
+    request<void>('DELETE', `/api/v1/secret-backends/${encodeURIComponent(id)}`),
+  checkSecretBackend: (id: string) =>
+    request<SecretBackendHealth>(
+      'POST',
+      `/api/v1/secret-backends/${encodeURIComponent(id)}/check`,
+      {},
+    ),
+  testResolveSecretRef: (reference: string) =>
+    request<SecretRefTestResult>('POST', '/api/v1/secret-backends/test-resolve', { reference }),
 }

@@ -26,9 +26,6 @@ function applicationType(options: {
   order: string[]
 }): ApplicationTypeView {
   return {
-
-
-
     type_id: options.typeId,
     display_name: options.displayName,
 
@@ -175,9 +172,9 @@ afterEach(() => {
 it('renders one tab per installed type and swaps the form when a tab is selected', async () => {
   fixture(installedTypes)
   const { wrapper } = await mountPage()
-  const tablist = wrapper.get('[role="tablist"]')
+  const tablist = wrapper.get('[data-testid="application-type-tabs"]')
   expect(tablist.element).toBeTruthy()
-  const tabs = wrapper.findAll('[role="tab"]')
+  const tabs = tablist.findAll('[role="tab"]')
   expect(tabs.map((tab) => tab.text())).toEqual(['SSH', 'MySQL', 'Redis'])
   expect(tabs[0]!.attributes('aria-selected')).toBe('true')
   // SSH requires the remote account; MySQL requires a database instead.
@@ -186,19 +183,19 @@ it('renders one tab per installed type and swaps the form when a tab is selected
 
   await tabs[1]!.trigger('click')
   await flushPromises()
-  expect(wrapper.findAll('[role="tab"]')[1]!.attributes('aria-selected')).toBe('true')
+  expect(tablist.findAll('[role="tab"]')[1]!.attributes('aria-selected')).toBe('true')
   expect(field('Database').element).toBeTruthy()
   expect(wrapper.text()).not.toContain('Remote user')
 
   // Arrows move selection and focus like a standard tablist.
   await tablist.trigger('keydown', { key: 'ArrowRight' })
   await flushPromises()
-  expect(wrapper.findAll('[role="tab"]')[2]!.attributes('aria-selected')).toBe('true')
+  expect(tablist.findAll('[role="tab"]')[2]!.attributes('aria-selected')).toBe('true')
   expect(field('Key prefix').element).toBeTruthy()
   expect(document.activeElement?.textContent?.trim()).toBe('Redis')
 
   // Escape returns focus to the active tab.
-  ;(wrapper.findAll('[role="tab"]')[0]!.element as HTMLElement).focus()
+  ;(tablist.findAll('[role="tab"]')[0]!.element as HTMLElement).focus()
   await tablist.trigger('keydown', { key: 'Escape' })
   await flushPromises()
   expect(document.activeElement?.textContent?.trim()).toBe('Redis')
@@ -208,7 +205,10 @@ it('renders one tab per installed type and swaps the form when a tab is selected
 it('creates the selected application type and returns to the list with a one-shot signal', async () => {
   const fx = fixture(installedTypes)
   const { wrapper, router } = await mountPage()
-  await wrapper.findAll('[role="tab"]')[1]!.trigger('click')
+  await wrapper
+    .get('[data-testid="application-type-tabs"]')
+    .findAll('[role="tab"]')[1]!
+    .trigger('click')
   await flushPromises()
   await field('Application name').setValue('orders-db')
   await field('Host').setValue('mysql.internal')
@@ -253,16 +253,20 @@ it('preselects the only application type without rendering a picker', async () =
   wrapper.unmount()
 })
 
-it('uses a select picker when more than four types are installed', async () => {
+it('uses a select picker when more than six types are installed', async () => {
   const extra = (name: string): ApplicationTypeView => ({
     ...sshType,
-
-
     type_id: name,
     display_name: name,
     declaration: { ...sshType.declaration, id: name, display_name: name },
   })
-  fixture([...installedTypes, extra('postgres'), extra('mongodb')])
+  fixture([
+    ...installedTypes,
+    extra('postgres'),
+    extra('http'),
+    extra('mongodb'),
+    extra('clickhouse'),
+  ])
   const { wrapper } = await mountPage()
   expect(wrapper.find('[data-testid="application-type-tabs"]').exists()).toBe(false)
   expect(wrapper.find('[data-testid="application-type-select"]').exists()).toBe(true)

@@ -25,7 +25,6 @@ const application: ApplicationSummary = {
   operations: ['http.request'],
   policy: { enabled: true, max_duration_seconds: 30 },
 
-
   owner_user_id: 'user-1',
 }
 

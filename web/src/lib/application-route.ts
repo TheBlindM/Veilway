@@ -7,10 +7,13 @@ import type {
 
 type Endpoint = ConnectionRoute['jump_hosts'][number]['endpoint']
 const fingerprint = /^SHA256:[A-Za-z0-9+/]{43}=?$/
-const authenticationKinds = {
-  password: 'password',
-  private_key: 'keypair',
-  certificate: 'certificate',
+const authenticationKinds: Record<
+  'password' | 'private_key' | 'certificate',
+  CredentialSummary['kind'][]
+> = {
+  password: ['password'],
+  private_key: ['keypair'],
+  certificate: ['certificate', 'ssh_ca'],
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -132,7 +135,6 @@ export function copySshApplicationRoute(
   app: ApplicationDetail,
   credentials: CredentialSummary[],
   target: Endpoint | null,
-  singleJump = false,
 ): ConnectionRoute {
   if (
     app.type_id !== 'ssh-tunnel' ||
@@ -142,9 +144,7 @@ export function copySshApplicationRoute(
   ) {
     throw new Error('Choose an enabled SSH application with a current successful connection check.')
   }
-  const route = singleJump
-    ? { proxy: null, jump_hosts: [] }
-    : parseConnectionRoute(app.config.route)
+  const route = parseConnectionRoute(app.config.route)
   const endpoint = applicationEndpoint(app.config)
   const user = typeof app.config.user === 'string' ? app.config.user.trim() : ''
   const authentication = app.config.authentication ?? 'password'
@@ -181,7 +181,7 @@ export function copySshApplicationRoute(
   for (const [index, hop] of route.jump_hosts.entries()) {
     if (
       hop.credential_ref !==
-        binding(`route_jump_${index}`, [authenticationKinds[hop.authentication]]) ||
+        binding(`route_jump_${index}`, authenticationKinds[hop.authentication]) ||
       !fingerprint.test(hop.host_key_sha256.trim())
     ) {
       throw new Error('This SSH configuration is incomplete. Check the source application first.')
@@ -206,9 +206,10 @@ export function copySshApplicationRoute(
     user,
     authentication: authentication as keyof typeof authenticationKinds,
     host_key_sha256: app.config.host_key_sha256.trim(),
-    credential_ref: binding('primary', [
+    credential_ref: binding(
+      'primary',
       authenticationKinds[authentication as keyof typeof authenticationKinds],
-    ]),
+    ),
   })
   const endpoints = route.jump_hosts.map((hop) => endpointKey(hop.endpoint))
   if (

@@ -176,7 +176,7 @@ test('SSO initiation keeps an in-app destination and callback errors contain no 
   await page.goto('/login?error=oidc_failed&redirect=https%3A%2F%2Fattacker.example')
   await expect(page.getByRole('alert')).toContainText('Single sign-on could not be completed')
   await page.getByRole('button', { name: 'Continue with single sign-on' }).click()
-  await expect(page).toHaveURL('/api/v1/auth/login?redirect=%2Fapplications')
+  await expect(page).toHaveURL('/api/v1/auth/login?redirect=%2Foverview')
 })
 
 test('failed server logout stays visible and can be retried without losing identity', async ({

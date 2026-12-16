@@ -9,6 +9,7 @@ const props = withDefaults(
     title: string
     description?: string
     size?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl' | '4xl'
+    variant?: 'modal' | 'drawer'
     // Dialogs that hold several independently scrollable lists turn this off:
     // the body then clips instead of scrolling, so each list keeps its own
     // scrollbar and the dialog frame never shows one.
@@ -18,12 +19,32 @@ const props = withDefaults(
     dismissible?: boolean
     pinActions?: boolean
   }>(),
-  { size: 'lg', scrollBody: true, closeIcon: false, dismissible: true },
+  { size: 'lg', variant: 'modal', scrollBody: true, closeIcon: false, dismissible: true },
 )
 const dialog = ref<HTMLDialogElement>()
 const actionsTarget = ref<HTMLElement | null>(null)
 const id = useId()
 let returnFocus: HTMLElement | null = null
+
+const drawerSizeClass = computed(() => {
+  switch (props.size) {
+    case 'sm':
+      return 'max-w-sm'
+    case 'md':
+      return 'max-w-md'
+    case 'xl':
+      return 'max-w-xl'
+    case '2xl':
+      return 'max-w-2xl'
+    case '3xl':
+      return 'max-w-3xl'
+    case '4xl':
+      return 'max-w-4xl'
+    case 'lg':
+    default:
+      return 'max-w-[540px]'
+  }
+})
 
 const sizeClass = computed(() => {
   switch (props.size) {
@@ -93,8 +114,18 @@ onBeforeUnmount(() => {
       ref="dialog"
       :aria-labelledby="`${id}-title`"
       :aria-describedby="description ? `${id}-description` : undefined"
-      class="base-dialog m-auto flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] sm:max-h-[88dvh] flex-col overflow-hidden rounded-xl border border-line bg-surface-1 p-0 text-ink shadow-2xl"
-      :class="sizeClass"
+      class="base-dialog flex flex-col overflow-hidden border border-line bg-surface-1 p-0 text-ink shadow-2xl"
+      :class="
+        variant === 'drawer'
+          ? [
+              'base-dialog--drawer m-0 ml-auto h-dvh max-h-dvh w-full rounded-none border-y-0 border-r-0',
+              drawerSizeClass,
+            ]
+          : [
+              'm-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] rounded-xl sm:max-h-[88dvh]',
+              sizeClass,
+            ]
+      "
       @cancel.prevent="dismissible && (open = false)"
       @close="closed"
       @keydown.tab="trapFocus"
@@ -102,7 +133,10 @@ onBeforeUnmount(() => {
       <header
         class="flex flex-none items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-6 sm:py-4"
       >
-        <h2 :id="`${id}-title`" class="section-title">{{ title }}</h2>
+        <div class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          <h2 :id="`${id}-title`" class="section-title">{{ title }}</h2>
+          <slot name="title-meta" />
+        </div>
         <BaseButton
           v-if="!closeIcon"
           variant="ghost"
@@ -115,7 +149,7 @@ onBeforeUnmount(() => {
         <button
           v-else
           type="button"
-          class="rounded-lg p-2 text-muted transition enabled:hover:bg-surface-2 enabled:hover:text-ink disabled:opacity-50"
+          class="rounded-lg p-2 text-muted transition-colors duration-150 enabled:hover:bg-surface-2 enabled:hover:text-ink disabled:opacity-50"
           :disabled="!dismissible"
           :aria-label="t('Close {title}', { title })"
           @click="open = false"

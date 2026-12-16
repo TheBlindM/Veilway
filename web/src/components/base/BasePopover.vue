@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
+import { nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import BaseButton from './BaseButton.vue'
 withDefaults(
   defineProps<{ label: string; disabled?: boolean; align?: 'start' | 'end'; size?: 'sm' | 'md' }>(),
@@ -53,7 +53,10 @@ function focusOut(event: FocusEvent) {
     if (!root.value?.contains(document.activeElement)) close()
   })
 }
-onMounted(() => document.addEventListener('pointerdown', outside))
+watch(open, (isOpen) => {
+  if (isOpen) document.addEventListener('pointerdown', outside)
+  else document.removeEventListener('pointerdown', outside)
+})
 onBeforeUnmount(() => document.removeEventListener('pointerdown', outside))
 </script>
 <template>

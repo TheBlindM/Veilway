@@ -35,6 +35,7 @@ test('real gateway: browser pairing creates only explicit device access and revo
       ...(await agentServerEnv(directory, origin)),
       VEILWAY_LISTEN_ADDR: `127.0.0.1:${address.port}`,
       VEILWAY_DATABASE_URL: `sqlite://${join(directory, 'gateway.db')}`,
+      VEILWAY_ADMIN_AUTH_MODE: 'bootstrap',
       VEILWAY_ADMIN_TOKEN: adminToken,
       VEILWAY_AGENT_AUDIENCE: 'https://gateway.test',
       VEILWAY_WEB_DIST: join(repository, 'web/dist'),
@@ -203,6 +204,10 @@ test('real gateway: browser pairing creates only explicit device access and revo
       .getByRole('dialog', { name: 'Revoke this device?', exact: true })
       .getByRole('button', { name: 'Revoke device', exact: true })
       .click()
+    await expect(page.getByRole('heading', { name: 'No active devices' })).toBeVisible()
+    await expect(device).toBeHidden()
+    await page.getByText('Registration history (1)', { exact: true }).click()
+    await expect(device).toBeVisible()
     await expect(device).toContainText('Revoked')
     expect(
       (

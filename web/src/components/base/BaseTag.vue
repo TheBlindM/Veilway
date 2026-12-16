@@ -1,18 +1,19 @@
 <script setup lang="ts">
-withDefaults(defineProps<{ tone?: 'neutral' | 'success' | 'warning' | 'danger' }>(), {
-  tone: 'neutral',
-})
+withDefaults(
+  defineProps<{ tone?: 'neutral' | 'success' | 'warning' | 'danger'; dot?: boolean }>(),
+  { tone: 'neutral', dot: true },
+)
 const tones = {
-  neutral: 'bg-surface-3 text-muted',
-  success: 'bg-ok/10 text-ok',
-  warning: 'bg-warn/10 text-warn',
-  danger: 'bg-danger/10 text-danger',
+  neutral: 'text-muted',
+  success: 'text-ok',
+  warning: 'text-warn',
+  danger: 'text-danger',
 }
 </script>
 <template>
   <span
-    class="inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium leading-5"
+    class="inline-flex items-center gap-1.5 text-xs font-semibold leading-5"
     :class="tones[tone]"
-    ><slot
+    ><span v-if="dot" class="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" /><slot
   /></span>
 </template>

@@ -19,6 +19,7 @@ test('MCP exports one generic JSON format for both operating-system choices', as
         audience: 'https://gateway.test',
         runtime_version: '0.3.0-dev.2',
         runtime_package_url: 'https://gateway.test/runtime/current.tgz',
+        launcher_package_url: 'https://gateway.test/api/v1/agent-runtime/launcher-v1.tgz',
         export_ready: true,
       },
     }),
@@ -41,8 +42,8 @@ test('MCP exports one generic JSON format for both operating-system choices', as
   const args = [
     '--yes',
     '--package',
-    'https://gateway.test/runtime/current.tgz',
-    'veilway',
+    'https://gateway.test/api/v1/agent-runtime/launcher-v1.tgz',
+    'veilway-launcher',
     'connect',
   ]
   const env = { VEILWAY_URL: 'https://gateway.test', VEILWAY_WORKSPACE: 'team' }
@@ -117,4 +118,72 @@ test('a local account exports the same MCP configuration from a shared space', a
   await page.evaluate(() => localStorage.setItem('veilway.current_workspace', 'team'))
   await page.reload()
   await expect(configuration).toHaveValue(personal)
+})
+
+test('device management keeps revoked and expired registrations in a collapsed history', async ({
+  page,
+}) => {
+  const now = Math.floor(Date.now() / 1000)
+  const active = {
+    id: 'active-device',
+    device_name: 'Current Mac',
+    client_name: 'mcp',
+    status: 'active',
+    approved_by: { issuer: 'veilway:bootstrap', subject: 'bootstrap' },
+    created_at: now - 3600,
+    last_seen_at: now - 60,
+    expires_at: null,
+    revoked_at: null,
+  }
+  const revoked = {
+    ...active,
+    id: 'revoked-device',
+    device_name: 'Revoked Mac',
+    status: 'revoked',
+    revoked_at: now - 60,
+  }
+  const expired = {
+    ...active,
+    id: 'expired-device',
+    device_name: 'Expired Mac',
+    expires_at: now - 60,
+  }
+  await page.addInitScript(() => sessionStorage.setItem('veilway.admin_token', 'fixture-admin'))
+  await page.route('**/api/v1/**', (route) => route.fulfill({ json: [] }))
+  await bootstrapAuth(page)
+  await page.route('**/api/v1/workspaces', (route) =>
+    route.fulfill({ json: [{ id: 'workspace', slug: 'team', display_name: 'Team' }] }),
+  )
+  await page.route('**/workspaces/team/installations', (route) =>
+    route.fulfill({ json: [active, revoked, expired] }),
+  )
+  await page.route('**/installations/active-device/revoke', (route) =>
+    route.fulfill({ json: { ...active, status: 'revoked', revoked_at: now } }),
+  )
+
+  await page.goto('/devices')
+  const currentCard = page.getByRole('article').filter({ hasText: 'Current Mac' })
+  const history = page.locator('details').filter({ hasText: 'Registration history' })
+  await expect(currentCard).toBeVisible()
+  await expect(history.locator('summary')).toHaveText('Registration history (2)')
+  await expect(page.getByRole('article')).toHaveCount(1)
+
+  await history.locator('summary').click()
+  const expiredCard = history.getByRole('article').filter({ hasText: 'Expired Mac' })
+  await expect(history.getByRole('article').filter({ hasText: 'Revoked Mac' })).toBeVisible()
+  await expect(expiredCard.getByText('Expired', { exact: true })).toBeVisible()
+  await expect(history.getByRole('button', { name: 'Revoke', exact: true })).toHaveCount(0)
+  await expiredCard.getByRole('button', { name: 'Device details', exact: true }).click()
+  const details = page.getByRole('dialog', { name: 'Expired Mac' })
+  await expect(details.getByText('No Agent sessions yet')).toBeVisible()
+  await details.getByRole('button', { name: 'Close', exact: true }).click()
+  await history.locator('summary').click()
+
+  await currentCard.getByRole('button', { name: 'Revoke', exact: true }).click()
+  await page.getByRole('button', { name: 'Revoke device', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'No active devices' })).toBeVisible()
+  await expect(currentCard).toBeHidden()
+  await history.locator('summary').click()
+  await expect(history.getByRole('article').filter({ hasText: 'Current Mac' })).toBeVisible()
+  await expect(history.locator('summary')).toHaveText('Registration history (3)')
 })

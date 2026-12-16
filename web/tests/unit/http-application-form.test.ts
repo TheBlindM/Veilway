@@ -6,9 +6,6 @@ import type { ApplicationTypeView } from '../../src/lib/api'
 import { setToken, clearToken } from '../../src/lib/api'
 
 const type: ApplicationTypeView = {
-
-
-
   type_id: 'http-tunnel',
   display_name: 'HTTP API',
 

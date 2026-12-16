@@ -56,10 +56,10 @@ const selectedIndex = computed(() =>
 const selectedType = computed(() =>
   selectedIndex.value >= 0 ? (types.value[selectedIndex.value] ?? null) : null,
 )
-/** One type needs no picker; 2–4 fit as tabs; a longer catalog uses a select. */
+/** One type needs no picker; 2–6 fit as tabs (covering all 5 built-in types); a longer catalog uses a select. */
 const pickerMode = computed<'hidden' | 'tabs' | 'select'>(() => {
   if (types.value.length <= 1) return 'hidden'
-  return types.value.length <= 4 ? 'tabs' : 'select'
+  return types.value.length <= 6 ? 'tabs' : 'select'
 })
 const typeOptions = computed(() =>
   types.value.map((type) => ({
@@ -180,7 +180,7 @@ watch(
     >
     <EmptyState v-else-if="!types.length && !error" :title="t('No application types available')" />
     <div v-else-if="selectedType && currentWorkspace">
-      <div v-if="pickerMode !== 'hidden'" class="mb-5 border-b border-line pb-5">
+      <div v-if="pickerMode !== 'hidden'" class="mb-4">
         <p v-if="pickerMode === 'tabs'" class="field-label">{{ t('Application type') }}</p>
         <div
           v-if="pickerMode === 'tabs'"
@@ -188,7 +188,7 @@ watch(
           role="tablist"
           :aria-label="t('Application type')"
           data-testid="application-type-tabs"
-          class="inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-line bg-surface-0 p-1"
+          class="inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-line bg-surface-2 p-1"
           @keydown="onTabKeydown"
         >
           <button
@@ -201,10 +201,10 @@ watch(
             :aria-selected="typeKey(type) === selectedKey"
             :aria-controls="panelId"
             :tabindex="typeKey(type) === selectedKey ? 0 : -1"
-            class="inline-flex items-center gap-2 rounded-md px-3 py-2 text-sm transition"
+            class="inline-flex items-center gap-2 rounded-md px-3 py-1.5 text-sm transition-[background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]"
             :class="
               typeKey(type) === selectedKey
-                ? 'bg-accent-dim font-semibold text-accent shadow-sm'
+                ? 'bg-surface-1 font-semibold text-accent shadow-xs'
                 : 'text-muted hover:text-ink'
             "
             @click="selectType(type)"

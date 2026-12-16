@@ -90,6 +90,20 @@ function input(wrapper: Wrapper, label: string) {
   const fieldLabel = wrapper.findAll('label').find((item) => item.text().startsWith(label))!
   return wrapper.get(`#${fieldLabel.attributes('for')}`)
 }
+async function openTab(wrapper: Wrapper, tab: 'general' | 'routing' | 'capabilities' | 'advanced') {
+  await wrapper.get(`[data-form-tab="${tab}"]`).trigger('click')
+}
+async function openAdvanced(wrapper: Wrapper) {
+  await openTab(wrapper, 'routing')
+}
+async function chooseConnectionMethod(wrapper: Wrapper, label: string) {
+  const method = wrapper.get('[data-testid="connection-method"]')
+  const option = method
+    .findAll('label')
+    .find((item) => item.text().trim() === label)!
+    .get('input[type="radio"]')
+  await option.setValue(true)
+}
 async function fill(wrapper: Wrapper) {
   await flushPromises()
   await input(wrapper, 'Application name').setValue('Production SSH')
@@ -194,9 +208,9 @@ it('uses the live HTTP URL when previewing routes and checking for the current t
   const wrapper = form(undefined, { ...routedType, type_id: 'http-tunnel' })
   await flushPromises()
   await input(wrapper, 'API base URL').setValue('https://api.example.test:8443/v1')
-  await wrapper.get('[data-reuse-ssh-shortcut]').trigger('click')
+  await openAdvanced(wrapper)
+  await chooseConnectionMethod(wrapper, 'SSH jump chain')
   await flushPromises()
-  expect((wrapper.get('details').element as HTMLDetailsElement).open).toBe(true)
   await wrapper.get('[data-reuse-ssh] [aria-haspopup="listbox"]').trigger('click')
   await wrapper.get('[data-reuse-ssh] [role="option"]').trigger('click')
   await flushPromises()
@@ -244,12 +258,24 @@ it('previews an existing owned SSH application and copies its route only after a
       return json({ connection_state: { state: 'connected', checked_config_version: 1 } })
     throw new Error(`Unexpected ${path}`)
   })
-  const wrapper = form(undefined, routedType)
+  const wrapper = form(undefined, {
+    ...routedType,
+    declaration: {
+      ...routedType.declaration,
+      credential_slots: [
+        ...routedType.declaration.credential_slots,
+        { alias: 'route_proxy', required: false, accepted_kinds: ['password'] },
+      ],
+    },
+  })
   await fill(wrapper)
+  await openAdvanced(wrapper)
+  expect(wrapper.find('[data-reuse-ssh]').exists()).toBe(false)
+  await chooseConnectionMethod(wrapper, 'Outbound proxy')
+  expect(wrapper.find('[data-proxy-url]').exists()).toBe(true)
+  expect(wrapper.find('[data-reuse-ssh]').exists()).toBe(false)
   expect(fx.fetcher.mock.calls.filter(([path]) => path.endsWith('/applications'))).toHaveLength(0)
-  ;(wrapper.get('details').element as HTMLDetailsElement).open = true
-  await wrapper.get('details').trigger('toggle')
-  await wrapper.get('[data-reuse-ssh] button').trigger('click')
+  await chooseConnectionMethod(wrapper, 'SSH jump chain')
   await flushPromises()
   const select = wrapper.get('[data-reuse-ssh] [aria-haspopup="listbox"]')
   await select.trigger('click')
@@ -257,6 +283,7 @@ it('previews an existing owned SSH application and copies its route only after a
   await wrapper.get('[data-reuse-ssh] [role="option"]').trigger('click')
   await flushPromises()
   expect(wrapper.get('[data-reuse-ssh]').text()).toContain('bastion.example.test:22')
+  expect(wrapper.get('[data-reuse-ssh]').text()).not.toContain('This replaces the current proxy')
   expect(wrapper.find('[data-ssh-jump]').exists()).toBe(false)
   await wrapper.get('[data-apply-ssh-route]').trigger('click')
   expect(wrapper.get('[data-ssh-jump] input').element).toHaveProperty(
@@ -497,12 +524,8 @@ it('discovers missing jump keys through the configured route and keeps the suppl
   const wrapper = form(undefined, routedType)
   await fill(wrapper)
   await input(wrapper, 'SSH host key SHA256 fingerprint').setValue(fingerprint)
-  const method = wrapper.get('[data-testid="connection-method"]')
-  await method.get('[aria-haspopup="listbox"]').trigger('click')
-  await method
-    .findAll('[role="option"]')
-    .find((option) => option.text() === 'SSH jump chain')!
-    .trigger('click')
+  await openTab(wrapper, 'routing')
+  await chooseConnectionMethod(wrapper, 'SSH jump chain')
   await wrapper
     .findAll('button')
     .find((button) => button.text() === 'Add SSH jump')!
@@ -674,7 +697,7 @@ function action(wrapper: Wrapper, label: string) {
   return wrapper.findAll('button').find((button) => button.text() === label)!
 }
 
-it('never applies a late SSH host preview to the hop that replaces a removed hop', async () => {
+it('discards a pending SSH preview on a mode change and confirms replacement of an existing chain', async () => {
   const fx = fixture()
   const editing = failedHostKey(2)
   const source: ApplicationDetail = {
@@ -697,32 +720,36 @@ it('never applies a late SSH host preview to the hop that replaces a removed hop
     return defer ? oldDetail : json(source)
   })
   const wrapper = form(editing, routedType)
+  await openAdvanced(wrapper)
+  await flushPromises()
   const chooseSource = async () => {
-    const hop = wrapper.get('[data-ssh-jump="1"]')
-    await hop
-      .findAll('button')
-      .find((button) => button.text() === 'Fill from existing SSH application')!
-      .trigger('click')
-    await flushPromises()
-    await hop.get('[data-reuse-ssh] [aria-haspopup="listbox"]').trigger('click')
-    await hop.get('[data-reuse-ssh] [role="option"]').trigger('click')
+    await wrapper.get('[data-reuse-ssh] [aria-haspopup="listbox"]').trigger('click')
+    await wrapper.get('[data-reuse-ssh] [role="option"]').trigger('click')
     await flushPromises()
   }
+  expect(wrapper.findAll('[data-reuse-ssh]')).toHaveLength(1)
   await chooseSource()
-  const first = wrapper.get('[data-ssh-jump="1"]')
-  await first
-    .findAll('button')
-    .find((button) => button.text() === 'Remove')!
-    .trigger('click')
+  await chooseConnectionMethod(wrapper, 'Direct')
   finish(json(source))
   await flushPromises()
+  expect(wrapper.find('[data-reuse-ssh]').exists()).toBe(false)
+  await chooseConnectionMethod(wrapper, 'SSH jump chain')
+  await flushPromises()
   expect(wrapper.find('[data-apply-ssh-route]').exists()).toBe(false)
+  expect(wrapper.findAll('[data-ssh-jump]')).toHaveLength(2)
   expect(wrapper.get('[data-ssh-jump="1"] input').element).toHaveProperty(
     'value',
-    'inner.example.test',
+    'outer.example.test',
   )
 
   defer = false
+  await chooseSource()
+  expect(wrapper.get('[data-reuse-ssh]').text()).toContain(
+    'This replaces the current proxy and SSH jumps.',
+  )
+  await action(wrapper, 'Cancel route selection').trigger('click')
+  expect(wrapper.find('[data-apply-ssh-route]').exists()).toBe(false)
+  expect(wrapper.findAll('[data-ssh-jump]')).toHaveLength(2)
   await chooseSource()
   await wrapper.get('[data-apply-ssh-route]').trigger('click')
   expect(wrapper.get('[data-ssh-jump="1"] input').element).toHaveProperty(
@@ -928,4 +955,97 @@ it('does not point a fingerprint failure on an unsaved route at the saved applic
   expect(
     wrapper.findAll('button').some((button) => button.text() === 'Review host key change'),
   ).toBe(false)
+})
+
+it('separates SSH forwarding switches into the Forwarding & output tab and saves drafts from the footer', async () => {
+  const fx = fixture()
+  const fullSshType: ApplicationTypeView = {
+    ...routedType,
+    declaration: {
+      ...routedType.declaration,
+      config_schema: {
+        ...routedType.declaration.config_schema,
+        properties: {
+          ...routedType.declaration.config_schema.properties,
+          stream_exec_output: {
+            type: 'boolean',
+            default: false,
+            title: 'Pass through SSH command output as bytes',
+          },
+          allow_tcp_forwarding: {
+            type: 'boolean',
+            default: false,
+            title: 'Allow local SSH port forwarding',
+          },
+          connect_timeout_seconds: { type: 'integer', default: 10, title: 'Connect timeout' },
+        },
+      },
+    },
+  }
+  const wrapper = form(undefined, fullSshType)
+  await flushPromises()
+  const tabs = wrapper.get('[data-testid="application-form-tabs"]').findAll('[role="tab"]')
+  expect(tabs.map((tab) => tab.text())).toEqual([
+    'General',
+    'Routing',
+    'Forwarding & output',
+    'Advanced',
+  ])
+  // General tab stays uncluttered: forwarding switches and timeout inputs live in their own tabs.
+  const generalPanel = wrapper.get('[aria-labelledby$="-tab-general"]')
+  expect(generalPanel.text()).not.toContain('Allow local SSH port forwarding')
+  expect(generalPanel.text()).not.toContain('Connect timeout')
+  const capabilitiesPanel = wrapper.get('[aria-labelledby$="-tab-capabilities"]')
+  expect(capabilitiesPanel.text()).toContain('Allow local SSH port forwarding')
+  expect(capabilitiesPanel.text()).toContain('Pass through SSH command output as bytes')
+
+  // Save draft works directly from the footer without requiring a bound credential.
+  await input(wrapper, 'Application name').setValue('Draft SSH')
+  await input(wrapper, 'Host').setValue('draft.example.test')
+  await input(wrapper, 'SSH username').setValue('deploy')
+  await action(wrapper, 'Save draft').trigger('click')
+  await flushPromises()
+  expect(fx.requests.find((request) => request.path.endsWith('/applications'))!.body).toMatchObject(
+    {
+      name: 'Draft SSH',
+      save_as_draft: true,
+    },
+  )
+  expect(wrapper.emitted('saved')).toEqual([['draft', 'app-1']])
+})
+
+it('explains refused target ports clearly and hides redundant Edit button on the General tab', async () => {
+  const fx = fixture()
+  fx.fetcher.mockImplementation(async (path, init) => {
+    if (!init?.method || init.method === 'GET') return json([credential])
+    if (path.endsWith('/ssh-host-key')) {
+      return json(
+        {
+          error: {
+            code: 'UPSTREAM_UNAVAILABLE',
+            message:
+              'upstream connection refused (target port is closed or rejected the connection)',
+            details: { connection: { stage: 'connect' } },
+          },
+        },
+        502,
+      )
+    }
+    return json({ id: 'app-1' })
+  })
+  const wrapper = form(undefined, routedType)
+  await fill(wrapper)
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  const alert = wrapper.get('[role="alert"]')
+  expect(alert.text()).toContain('The target port refused the connection.')
+  expect(
+    wrapper.findAll('button').some((button) => button.text() === 'Edit connection settings'),
+  ).toBe(false)
+
+  // Switching to Routing makes the jump-back button useful and visible.
+  await wrapper.get('[data-form-tab="routing"]').trigger('click')
+  expect(
+    wrapper.findAll('button').some((button) => button.text() === 'Edit connection settings'),
+  ).toBe(true)
 })

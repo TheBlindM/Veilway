@@ -25,17 +25,18 @@ const source = {
 
 it('ignores a late source list after the scope changes', async () => {
   let finish!: (rows: ApplicationSummary[]) => void
-  vi.spyOn(api, 'listApplications').mockReturnValue(
-    new Promise((resolve) => {
-      finish = resolve
-    }),
-  )
+  vi.spyOn(api, 'listApplications')
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve
+      }),
+    )
+    .mockResolvedValue([])
   const wrapper = mountReuse()
-  await wrapper.get('button').trigger('click')
   await wrapper.setProps({ workspaceSlug: 'other' })
   finish([source])
   await flushPromises()
-  expect(wrapper.find('section').exists()).toBe(false)
+  expect(wrapper.find('[aria-haspopup="listbox"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain(source.name)
   expect(wrapper.emitted('apply')).toBeUndefined()
 })
@@ -46,7 +47,6 @@ it('lets a failed list request retry without changing the current route', async 
     .mockRejectedValueOnce(new Error('offline'))
     .mockResolvedValue([])
   const wrapper = mountReuse()
-  await wrapper.get('button').trigger('click')
   await flushPromises()
   expect(wrapper.get('[role="alert"]').text()).toContain('Could not load SSH applications')
   await wrapper
@@ -55,11 +55,11 @@ it('lets a failed list request retry without changing the current route', async 
     .trigger('click')
   await flushPromises()
   expect(load).toHaveBeenCalledTimes(2)
-  expect(wrapper.text()).toContain('No reusable SSH applications yet')
+  expect(wrapper.text()).toContain('No checked SSH applications')
   expect(wrapper.emitted('apply')).toBeUndefined()
 })
 
-it('ignores a late route preview after closing selection', async () => {
+it('ignores a late route preview after changing the workspace', async () => {
   vi.spyOn(api, 'listApplications').mockResolvedValue([source])
   let finish!: (value: Awaited<ReturnType<typeof api.getApplication>>) => void
   vi.spyOn(api, 'getApplication').mockReturnValue(
@@ -68,11 +68,10 @@ it('ignores a late route preview after closing selection', async () => {
     }),
   )
   const wrapper = mountReuse()
-  await wrapper.get('button').trigger('click')
   await flushPromises()
   await wrapper.get('[aria-haspopup="listbox"]').trigger('click')
   await wrapper.get('[role="option"]').trigger('click')
-  await wrapper.get('[aria-label="Close route selection"]').trigger('click')
+  await wrapper.setProps({ workspaceSlug: 'other' })
   finish({
     ...source,
     config: {},
@@ -80,6 +79,7 @@ it('ignores a late route preview after closing selection', async () => {
     connection_state: { state: 'draft' },
   } as Awaited<ReturnType<typeof api.getApplication>>)
   await flushPromises()
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   expect(wrapper.find('[data-apply-ssh-route]').exists()).toBe(false)
   expect(wrapper.emitted('apply')).toBeUndefined()
 })

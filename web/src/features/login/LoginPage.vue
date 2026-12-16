@@ -16,6 +16,7 @@ import { safeRedirect } from '../../app/auth'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseInput from '../../components/base/BaseInput.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
+import BrandMark from '../../components/base/BrandMark.vue'
 import LocaleSwitcher from '../../components/base/LocaleSwitcher.vue'
 
 const router = useRouter()
@@ -192,14 +193,12 @@ async function handleOpenRegister() {
   <div class="login-page relative !pt-20">
     <div class="absolute right-5 top-5"><LocaleSwitcher /></div>
     <div class="w-full max-w-[420px]">
-      <div class="mb-8 text-center">
-        <span class="brand-mark mx-auto mb-5 !h-12 !w-12 !rounded-2xl"
-          ><BaseIcon name="layers" :size="28"
-        /></span>
-        <h1 class="text-3xl font-bold tracking-tight text-ink">{{ t('Veilway Console') }}</h1>
+      <div class="mb-7 text-center">
+        <BrandMark size="lg" class="mx-auto mb-4" />
+        <h1 class="text-2xl font-bold tracking-tight text-ink">{{ t('Veilway Console') }}</h1>
       </div>
 
-      <section class="base-card p-6">
+      <section class="login-card">
         <template v-if="authState.status === 'loading'">
           <p class="py-6 text-center text-sm text-muted">{{ t('Verifying gateway…') }}</p>
         </template>

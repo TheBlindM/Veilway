@@ -44,7 +44,12 @@ const router = createRouter({
     },
     {
       path: '/',
-      redirect: '/applications',
+      redirect: '/overview',
+    },
+    {
+      path: '/overview',
+      name: 'overview',
+      component: () => import('../features/overview/OverviewPage.vue'),
     },
     {
       path: '/applications',
@@ -113,7 +118,7 @@ const router = createRouter({
       component: () => import('../features/usage/UsagePage.vue'),
       props: true,
     },
-    { path: '/:pathMatch(.*)*', redirect: '/applications' },
+    { path: '/:pathMatch(.*)*', redirect: '/overview' },
   ],
 })
 

@@ -41,7 +41,13 @@ const busy = ref(false),
   notice = ref('')
 let generation = 0
 const options = computed(() =>
-  credentials.value.filter((c) => c.kind === 'password' || c.kind === 'keypair'),
+  credentials.value.filter(
+    (c) =>
+      c.kind === 'password' ||
+      c.kind === 'keypair' ||
+      c.kind === 'certificate' ||
+      c.kind === 'ssh_ca',
+  ),
 )
 const external = computed(
   () =>
@@ -141,7 +147,13 @@ async function save() {
     const selected = options.value.find(
       (c) => reference.value === c.id || reference.value === `cred_${c.id}`,
     )
-    if (selected) auth = selected.kind === 'keypair' ? 'private_key' : 'password'
+    if (selected)
+      auth =
+        selected.kind === 'keypair'
+          ? 'private_key'
+          : selected.kind === 'certificate' || selected.kind === 'ssh_ca'
+            ? 'certificate'
+            : 'password'
     if (!reference.value.trim()) {
       error.value = t('Choose or create a credential.')
       return
@@ -227,7 +239,15 @@ async function save() {
               :value="`cred_${credential.id}`"
             >
               {{ credential.name }} ·
-              {{ credential.kind === 'keypair' ? t('Private key') : t('Password') }}
+              {{
+                credential.kind === 'keypair'
+                  ? t('Private key')
+                  : credential.kind === 'ssh_ca'
+                    ? t('SSH CA (Vault)')
+                    : credential.kind === 'certificate'
+                      ? t('Certificate')
+                      : t('Password')
+              }}
             </option>
             <option v-if="external && target" :value="target.credential_ref">
               {{ t('Configured external credential') }} · {{ target.credential_ref }}
@@ -288,7 +308,7 @@ async function save() {
         t('Cancel')
       }}</BaseButton
       ><BaseButton type="submit" form="ssh-application-form" :loading="busy" :disabled="loading">{{
-        t('Save and check')
+        t('Save')
       }}</BaseButton></template
     ></BaseModal
   >

@@ -133,54 +133,44 @@ function fmtTime(iso: string) {
             class="!text-xs"
           />
         </div>
-        <div class="flex items-center gap-1.5 text-xs">
-          <span class="text-muted mr-1">{{ t('Status:') }}</span>
+        <div class="segmented-group" role="group" :aria-label="t('Status')">
           <button
             type="button"
-            class="inline-flex min-h-8 items-center rounded px-2.5 py-1 text-xs font-medium transition"
-            :class="
-              statusFilter === 'all'
-                ? 'bg-accent text-white'
-                : 'bg-surface-2 text-muted hover:text-ink'
-            "
+            class="segmented-option"
+            :class="{ 'is-active': statusFilter === 'all' }"
+            :aria-pressed="statusFilter === 'all'"
             @click="statusFilter = 'all'"
           >
             {{ t('All') }}
           </button>
           <button
             type="button"
-            class="inline-flex min-h-8 items-center rounded px-2.5 py-1 text-xs font-medium transition"
-            :class="
-              statusFilter === 'success'
-                ? 'bg-ok text-white'
-                : 'bg-surface-2 text-muted hover:text-ink'
-            "
+            class="segmented-option"
+            :class="{ 'is-active': statusFilter === 'success' }"
+            :aria-pressed="statusFilter === 'success'"
             @click="statusFilter = 'success'"
           >
+            <span class="size-1.5 shrink-0 rounded-full bg-ok" aria-hidden="true" />
             {{ t('Success') }}
           </button>
           <button
             type="button"
-            class="inline-flex min-h-8 items-center rounded px-2.5 py-1 text-xs font-medium transition"
-            :class="
-              statusFilter === 'denied'
-                ? 'bg-warn text-white'
-                : 'bg-surface-2 text-muted hover:text-ink'
-            "
+            class="segmented-option"
+            :class="{ 'is-active': statusFilter === 'denied' }"
+            :aria-pressed="statusFilter === 'denied'"
             @click="statusFilter = 'denied'"
           >
+            <span class="size-1.5 shrink-0 rounded-full bg-warn" aria-hidden="true" />
             {{ t('Denied') }}
           </button>
           <button
             type="button"
-            class="inline-flex min-h-8 items-center rounded px-2.5 py-1 text-xs font-medium transition"
-            :class="
-              statusFilter === 'error'
-                ? 'bg-danger text-white'
-                : 'bg-surface-2 text-muted hover:text-ink'
-            "
+            class="segmented-option"
+            :class="{ 'is-active': statusFilter === 'error' }"
+            :aria-pressed="statusFilter === 'error'"
             @click="statusFilter = 'error'"
           >
+            <span class="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden="true" />
             {{ t('Error') }}
           </button>
         </div>
@@ -197,18 +187,16 @@ function fmtTime(iso: string) {
       <div v-else class="overflow-x-auto">
         <table class="w-full text-left text-sm">
           <thead>
-            <tr
-              class="border-b border-line bg-surface-2 text-[11px] uppercase tracking-wide text-muted"
-            >
-              <th class="px-3 py-2 font-medium">{{ t('Time') }}</th>
-              <th class="px-3 py-2 font-medium">{{ t('Tool') }}</th>
-              <th class="hidden px-3 py-2 font-medium md:table-cell">{{ t('Status') }}</th>
-              <th class="hidden px-3 py-2 font-medium md:table-cell">{{ t('Decision') }}</th>
-              <th class="hidden px-3 py-2 font-medium sm:table-cell">{{ t('Error') }}</th>
-              <th class="hidden px-3 py-2 font-medium text-right md:table-cell">
+            <tr class="border-b border-line bg-surface-2 text-xs font-semibold text-muted">
+              <th class="px-3 py-2.5 font-semibold">{{ t('Time') }}</th>
+              <th class="px-3 py-2.5 font-semibold">{{ t('Tool') }}</th>
+              <th class="hidden px-3 py-2.5 font-semibold md:table-cell">{{ t('Status') }}</th>
+              <th class="hidden px-3 py-2.5 font-semibold md:table-cell">{{ t('Decision') }}</th>
+              <th class="hidden px-3 py-2.5 font-semibold sm:table-cell">{{ t('Error') }}</th>
+              <th class="hidden px-3 py-2.5 text-right font-semibold md:table-cell">
                 {{ t('Latency') }}
               </th>
-              <th class="hidden px-3 py-2 font-medium text-right lg:table-cell">
+              <th class="hidden px-3 py-2.5 text-right font-semibold lg:table-cell">
                 {{ t('Bytes in/out') }}
               </th>
             </tr>
@@ -217,24 +205,24 @@ function fmtTime(iso: string) {
             <tr
               v-for="e in events"
               :key="e.id"
-              class="cursor-pointer transition hover:bg-surface-2"
+              class="cursor-pointer transition-colors duration-100 hover:bg-surface-2"
               @click="selectedEvent = e"
             >
-              <td class="whitespace-nowrap px-3 py-2.5 text-xs text-muted">
+              <td class="whitespace-nowrap px-3 py-2.5 text-xs tabular-nums text-muted">
                 {{ fmtTime(e.occurred_at) }}
               </td>
               <td class="px-3 py-2.5">
-                <code class="font-mono text-xs text-ink font-semibold">{{ e.tool_name }}</code>
-                <span v-if="e.contract_version" class="ml-1 text-[10px] text-muted">
+                <code class="font-mono text-xs font-semibold text-ink">{{ e.tool_name }}</code>
+                <span v-if="e.contract_version" class="ml-1.5 text-xs text-muted">
                   v{{ e.contract_version }}
                 </span>
-                <div v-if="e.implementation" class="mt-0.5 text-[10px] text-muted">
+                <div v-if="e.implementation" class="mt-0.5 text-xs text-muted">
                   {{ e.implementation.id }} · v{{ e.implementation.version }}
                 </div>
                 <!-- Compact screens keep status and latency beside the tool name. -->
                 <div class="mt-1 flex items-center gap-2 md:hidden">
                   <StatusTag :status="e.status" />
-                  <span class="font-mono text-[11px] text-muted">{{ e.latency_ms }}ms</span>
+                  <span class="text-xs tabular-nums text-muted">{{ e.latency_ms }} ms</span>
                 </div>
               </td>
               <td class="hidden px-3 py-2.5 md:table-cell">
@@ -245,13 +233,17 @@ function fmtTime(iso: string) {
                   {{ e.decision_allow ? t('Allowed') : t('Denied') }}
                 </BaseTag>
               </td>
-              <td class="hidden px-3 py-2.5 font-mono text-[11px] text-muted sm:table-cell">
+              <td class="hidden px-3 py-2.5 font-mono text-xs text-muted sm:table-cell">
                 {{ e.error_code ?? '—' }}
               </td>
-              <td class="hidden px-3 py-2.5 text-right font-mono text-xs text-muted md:table-cell">
-                {{ e.latency_ms }}ms
+              <td
+                class="hidden px-3 py-2.5 text-right text-xs tabular-nums text-muted md:table-cell"
+              >
+                {{ e.latency_ms }} ms
               </td>
-              <td class="hidden px-3 py-2.5 text-right font-mono text-xs text-muted lg:table-cell">
+              <td
+                class="hidden px-3 py-2.5 text-right text-xs tabular-nums text-muted lg:table-cell"
+              >
                 {{ e.bytes_in }} / {{ e.bytes_out }}
               </td>
             </tr>
@@ -276,74 +268,71 @@ function fmtTime(iso: string) {
       :title="t('Invocation Details')"
       :description="t('Complete immutable audit record for this tool call.')"
     >
-      <div v-if="selectedEvent" class="space-y-4 text-xs">
-        <div class="rounded-lg border border-line bg-surface-2 p-3 font-mono">
-          <p class="text-[10px] uppercase text-muted">{{ t('Invocation ID') }}</p>
-          <p class="break-all font-semibold text-ink mt-0.5">{{ selectedEvent.id }}</p>
+      <div v-if="selectedEvent" class="space-y-5 text-xs">
+        <div class="rounded-lg bg-surface-2 px-3.5 py-2.5">
+          <p class="text-xs text-muted">{{ t('Invocation ID') }}</p>
+          <p class="mt-0.5 break-all font-mono font-semibold text-ink">{{ selectedEvent.id }}</p>
         </div>
 
-        <div class="grid grid-cols-2 gap-3">
-          <div class="rounded-lg border border-line bg-surface-1 p-3">
-            <span class="text-muted">{{ t('Tool Name') }}</span>
-            <p class="mt-1 font-mono font-semibold text-ink">{{ selectedEvent.tool_name }}</p>
+        <dl class="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
+          <div>
+            <dt class="text-muted">{{ t('Tool Name') }}</dt>
+            <dd class="mt-1 font-mono font-semibold text-ink">{{ selectedEvent.tool_name }}</dd>
           </div>
-          <div class="rounded-lg border border-line bg-surface-1 p-3">
-            <span class="text-muted">{{ t('Decision') }}</span>
-            <p class="mt-1">
+          <div>
+            <dt class="text-muted">{{ t('Decision') }}</dt>
+            <dd class="mt-1">
               <BaseTag :tone="selectedEvent.decision_allow ? 'success' : 'danger'">
                 {{ selectedEvent.decision_allow ? t('Allowed') : t('Denied') }}
               </BaseTag>
-            </p>
+            </dd>
           </div>
-          <div class="rounded-lg border border-line bg-surface-1 p-3">
-            <span class="text-muted">{{ t('Status') }}</span>
-            <p class="mt-1"><StatusTag :status="selectedEvent.status" /></p>
+          <div>
+            <dt class="text-muted">{{ t('Status') }}</dt>
+            <dd class="mt-1"><StatusTag :status="selectedEvent.status" /></dd>
           </div>
-          <div class="rounded-lg border border-line bg-surface-1 p-3">
-            <span class="text-muted">{{ t('Error Code') }}</span>
-            <p class="mt-1 font-mono text-muted">{{ selectedEvent.error_code || t('None') }}</p>
+          <div>
+            <dt class="text-muted">{{ t('Error Code') }}</dt>
+            <dd class="mt-1 font-mono text-muted">{{ selectedEvent.error_code || t('None') }}</dd>
           </div>
-          <div class="rounded-lg border border-line bg-surface-1 p-3">
-            <span class="text-muted">{{ t('Latency') }}</span>
-            <p class="mt-1 font-mono text-ink">{{ selectedEvent.latency_ms }} ms</p>
+          <div>
+            <dt class="text-muted">{{ t('Latency') }}</dt>
+            <dd class="mt-1 tabular-nums text-ink">{{ selectedEvent.latency_ms }} ms</dd>
           </div>
-          <div class="rounded-lg border border-line bg-surface-1 p-3">
-            <span class="text-muted">{{ t('Data Transferred') }}</span>
-            <p class="mt-1 font-mono text-ink">
+          <div>
+            <dt class="text-muted">{{ t('Data Transferred') }}</dt>
+            <dd class="mt-1 tabular-nums text-ink">
               {{
                 t('{sent} B in / {received} B out', {
                   sent: selectedEvent.bytes_in,
                   received: selectedEvent.bytes_out,
                 })
               }}
-            </p>
+            </dd>
           </div>
-        </div>
+        </dl>
 
-        <div class="rounded-lg border border-line bg-surface-1 p-3 space-y-2">
-          <div class="flex justify-between">
-            <span class="text-muted">{{ t('Session ID') }}</span>
-            <span class="font-mono text-ink">{{ selectedEvent.session_id }}</span>
+        <dl class="space-y-2 border-t border-line pt-4">
+          <div class="flex justify-between gap-4">
+            <dt class="text-muted">{{ t('Session ID') }}</dt>
+            <dd class="break-all font-mono text-ink">{{ selectedEvent.session_id }}</dd>
           </div>
-          <div v-if="selectedEvent.mcp_request_id" class="flex justify-between">
-            <span class="text-muted">{{ t('MCP Request ID') }}</span>
-            <span class="font-mono text-ink">{{ selectedEvent.mcp_request_id }}</span>
+          <div v-if="selectedEvent.mcp_request_id" class="flex justify-between gap-4">
+            <dt class="text-muted">{{ t('MCP Request ID') }}</dt>
+            <dd class="break-all font-mono text-ink">{{ selectedEvent.mcp_request_id }}</dd>
           </div>
-          <div v-if="selectedEvent.connector_ref" class="flex justify-between">
-            <span class="text-muted">{{ t('Connector Ref') }}</span>
-            <span class="font-mono text-ink">{{ selectedEvent.connector_ref }}</span>
+          <div v-if="selectedEvent.connector_ref" class="flex justify-between gap-4">
+            <dt class="text-muted">{{ t('Connector Ref') }}</dt>
+            <dd class="break-all font-mono text-ink">{{ selectedEvent.connector_ref }}</dd>
           </div>
-          <div class="flex justify-between">
-            <span class="text-muted">{{ t('Timestamp') }}</span>
-            <span class="text-ink">{{ fmtTime(selectedEvent.occurred_at) }}</span>
+          <div class="flex justify-between gap-4">
+            <dt class="text-muted">{{ t('Timestamp') }}</dt>
+            <dd class="tabular-nums text-ink">{{ fmtTime(selectedEvent.occurred_at) }}</dd>
           </div>
-        </div>
+        </dl>
 
-        <div
-          v-if="selectedEvent.implementation"
-          class="rounded-lg border border-line bg-surface-1 p-3"
-        >
-          <p class="font-semibold text-ink mb-1.5">{{ t('Implementation Provenance') }}</p>
+        <div v-if="selectedEvent.implementation" class="border-t border-line pt-4">
+          <p class="mb-2 font-semibold text-ink">{{ t('Implementation Provenance') }}</p>
           <div class="space-y-1 text-muted">
             <p>
               {{ t('ID:') }}
@@ -353,7 +342,7 @@ function fmtTime(iso: string) {
             <p>{{ t('Kind:') }} {{ selectedEvent.implementation.kind }}</p>
             <p v-if="selectedEvent.implementation.artifact_digest" class="break-all">
               {{ t('Digest:') }}
-              <span class="font-mono text-[11px]">{{
+              <span class="font-mono text-xs">{{
                 selectedEvent.implementation.artifact_digest
               }}</span>
             </p>
@@ -361,8 +350,8 @@ function fmtTime(iso: string) {
         </div>
 
         <!-- Privacy & security note -->
-        <p class="text-[11px] text-muted flex items-center gap-1.5">
-          <BaseIcon name="shield" :size="13" />
+        <p class="flex items-center gap-1.5 border-t border-line pt-3 text-xs text-muted">
+          <BaseIcon name="shield" :size="14" />
           {{
             t('Zero secrets logged: actual command text, passwords, and SQL are never persisted.')
           }}

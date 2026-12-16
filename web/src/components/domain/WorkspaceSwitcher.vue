@@ -45,11 +45,9 @@ const roleLabel = computed(() => workspaceRoleLabel(currentWorkspace.value?.role
       <p v-else class="truncate text-xs font-semibold text-ink">
         {{ currentWorkspace.display_name }}
       </p>
-      <span
-        v-if="roleLabel"
-        class="mt-2 inline-block rounded bg-surface-3 px-2 py-0.5 text-[10px] font-medium text-muted"
-        >{{ roleLabel }}</span
-      >
+      <span v-if="roleLabel" class="mt-2 inline-block text-xs font-medium text-muted">{{
+        roleLabel
+      }}</span>
     </template>
     <template v-else>
       <span class="shrink-0 text-muted">{{ t('Current workspace') }}</span>

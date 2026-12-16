@@ -1,7 +1,7 @@
 <script setup lang="ts">
 withDefaults(
   defineProps<{
-    variant?: 'primary' | 'secondary' | 'ghost' | 'danger'
+    variant?: 'primary' | 'secondary' | 'ghost' | 'danger' | 'monolith' | 'monolith-primary'
     size?: 'sm' | 'md'
     disabled?: boolean
     loading?: boolean
@@ -22,13 +22,18 @@ withDefaults(
     :type="type"
     :disabled="disabled || loading"
     :aria-busy="loading || undefined"
-    class="base-button inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
+    class="base-button inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg font-semibold disabled:cursor-not-allowed disabled:opacity-50"
     :class="[
-      size === 'sm' ? 'min-h-8 px-3 py-1.5 text-xs' : 'min-h-10 px-4 py-2 text-sm',
-      variant === 'primary' && 'bg-accent text-on-accent shadow-sm hover:bg-accent-hover',
-      variant === 'secondary' && 'border border-line bg-surface-1 text-ink hover:bg-surface-2',
+      size === 'sm' ? 'min-h-8 px-3 py-1.5 text-xs' : 'min-h-9 px-3.5 py-2 text-sm',
+      variant === 'primary' &&
+        'bg-[var(--color-cta-bg)] text-[var(--color-cta-fg)] shadow-xs hover:bg-[var(--color-cta-hover)]',
+      variant === 'secondary' &&
+        'border border-line bg-surface-1 text-ink hover:border-[var(--color-line-strong)] hover:bg-surface-2',
       variant === 'ghost' && 'text-muted hover:bg-surface-2 hover:text-ink',
       variant === 'danger' && 'bg-danger/10 text-danger hover:bg-danger/20',
+      variant === 'monolith-primary' && 'bg-[#fafafa] text-[#09090b] hover:bg-[#e4e4e7]',
+      variant === 'monolith' &&
+        'border border-[#3f3f46] bg-[#18181b] text-[#fafafa] hover:border-[#52525b] hover:bg-[#27272a]',
     ]"
   >
     <svg

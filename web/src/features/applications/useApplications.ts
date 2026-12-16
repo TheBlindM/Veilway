@@ -42,7 +42,7 @@ export function useApplications(options: {
     const version = ++generation
     const fetched = await Promise.all(
       rows
-        .filter((application) => application.type_id !== 'ssh')
+        .filter((application) => application.type_id !== 'ssh' && !application.shared)
         .map(async (application) => {
           try {
             const detail = await api.getApplication(slug(), application.id)
@@ -89,8 +89,12 @@ export function useApplications(options: {
     const state = connectionState(application)
     if (!application.policy.enabled) return t('Paused')
     switch (state) {
-      case 'connected':
-        return t('Connection verified')
+      case 'connected': {
+        const check = details.value[application.id]?.connection_state
+        return check?.state === 'connected' && check.latency_ms !== undefined
+          ? `${check.latency_ms} ms`
+          : t('Latency unavailable')
+      }
       case 'failed':
         return t('Check failed')
       case 'migrated':

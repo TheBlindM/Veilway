@@ -13,7 +13,6 @@ import BaseModal from '../../components/base/BaseModal.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
-import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import JoinWorkspaceModal from './JoinWorkspaceModal.vue'
 
@@ -105,11 +104,7 @@ onMounted(load)
     <div v-if="workspaces.length" class="mb-5 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-2.5">
         <h2 class="text-sm font-semibold text-ink">{{ t('All shared spaces') }}</h2>
-        <span
-          v-if="!loading && !error"
-          class="rounded-md bg-surface-3 px-2 py-0.5 text-[11px] font-semibold text-muted"
-          >{{ workspaces.length }}</span
-        >
+        <span v-if="!loading && !error" class="info-meta">({{ workspaces.length }})</span>
       </div>
       <div class="relative w-full sm:w-64">
         <BaseIcon
@@ -174,18 +169,13 @@ onMounted(load)
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              <BaseTag
-                v-if="ws.role"
-                :tone="
-                  ws.role === 'owner' ? 'success' : ws.role === 'editor' ? 'warning' : 'neutral'
-                "
-              >
+              <span v-if="ws.role" class="text-xs font-medium text-muted">
                 {{ workspaceRoleLabel(ws.role) }}
-              </BaseTag>
+              </span>
               <BaseIcon
                 name="chevron"
                 :size="16"
-                class="mt-1 text-muted transition group-hover:text-accent"
+                class="text-muted transition-colors duration-150 group-hover:text-accent"
               />
             </div>
           </div>

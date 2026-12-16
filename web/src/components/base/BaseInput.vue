@@ -25,9 +25,15 @@ const inputType = computed(() => (canReveal.value && revealed.value ? 'text' : p
 </script>
 <template>
   <div class="block min-w-0" :class="$attrs.class">
-    <label v-if="label" :for="inputId" class="field-label"
-      >{{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span></label
+    <div
+      v-if="label || $slots['label-action']"
+      class="mb-2 flex flex-wrap items-baseline justify-between gap-2"
     >
+      <label v-if="label" :for="inputId" class="field-label !mb-0"
+        >{{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span></label
+      >
+      <slot name="label-action" />
+    </div>
     <div class="relative min-w-0">
       <input
         v-bind="{ ...$attrs, class: undefined }"
@@ -42,7 +48,7 @@ const inputType = computed(() => (canReveal.value && revealed.value ? 'text' : p
             .filter(Boolean)
             .join(' ') || undefined
         "
-        class="base-input w-full min-w-0 rounded-lg border border-line bg-surface-1 px-3 py-2.5 text-sm text-ink placeholder-muted transition disabled:cursor-not-allowed disabled:opacity-50"
+        class="base-input w-full min-w-0 rounded-lg border border-line bg-surface-1 px-3 py-2.5 text-sm text-ink placeholder-muted transition-[border-color,box-shadow,background-color] duration-150 disabled:cursor-not-allowed disabled:opacity-50"
         :class="[error && '!border-danger', canReveal && 'pr-11']"
       />
       <button

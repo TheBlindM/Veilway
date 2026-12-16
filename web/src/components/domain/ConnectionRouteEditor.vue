@@ -27,29 +27,21 @@ const useProxy = computed({
     }
   },
 })
-const proxyHint = computed(() =>
-  t(
-    'Scheme decides transport: http:// or socks5:// are plaintext, https:// or socks5s:// use TLS.',
-  ),
-)
+const proxyHint = computed(() => t('Supports http://, https://, socks5://, socks5s://'))
 function setProxyReference(field: 'credential_ref' | 'tls_ca_ref', value: string | null) {
   if (route.value.proxy) route.value.proxy[field] = value?.trim() || null
 }
 </script>
 
 <template>
-  <BaseSwitch
-    v-if="!proxySelected"
-    v-model="useProxy"
-    :label="t('Outbound proxy')"
-    :hint="proxyHint"
-  />
+  <BaseSwitch v-if="!proxySelected" v-model="useProxy" :label="t('Outbound proxy')" />
   <div v-if="route.proxy" class="grid gap-3 sm:grid-cols-2">
     <BaseInput
       v-model="route.proxy.url"
+      class="sm:col-span-2"
       data-proxy-url
       :label="t('Proxy URL')"
-      :hint="proxySelected ? proxyHint : undefined"
+      :hint="proxyHint"
       placeholder="http://proxy.internal:8080"
       required
     />
@@ -57,7 +49,7 @@ function setProxyReference(field: 'credential_ref' | 'tls_ca_ref', value: string
       v-if="credentials"
       :model-value="route.proxy.credential_ref ?? ''"
       :label="t('Proxy credential')"
-      :hint="t('Optional; stored secret is user:password')"
+      :hint="t('Format: user:password')"
       :options="credentialOptions"
       @update:model-value="setProxyReference('credential_ref', $event)"
     />
@@ -65,13 +57,12 @@ function setProxyReference(field: 'credential_ref' | 'tls_ca_ref', value: string
       v-else
       v-model="route.proxy.credential_ref"
       :label="t('Proxy credential ref')"
-      :hint="t('Optional; stored secret is user:password')"
+      :hint="t('Format: user:password')"
     />
     <BaseSelect
       v-if="credentials"
       :model-value="route.proxy.tls_ca_ref ?? ''"
       :label="t('Proxy TLS CA')"
-      :hint="t('Optional private CA bundle for https:// or socks5s:// proxies.')"
       :options="credentialOptions"
       @update:model-value="setProxyReference('tls_ca_ref', $event)"
     />
@@ -79,7 +70,6 @@ function setProxyReference(field: 'credential_ref' | 'tls_ca_ref', value: string
       v-else
       :model-value="route.proxy.tls_ca_ref"
       :label="t('Proxy CA ref')"
-      :hint="t('Optional private CA bundle for https:// or socks5s:// proxies.')"
       @update:model-value="setProxyReference('tls_ca_ref', String($event ?? ''))"
     />
   </div>

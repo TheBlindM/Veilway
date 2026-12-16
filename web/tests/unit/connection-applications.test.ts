@@ -12,6 +12,7 @@ import {
   type SshConsoleApplication,
 } from '../../src/lib/api'
 import ApplicationModal from '../../src/features/applications/ApplicationModal.vue'
+import BaseSegmented from '../../src/components/base/BaseSegmented.vue'
 import BaseSwitch from '../../src/components/base/BaseSwitch.vue'
 import BaseInput from '../../src/components/base/BaseInput.vue'
 import BaseSelect from '../../src/components/base/BaseSelect.vue'
@@ -603,6 +604,79 @@ it('reports a failed connection check after refreshing the list', async () => {
   wrapper.unmount()
 })
 
+it('refreshes live latency while the list is visible and unifies unreachable stats and actions', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  let hidden = false
+  vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+  let sample: number | null = 21
+  const probe = vi.fn(() => json({ 'app-1': sample }))
+  const wrapper = await mountPage((path, init) => {
+    if (path.endsWith('/applications/latencies')) {
+      expect(init?.method).toBe('POST')
+      expect(JSON.parse(String(init?.body))).toEqual({ ids: ['app-1'] })
+      return probe()
+    }
+    if (path === '/api/v1/application-types') return json([kvType()])
+    if (path.endsWith('/applications'))
+      return json([
+        connectionSummary({
+          connection_sources: [{ kind: 'personal', workspace_id: 'w1' }],
+        }),
+      ])
+    if (path.endsWith('/applications/app-1')) return json(connectionDetail())
+    return undefined
+  })
+  try {
+    expect(wrapper.get('.application-status').text()).toBe('21 ms')
+    expect(wrapper.get('.overview-status-pills').text()).toContain('Reachable1')
+    expect(wrapper.get('.overview-status-pills').text()).toContain('Issues0')
+    expect(wrapper.find('.catalog-command-group').exists()).toBe(true)
+    expect(wrapper.find('.catalog-command-tooltip').text()).toContain('veilway tunnel app-1')
+
+    sample = null
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(wrapper.get('.application-status').text()).toBe('Unreachable')
+    expect(wrapper.get('.application-status').attributes('data-tone')).toBe('danger')
+    // Top status counts stay consistent with live unreachable state.
+    expect(wrapper.get('.overview-status-pills').text()).toContain('Reachable0')
+    expect(wrapper.get('.overview-status-pills').text()).toContain('Issues1')
+    // Unreachable rows replace bright Copy command with Re-check and Inspect logs.
+    expect(wrapper.find('.catalog-command-group').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Re-check connection')
+    expect(wrapper.text()).toContain('Inspect logs')
+
+    // Filtering by Issues shows the unreachable node; Reachable excludes it.
+    const pills = wrapper.findAll('.overview-status-pill')
+    await pills[2]!.trigger('click')
+    expect(wrapper.findAll('.application-card')).toHaveLength(1)
+    await pills[1]!.trigger('click')
+    expect(wrapper.findAll('.application-card')).toHaveLength(0)
+    await pills[0]!.trigger('click')
+
+    // Live polling continues and automatically restores healthy stats when reachable again.
+    sample = 36
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(wrapper.get('.application-status').text()).toBe('36 ms')
+    expect(wrapper.get('.overview-status-pills').text()).toContain('Reachable1')
+    expect(wrapper.get('.overview-status-pills').text()).toContain('Issues0')
+    expect(wrapper.find('.catalog-command-group').exists()).toBe(true)
+
+    hidden = true
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(probe).toHaveBeenCalledTimes(3)
+    hidden = false
+    sample = 41
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(wrapper.get('.application-status').text()).toBe('41 ms')
+  } finally {
+    wrapper.unmount()
+    vi.useRealTimers()
+  }
+  expect(probe).toHaveBeenCalledTimes(4)
+})
+
 it('manages a retained application type removed from the active catalog', async () => {
   const type = kvType()
   const retained = connectionDetail({
@@ -612,6 +686,12 @@ it('manages a retained application type removed from the active catalog', async 
     type_id: 'example/old',
 
     application_type: { ...type, type_id: 'example/old', display_name: 'Retained type' },
+    connection_state: {
+      state: 'connected',
+      checked_config_version: 1,
+      checked_at: '',
+      latency_ms: 0,
+    },
   })
   const wrapper = await mountPage((path, init) => {
     const method = init?.method ?? 'GET'
@@ -628,7 +708,7 @@ it('manages a retained application type removed from the active catalog', async 
     if (path.endsWith('/applications/old-app') && method === 'GET') return json(retained)
     return undefined
   })
-  expect(wrapper.text()).toContain('Connection verified')
+  expect(wrapper.get('.application-status').text()).toBe('0 ms')
   expect(wrapper.text()).not.toContain('Unavailable')
   expect(await openActions(wrapper, 'Retained database')).toBe(true)
   const check = wrapper.findAll('button').find((button) => button.text() === 'Connection check')
@@ -714,11 +794,11 @@ it('saves the configured outbound proxy and its credential binding', async () =>
   // Direct is the default; the route's credential slots stay out of the form.
   expect(wrapper.text()).toContain('Connection method')
   expect(wrapper.text()).not.toContain('Jump credential')
-  expect(wrapper.text()).not.toContain('Outbound proxy')
 
+  await wrapper.get('[data-form-tab="routing"]').trigger('click')
   const method = wrapper
-    .findAllComponents(BaseSelect)
-    .find((component) => component.props('label') === 'How the gateway reaches this application')
+    .findAllComponents(BaseSegmented)
+    .find((component) => component.props('label') === 'Connection method')
   expect(method).toBeTruthy()
   expect(method!.props('options').map(({ value }) => value)).toEqual(['direct', 'proxy', 'chain'])
   method!.vm.$emit('update:modelValue', 'proxy')
@@ -752,4 +832,139 @@ it('saves the configured outbound proxy and its credential binding', async () =>
   })
   expect(payload.credential_bindings).toEqual({ route_proxy: 'cred_cred-2' })
   wrapper.unmount()
+})
+
+it('keeps live latency samples when searching and skips detail fetches for shared apps', async () => {
+  const probe = vi.fn(() => json({ 'app-1': 19 }))
+  const sharedDetail = vi.fn(() => json(connectionDetail({ id: 'shared' })))
+  const wrapper = await mountPage((path) => {
+    if (path.endsWith('/applications/latencies')) return probe()
+    if (path === '/api/v1/application-types') return json([kvType()])
+    if (path.endsWith('/applications'))
+      return json([
+        connectionSummary({ id: 'app-1', name: 'Primary DB' }),
+        connectionSummary({ id: 'shared', name: 'Shared DB', shared: true }),
+      ])
+    if (path.endsWith('/applications/app-1')) return json(connectionDetail())
+    if (path.endsWith('/applications/shared')) return sharedDetail()
+    return undefined
+  })
+  try {
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(sharedDetail).not.toHaveBeenCalled()
+    expect(wrapper.get('.application-status').text()).toBe('19 ms')
+
+    await wrapper.get('input[type="search"]').setValue('Primary')
+    await flushPromises()
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('.application-status').text()).toBe('19 ms')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('highlights upstream host separately from user prefix and copies host on click', async () => {
+  const writeText = vi.fn(async () => {})
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const wrapper = await mountPage((path) => {
+    if (path === '/api/v1/application-types') return json([kvType()])
+    if (path.endsWith('/applications')) return json([connectionSummary()])
+    if (path.endsWith('/applications/app-1'))
+      return json(
+        connectionDetail({
+          config: { user: 'root', host: '10.20.30.40', port: 2222 },
+        }),
+      )
+    return undefined
+  })
+  try {
+    expect(wrapper.get('.application-endpoint-prefix').text()).toBe('root@')
+    expect(wrapper.get('.application-endpoint-address').text()).toBe('10.20.30.40:2222')
+    await wrapper.get('.endpoint-copy-btn').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('10.20.30.40')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('allows switching to shared spaces directly from the Applications header in local mode', async () => {
+  const wrapper = await mountPage((path) => {
+    if (path === '/api/v1/auth/config')
+      return json({ mode: 'local', needs_setup: false, login_url: null })
+    if (path === '/api/v1/auth/session')
+      return json({
+        mode: 'local',
+        authenticated: true,
+        user: {
+          id: 'u1',
+          issuer: 'veilway:local',
+          subject: 'u1',
+          display_name: 'Alice',
+          role: 'user',
+        },
+        csrf_token: 'csrf',
+        expires_at: '2099-01-01T00:00:00Z',
+      })
+    if (path === '/api/v1/workspaces')
+      return json([
+        { id: 'p1', slug: 'ws-u1', display_name: 'Alice', role: 'owner', application_count: 1 },
+        {
+          id: 's1',
+          slug: 'team-ops',
+          display_name: 'Team Ops',
+          role: 'member',
+          application_count: 1,
+        },
+      ])
+    if (path === '/api/v1/application-types') return json([kvType()])
+    if (path === '/api/v1/workspaces/ws-u1/applications')
+      return json([connectionSummary({ id: 'personal-1', name: 'Personal DB' })])
+    if (path === '/api/v1/workspaces/ws-u1/applications/personal-1')
+      return json(connectionDetail({ id: 'personal-1', name: 'Personal DB' }))
+    if (path === '/api/v1/workspaces/team-ops/applications')
+      return json([
+        connectionSummary({
+          id: 'shared-1',
+          name: 'Shared Production DB',
+          shared: true,
+          owner_display_name: 'Bob',
+          connection_sources: [
+            {
+              kind: 'shared',
+              share_id: 'share-1',
+              workspace_id: 's1',
+              workspace_slug: 'team-ops',
+              workspace_name: 'Team Ops',
+            },
+          ],
+        }),
+      ])
+    return undefined
+  })
+  try {
+    await discoverAuthentication(true)
+    await refreshWorkspaces()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Personal DB')
+    expect(wrapper.text()).not.toContain('Shared Production DB')
+
+    const scopeSelect = wrapper
+      .findAllComponents(BaseSelect)
+      .find((component) => component.props('ariaLabel') === 'Scope')
+    expect(scopeSelect).toBeTruthy()
+    scopeSelect!.vm.$emit('update:modelValue', 'team-ops')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Shared Production DB')
+    expect(wrapper.text()).toContain('Bob')
+    // Shared spaces hide grouping controls (New group / group tab bar).
+    expect(wrapper.text()).not.toContain('New group')
+    expect(wrapper.find('.catalog-group-bar').exists()).toBe(false)
+    expect(wrapper.find('.catalog-command-tooltip').text()).toContain(
+      'veilway tunnel shared-1 --share share-1',
+    )
+  } finally {
+    wrapper.unmount()
+  }
 })

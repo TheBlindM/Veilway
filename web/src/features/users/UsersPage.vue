@@ -317,7 +317,7 @@ onMounted(() => {
               </span>
               <span
                 v-if="isSelf(user)"
-                class="inline-flex items-center rounded-full bg-accent-dim px-2 py-0.5 text-[11px] font-medium text-accent"
+                class="inline-flex items-center rounded-md border border-line bg-surface-2 px-2 py-0.5 text-xs font-medium text-ink"
               >
                 {{ t('You') }}
               </span>

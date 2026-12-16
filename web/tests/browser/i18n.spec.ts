@@ -134,7 +134,7 @@ test('gateway form labels, errors and configuration events use the console langu
   await page.goto('/applications')
   await page.getByRole('button', { name: '新建应用', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '新建应用', exact: true })
-  await expect(dialog.getByText('通过 Veilway 连接 MySQL 客户端。')).toBeVisible()
+  await expect(dialog.getByRole('tab', { name: '基本', exact: true })).toBeVisible()
   await expect(dialog.getByText('MySQL 用户名和密码', { exact: true })).toBeVisible()
   const name = dialog.getByRole('textbox', { name: '应用名称' })
   await name.fill('Payments production')

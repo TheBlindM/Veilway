@@ -72,8 +72,7 @@ function fixture(
   /** Application id -> group id, so a move is visible on the next reload. */
   const assignments: Record<string, string> = {}
   const requests: { path: string; body: Record<string, unknown> }[] = []
-  let fail = false,
-    failCheck = false
+  let fail = false
   const member = (workspace_id: string) => ({
     workspace_id,
     user: {
@@ -141,7 +140,12 @@ function fixture(
           )
         }
         return json([
-          ...(slug === 'first' ? (options.pluginApplications ?? []) : []),
+          ...(slug === 'first'
+            ? (options.pluginApplications ?? []).map((app) => ({
+                ...app,
+                ...(Object.hasOwn(assignments, app.id) ? { group_id: assignments[app.id] } : {}),
+              }))
+            : []),
           ...records[slug].map((app) => ({
             ...legacySummary(app),
             ...(assignments[app.id] ? { group_id: assignments[app.id] } : {}),
@@ -189,21 +193,6 @@ function fixture(
         Object.assign(app, changes)
         return json(app)
       }
-      if (path.endsWith('/check')) {
-        const app = records[slug].find((a) =>
-          path.includes('/' + encodeURIComponent(a.name) + '/check'),
-        )
-        if (!app) throw new Error('unknown checked application')
-        app.console_state = {
-          version: 2,
-          phase: failCheck ? 'draft' : 'ready',
-          check_status: failCheck ? 'failed' : 'passed',
-          fingerprint: 'SHA256:unit-fixture',
-          checked_at: 1700000000,
-          error: failCheck ? 'authentication rejected' : null,
-        }
-        return json(app.console_state)
-      }
       throw new Error('Unexpected API request')
     }),
   )
@@ -212,9 +201,6 @@ function fixture(
     requests,
     failLoad: (value: boolean) => {
       fail = value
-    },
-    failCheck: (value: boolean) => {
-      failCheck = value
     },
   }
 }
@@ -335,23 +321,20 @@ it('reports a failed inventory load and retries the current scope without presen
   expect(wrapper.find('[role=alert]').exists()).toBe(false)
   wrapper.unmount()
 })
-it('detects a saved application through the actual check API before presenting an authorization action', async () => {
+it('shows the retired legacy connection check without offering a check or trust update', async () => {
   const fx = fixture()
   const wrapper = await overview()
   await wrapper.get('.application-card').trigger('click')
   await flushPromises()
-  expect(document.body.textContent).not.toContain('Authorize Agent')
-  click('Check connection')
-  await flushPromises()
-  expect(fx.requests.find((r) => r.path.endsWith('/check'))?.body).toEqual({
-    expected_version: 1,
-    replace_host_trust: false,
-  })
-  expect(document.body.textContent).toContain('Connection verified')
-  expect(document.body.textContent).toContain('Authorize Agent')
+  expect(document.body.textContent).toContain(
+    'Connection checks for legacy SSH targets are retired.',
+  )
+  expect(document.body.textContent).not.toContain('Check connection')
+  expect(document.body.textContent).not.toContain('Update host trust')
+  expect(fx.requests.some((r) => r.path.endsWith('/check'))).toBe(false)
   wrapper.unmount()
 })
-it('edits and checks an application with an existing credential from its card', async () => {
+it('edits a legacy target with an existing credential without starting a connection check', async () => {
   const fx = fixture()
   const wrapper = await overview()
   await openEdit(wrapper)
@@ -359,7 +342,9 @@ it('edits and checks an application with an existing credential from its card', 
   await field('Application name').setValue('node-99')
   await field('Host').setValue('node-99.internal')
   await field('SSH Account').setValue('ubuntu')
-  click('Save and check')
+  await new DOMWrapper(document.querySelector('button[form="ssh-application-form"]')!).trigger(
+    'click',
+  )
   await flushPromises()
   expect(fx.requests.find((r) => r.path.endsWith('/ssh-targets/test-server'))?.body).toMatchObject({
     name: 'node-99',
@@ -370,14 +355,13 @@ it('edits and checks an application with an existing credential from its card', 
     connection_route: { proxy: null, jump_hosts: [] },
     expected_version: 1,
   })
-  expect(fx.requests.some((r) => r.path.endsWith('/node-99/check'))).toBe(true)
+  expect(fx.requests.some((r) => r.path.endsWith('/node-99/check'))).toBe(false)
   expect(wrapper.findAll('.application-card')).toHaveLength(1)
   expect(wrapper.text()).toContain('node-99')
   wrapper.unmount()
 })
-it('keeps a failed Chinese-named edit and preserves password whitespace when creating its reusable credential', async () => {
+it('saves a Chinese-named legacy target and preserves password whitespace in its reusable credential', async () => {
   const fx = fixture()
-  fx.failCheck(true)
   const wrapper = await overview()
   await openEdit(wrapper)
   await field('Application name').setValue('中文业务主机')
@@ -388,7 +372,9 @@ it('keeps a failed Chinese-named edit and preserves password whitespace when cre
   await field('Type').setValue('password')
   await flushPromises()
   await field('Password').setValue(' whitespace-canary ')
-  click('Save and check')
+  await new DOMWrapper(document.querySelector('button[form="ssh-application-form"]')!).trigger(
+    'click',
+  )
   await flushPromises()
   expect(fx.requests.find((r) => r.path.endsWith('/credentials'))?.body).toMatchObject({
     kind: 'password',
@@ -399,7 +385,7 @@ it('keeps a failed Chinese-named edit and preserves password whitespace when cre
     description: '用于测试与部署',
     credential_ref: 'cred_new-password',
   })
-  expect(document.body.textContent).toContain('authentication rejected')
+  expect(fx.requests.some((r) => r.path.endsWith('/check'))).toBe(false)
   expect(document.body.textContent).not.toContain('Authorize Agent')
   expect(document.body.textContent).not.toContain('whitespace-canary')
   wrapper.unmount()
@@ -459,6 +445,8 @@ it('renders application names and types in one grid with a single search and cou
   expect(wrapper.findAll('.application-card')).toHaveLength(2)
   expect(wrapper.text()).toContain('SSH')
   expect(wrapper.text()).toContain('Example cache')
+  expect(wrapper.get('.catalog-column-head').text()).toContain('Connection latency')
+  expect(wrapper.get('.application-status').text()).toBe('Latency unavailable')
   expect(wrapper.text()).not.toContain('sha256:')
   expect(wrapper.text()).not.toContain('Native compatibility')
   // One search box and one count for the whole list.
@@ -512,7 +500,7 @@ const groupedSummary = (id: string, name: string, groupId?: string): Application
   connection_state: 'connected',
   ...(groupId ? { group_id: groupId } : {}),
 })
-it('renders one section per group in creation order and the ungrouped section last', async () => {
+it('renders horizontal group tabs above a single unified table and filters by active tab', async () => {
   fixture({
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
     pluginApplications: [
@@ -521,22 +509,24 @@ it('renders one section per group in creation order and the ungrouped section la
     ],
   })
   const wrapper = await overview()
+  // Single unified table with one header, never repeated per group.
+  expect(wrapper.findAll('.catalog-column-head')).toHaveLength(1)
   expect(wrapper.findAll('.application-card')).toHaveLength(3)
-  const sections = wrapper.findAll('section')
-  expect(sections.map((section) => section.attributes('aria-label'))).toEqual([
-    'fev',
-    'pro',
-    'Ungrouped',
-  ])
-  expect(sections[0].findAll('.application-card')).toHaveLength(1)
-  expect(sections[1].findAll('.application-card')).toHaveLength(1)
-  // The native application has no group and lands in the trailing section.
-  expect(sections[2].text()).toContain('first.example.test')
-  // One total count for the whole list plus one badge per section.
+  const tabs = wrapper.findAll('[role="tab"]')
+  expect(tabs.map((tab) => tab.text())).toEqual(['All3', 'fev1', 'pro1', 'Ungrouped1'])
   expect(wrapper.text().match(/\d+ applications/g)).toEqual(['3 applications'])
+
+  await tabs[1]!.trigger('click')
+  expect(wrapper.findAll('.application-card')).toHaveLength(1)
+  expect(wrapper.text()).toContain('cache-fev')
+  expect(wrapper.text()).not.toContain('cache-pro')
+
+  await tabs[3]!.trigger('click')
+  expect(wrapper.findAll('.application-card')).toHaveLength(1)
+  expect(wrapper.text()).toContain('first.example.test')
   wrapper.unmount()
 })
-it('hides groups without matches while searching across sections', async () => {
+it('updates tab match counts while searching and links to matches in other groups', async () => {
   fixture({
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
     pluginApplications: [
@@ -545,18 +535,26 @@ it('hides groups without matches while searching across sections', async () => {
     ],
   })
   const wrapper = await overview()
+  const tabs = () => wrapper.findAll('[role="tab"]')
+  await tabs()[1]!.trigger('click')
   await wrapper.get('input[type=search]').setValue('PRO cache')
   await flushPromises()
-  const sections = wrapper.findAll('section')
-  expect(sections).toHaveLength(1)
-  expect(sections[0].attributes('aria-label')).toBe('pro')
+  // Searching inside "fev" shows a shortcut to the match in "pro".
+  expect(wrapper.findAll('.application-card')).toHaveLength(0)
+  expect(wrapper.text()).toContain('1 matching applications in other groups.')
+  expect(tabs().map((tab) => tab.text())).toEqual(['All1', 'fev0', 'pro1', 'Ungrouped0'])
+
+  await wrapper
+    .findAll('button')
+    .find((button) => button.text() === 'Show all groups')!
+    .trigger('click')
   expect(wrapper.findAll('.application-card')).toHaveLength(1)
-  expect(wrapper.text()).toContain('1 application')
+  expect(wrapper.text()).toContain('cache-pro')
   wrapper.unmount()
 })
 
-it('restores collapsed groups in their own workspace and still shows matching search results', async () => {
-  const savedKey = 'veilway.application-groups.first'
+it('restores the active group tab per workspace from localStorage', async () => {
+  const savedKey = 'veilway.active-application-group.first'
   const storage = new Map<string, string>()
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -568,20 +566,21 @@ it('restores collapsed groups in their own workspace and still shows matching se
     pluginApplications: [groupedSummary('plugin-pro', 'cache-pro', 'g-pro')],
   })
   const wrapper = await overview()
-  const section = wrapper.get('section[aria-label="pro"]')
-  await section.get('button[aria-expanded="true"]').trigger('click')
-  expect(section.find('.application-card').exists()).toBe(false)
-  expect(localStorage.getItem(savedKey)).toBe('["g-pro"]')
+  const proTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('pro'))!
+  await proTab.trigger('click')
+  expect(wrapper.findAll('.application-card')).toHaveLength(1)
+  expect(wrapper.text()).toContain('cache-pro')
+  expect(localStorage.getItem(savedKey)).toBe('g-pro')
   wrapper.unmount()
 
   const reopened = await overview()
-  expect(reopened.get('section[aria-label="pro"]').find('.application-card').exists()).toBe(false)
-  await reopened.get('input[type=search]').setValue('pro cache')
-  expect(reopened.get('section[aria-label="pro"]').find('.application-card').exists()).toBe(true)
+  expect(reopened.findAll('.application-card')).toHaveLength(1)
+  expect(reopened.text()).toContain('cache-pro')
+  expect(reopened.text()).not.toContain('first.example.test')
   reopened.unmount()
   localStorage.removeItem(savedKey)
 })
-it('posts a new group name from the toolbar dialog and reloads the sections', async () => {
+it('posts a new group name from the toolbar dialog and activates the new tab', async () => {
   const fx = fixture()
   const wrapper = await overview()
   click('New group')
@@ -593,14 +592,17 @@ it('posts a new group name from the toolbar dialog and reloads the sections', as
     name: 'fev',
   })
   expect(wrapper.text()).toContain('Group created.')
-  expect(wrapper.text()).toContain('fev')
+  expect(wrapper.text()).toContain('No applications in fev')
   wrapper.unmount()
 })
-it('moves an application into a group through the assignment endpoint', async () => {
-  const fx = fixture({ groups: [group('g-fev', 'fev')] })
+it('moves an application into a group via modal, inline switcher, and drag-and-drop', async () => {
+  const fx = fixture({
+    pluginTypes: [pluginType()],
+    groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
+    pluginApplications: [groupedSummary('plugin-pro', 'cache-pro', 'g-pro')],
+  })
   const wrapper = await overview()
-  // The card action lives in the mounted page, while dialog controls below it
-  // are teleported outside the wrapper.
+  // 1. Move legacy SSH row via the Move to group modal.
   await wrapper
     .findAll('button')
     .find((button) => button.text() === 'Move to group')
@@ -620,43 +622,66 @@ it('moves an application into a group through the assignment endpoint', async ()
   await flushPromises()
   expect(fx.requests.find((r) => r.path.endsWith('/group'))?.body).toEqual({ group_id: 'g-fev' })
   expect(wrapper.text()).toContain('Application moved.')
-  // The reloaded directory puts the native application under its new group.
-  const sections = wrapper.findAll('section')
-  expect(sections).toHaveLength(1)
-  expect(sections[0].attributes('aria-label')).toBe('fev')
-  expect(sections[0].findAll('.application-card')).toHaveLength(1)
+
+  // 2. Quick-switch group inline on the connection row without opening a modal.
+  const chipTrigger = wrapper.get('button[aria-label="Change group for cache-pro"]')
+  await chipTrigger.trigger('click')
+  await flushPromises()
+  const fevOption = wrapper
+    .findAll('.row-group-popover button')
+    .find((button) => button.text().trim() === 'fev')
+  expect(fevOption).toBeTruthy()
+  await fevOption!.trigger('click')
+  await flushPromises()
+  expect(fx.requests.filter((r) => r.path.endsWith('/plugin-pro/group'))[0]?.body).toEqual({
+    group_id: 'g-fev',
+  })
+
+  // 3. Drag a row onto a group tab to move it directly.
+  const rowTile = wrapper.get('#catalog-application-plugin-pro')
+  await rowTile.trigger('dragstart')
+  const proTabWrap = wrapper
+    .findAll('.catalog-group-tab-wrap')
+    .find((wrap) => wrap.text().includes('pro'))!
+  await proTabWrap.trigger('dragover')
+  await proTabWrap.trigger('drop')
+  await flushPromises()
+  expect(fx.requests.filter((r) => r.path.endsWith('/plugin-pro/group')).at(-1)?.body).toEqual({
+    group_id: 'g-pro',
+  })
   wrapper.unmount()
 })
-it('filters the list by group from the toolbar selector', async () => {
-  fixture({
+it('shows empty group quick-add and move-existing actions without a redundant group dropdown', async () => {
+  const fx = fixture({
+    pluginTypes: [pluginType()],
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
-    pluginApplications: [
-      groupedSummary('plugin-fev', 'cache-fev', 'g-fev'),
-      groupedSummary('plugin-pro', 'cache-pro', 'g-pro'),
-    ],
+    pluginApplications: [groupedSummary('plugin-pro', 'cache-pro', 'g-pro')],
   })
   const wrapper = await overview()
-  const filter = wrapper
+  const groupFilter = wrapper
     .findAllComponents(BaseSelect)
     .find((component) => component.props('ariaLabel') === 'Filter by group')
-  expect(filter).toBeTruthy()
-  const sections = () =>
-    wrapper.findAll('section').map((section) => section.attributes('aria-label'))
-  expect(sections()).toEqual(['fev', 'pro', 'Ungrouped'])
+  expect(groupFilter).toBeUndefined()
 
-  filter!.vm.$emit('update:modelValue', 'g-fev')
+  // Switch to empty group "fev" tab -> actionable empty state with Add & Move existing.
+  const fevTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('fev'))!
+  await fevTab.trigger('click')
+  expect(wrapper.text()).toContain('No applications in fev')
+  const moveExisting = wrapper
+    .findAll('button')
+    .find((button) => button.text() === 'Move existing applications')
+  expect(moveExisting).toBeTruthy()
+  await moveExisting!.trigger('click')
   await flushPromises()
-  expect(sections()).toEqual(['fev'])
-  expect(wrapper.findAll('.application-card')).toHaveLength(1)
-  expect(wrapper.text()).toContain('1 application')
+  expect(document.body.textContent).toContain('Move applications into fev')
+  expect(document.body.textContent).toContain('cache-pro')
 
-  filter!.vm.$emit('update:modelValue', 'ungrouped')
+  const moveHere = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (button) => button.textContent?.trim() === 'Move here',
+  )
+  expect(moveHere).toBeTruthy()
+  moveHere!.click()
   await flushPromises()
-  expect(sections()).toEqual(['Ungrouped'])
-  expect(wrapper.findAll('.application-card')).toHaveLength(1)
-
-  filter!.vm.$emit('update:modelValue', 'all')
-  await flushPromises()
-  expect(wrapper.findAll('.application-card')).toHaveLength(3)
+  expect(fx.requests.find((r) => r.path.endsWith('/group'))?.body).toEqual({ group_id: 'g-fev' })
   wrapper.unmount()
 })

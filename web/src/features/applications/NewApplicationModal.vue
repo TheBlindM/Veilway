@@ -14,7 +14,7 @@ import ApplicationIcon from './ApplicationIcon.vue'
 import NewApplicationPanel from './NewApplicationPanel.vue'
 import type { ApplicationSaveOutcome } from './useApplications'
 
-const props = defineProps<{ workspace?: Workspace }>()
+const props = defineProps<{ workspace?: Workspace; groupName?: string }>()
 const currentWorkspace = computed(() => props.workspace ?? selectedWorkspace.value)
 const open = defineModel<boolean>({ default: false })
 const emit = defineEmits<{
@@ -106,23 +106,26 @@ async function add(app: ApplicationSummary) {
     if (version === generation) busy.value = ''
   }
 }
+const modalContext = computed(() => {
+  if (stage.value !== 'new' || !currentWorkspace.value) return ''
+  const parts: string[] = []
+  if (sharedSpace.value) parts.push(currentWorkspace.value.display_name)
+  if (props.groupName) parts.push(props.groupName)
+  return parts.join(' / ')
+})
 </script>
 <template>
   <BaseModal
     v-model="open"
     :title="t(sharedSpace && stage === 'existing' ? 'Add application' : 'New application')"
-    :description="
-      stage === 'new' && currentWorkspace
-        ? t('Save to {workspace}', {
-            workspace: sharedSpace ? currentWorkspace.display_name : t('Personal'),
-          })
-        : undefined
-    "
     size="2xl"
     :dismissible="!saving && !busy"
     :pin-actions="stage === 'new'"
     close-icon
   >
+    <template v-if="modalContext" #title-meta>
+      <span class="text-sm font-normal text-muted">· {{ modalContext }}</span>
+    </template>
     <template #default="modal">
       <template v-if="open">
         <template v-if="stage === 'new'">
@@ -151,9 +154,6 @@ async function add(app: ApplicationSummary) {
               <h3 ref="stageHeading" tabindex="-1" class="section-title">
                 {{ t('Personal applications') }}
               </h3>
-              <p class="section-description !mt-1">
-                {{ t('Add one of your applications to this space.') }}
-              </p>
             </div>
             <BaseButton
               :variant="!loading && !applications.length ? 'primary' : 'secondary'"

@@ -26,6 +26,10 @@ const props = withDefaults(
     /** Accessible name when the trigger itself carries the selected value. */
     ariaLabel?: string
     searchable?: boolean
+    /** Optional positioning/width classes for the dropdown menu panel. */
+    menuClass?: string
+    /** Hide option.tag inside the trigger button while keeping it in the menu list. */
+    hideTriggerTag?: boolean
   }>(),
   {
     placeholder: '',
@@ -174,7 +178,7 @@ onBeforeUnmount(() => {
       :aria-controls="open ? listboxId : undefined"
       :aria-invalid="error ? true : undefined"
       :aria-describedby="error || hint ? `${selectId}-help` : undefined"
-      class="base-select-trigger flex w-full items-center justify-between gap-2 border border-line bg-surface-1 text-left text-ink transition hover:border-muted/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20 disabled:cursor-not-allowed disabled:opacity-50"
+      class="base-select-trigger flex w-full items-center justify-between gap-2 border border-line bg-surface-1 text-left text-ink transition-[border-color,box-shadow,background-color] duration-150 hover:border-muted/60 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20 disabled:cursor-not-allowed disabled:opacity-50"
       :class="[
         compact ? 'h-9 rounded-md px-2 py-1 text-xs' : 'h-10 rounded-lg px-3 py-2 text-sm',
         error && '!border-danger',
@@ -187,8 +191,8 @@ onBeforeUnmount(() => {
           <slot name="option-leading" :option="selectedOption" />
           <span class="truncate font-medium text-ink">{{ selectedOption.label }}</span>
           <span
-            v-if="selectedOption.tag"
-            class="ml-auto rounded bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-muted"
+            v-if="selectedOption.tag && !hideTriggerTag"
+            class="ml-auto rounded bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-muted"
           >
             {{ selectedOption.tag }}
           </span>
@@ -215,16 +219,17 @@ onBeforeUnmount(() => {
 
     <!-- Dropdown Menu -->
     <transition
-      enter-active-class="transition duration-100 ease-out"
+      enter-active-class="transition-[opacity,transform] duration-140 ease-[cubic-bezier(0.22,1,0.36,1)]"
       enter-from-class="transform scale-95 opacity-0"
       enter-to-class="transform scale-100 opacity-100"
-      leave-active-class="transition duration-75 ease-in"
+      leave-active-class="transition-[opacity,transform] duration-100 ease-out"
       leave-from-class="transform scale-100 opacity-100"
       leave-to-class="transform scale-95 opacity-0"
     >
       <div
         v-if="open"
-        class="absolute left-0 right-0 z-50 mt-1 overflow-hidden rounded-xl border border-line bg-surface-1 p-1 shadow-xl"
+        class="absolute z-50 mt-1 overflow-hidden rounded-xl border border-line bg-surface-1 p-1 shadow-xl"
+        :class="menuClass || 'left-0 right-0'"
       >
         <input
           v-if="searchable"
@@ -251,7 +256,7 @@ onBeforeUnmount(() => {
             tabindex="-1"
             role="option"
             :aria-selected="opt.value === model"
-            class="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs outline-offset-[-2px] transition"
+            class="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs outline-offset-[-2px] transition-colors duration-100"
             :class="[
               opt.disabled ? 'cursor-not-allowed opacity-40' : 'hover:bg-surface-2',
               opt.value === model ? 'bg-accent/10 font-semibold text-accent' : 'text-ink',
@@ -264,7 +269,7 @@ onBeforeUnmount(() => {
                 <span class="truncate">{{ opt.label }}</span>
                 <span
                   v-if="opt.tag"
-                  class="rounded bg-surface-2 px-1.5 py-0.5 text-[10px] font-normal text-muted"
+                  class="rounded bg-surface-2 px-1.5 py-0.5 text-xs font-normal text-muted"
                   :class="opt.value === model && '!bg-accent/20 text-accent'"
                 >
                   {{ opt.tag }}

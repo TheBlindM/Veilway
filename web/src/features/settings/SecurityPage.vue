@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { t, formatDateTime } from '../../lib/i18n'
 import { authState } from '../../lib/auth-session'
 import {
@@ -38,6 +38,10 @@ function flash(message: string) {
     notice.value = ''
   }, 4000)
 }
+
+onBeforeUnmount(() => {
+  if (noticeTimer) clearTimeout(noticeTimer)
+})
 
 async function load() {
   if (!isLocal.value) return

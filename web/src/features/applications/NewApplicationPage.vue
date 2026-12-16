@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
-import { currentWorkspace } from '../../app/workspace'
-import { authState } from '../../lib/auth-session'
 import { t } from '../../lib/i18n'
 import BaseCard from '../../components/base/BaseCard.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
@@ -28,17 +26,7 @@ function cancel() {
       class="mb-4 inline-flex min-h-9 items-center gap-2 text-xs text-muted hover:text-accent"
       >{{ t('← Back to applications') }}</RouterLink
     >
-    <BasePageHeader
-      :title="t('New application')"
-      :description="
-        t('Save to {workspace}', {
-          workspace:
-            authState.mode === 'local'
-              ? t('Personal')
-              : (currentWorkspace?.display_name ?? t('Personal')),
-        })
-      "
-    />
+    <BasePageHeader :title="t('New application')" />
     <BaseCard class="max-w-3xl">
       <NewApplicationPanel @saved="created" @cancel="cancel" />
     </BaseCard>

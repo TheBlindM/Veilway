@@ -74,7 +74,7 @@ describe('session expiration', () => {
     '/login?redirect=/login',
     undefined,
   ])('rejects an unsafe or looping return destination: %s', (value) => {
-    expect(safeRedirect(value)).toBe('/applications')
+    expect(safeRedirect(value)).toBe('/overview')
   })
   it('retains a valid in-app return destination', () => {
     expect(safeRedirect('/workspaces/team/usage?status=error')).toBe(

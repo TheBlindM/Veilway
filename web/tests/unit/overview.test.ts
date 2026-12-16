@@ -1,0 +1,318 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { clearWorkspaces, refreshWorkspaces } from '../../src/app/workspace'
+import { clearToken, setToken, type ApplicationSummary, type Installation } from '../../src/lib/api'
+import { buildGatewayFlowModel } from '../../src/features/overview/flow-model'
+import OverviewPage from '../../src/features/overview/OverviewPage.vue'
+
+enableAutoUnmount(afterEach)
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
+
+const sampleDevices: Installation[] = [
+  {
+    id: 'dev-1',
+    version: 1,
+    workspace_id: 'w1',
+    workspace_slug: 'ws',
+    device_name: 'MacBook Pro',
+    client_name: 'codex',
+    jkt: 'jkt-1',
+    status: 'active',
+    approved_by: { issuer: 'veilway:local', subject: 'alice' },
+    created_at: 1700000000,
+    last_seen_at: 1700003600,
+    expires_at: null,
+    revoked_at: null,
+  },
+  {
+    id: 'dev-2',
+    version: 1,
+    workspace_id: 'w1',
+    workspace_slug: 'ws',
+    device_name: 'Workstation',
+    client_name: 'cursor',
+    jkt: 'jkt-2',
+    status: 'active',
+    approved_by: { issuer: 'veilway:local', subject: 'alice' },
+    created_at: 1700000000,
+    last_seen_at: null,
+    expires_at: null,
+    revoked_at: null,
+  },
+]
+
+const sampleApps: ApplicationSummary[] = [
+  {
+    id: 'app-db',
+    name: 'Orders MySQL',
+    type_id: 'mysql-tunnel',
+    operations: ['mysql.connect'],
+    policy: { enabled: true, max_duration_seconds: 30 },
+    config_version: 1,
+    connection_state: 'connected',
+    connection_sources: [{ kind: 'personal', workspace_id: 'w1' }],
+  },
+  {
+    id: 'app-ssh',
+    name: 'Prod Bastion',
+    type_id: 'ssh-tunnel',
+    operations: ['ssh.connect'],
+    policy: { enabled: true, max_duration_seconds: 30 },
+    config_version: 1,
+    connection_state: 'failed',
+    connection_sources: [{ kind: 'personal', workspace_id: 'w1' }],
+  },
+]
+
+const sampleSessions = [
+  {
+    context: {
+      user_id: 'u1',
+      user_name: 'Alice',
+      device_name: 'MacBook Pro',
+      runtime_session_id: 'rs-1',
+      client_type: 'codex',
+      application_id: 'app-db',
+      application_name: 'Orders MySQL',
+      application_type: 'mysql-tunnel',
+      operation: 'mysql.connect',
+      connection: {
+        id: 'conn-1',
+        config_version: 1,
+        resource_owner_user_id: 'u1',
+        source: { kind: 'personal' as const, workspace_id: 'w1' },
+      },
+    },
+    device_id: 'dev-1',
+    started_at: '2026-12-14T03:00:00Z',
+    established_at: '2026-12-14T03:00:00Z',
+    ended_at: '2026-12-14T03:00:02Z',
+    close_reason: 'client_closed',
+    duration_ms: 1800,
+    bytes_in: 512,
+    bytes_out: 2048,
+    status: 'closed' as const,
+  },
+]
+
+const sampleEvents = [
+  {
+    id: 'evt-1',
+    agent_id: 'dev-2',
+    session_id: 's-2',
+    tool_name: 'ssh.exec',
+    contract_version: 1,
+    decision_allow: false,
+    mcp_request_id: 'req-1',
+    status: 'denied' as const,
+    error_code: 'CAPABILITY_DENIED',
+    connector_ref: 'ssh',
+    implementation: null,
+    latency_ms: 14,
+    bytes_in: 64,
+    bytes_out: 0,
+    occurred_at: '2026-12-14T03:05:00Z',
+    context: {
+      user_id: 'u1',
+      user_name: 'Alice',
+      device_name: 'Workstation',
+      runtime_session_id: 'rs-2',
+      client_type: 'cursor',
+      application_id: 'app-ssh',
+      application_name: 'Prod Bastion',
+      application_type: 'ssh-tunnel',
+      operation: 'ssh.exec',
+    },
+  },
+]
+
+beforeEach(() => {
+  clearWorkspaces()
+  setToken('test-admin')
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
+})
+
+afterEach(() => {
+  clearWorkspaces()
+  clearToken()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('buildGatewayFlowModel', () => {
+  it('links devices and services through real traffic without fabricating idle activity', () => {
+    const model = buildGatewayFlowModel({
+      installations: sampleDevices,
+      applications: sampleApps,
+      sessions: sampleSessions,
+      events: sampleEvents,
+      latencies: { 'app-db': 18 },
+    })
+
+    expect(model.summary).toMatchObject({
+      activeDevices: 2,
+      totalApplications: 2,
+      healthyApplications: 1,
+      failedApplications: 1,
+      totalTraffic: 2,
+      errorTraffic: 1,
+      bytesTotal: 2624,
+      hasTraffic: true,
+    })
+
+    const mac = model.devices.find((d) => d.id === 'dev-1')!
+    const workstation = model.devices.find((d) => d.id === 'dev-2')!
+    expect(mac.tone).toBe('active')
+    expect(mac.connectedServiceIds).toEqual(['app-db'])
+    expect(workstation.tone).toBe('danger')
+    expect(workstation.connectedServiceIds).toEqual(['app-ssh'])
+
+    const mysql = model.services.find((s) => s.id === 'app-db')!
+    const bastion = model.services.find((s) => s.id === 'app-ssh')!
+    expect(mysql.tone).toBe('active')
+    expect(mysql.latencyMs).toBe(18)
+    expect(mysql.connectionCommand).toBe('veilway tunnel app-db')
+    expect(bastion.tone).toBe('danger')
+    expect(model.recentActivity).toHaveLength(2)
+  })
+
+  it('distinguishes partial denials and reachable services with historical errors from full failures, and reconciles overflow counts', () => {
+    const extraApps: ApplicationSummary[] = Array.from({ length: 7 }, (_, idx) => ({
+      id: `app-extra-${idx}`,
+      name: `Service ${idx + 1}`,
+      type_id: 'ssh-tunnel',
+      operations: ['ssh.connect'],
+      policy: { enabled: true, max_duration_seconds: 30 },
+      config_version: 1,
+      connection_state: idx === 6 ? 'failed' : 'connected',
+      connection_sources: [{ kind: 'personal', workspace_id: 'w1' }],
+    }))
+    // Give 6 distinct services traffic so the 6th (and a failed 7th) sit inside the overflow bucket
+    const mixedSessions = [
+      ...sampleSessions,
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        ...sampleSessions[0],
+        context: {
+          ...sampleSessions[0].context,
+          application_id: `app-extra-${idx}`,
+          application_name: `Service ${idx + 1}`,
+          connection: { ...sampleSessions[0].context.connection, id: `conn-extra-${idx}` },
+        },
+      })),
+    ]
+    const mixedEvents = [
+      // Partial denial from dev-1 against healthy app-db (18ms reachable)
+      {
+        ...sampleEvents[0],
+        id: 'evt-partial',
+        agent_id: 'dev-1',
+        context: {
+          ...sampleEvents[0].context,
+          device_name: 'MacBook Pro',
+          application_id: 'app-db',
+          application_name: 'Orders MySQL',
+        },
+      },
+    ]
+    const model = buildGatewayFlowModel({
+      installations: [sampleDevices[0]],
+      applications: [...sampleApps, ...extraApps],
+      sessions: mixedSessions,
+      events: mixedEvents,
+      latencies: { 'app-db': 18, 'app-extra-0': 1 },
+    })
+
+    // dev-1 has 6 allowed sessions + 1 denied event -> warning (not fully blocked danger)
+    const mac = model.devices.find((d) => d.id === 'dev-1')!
+    expect(mac.trafficCount).toBe(7)
+    expect(mac.deniedCount).toBe(1)
+    expect(mac.tone).toBe('warning')
+
+    // app-db is reachable (18ms) with 1 error -> warning (not unreachable danger)
+    const mysql = model.services.find((s) => s.id === 'app-db')!
+    expect(mysql.latencyMs).toBe(18)
+    expect(mysql.tone).toBe('warning')
+
+    // Visible (5) + overflow (4) = 9 apps total; overflow reconciles hidden traffic & failures
+    expect(model.services).toHaveLength(5)
+    expect(model.overflowServices).toBe(4)
+    expect(model.overflowServicesTraffic).toBeGreaterThanOrEqual(1)
+    expect(model.overflowServicesFailed).toBeGreaterThanOrEqual(1)
+    const visibleTraffic = model.services.reduce((sum, s) => sum + s.trafficCount, 0)
+    expect(visibleTraffic + model.overflowServicesTraffic).toBe(model.summary.totalTraffic)
+  })
+})
+
+describe('OverviewPage', () => {
+  async function mountOverview(empty = false) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/v1/workspaces')
+          return json([{ id: 'w1', slug: 'ws', display_name: 'Personal', role: 'owner' }])
+        if (path.endsWith('/installations')) return json(empty ? [] : sampleDevices)
+        if (path.endsWith('/applications')) return json(empty ? [] : sampleApps)
+        if (path.includes('/connection-sessions')) return json(empty ? [] : sampleSessions)
+        if (path.includes('/audit-events'))
+          return json(empty ? { events: [], total: 0 } : { events: sampleEvents, total: 1 })
+        if (path.endsWith('/applications/latencies')) return json(empty ? {} : { 'app-db': 18 })
+        throw new Error(`Unexpected request ${path}`)
+      }),
+    )
+    await refreshWorkspaces()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/overview', component: OverviewPage },
+        { path: '/applications', component: { template: '<div />' } },
+        { path: '/applications/new', component: { template: '<div />' } },
+        { path: '/agents', component: { template: '<div />' } },
+        { path: '/devices', component: { template: '<div />' } },
+        { path: '/activity', component: { template: '<div />' } },
+        { path: '/workspaces', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/overview')
+    const wrapper = mount(OverviewPage, { global: { plugins: [router] } })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('renders the interactive Devices -> Veilway -> Services flow and filters traffic on node selection', async () => {
+    const wrapper = await mountOverview(false)
+    expect(wrapper.get('h1').text()).toBe('Overview')
+    expect(wrapper.findAll('[data-flow-device]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-flow-service]')).toHaveLength(2)
+    expect(wrapper.text()).toContain('Orders MySQL')
+    expect(wrapper.text()).toContain('Prod Bastion')
+    expect(wrapper.text()).toContain('18 ms')
+
+    // Click MacBook Pro -> focuses only its traffic and opens the device inspector.
+    const macButton = wrapper
+      .findAll('[data-flow-device]')
+      .find((btn) => btn.text().includes('MacBook Pro'))!
+    await macButton.trigger('click')
+    expect(wrapper.text()).toContain('Focusing: MacBook Pro')
+    expect(wrapper.text()).toContain('1 services reached')
+
+    // Click center Veilway hub -> resets focus.
+    await wrapper.get('[data-flow-gateway]').trigger('click')
+    expect(wrapper.text()).not.toContain('Focusing: MacBook Pro')
+
+    // Click Orders MySQL -> shows service inspector with tunnel copy action.
+    const dbButton = wrapper
+      .findAll('[data-flow-service]')
+      .find((btn) => btn.text().includes('Orders MySQL'))!
+    await dbButton.trigger('click')
+    expect(wrapper.text()).toContain('Copy command')
+  })
+
+  it('shows guided onboarding nodes in the topology when no devices or applications exist yet', async () => {
+    const wrapper = await mountOverview(true)
+    expect(wrapper.text()).toContain('Connect a device')
+    expect(wrapper.text()).toContain('Add an application')
+    expect(wrapper.text()).toContain('Ready to connect')
+  })
+})

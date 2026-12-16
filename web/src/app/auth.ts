@@ -14,7 +14,7 @@ export function safeRedirect(value: unknown): string {
     value.startsWith('/login') ||
     value.startsWith('/api/')
   )
-    return '/applications'
+    return '/overview'
   return value
 }
 
