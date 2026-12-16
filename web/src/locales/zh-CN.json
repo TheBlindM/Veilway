@@ -1657,6 +1657,7 @@
   "Copy output": "复制输出",
   "Download .cast": "下载 .cast",
   "Terminal playback position": "终端回放进度",
+  "Follow output": "跟随底部",
   "(No terminal output captured)": "（未捕获终端输出）",
   "Output-only recording. Client keystrokes and non-echoed passwords (such as sudo) are never captured.": "仅录制终端下行输出，绝不采集客户端上行击键及无回显密码（如 sudo 密码）。",
   "Session recording & audit policy": "会话录制与审计策略",

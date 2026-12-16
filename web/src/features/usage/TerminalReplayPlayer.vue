@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { api, ApiError, type TerminalFrame, type TerminalRecordingPayload } from '../../lib/api'
 import { t } from '../../lib/i18n'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
@@ -18,6 +18,9 @@ const playing = ref(false)
 const speed = ref<1 | 2 | 4>(1)
 const currentTime = ref(0)
 const copied = ref(false)
+const screenEl = ref<HTMLPreElement | null>(null)
+const stickToBottom = ref(true)
+let pointerDraggingScrollbar = false
 let rafId: number | null = null
 let lastTick = 0
 let loadGen = 0
@@ -236,6 +239,46 @@ const castUrl = computed(() =>
   api.terminalRecordingCastUrl(props.scope, props.sessionId, props.recordingId),
 )
 
+function scrollToBottom() {
+  const el = screenEl.value
+  if (!el) return
+  el.scrollTop = el.scrollHeight
+}
+
+function followOutput() {
+  stickToBottom.value = true
+  scrollToBottom()
+}
+
+function onScreenWheel(event: WheelEvent) {
+  if (event.deltaY < 0) {
+    stickToBottom.value = false
+  }
+}
+
+function onScreenPointerDown(event: PointerEvent) {
+  const el = screenEl.value
+  if (!el) return
+  if (event.offsetX >= el.clientWidth) {
+    pointerDraggingScrollbar = true
+  }
+}
+
+function onScreenPointerUp() {
+  pointerDraggingScrollbar = false
+}
+
+function onScreenScroll() {
+  const el = screenEl.value
+  if (!el) return
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 16
+  if (atBottom) {
+    stickToBottom.value = true
+  } else if (pointerDraggingScrollbar) {
+    stickToBottom.value = false
+  }
+}
+
 function stopLoop() {
   playing.value = false
   if (rafId !== null) {
@@ -266,6 +309,7 @@ function togglePlay() {
   if (currentTime.value >= totalDuration.value) {
     currentTime.value = 0
   }
+  stickToBottom.value = true
   playing.value = true
   lastTick = performance.now()
   rafId = requestAnimationFrame(tick)
@@ -273,6 +317,7 @@ function togglePlay() {
 
 function onScrub(event: Event) {
   const target = event.target as HTMLInputElement
+  stickToBottom.value = true
   currentTime.value = Number(target.value)
 }
 
@@ -309,7 +354,10 @@ async function load() {
     const data = await api.getTerminalRecording(props.scope, props.sessionId, props.recordingId)
     if (gen !== loadGen) return
     payload.value = data
+    stickToBottom.value = true
     currentTime.value = totalDuration.value
+    await nextTick()
+    scrollToBottom()
   } catch (cause) {
     if (gen !== loadGen) return
     error.value =
@@ -329,6 +377,16 @@ watch(
     void load()
   },
   { immediate: true },
+)
+
+watch(
+  renderedScreen,
+  () => {
+    if (stickToBottom.value) {
+      scrollToBottom()
+    }
+  },
+  { flush: 'post' },
 )
 
 onBeforeUnmount(stopLoop)
@@ -398,9 +456,25 @@ onBeforeUnmount(stopLoop)
           />
         </div>
 
-        <pre
-          class="max-h-[26rem] min-h-48 overflow-auto p-4 font-mono text-xs leading-[1.5] whitespace-pre text-zinc-100"
-          >{{ renderedScreen || t('(No terminal output captured)') }}</pre>
+        <div class="relative">
+          <pre
+            ref="screenEl"
+            class="max-h-[26rem] min-h-48 overflow-auto p-4 font-mono text-xs leading-[1.5] whitespace-pre text-zinc-100"
+            @wheel.passive="onScreenWheel"
+            @pointerdown="onScreenPointerDown"
+            @pointerup="onScreenPointerUp"
+            @pointercancel="onScreenPointerUp"
+            @scroll.passive="onScreenScroll"
+            >{{ renderedScreen || t('(No terminal output captured)') }}</pre>
+          <button
+            v-if="!stickToBottom"
+            type="button"
+            class="absolute right-4 bottom-3 inline-flex h-7 items-center gap-1 rounded-full border border-zinc-700 bg-zinc-900/95 px-3 text-xs font-medium text-zinc-100 shadow-md transition-colors hover:bg-zinc-800"
+            @click="followOutput"
+          >
+            ↓ {{ t('Follow output') }}
+          </button>
+        </div>
       </div>
 
       <p class="text-xs text-muted">

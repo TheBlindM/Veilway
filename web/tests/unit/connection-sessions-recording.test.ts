@@ -299,5 +299,28 @@ it('formats long durations, reconciles recording bytes, and strips internal ssh-
   expect(pre.textContent).not.toContain('sudo: a password is required')
   expect(pre.textContent?.startsWith('B')).toBe(false)
 
+  // Auto-scrolls to follow output when scrubbing or playing, and exposes "Follow output" when scrolled up
+  Object.defineProperty(pre, 'scrollHeight', { configurable: true, value: 960 })
+  Object.defineProperty(pre, 'clientHeight', { configurable: true, value: 320 })
+  const scrubber = drawer.querySelector('input[type="range"]') as HTMLInputElement
+  scrubber.value = '0.05'
+  scrubber.dispatchEvent(new Event('input'))
+  await flushPromises()
+  scrubber.value = '0.1'
+  scrubber.dispatchEvent(new Event('input'))
+  await flushPromises()
+  expect(pre.scrollTop).toBe(960)
+
+  pre.dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }))
+  await flushPromises()
+  const followBtn = Array.from(drawer.querySelectorAll('button')).find((btn) =>
+    btn.textContent?.includes('Follow output'),
+  )
+  expect(followBtn).toBeDefined()
+  pre.scrollTop = 100
+  followBtn!.click()
+  await flushPromises()
+  expect(pre.scrollTop).toBe(960)
+
   wrapper.unmount()
 })
