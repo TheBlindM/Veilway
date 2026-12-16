@@ -217,17 +217,53 @@ impl DatabaseStore {
             created_at: row.get("created_at"),
         })
     }
-    pub async fn user_workspaces(&self, id: UserId) -> Result<Vec<Workspace>, DomainError> {
+    pub async fn user_workspaces_with_roles(
+        &self,
+        id: UserId,
+    ) -> Result<Vec<(Workspace, WorkspaceRole)>, DomainError> {
         let u = self.local_user(id).await?;
         if !u.active {
             return Err(unavailable());
         }
-        let ids:Vec<String>=sqlx::query_scalar("SELECT w.slug FROM workspace_members m JOIN workspaces w ON w.id=m.workspace_id WHERE m.user_id=$1 AND m.active=1 ORDER BY m.created_at,w.id").bind(id.to_string()).fetch_all(&self.pool).await.map_err(db)?;
-        let mut out = Vec::new();
-        for id in ids {
-            out.push(self.get_workspace_by_slug(&id).await?);
-        }
-        Ok(out)
+        let rows = sqlx::query(
+            "SELECT w.id, w.slug, w.display_name, w.created_at, m.role
+             FROM workspace_members m
+             JOIN workspaces w ON w.id = m.workspace_id
+             WHERE m.user_id = $1 AND m.active = 1
+             ORDER BY m.created_at, w.id",
+        )
+        .bind(id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.into_iter()
+            .map(|row| {
+                let workspace = Workspace {
+                    id: row
+                        .try_get::<String, _>(0)
+                        .map_err(db)?
+                        .parse()
+                        .map_err(|_| DomainError::internal())?,
+                    slug: row.try_get(1).map_err(db)?,
+                    display_name: row.try_get(2).map_err(db)?,
+                    created_at: time::OffsetDateTime::parse(
+                        &row.try_get::<String, _>(3).map_err(db)?,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
+                };
+                let member_role = role(row.try_get(4).map_err(db)?)?;
+                Ok((workspace, member_role))
+            })
+            .collect()
+    }
+    pub async fn user_workspaces(&self, id: UserId) -> Result<Vec<Workspace>, DomainError> {
+        Ok(self
+            .user_workspaces_with_roles(id)
+            .await?
+            .into_iter()
+            .map(|(workspace, _)| workspace)
+            .collect())
     }
 }
 /// Escape user typing so `%` and `_` stay literal inside LIKE.
@@ -1049,31 +1085,50 @@ impl DatabaseStore {
         tx.commit().await.map_err(db)
     }
     /// Rate-limit sign-in attempts for one account handle.
+    /// Platform administrators are exempt from per-username lockout (mirroring Warpgate's
+    /// `exempt_admins`) so an attacker spamming an admin's username cannot lock out operators,
+    /// and non-existent usernames do not allocate per-account rows.
     pub async fn admit_local_auth(&self, account: &str) -> Result<(), DomainError> {
-        let key = format!(
-            "account:{}",
-            hash_token(&account.trim().to_ascii_lowercase())
-        );
-        self.admit_buckets(&[("local-auth-global", 120), (key.as_str(), 10)])
-            .await
+        let normalized = account.trim().to_ascii_lowercase();
+        let admin_status: Option<i64> =
+            sqlx::query_scalar("SELECT platform_admin FROM local_users WHERE username = $1")
+                .bind(&normalized)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db)?;
+        match admin_status {
+            Some(1) => {
+                self.admit_buckets(&[("local-auth-admin-global", 600)])
+                    .await
+            }
+            Some(_) => {
+                let key = format!("account:{}", hash_token(&normalized));
+                self.admit_buckets(&[("local-auth-password-global", 600), (key.as_str(), 10)])
+                    .await
+            }
+            None => {
+                self.admit_buckets(&[("local-auth-password-global", 600)])
+                    .await
+            }
+        }
     }
     /// Rate-limit authenticated account-security changes separately from
-    /// sign-in attempts, so rotating a password or a passkey cannot lock the
-    /// user out of the login endpoint during the same window.
+    /// unauthenticated sign-in traffic so anonymous login floods cannot block
+    /// authenticated operators rotating passwords or passkeys.
     pub async fn admit_account_security(&self, username: &str) -> Result<(), DomainError> {
         let key = format!(
             "account-security:{}",
             hash_token(&username.trim().to_ascii_lowercase())
         );
-        self.admit_buckets(&[("local-auth-global", 120), (key.as_str(), 30)])
+        self.admit_buckets(&[("account-security-global", 600), (key.as_str(), 30)])
             .await
     }
     /// Rate-limit a public authentication flow (for example a passkey
-    /// ceremony) independently from per-account password admission. The
-    /// global bucket still bounds database writes during an outage or attack.
+    /// ceremony) independently from password admission so password spam never
+    /// locks out passkey sign-in.
     pub async fn admit_local_auth_flow(&self, scope: &str) -> Result<(), DomainError> {
         let key = format!("flow:{}", hash_token(scope));
-        self.admit_buckets(&[("local-auth-global", 120), (key.as_str(), 300)])
+        self.admit_buckets(&[("passkey-auth-global", 1200), (key.as_str(), 300)])
             .await
     }
     /// Rate-limit invite-code probing independently from sign-in so that a

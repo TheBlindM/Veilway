@@ -15,6 +15,7 @@ pub mod error;
 pub mod ids;
 pub mod principal;
 pub mod proxy_rule;
+pub mod recording;
 pub mod secret_backend;
 pub mod session;
 pub mod target;
@@ -61,6 +62,11 @@ pub use ids::{
 };
 pub use principal::Principal;
 pub use proxy_rule::{InjectionMode, ProxyRule};
+pub use recording::{
+    BackpressureMode, DEFAULT_MAX_SUMMARY_BYTES, MAX_MAX_SUMMARY_BYTES, MIN_MAX_SUMMARY_BYTES,
+    RecordingKind, SessionActivityEvent, SessionActivityPayload, SessionRecordingSummary,
+    TerminalFrame,
+};
 pub use secret_backend::{
     SECRET_REFERENCE_SCHEME, SecretBackend, SecretBackendSummary, SecretBackendType, SecretRef,
     VaultAuthConfig, path_allowed, validate_allowed_path_prefix, validate_backend_address,

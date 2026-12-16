@@ -14,6 +14,8 @@ pub mod applications;
 mod capability_quota;
 pub mod credential_encryption;
 mod migration_lock;
+pub mod secret_backends;
+pub mod session_recording;
 pub mod ssh_console;
 pub mod store;
 mod workspace_authority;
@@ -22,7 +24,7 @@ pub mod workspace_members;
 pub use admin_auth::{
     AdminAuthEvent, AdminLogin, AdminMutationContext, AdminSession, CapabilityRevocation,
 };
-pub use credential_encryption::MasterKey;
+pub use credential_encryption::{Keyring, MASTER_KEY_ENV, MASTER_KEY_OLD_ENV, MasterKey};
 pub use store::DatabaseStore;
 /// Compatibility name for existing local deployments and integration tests.
 pub type SqliteStore = DatabaseStore;
@@ -118,6 +120,11 @@ pub async fn connect_and_migrate(url: &str) -> Result<Pool<Any>, DomainError> {
                 sqlx::query("PRAGMA busy_timeout = 5000")
                     .execute(&mut *connection)
                     .await?;
+                if !memory {
+                    sqlx::query("PRAGMA synchronous = NORMAL")
+                        .execute(&mut *connection)
+                        .await?;
+                }
                 Ok(())
             })
         });
@@ -139,6 +146,15 @@ pub async fn connect_and_migrate(url: &str) -> Result<Pool<Any>, DomainError> {
         tracing::error!("failed to connect to database");
         DomainError::internal()
     })?;
+    if !memory {
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&pool)
+            .await
+            .map_err(|_| {
+                tracing::error!("failed to enable SQLite WAL journal mode");
+                DomainError::internal()
+            })?;
+    }
 
     let migrations = sqlx::migrate!("./migrations");
     migrations.run(&pool).await.map_err(|_| {

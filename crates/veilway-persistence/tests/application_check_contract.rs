@@ -81,6 +81,7 @@ async fn an_old_check_cannot_mark_an_application_ready_after_credential_disable(
             ApplicationConnectionState::Connected {
                 checked_config_version: 1,
                 checked_at: now,
+                latency_ms: None,
                 message: None,
             },
         )
@@ -105,6 +106,7 @@ async fn an_old_check_cannot_mark_an_application_ready_after_credential_disable(
             ApplicationConnectionState::Connected {
                 checked_config_version: 1,
                 checked_at: now,
+                latency_ms: None,
                 message: None,
             },
         )
@@ -123,9 +125,22 @@ async fn an_old_check_cannot_mark_an_application_ready_after_credential_disable(
             ApplicationConnectionState::Connected {
                 checked_config_version: 1,
                 checked_at: now,
+                latency_ms: Some(42),
                 message: None,
             },
         )
         .await
         .unwrap();
+    let checked = store
+        .get_application(workspace.id, application.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        checked.connection_state,
+        ApplicationConnectionState::Connected {
+            latency_ms: Some(42),
+            ..
+        }
+    ));
 }

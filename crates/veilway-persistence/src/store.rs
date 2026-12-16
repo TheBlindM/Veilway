@@ -1,6 +1,8 @@
 //! The `DatabaseStore`: one deep module implementing every repository trait.
 
-use crate::credential_encryption::{MasterKey, decrypt_credential, encrypt_credential};
+use crate::credential_encryption::{
+    Keyring, MasterKey, decrypt_credential_envelope, encrypt_credential_envelope,
+};
 use async_trait::async_trait;
 use sqlx::{Any, Pool, Row};
 use std::collections::BTreeMap;
@@ -192,9 +194,12 @@ pub(crate) async fn insert_client_key(
 #[derive(Clone)]
 pub struct DatabaseStore {
     pub(crate) pool: Pool<Any>,
-    pub(crate) master_key: Option<MasterKey>,
+    pub(crate) keyring: Option<Keyring>,
+    recording_dir: Option<std::path::PathBuf>,
+    active_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     connection_changes: tokio::sync::watch::Sender<()>,
     connection_audit_failures: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    secret_backend_cache: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl DatabaseStore {
@@ -202,19 +207,86 @@ impl DatabaseStore {
         // Metadata-only stores do not invent or silently replace an encryption key.
         Self {
             pool,
-            master_key: None,
+            keyring: None,
+            recording_dir: None,
+            active_sessions: Default::default(),
             connection_changes: tokio::sync::watch::channel(()).0,
             connection_audit_failures: Default::default(),
+            secret_backend_cache: std::sync::OnceLock::new(),
         }
     }
 
-    pub fn with_master_key(pool: Pool<Any>, master_key: MasterKey) -> Self {
+    pub fn with_keyring(pool: Pool<Any>, keyring: Keyring) -> Self {
         Self {
             pool,
-            master_key: Some(master_key),
+            keyring: Some(keyring),
+            recording_dir: None,
+            active_sessions: Default::default(),
             connection_changes: tokio::sync::watch::channel(()).0,
             connection_audit_failures: Default::default(),
+            secret_backend_cache: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn with_recording_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.recording_dir = Some(dir.into());
+        self
+    }
+
+    pub fn resolve_recording_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = &self.recording_dir {
+            return dir.clone();
+        }
+        if let Some(dir) = std::env::var_os("VEILWAY_RECORDING_DIR") {
+            return std::path::PathBuf::from(dir);
+        }
+        if let Some(data_dir) = std::env::var_os("VEILWAY_DATA_DIR") {
+            return std::path::PathBuf::from(data_dir).join("recordings");
+        }
+        std::path::PathBuf::from(".veilway").join("recordings")
+    }
+
+    pub(crate) fn register_active_session(&self, session_id: uuid::Uuid) {
+        if let Ok(mut guard) = self.active_sessions.lock() {
+            guard.insert(session_id);
+        }
+    }
+
+    pub(crate) fn unregister_active_session(&self, session_id: uuid::Uuid) {
+        if let Ok(mut guard) = self.active_sessions.lock() {
+            guard.remove(&session_id);
+        }
+    }
+
+    pub(crate) fn is_session_active(&self, session_id: uuid::Uuid) -> bool {
+        self.active_sessions
+            .lock()
+            .map(|guard| guard.contains(&session_id))
+            .unwrap_or(false)
+    }
+
+    pub fn get_or_init_secret_backends<T: Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> Result<std::sync::Arc<T>, DomainError>,
+    ) -> Result<std::sync::Arc<T>, DomainError> {
+        if let Some(existing) = self.secret_backend_cache.get()
+            && let Ok(typed) = std::sync::Arc::downcast::<T>(existing.clone())
+        {
+            return Ok(typed);
+        }
+        let created = init()?;
+        let erased: std::sync::Arc<dyn std::any::Any + Send + Sync> = created.clone();
+        let _ = self.secret_backend_cache.set(erased);
+        if let Some(stored) = self.secret_backend_cache.get()
+            && let Ok(typed) = std::sync::Arc::downcast::<T>(stored.clone())
+        {
+            return Ok(typed);
+        }
+        Ok(created)
+    }
+
+    pub fn with_master_key(pool: Pool<Any>, master_key: MasterKey) -> Self {
+        Self::with_keyring(pool, Keyring::from_single(master_key))
     }
 
     pub fn watch_connection_changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -231,8 +303,8 @@ impl DatabaseStore {
             + 1
     }
 
-    fn master_key(&self) -> Result<&MasterKey, DomainError> {
-        self.master_key
+    pub(crate) fn keyring(&self) -> Result<&Keyring, DomainError> {
+        self.keyring
             .as_ref()
             .ok_or_else(|| DomainError::validation("credential master key is not configured"))
     }
@@ -276,9 +348,9 @@ impl DatabaseStore {
 
     /// Aggregates that help people recognise a workspace without opening it.
     ///
-    /// Application counts match `list_applications` (SSH, MySQL and Redis
-    /// connectors). Activity is the newest audit event, so it never exposes
-    /// execution content.
+    /// Application counts match `list_applications` (owned applications plus
+    /// applications shared into the workspace). Activity is the newest audit
+    /// event, so it never exposes execution content.
     pub async fn workspace_stats(
         &self,
     ) -> Result<BTreeMap<WorkspaceId, WorkspaceStats>, DomainError> {
@@ -286,9 +358,12 @@ impl DatabaseStore {
             "SELECT w.id,
                     (SELECT COUNT(*) FROM workspace_members m
                       WHERE m.workspace_id = w.id AND m.active = 1),
-                    (SELECT COUNT(*) FROM ssh_targets s WHERE s.workspace_id = w.id)
-                  + (SELECT COUNT(*) FROM mysql_targets y WHERE y.workspace_id = w.id)
-                  + (SELECT COUNT(*) FROM redis_targets r WHERE r.workspace_id = w.id),
+                    (SELECT COUNT(*) FROM applications a
+                      WHERE a.workspace_id = w.id
+                         OR EXISTS (
+                           SELECT 1 FROM application_shares s
+                           WHERE s.application_id = a.id AND s.workspace_id = w.id
+                         )),
                     (SELECT MAX(a.occurred_at) FROM audit_events a WHERE a.workspace_id = w.id)
              FROM workspaces w",
         )
@@ -805,6 +880,7 @@ impl DatabaseStore {
                     .checked_at
                     .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
                     .unwrap_or_else(OffsetDateTime::now_utc),
+                latency_ms: console.latency_ms,
                 message: Some("SSH connection check passed".into()),
             },
             "draft" => veilway_domain::ApplicationConnectionState::Draft,
@@ -1881,29 +1957,90 @@ impl DatabaseStore {
         Ok(count > 0)
     }
 
-    /// Check the configured key against an existing record before accepting writes.
+    /// Check the configured keyring against existing records before accepting writes.
     pub async fn verify_credential_key(&self) -> Result<(), DomainError> {
-        let row = sqlx::query("SELECT encrypted_payload, nonce FROM credentials LIMIT 1")
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(credential_db_err)?;
-        if let Some(row) = row {
-            use base64::Engine;
-            let payload: String = row.try_get(0).map_err(db_err)?;
-            let nonce: String = row.try_get(1).map_err(db_err)?;
-            let ciphertext = base64::engine::general_purpose::STANDARD
-                .decode(payload)
+        let rows =
+            sqlx::query("SELECT id, workspace_id, encrypted_payload, nonce FROM credentials")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(credential_db_err)?;
+        let ring = self.keyring()?;
+        for row in rows {
+            let id: CredentialId = row
+                .try_get::<String, _>(0)
+                .map_err(db_err)?
+                .parse()
                 .map_err(|_| DomainError::internal())?;
-            let nonce = base64::engine::general_purpose::STANDARD
-                .decode(nonce)
+            let ws: WorkspaceId = row
+                .try_get::<String, _>(1)
+                .map_err(db_err)?
+                .parse()
                 .map_err(|_| DomainError::internal())?;
-            decrypt_credential(self.master_key()?, &ciphertext, &nonce).map_err(|_| {
+            let payload: String = row.try_get(2).map_err(db_err)?;
+            let nonce: String = row.try_get(3).map_err(db_err)?;
+            decrypt_credential_envelope(ring, ws, id, &payload, &nonce).map_err(|_| {
                 DomainError::validation(
                     "credential master key does not decrypt existing credentials",
                 )
             })?;
         }
         Ok(())
+    }
+
+    /// Re-encrypt all legacy or retired-key rows across encrypted tables under the primary key.
+    pub async fn backfill_encryption(&self) -> Result<usize, DomainError> {
+        let mut rewritten = 0;
+        rewritten += self.backfill_credential_encryption().await?;
+        rewritten += self.backfill_totp_encryption().await?;
+        rewritten += self.backfill_execution_log_encryption().await?;
+        rewritten += self.backfill_secret_backend_encryption().await?;
+        Ok(rewritten)
+    }
+
+    async fn backfill_credential_encryption(&self) -> Result<usize, DomainError> {
+        let ring = self.keyring()?;
+        let rows =
+            sqlx::query("SELECT id, workspace_id, encrypted_payload, nonce FROM credentials")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(credential_db_err)?;
+        let mut rewritten = 0;
+        for row in rows {
+            let id_str: String = row.try_get(0).map_err(db_err)?;
+            let ws_str: String = row.try_get(1).map_err(db_err)?;
+            let payload: String = row.try_get(2).map_err(db_err)?;
+            let nonce: String = row.try_get(3).map_err(db_err)?;
+            if crate::credential_encryption::is_text_envelope_for(
+                &payload,
+                ring.primary().fingerprint(),
+            ) {
+                continue;
+            }
+            let id: CredentialId = id_str.parse().map_err(|_| DomainError::internal())?;
+            let ws: WorkspaceId = ws_str.parse().map_err(|_| DomainError::internal())?;
+            let (data, needs_reencrypt) =
+                decrypt_credential_envelope(ring, ws, id, &payload, &nonce)?;
+            if !needs_reencrypt {
+                continue;
+            }
+            let (new_payload, new_nonce) = encrypt_credential_envelope(ring, ws, id, &data)?;
+            let affected = sqlx::query(
+                "UPDATE credentials SET encrypted_payload = $1, nonce = $2
+                 WHERE id = $3 AND workspace_id = $4 AND encrypted_payload = $5 AND nonce = $6",
+            )
+            .bind(&new_payload)
+            .bind(&new_nonce)
+            .bind(&id_str)
+            .bind(&ws_str)
+            .bind(&payload)
+            .bind(&nonce)
+            .execute(&self.pool)
+            .await
+            .map_err(credential_db_err)?
+            .rows_affected();
+            rewritten += affected as usize;
+        }
+        Ok(rewritten)
     }
 
     pub async fn create_credential(
@@ -1933,10 +2070,8 @@ impl DatabaseStore {
             ));
         }
 
-        let (ciphertext, nonce) = encrypt_credential(self.master_key()?, data)?;
-        use base64::Engine;
-        let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
-        let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(&nonce);
+        let (payload_b64, nonce_b64) =
+            encrypt_credential_envelope(self.keyring()?, cred.workspace_id, cred.id, data)?;
 
         let material_owner = if let Some(id) = cred
             .created_by
@@ -2091,15 +2226,13 @@ impl DatabaseStore {
         let nonce_b64: String = r.try_get(5).map_err(db_err)?;
         let created_by: String = r.try_get(7).map_err(db_err)?;
 
-        use base64::Engine;
-        let ciphertext = base64::engine::general_purpose::STANDARD
-            .decode(&payload_b64)
-            .map_err(|_| DomainError::internal())?;
-        let nonce = base64::engine::general_purpose::STANDARD
-            .decode(&nonce_b64)
-            .map_err(|_| DomainError::internal())?;
-
-        let data = decrypt_credential(self.master_key()?, &ciphertext, &nonce)?;
+        let (data, _) = decrypt_credential_envelope(
+            self.keyring()?,
+            workspace_id,
+            id,
+            &payload_b64,
+            &nonce_b64,
+        )?;
 
         let cred = Credential {
             id,
@@ -2189,10 +2322,8 @@ impl DatabaseStore {
                     "credential kind does not match data payload",
                 ));
             }
-            let (ciphertext, nonce) = encrypt_credential(self.master_key()?, data)?;
-            use base64::Engine;
-            let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&ciphertext);
-            let nonce_b64 = base64::engine::general_purpose::STANDARD.encode(&nonce);
+            let (payload_b64, nonce_b64) =
+                encrypt_credential_envelope(self.keyring()?, cred.workspace_id, cred.id, data)?;
 
             let res = sqlx::query(
                 "UPDATE credentials
@@ -2440,15 +2571,13 @@ impl DatabaseStore {
         let payload_b64: String = r.try_get(4).map_err(db_err)?;
         let nonce_b64: String = r.try_get(5).map_err(db_err)?;
 
-        use base64::Engine;
-        let ciphertext = base64::engine::general_purpose::STANDARD
-            .decode(&payload_b64)
-            .map_err(|_| DomainError::internal())?;
-        let nonce = base64::engine::general_purpose::STANDARD
-            .decode(&nonce_b64)
-            .map_err(|_| DomainError::internal())?;
-
-        let data = decrypt_credential(self.master_key()?, &ciphertext, &nonce)?;
+        let (data, _) = decrypt_credential_envelope(
+            self.keyring()?,
+            workspace_id,
+            id,
+            &payload_b64,
+            &nonce_b64,
+        )?;
         Ok(Some(data))
     }
 }
@@ -2501,10 +2630,17 @@ impl veilway_domain::AuditSink for DatabaseStore {
 #[async_trait]
 impl veilway_policy::ToolContractRegistry for DatabaseStore {
     async fn list_active_contracts(&self) -> Result<Vec<ToolContract>, DomainError> {
-        Ok(self
-            .list_tool_contracts()
-            .await?
-            .into_iter()
+        let mut latest_by_name = std::collections::BTreeMap::<String, ToolContract>::new();
+        for contract in self.list_tool_contracts().await? {
+            let replace = latest_by_name
+                .get(&contract.name)
+                .is_none_or(|existing| contract.contract_version >= existing.contract_version);
+            if replace {
+                latest_by_name.insert(contract.name.clone(), contract);
+            }
+        }
+        Ok(latest_by_name
+            .into_values()
             .filter(|c| c.status == ContractStatus::Active)
             .collect())
     }
@@ -2587,6 +2723,7 @@ fn parse_credential_kind(s: &str) -> Result<CredentialKind, DomainError> {
         "keypair" => Ok(CredentialKind::Keypair),
         "token" => Ok(CredentialKind::Token),
         "certificate" => Ok(CredentialKind::Certificate),
+        "ssh_ca" => Ok(CredentialKind::SshCa),
         _ => Err(DomainError::internal()),
     }
 }

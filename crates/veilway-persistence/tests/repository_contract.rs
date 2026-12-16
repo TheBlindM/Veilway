@@ -534,3 +534,57 @@ async fn repository_contract(url: &str) {
     );
     assert!(store.list_proxy_rules(other.id).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn list_active_contracts_returns_only_latest_version_per_tool_name() {
+    use veilway_policy::ToolContractRegistry;
+
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store = DatabaseStore::new(pool);
+    let now = OffsetDateTime::now_utc();
+    let make = |name: &str, version: u32, status: ContractStatus| ToolContract {
+        id: ToolContractId::new(),
+        name: name.into(),
+        pack: "applications".into(),
+        contract_version: version,
+        title: format!("{name} v{version}"),
+        description: format!("Version {version}"),
+        input_schema: serde_json::json!({"type":"object"}),
+        output_schema: serde_json::json!({"type":"object"}),
+        risk: Risk::Read,
+        side_effect: SideEffect::None,
+        idempotency: Idempotency::NaturallyIdempotent,
+        timeout_ms: 5000,
+        max_output_bytes: 4096,
+        resource_binding: None,
+        connector_ref: "applications".into(),
+        output_profile: None,
+        implementation: None,
+        status,
+        published_at: now,
+    };
+
+    store
+        .upsert_tool_contract(&make("applications.list", 1, ContractStatus::Active))
+        .await
+        .unwrap();
+    store
+        .upsert_tool_contract(&make("applications.list", 2, ContractStatus::Active))
+        .await
+        .unwrap();
+    store
+        .upsert_tool_contract(&make("applications.retired", 1, ContractStatus::Active))
+        .await
+        .unwrap();
+    store
+        .upsert_tool_contract(&make("applications.retired", 2, ContractStatus::Retired))
+        .await
+        .unwrap();
+
+    let active = store.list_active_contracts().await.unwrap();
+    let names_and_versions: Vec<_> = active
+        .iter()
+        .map(|c| (c.name.as_str(), c.contract_version))
+        .collect();
+    assert_eq!(names_and_versions, vec![("applications.list", 2)]);
+}

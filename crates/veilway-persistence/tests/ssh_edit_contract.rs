@@ -75,7 +75,7 @@ async fn editor_changes_connection_and_successful_check_resumes_enabled_applicat
     };
     let state = store.ssh_console_state(&target).await.unwrap();
     let checked = store
-        .record_ssh_check(&target, state.version, None, &context)
+        .record_ssh_check(&target, state.version, Ok(24), &context)
         .await
         .unwrap();
     store
@@ -106,6 +106,7 @@ async fn editor_changes_connection_and_successful_check_resumes_enabled_applicat
         .unwrap();
     let pending = store.ssh_console_state(&changed).await.unwrap();
     assert_eq!(pending.phase, "draft");
+    assert_eq!(pending.latency_ms, None);
     assert!(pending.blocks_access());
     assert!(
         store
@@ -119,16 +120,20 @@ async fn editor_changes_connection_and_successful_check_resumes_enabled_applicat
     );
     assert!(
         store
-            .record_ssh_check(&target, checked.version, None, &context)
+            .record_ssh_check(&target, checked.version, Ok(30), &context)
             .await
             .is_err(),
         "a stale check must not validate the new connection"
     );
     let ready = store
-        .record_ssh_check(&changed, pending.version, None, &context)
+        .record_ssh_check(&changed, pending.version, Ok(17), &context)
         .await
         .unwrap();
     assert_eq!(ready.phase, "ready");
+    assert_eq!(
+        store.ssh_console_state(&changed).await.unwrap().latency_ms,
+        Some(17)
+    );
     assert!(!ready.blocks_access());
     let application = store
         .get_application(ws.id, target.id)

@@ -498,6 +498,7 @@ async fn removing_membership_retires_only_the_team_applications() {
         connection_state: ApplicationConnectionState::Connected {
             checked_config_version: 1,
             checked_at: now,
+            latency_ms: None,
             message: None,
         },
         legacy_kind: None,

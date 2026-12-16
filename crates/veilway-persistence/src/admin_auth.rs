@@ -147,6 +147,25 @@ impl DatabaseStore {
         Ok(count.max(0) as u64)
     }
 
+    /// Delete management audit events older than `retention_days` in bounded batches.
+    pub async fn purge_admin_auth_events(
+        &self,
+        retention_days: u32,
+        limit: u32,
+    ) -> Result<u64, DomainError> {
+        let cutoff = time::OffsetDateTime::now_utc().unix_timestamp()
+            - i64::from(retention_days.max(1)) * 86_400;
+        let result = sqlx::query(
+            "DELETE FROM admin_auth_events WHERE id IN (SELECT id FROM admin_auth_events WHERE occurred_at <= $1 ORDER BY occurred_at, id LIMIT $2)",
+        )
+        .bind(cutoff)
+        .bind(i64::from(limit.clamp(1, 1000)))
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+
     /// Target-scoped metadata; unknown and foreign targets reveal no events.
     pub async fn list_capability_events(
         &self,

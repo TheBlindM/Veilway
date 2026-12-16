@@ -12,6 +12,8 @@ pub struct SshConsoleState {
     pub check_status: String,
     pub fingerprint: String,
     pub checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
     pub error: Option<String>,
 }
 impl SshConsoleState {
@@ -27,6 +29,7 @@ impl SshConsoleState {
             check_status: "never".into(),
             fingerprint: target.host_key_sha256.clone(),
             checked_at: None,
+            latency_ms: None,
             error: None,
         }
     }
@@ -100,6 +103,7 @@ pub(crate) async fn invalidate(
     state.phase = "draft".into();
     state.check_status = "never".into();
     state.checked_at = None;
+    state.latency_ms = None;
     state.error = None;
     state.fingerprint = new.host_key_sha256.clone();
     save_state(tx, new, &state).await
@@ -237,6 +241,7 @@ impl DatabaseStore {
         state.version += 1;
         state.check_status = "never".into();
         state.checked_at = None;
+        state.latency_ms = None;
         state.error = None;
         sqlx::query(
             "UPDATE ssh_targets SET host_key_sha256 = $1 WHERE id = $2 AND workspace_id = $3",
@@ -264,16 +269,18 @@ impl DatabaseStore {
         &self,
         expected: &SshTarget,
         version: i64,
-        error: Option<&str>,
+        outcome: Result<u64, &str>,
         context: &AdminMutationContext,
     ) -> Result<SshConsoleState, DomainError> {
         let mut tx = self.begin_credential_change(expected.workspace_id).await?;
         let (target, mut state) = self.checked_ssh_config(&mut tx, expected, version).await?;
         state.version += 1;
         state.checked_at = Some(time::OffsetDateTime::now_utc().unix_timestamp());
-        state.error = error.map(str::to_owned);
-        state.check_status = if error.is_none() { "passed" } else { "failed" }.into();
-        if error.is_none() {
+        let passed = outcome.is_ok();
+        state.latency_ms = outcome.ok();
+        state.error = outcome.err().map(str::to_owned);
+        state.check_status = if passed { "passed" } else { "failed" }.into();
+        if passed {
             state.phase = "ready".into()
         }
         save_state(&mut tx, &target, &state).await?;
@@ -283,11 +290,7 @@ impl DatabaseStore {
             &target,
             context,
             "ssh.connection.checked",
-            if error.is_none() {
-                "success"
-            } else {
-                "failure"
-            },
+            if passed { "success" } else { "failure" },
         )
         .await?;
         tx.commit().await.map_err(db)?;

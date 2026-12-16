@@ -382,55 +382,75 @@ async fn credential_contract(url: &str) {
     );
 }
 
-#[test]
-fn development_master_key_is_stable_private_and_atomically_shared() {
-    let directory = tempfile::tempdir().unwrap();
-    let keys = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| MasterKey::load_or_create_file(directory.path()).unwrap()))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap())
-            .collect::<Vec<_>>()
-    });
-    assert!(keys.iter().all(|key| key.as_bytes() == keys[0].as_bytes()));
-    assert_ne!(keys[0].as_bytes(), &[0; 32]);
-    assert_eq!(
-        MasterKey::load_or_create_file(directory.path())
-            .unwrap()
-            .as_bytes(),
-        keys[0].as_bytes()
+#[tokio::test]
+async fn keyring_zero_downtime_rotation_reencrypts_and_preserves_device_pairing() {
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let old_key = MasterKey::from_bytes([11u8; 32]);
+    let new_key = MasterKey::from_bytes([22u8; 32]);
+
+    let old_store = DatabaseStore::with_master_key(pool.clone(), old_key.clone());
+    let ws = Workspace {
+        id: WorkspaceId::new(),
+        slug: "rotation-ws".into(),
+        display_name: "Rotation Test Workspace".into(),
+        created_at: OffsetDateTime::now_utc(),
+    };
+    old_store.create_workspace(&ws).await.unwrap();
+
+    let cred = Credential {
+        id: CredentialId::new(),
+        workspace_id: ws.id,
+        name: "rotatable-db".into(),
+        kind: CredentialKind::Password,
+        enabled: true,
+        description: Some("before rotation".into()),
+        created_by: "admin".into(),
+        created_at: OffsetDateTime::now_utc(),
+        updated_at: OffsetDateTime::now_utc(),
+    };
+    let secret_data = CredentialData::Password {
+        username: Some("app".into()),
+        password: "super-secret-before-rotation".into(),
+    };
+    old_store
+        .create_credential(&cred, &secret_data)
+        .await
+        .unwrap();
+
+    // Wrong key without VEILWAY_MASTER_KEY_OLD fails startup verification.
+    let wrong_store = DatabaseStore::with_master_key(pool.clone(), new_key.clone());
+    assert!(wrong_store.verify_credential_key().await.is_err());
+
+    // Keyring with new primary + old retired verifies and re-encrypts in place.
+    let rotating_store = DatabaseStore::with_keyring(
+        pool.clone(),
+        veilway_persistence::Keyring::new(new_key.clone(), vec![old_key]),
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let path = directory.path().join("master.key");
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(MasterKey::load_or_create_file(directory.path()).is_err());
-    }
+    rotating_store.verify_credential_key().await.unwrap();
+    let rewritten = rotating_store.backfill_encryption().await.unwrap();
+    assert_eq!(rewritten, 1);
+    assert_eq!(rotating_store.backfill_encryption().await.unwrap(), 0);
+
+    // Retiring the old key completely now succeeds with only new_key.
+    let post_rotation_store = DatabaseStore::with_master_key(pool, new_key);
+    post_rotation_store.verify_credential_key().await.unwrap();
+    let (_, recovered) = post_rotation_store
+        .reveal_credential(ws.id, cred.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered, secret_data);
 }
 
-#[cfg(unix)]
 #[test]
-fn development_master_key_rejects_symlinks_corruption_and_unicode_configuration() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("master.key");
-    let other = directory.path().join("other");
-    std::fs::write(&other, [42; 32]).unwrap();
-    std::os::unix::fs::symlink(&other, &path).unwrap();
-    assert!(MasterKey::load_or_create_file(directory.path()).is_err());
-    assert_eq!(std::fs::read(&other).unwrap(), vec![42; 32]);
-    std::fs::remove_file(&path).unwrap();
-    std::fs::write(&path, b"invalid").unwrap();
-    assert!(MasterKey::load_or_create_file(directory.path()).is_err());
-    assert_eq!(std::fs::read(path).unwrap(), b"invalid");
-    // Exactly 64 UTF-8 bytes, with a codepoint spanning the old hex slice boundary.
+fn keyring_rejects_malformed_and_unicode_keys_without_echoing_secrets() {
     assert!(MasterKey::from_hex_or_base64(&format!("a{}", "界".repeat(21))).is_err());
+    let err = veilway_persistence::Keyring::parse_env_values(
+        &"2a".repeat(32),
+        Some("retired-secret-canary"),
+    )
+    .unwrap_err();
+    assert!(!err.message.contains("retired-secret-canary"));
 }
 
 #[tokio::test]

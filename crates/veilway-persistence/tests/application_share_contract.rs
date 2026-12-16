@@ -63,6 +63,7 @@ async fn renaming_an_application_keeps_its_connection_check_but_rebinding_does_n
     app.connection_state = ApplicationConnectionState::Connected {
         checked_config_version: 1,
         checked_at: OffsetDateTime::now_utc(),
+        latency_ms: None,
         message: None,
     };
     store
@@ -140,6 +141,9 @@ async fn application_shares_are_owner_controlled_and_space_scoped() {
         .create_application_share(application.id, target.id, owner.id)
         .await
         .unwrap();
+    let stats = store.workspace_stats().await.unwrap();
+    assert_eq!(stats[&source.id].application_count, 1);
+    assert_eq!(stats[&target.id].application_count, 1);
     assert_eq!(
         store
             .list_application_shares(application.id)

@@ -530,6 +530,7 @@ pub(crate) async fn sync_legacy_ssh_application_tx(
                 .checked_at
                 .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
                 .unwrap_or_else(time::OffsetDateTime::now_utc),
+            latency_ms: state.latency_ms,
             message: Some("SSH connection check passed".into()),
         }
     } else if state.check_status == "failed" {
@@ -1374,6 +1375,7 @@ impl DatabaseStore {
             "password" => CredentialKind::Password,
             "keypair" => CredentialKind::Keypair,
             "token" => CredentialKind::Token,
+            "ssh_ca" => CredentialKind::SshCa,
             _ => CredentialKind::Certificate,
         }))
     }
@@ -1508,6 +1510,7 @@ fn legacy_state(
                     .checked_at
                     .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
                     .unwrap_or(now),
+                latency_ms: console.latency_ms,
                 message: Some("migrated from the SSH connection check".into()),
             },
             "draft" => ApplicationConnectionState::Draft,

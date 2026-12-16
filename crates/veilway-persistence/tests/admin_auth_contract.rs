@@ -190,6 +190,49 @@ async fn sqlite_admin_sessions_rotate_revoke_and_survive_restart() {
         directory.path().join("sessions.db").display()
     );
     session_contract(&url).await;
+    let pool = connect_and_migrate(&url).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn purge_admin_auth_events_removes_only_expired_rows() {
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store = DatabaseStore::new(pool.clone());
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let old = AdminAuthEvent {
+        id: uuid::Uuid::now_v7().to_string(),
+        issuer: Some("https://identity.example".into()),
+        subject: Some("alice".into()),
+        session_id: None,
+        action: "management.authorized".into(),
+        outcome: "success".into(),
+        method: Some("GET".into()),
+        route: Some("/api/v1/workspaces".into()),
+        request_id: uuid::Uuid::now_v7().to_string(),
+        occurred_at: now - 91 * 86_400,
+        workspace_id: None,
+        capability_id: None,
+    };
+    let recent = AdminAuthEvent {
+        id: uuid::Uuid::now_v7().to_string(),
+        occurred_at: now - 86_400,
+        request_id: uuid::Uuid::now_v7().to_string(),
+        ..old.clone()
+    };
+    store.append_admin_auth_event(&old).await.unwrap();
+    store.append_admin_auth_event(&recent).await.unwrap();
+
+    let deleted = store.purge_admin_auth_events(90, 100).await.unwrap();
+    assert_eq!(deleted, 1);
+    let remaining = store.list_admin_auth_events(None, None, 10).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, recent.id);
+    pool.close().await;
 }
 
 #[tokio::test]

@@ -80,8 +80,11 @@ pub(crate) async fn limit(
 }
 
 impl DatabaseStore {
-    fn pairing_digest(&self, purpose: &str, value: &str) -> Result<String, DomainError> {
-        let key = self.master_key.as_ref().ok_or_else(DomainError::internal)?;
+    fn pairing_digest_with(
+        key: &crate::MasterKey,
+        purpose: &str,
+        value: &str,
+    ) -> Result<String, DomainError> {
         let mut mac =
             Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(|_| DomainError::internal())?;
         mac.update(purpose.as_bytes());
@@ -93,6 +96,16 @@ impl DatabaseStore {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect())
+    }
+    fn pairing_digest(&self, purpose: &str, value: &str) -> Result<String, DomainError> {
+        let ring = self.keyring().map_err(|_| DomainError::internal())?;
+        Self::pairing_digest_with(ring.primary(), purpose, value)
+    }
+    fn pairing_digests(&self, purpose: &str, value: &str) -> Result<Vec<String>, DomainError> {
+        let ring = self.keyring().map_err(|_| DomainError::internal())?;
+        ring.keys()
+            .map(|key| Self::pairing_digest_with(key, purpose, value))
+            .collect()
     }
     pub fn enrollment_user_code(
         &self,
@@ -174,8 +187,15 @@ impl DatabaseStore {
             {
                 return Err(denied());
             }
-            sqlx::query("UPDATE agent_device_enrollments SET device_code_hash=$1 WHERE id=$2")
+            let code = self.enrollment_user_code(
+                record.enrollment.workspace_id,
+                &record.enrollment.registration_id,
+                &proof.jkt,
+            )?;
+            let digest = self.pairing_digest("veilway-device-lookup-v1", &code)?;
+            sqlx::query("UPDATE agent_device_enrollments SET device_code_hash=$1, user_code_digest=$2 WHERE id=$3")
                 .bind(&input.device_code_hash)
+                .bind(&digest)
                 .bind(&record.enrollment.id)
                 .execute(&mut *tx)
                 .await
@@ -499,7 +519,7 @@ impl DatabaseStore {
             return Err(DomainError::not_found("Pairing request not found"));
         }
         let code = format!("{}-{}", &clean[..4], &clean[4..]);
-        let digest = self.pairing_digest("veilway-device-lookup-v1", &code)?;
+        let digests = self.pairing_digests("veilway-device-lookup-v1", &code)?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         let now = observe_time(&mut tx).await?;
@@ -516,8 +536,20 @@ impl DatabaseStore {
             30,
         )
         .await?;
-        let raw:Option<String>=sqlx::query_scalar("SELECT record FROM agent_device_enrollments WHERE user_code_digest=$1 AND expires_at>$2")
-            .bind(digest).bind(now).fetch_optional(&mut *tx).await.map_err(db)?;
+        let mut raw: Option<String> = None;
+        for digest in &digests {
+            raw = sqlx::query_scalar(
+                "SELECT record FROM agent_device_enrollments WHERE user_code_digest=$1 AND expires_at>$2",
+            )
+            .bind(digest)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+            if raw.is_some() {
+                break;
+            }
+        }
         let enrollment=decode::<EnrollmentRecord>(&raw.ok_or_else(||DomainError::not_found("Pairing request not found or expired"))?)?.enrollment;
         authorize_device_management(&mut tx, enrollment.workspace_id, enrollment.requested_user_id, actor).await?;
         tx.commit().await.map_err(db)?;
@@ -808,6 +840,24 @@ pub(crate) async fn attach_runtime(
 }
 
 impl DatabaseStore {
+    pub async fn sessions_share_runtime(
+        &self,
+        current: SessionId,
+        next: SessionId,
+    ) -> Result<bool, DomainError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_runtime_tokens AS previous_grant
+             JOIN agent_runtime_tokens AS next_grant USING (runtime_session_id)
+             WHERE previous_grant.jwt_session_id=$1 AND next_grant.jwt_session_id=$2",
+        )
+        .bind(current.to_string())
+        .bind(next.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(count == 1)
+    }
+
     pub async fn list_installation_sessions(
         &self,
         workspace: WorkspaceId,

@@ -6,7 +6,7 @@
 //! counter; no private key or browser-authentication challenge is persisted.
 
 use crate::DatabaseStore;
-use crate::credential_encryption::{open_secret, seal_secret};
+use crate::credential_encryption::{is_blob_envelope_for, totp_aad};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sqlx::{Any, Row, Transaction};
 use veilway_domain::{DomainError, UserId};
@@ -48,6 +48,7 @@ pub struct AccountSecurity {
 /// Sealed TOTP material. The caller must never serialize this value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TotpRecord {
+    pub user_id: UserId,
     pub ciphertext: Vec<u8>,
     pub nonce: Vec<u8>,
     pub enabled: bool,
@@ -64,13 +65,14 @@ pub struct AuthChallenge {
 }
 
 impl TotpRecord {
-    /// Decrypt with the store master key. A missing key fails closed.
+    /// Decrypt with the store keyring. A missing or mismatched key fails closed.
     pub fn open(&self, store: &DatabaseStore) -> Result<Vec<u8>, DomainError> {
-        let key = store
-            .master_key
-            .as_ref()
-            .ok_or_else(|| DomainError::validation("credential master key is not configured"))?;
-        open_secret(key, &self.ciphertext, &self.nonce)
+        let aad = totp_aad(self.user_id);
+        let (plain, _) =
+            store
+                .keyring()?
+                .open_blob(&self.ciphertext, &self.nonce, aad.as_bytes())?;
+        Ok(plain.to_vec())
     }
 }
 
@@ -166,11 +168,8 @@ impl DatabaseStore {
         if secret.len() < 16 || secret.len() > 64 {
             return Err(DomainError::validation("invalid two-factor secret"));
         }
-        let key = self
-            .master_key
-            .as_ref()
-            .ok_or_else(|| DomainError::validation("credential master key is not configured"))?;
-        let (ciphertext, nonce) = seal_secret(key, secret)?;
+        let aad = totp_aad(user);
+        let (ciphertext, nonce) = self.keyring()?.seal_blob(secret, aad.as_bytes())?;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_security_row(&mut tx, user).await?;
         let enabled: Option<i64> =
@@ -209,6 +208,7 @@ impl DatabaseStore {
         .map_err(db)?;
         row.map(|row| {
             Ok(TotpRecord {
+                user_id: user,
                 ciphertext: row.get("secret_ciphertext"),
                 nonce: row.get("secret_nonce"),
                 enabled: row.get::<i64, _>("enabled") == 1,
@@ -216,6 +216,66 @@ impl DatabaseStore {
             })
         })
         .transpose()
+    }
+
+    pub async fn verify_totp_key(&self) -> Result<(), DomainError> {
+        let rows = sqlx::query("SELECT user_id, secret_ciphertext, secret_nonce FROM account_totp")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+        let ring = self.keyring()?;
+        for row in rows {
+            let user_id: UserId = row
+                .get::<String, _>("user_id")
+                .parse()
+                .map_err(|_| DomainError::internal())?;
+            let ct: Vec<u8> = row.get("secret_ciphertext");
+            let nonce: Vec<u8> = row.get("secret_nonce");
+            let aad = totp_aad(user_id);
+            ring.open_blob(&ct, &nonce, aad.as_bytes()).map_err(|_| {
+                DomainError::validation("master key does not decrypt existing two-factor secrets")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn backfill_totp_encryption(&self) -> Result<usize, DomainError> {
+        let ring = self.keyring()?;
+        let rows = sqlx::query("SELECT user_id, secret_ciphertext, secret_nonce FROM account_totp")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+        let mut rewritten = 0;
+        for row in rows {
+            let user_str: String = row.get("user_id");
+            let ct: Vec<u8> = row.get("secret_ciphertext");
+            let nonce: Vec<u8> = row.get("secret_nonce");
+            if is_blob_envelope_for(&ct, ring.primary().fingerprint()) {
+                continue;
+            }
+            let user_id: UserId = user_str.parse().map_err(|_| DomainError::internal())?;
+            let aad = totp_aad(user_id);
+            let (plain, needs_reencrypt) = ring.open_blob(&ct, &nonce, aad.as_bytes())?;
+            if !needs_reencrypt {
+                continue;
+            }
+            let (new_ct, new_nonce) = ring.seal_blob(&plain, aad.as_bytes())?;
+            let affected = sqlx::query(
+                "UPDATE account_totp SET secret_ciphertext = $1, secret_nonce = $2
+                 WHERE user_id = $3 AND secret_ciphertext = $4 AND secret_nonce = $5",
+            )
+            .bind(new_ct)
+            .bind(new_nonce)
+            .bind(&user_str)
+            .bind(&ct)
+            .bind(&nonce)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?
+            .rows_affected();
+            rewritten += affected as usize;
+        }
+        Ok(rewritten)
     }
 
     /// Atomically consume a TOTP step so the same code cannot authenticate
