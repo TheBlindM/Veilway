@@ -2,6 +2,13 @@
 import { t, formatDateTime } from '../../lib/i18n'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, ApiError, type AuditEvent } from '../../lib/api'
+import {
+  clientLabel,
+  connectorLabel,
+  operationNameLabel,
+  operationWithCode,
+} from '../../lib/audit-display'
+import { shortId } from '../../lib/principal'
 import BaseCard from '../../components/base/BaseCard.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
 import BasePagination from '../../components/base/BasePagination.vue'
@@ -28,6 +35,21 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 const searchQuery = ref('')
 const statusFilter = ref<'all' | 'success' | 'denied' | 'error'>('all')
 const selectedEvent = ref<AuditEvent | null>(null)
+const copiedKey = ref('')
+let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+async function copyCode(key: string, value: string) {
+  try {
+    await navigator.clipboard.writeText(value)
+    copiedKey.value = key
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
+      copiedKey.value = ''
+    }, 2000)
+  } catch {
+    copiedKey.value = ''
+  }
+}
 const detailsOpen = computed({
   get: () => selectedEvent.value !== null,
   set: (val: boolean) => {
@@ -99,6 +121,7 @@ onMounted(load)
 onBeforeUnmount(() => {
   request++
   if (searchTimer) clearTimeout(searchTimer)
+  if (copyTimer) clearTimeout(copyTimer)
 })
 
 function fmtTime(iso: string) {
@@ -269,15 +292,64 @@ function fmtTime(iso: string) {
       :description="t('Complete immutable audit record for this tool call.')"
     >
       <div v-if="selectedEvent" class="space-y-5 text-xs">
-        <div class="rounded-lg bg-surface-2 px-3.5 py-2.5">
-          <p class="text-xs text-muted">{{ t('Invocation ID') }}</p>
-          <p class="mt-0.5 break-all font-mono font-semibold text-ink">{{ selectedEvent.id }}</p>
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3.5 py-2.5"
+        >
+          <div>
+            <p class="text-xs text-muted">{{ t('Invocation trace') }}</p>
+            <p class="mt-0.5 font-medium text-ink">
+              {{
+                selectedEvent.context?.application_name
+                  ? `${selectedEvent.context.application_name} · ${operationNameLabel(selectedEvent.context?.operation || selectedEvent.tool_name)}`
+                  : operationNameLabel(selectedEvent.context?.operation || selectedEvent.tool_name)
+              }}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-1 px-2 py-1 font-mono text-[11px] text-ink transition-colors hover:border-accent/50"
+            :title="`${t('Copy full ID')}: ${selectedEvent.id}`"
+            @click="copyCode('invocation', selectedEvent.id)"
+          >
+            <span>{{ shortId(selectedEvent.id) }}</span>
+            <BaseIcon
+              :name="copiedKey === 'invocation' ? 'check' : 'copy'"
+              :size="11"
+              :class="{ 'text-ok': copiedKey === 'invocation' }"
+            />
+          </button>
         </div>
 
         <dl class="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
+          <div v-if="selectedEvent.context?.user_name || selectedEvent.context?.user_id">
+            <dt class="text-muted">{{ t('User') }}</dt>
+            <dd class="mt-1 font-medium text-ink">
+              {{ selectedEvent.context.user_name || shortId(selectedEvent.context.user_id || '') }}
+            </dd>
+          </div>
+          <div v-if="selectedEvent.context?.device_name || selectedEvent.agent_id">
+            <dt class="text-muted">{{ t('Registered device') }}</dt>
+            <dd class="mt-1 flex flex-wrap items-center gap-1.5 text-ink">
+              <span v-if="selectedEvent.context?.device_name" class="font-medium">
+                {{ selectedEvent.context.device_name }}
+              </span>
+              <span v-if="selectedEvent.context?.client_type" class="text-muted">
+                · {{ clientLabel(selectedEvent.context.client_type) }}
+              </span>
+              <code
+                v-if="selectedEvent.agent_id"
+                class="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted"
+                :title="selectedEvent.agent_id"
+              >
+                {{ shortId(selectedEvent.agent_id) }}
+              </code>
+            </dd>
+          </div>
           <div>
             <dt class="text-muted">{{ t('Tool Name') }}</dt>
-            <dd class="mt-1 font-mono font-semibold text-ink">{{ selectedEvent.tool_name }}</dd>
+            <dd class="mt-1 font-medium text-ink">
+              {{ operationWithCode(selectedEvent.tool_name) }}
+            </dd>
           </div>
           <div>
             <dt class="text-muted">{{ t('Decision') }}</dt>
@@ -313,17 +385,47 @@ function fmtTime(iso: string) {
         </dl>
 
         <dl class="space-y-2 border-t border-line pt-4">
-          <div class="flex justify-between gap-4">
-            <dt class="text-muted">{{ t('Session ID') }}</dt>
-            <dd class="break-all font-mono text-ink">{{ selectedEvent.session_id }}</dd>
+          <div class="flex flex-wrap items-center justify-between gap-4">
+            <dt class="text-muted">{{ t('Access token') }}</dt>
+            <dd class="flex items-center gap-1.5 text-ink">
+              <span>{{ t('Short-lived DPoP token') }}</span>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:border-accent/50 hover:text-ink"
+                :title="`${t('Copy full ID')}: ${selectedEvent.session_id}`"
+                @click="copyCode('token', selectedEvent.session_id)"
+              >
+                <span>{{ shortId(selectedEvent.session_id) }}</span>
+                <BaseIcon
+                  :name="copiedKey === 'token' ? 'check' : 'copy'"
+                  :size="11"
+                  :class="{ 'text-ok': copiedKey === 'token' }"
+                />
+              </button>
+            </dd>
           </div>
           <div v-if="selectedEvent.mcp_request_id" class="flex justify-between gap-4">
-            <dt class="text-muted">{{ t('MCP Request ID') }}</dt>
-            <dd class="break-all font-mono text-ink">{{ selectedEvent.mcp_request_id }}</dd>
+            <dt class="text-muted">{{ t('MCP request #') }}</dt>
+            <dd class="text-ink">
+              {{
+                /^\d+$/.test(selectedEvent.mcp_request_id)
+                  ? t('Request #{id} in this client connection', {
+                      id: selectedEvent.mcp_request_id,
+                    })
+                  : selectedEvent.mcp_request_id
+              }}
+            </dd>
           </div>
           <div v-if="selectedEvent.connector_ref" class="flex justify-between gap-4">
-            <dt class="text-muted">{{ t('Connector Ref') }}</dt>
-            <dd class="break-all font-mono text-ink">{{ selectedEvent.connector_ref }}</dd>
+            <dt class="text-muted">{{ t('Gateway module') }}</dt>
+            <dd class="flex items-center gap-1.5 text-ink">
+              <span v-if="connectorLabel(selectedEvent.connector_ref)">
+                {{ connectorLabel(selectedEvent.connector_ref) }}
+              </span>
+              <code class="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                {{ selectedEvent.connector_ref }}
+              </code>
+            </dd>
           </div>
           <div class="flex justify-between gap-4">
             <dt class="text-muted">{{ t('Timestamp') }}</dt>

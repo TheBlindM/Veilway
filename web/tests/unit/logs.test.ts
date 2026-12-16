@@ -210,3 +210,158 @@ it('pages execution logs by offset and paginates configuration logs independentl
   wrapper.unmount()
   workspace.clearWorkspaces()
 })
+
+it('pairs trace UUIDs with human names, short copyable badges, and readable zh-CN explanations', async () => {
+  const writeText = vi.fn(async () => undefined)
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  })
+  const invocationUuid = '01a27cd9-1c25-769d-aac9-3cfa58a85907'
+  const deviceUuid = '01a27cd7-6b1e-7132-ba9b-654f478cb92f'
+  const userUuid = '01a27cb6-a012-74a3-8663-da20aa521682'
+  const tokenSessionUuid = '01a27cd7-6b33-71cf-876a-033b542d08b9'
+  const runtimeUuid = '2377aad5-1314-4500-89cf-342602a48290'
+  const capabilityUuid = '01a27cd7-6b20-76b4-a9c4-285f92e38693'
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path.endsWith('/workspaces')) {
+        return new Response(
+          JSON.stringify([{ id: 'ws-1', slug: 'demo', display_name: 'Demo', role: 'owner' }]),
+          { status: 200 },
+        )
+      }
+      if (path.includes('/audit-events?')) {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: invocationUuid,
+                agent_id: deviceUuid,
+                session_id: tokenSessionUuid,
+                tool_name: 'applications.list',
+                contract_version: 2,
+                capability_id: capabilityUuid,
+                decision_allow: true,
+                mcp_request_id: '5',
+                status: 'success',
+                error_code: null,
+                connector_ref: 'applications',
+                implementation: null,
+                latency_ms: 8,
+                bytes_in: 384,
+                bytes_out: 309,
+                occurred_at: '2026-12-16T03:18:00Z',
+                context: {
+                  user_id: userUuid,
+                  user_name: 'Benteli',
+                  device_name: 'Benteli-Mac',
+                  runtime_session_id: runtimeUuid,
+                  client_type: 'mcp',
+                  application_id: null,
+                  application_name: null,
+                  operation: null,
+                },
+              },
+            ],
+            total: 1,
+          }),
+          { status: 200 },
+        )
+      }
+      if (path.includes('/configuration-events')) {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: 'cfg-1',
+                action: 'ssh.checked',
+                outcome: 'success',
+                occurred_at: 1_797_391_000,
+                subject: userUuid,
+              },
+            ],
+            total: 1,
+          }),
+          { status: 200 },
+        )
+      }
+      if (path.includes('/connection-sessions')) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }),
+  )
+
+  const i18n = await import('../../src/lib/i18n')
+  i18n.setLocale('zh-CN')
+  const workspace = await import('../../src/app/workspace')
+  await workspace.refreshWorkspaces()
+  const Page = (await import('../../src/features/usage/ActivityPage.vue')).default
+  const wrapper = mount(Page, { attachTo: document.body })
+  await flushPromises()
+
+  // Configuration log resolves known user UUID to display name instead of raw 36-char UUID
+  expect(wrapper.text()).toContain('Benteli')
+  expect(wrapper.text()).not.toContain(userUuid)
+
+  const row = wrapper.findAll('button').find((button) => button.text().includes('获取应用列表'))
+  expect(row).toBeDefined()
+  await row!.trigger('click')
+  await flushPromises()
+
+  const dialog = document.querySelector('dialog[open]')!
+  expect(dialog).not.toBeNull()
+  const text = dialog.textContent || ''
+
+  // Readable semantic labels and shortened IDs instead of raw 36-char UUID walls
+  for (const readable of [
+    '调用记录',
+    '单次调用追踪编号',
+    '01a27cd9…5907',
+    '调用设备',
+    'Benteli-Mac',
+    '01a27cd7…b92f',
+    '操作账号',
+    '01a27cb6…1682',
+    '客户端运行会话',
+    'MCP 运行会话',
+    '2377aad5…8290',
+    '短期访问令牌',
+    '短期 DPoP 授权令牌',
+    '01a27cd7…08b9',
+    '授权来源',
+    '设备配对授权（Benteli-Mac）',
+    '01a27cd7…8693',
+    '当前连接第 #5 次请求',
+    '内置应用目录',
+    '应用目录与元数据查询不执行远端命令或 SQL，因此无执行正文。',
+  ]) {
+    expect(text).toContain(readable)
+  }
+  expect(text).not.toContain(deviceUuid)
+
+  // Clicking a short ID pill copies the full 36-character UUID
+  const deviceChip = Array.from(dialog.querySelectorAll('button')).find((btn) =>
+    btn.textContent?.includes('01a27cd7…b92f'),
+  )
+  expect(deviceChip).toBeDefined()
+  deviceChip!.click()
+  await flushPromises()
+  expect(writeText).toHaveBeenCalledWith(deviceUuid)
+
+  // Operators can still expand full IDs on demand
+  const toggleBtn = Array.from(dialog.querySelectorAll('button')).find((btn) =>
+    btn.textContent?.includes('显示完整 ID'),
+  )
+  expect(toggleBtn).toBeDefined()
+  toggleBtn!.click()
+  await flushPromises()
+  expect(dialog.textContent).toContain(deviceUuid)
+
+  wrapper.unmount()
+  workspace.clearWorkspaces()
+  i18n.setLocale('en')
+})

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   api,
   ApiError,
@@ -7,8 +7,11 @@ import {
   type SessionActivityEvent,
   type SessionRecordingSummary,
 } from '../../lib/api'
+import { clientLabel } from '../../lib/audit-display'
 import { formatDateTime, t } from '../../lib/i18n'
+import { shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
+import BaseIcon from '../../components/base/BaseIcon.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseInput from '../../components/base/BaseInput.vue'
@@ -44,7 +47,35 @@ const activitiesLoading = ref(false)
 const activitiesError = ref('')
 const activitySearch = ref('')
 const activeRecordingId = ref<string | null>(null)
+const copiedConnectionId = ref(false)
+let copyTimer: ReturnType<typeof setTimeout> | undefined
 let detailGen = 0
+
+async function copyConnectionId(id: string) {
+  try {
+    await navigator.clipboard.writeText(id)
+    copiedConnectionId.value = true
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
+      copiedConnectionId.value = false
+    }, 2000)
+  } catch {
+    copiedConnectionId.value = false
+  }
+}
+
+function formatDeviceDisplay(record: ConnectionAuditRecord): string {
+  return [
+    record.context.device_name || shortId(record.device_id),
+    clientLabel(record.context.client_type),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+onBeforeUnmount(() => {
+  if (copyTimer) clearTimeout(copyTimer)
+})
 
 const drawerOpen = computed({
   get: () => selectedSession.value !== null,
@@ -455,7 +486,7 @@ function activityIsError(event: SessionActivityEvent): boolean {
           <div class="min-w-0 space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <strong class="font-semibold text-ink">{{
-                record.context.application_name || record.context.application_id
+                record.context.application_name || shortId(record.context.application_id || '')
               }}</strong>
               <BaseTag tone="neutral">{{ protocolBadge(record) }}</BaseTag>
               <BaseTag v-if="record.activity_count" tone="neutral">
@@ -472,7 +503,7 @@ function activityIsError(event: SessionActivityEvent): boolean {
               </BaseTag>
             </div>
             <p class="text-xs text-muted">
-              {{ record.context.user_name || record.context.user_id }} ·
+              {{ record.context.user_name || shortId(record.context.user_id || '') }} ·
               {{
                 record.context.connection.source.kind === 'shared'
                   ? record.context.connection.source.workspace_name
@@ -519,11 +550,14 @@ function activityIsError(event: SessionActivityEvent): boolean {
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 class="text-base font-semibold text-ink">
-            {{ detailRecord.context.application_name || detailRecord.context.application_id }}
+            {{
+              detailRecord.context.application_name ||
+              shortId(detailRecord.context.application_id || '')
+            }}
           </h3>
           <p class="text-xs text-muted">
             {{ protocolBadge(detailRecord) }} ·
-            {{ detailRecord.context.user_name || detailRecord.context.user_id }} ·
+            {{ detailRecord.context.user_name || shortId(detailRecord.context.user_id || '') }} ·
             {{ formatDateTime(detailRecord.started_at) }}
           </p>
         </div>
@@ -536,11 +570,27 @@ function activityIsError(event: SessionActivityEvent): boolean {
       <dl class="grid gap-2.5 rounded-lg bg-surface-2 p-3.5 text-xs sm:grid-cols-2">
         <div>
           <dt class="text-muted">{{ t('Connection ID') }}</dt>
-          <dd class="mt-0.5 break-all font-mono">{{ detailRecord.context.connection.id }}</dd>
+          <dd class="mt-0.5">
+            <button
+              type="button"
+              class="inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-surface-1 px-1.5 py-0.5 font-mono text-[11px] text-ink transition-colors hover:border-accent/50"
+              :title="`${t('Copy full ID')}: ${detailRecord.context.connection.id}`"
+              @click="copyConnectionId(detailRecord.context.connection.id)"
+            >
+              <span>{{ shortId(detailRecord.context.connection.id) }}</span>
+              <BaseIcon
+                :name="copiedConnectionId ? 'check' : 'copy'"
+                :size="11"
+                :class="{ 'text-ok': copiedConnectionId }"
+              />
+            </button>
+          </dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Device') }}</dt>
-          <dd class="mt-0.5">{{ detailRecord.context.device_name || detailRecord.device_id }}</dd>
+          <dd class="mt-0.5" :title="detailRecord.device_id">
+            {{ formatDeviceDisplay(detailRecord) }}
+          </dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Established') }}</dt>

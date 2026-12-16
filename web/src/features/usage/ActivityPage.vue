@@ -8,7 +8,16 @@ import {
 } from '../../app/workspace'
 import { api, ApiError, type AuditEvent, type ConfigurationEvent } from '../../lib/api'
 import { authState } from '../../lib/auth-session'
+import {
+  applicationTypeLabel,
+  clientLabel,
+  connectorLabel,
+  isDiscoveryTool,
+  operationNameLabel,
+  operationWithCode,
+} from '../../lib/audit-display'
 import { t, formatDateTime } from '../../lib/i18n'
+import { principalLabel, shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
@@ -44,7 +53,10 @@ const initialApplicationQuery =
 const scopeSlug = ref(initialScopeQuery)
 let pendingInitialApplication = initialApplicationQuery
 const copiedTraceId = ref(false)
+const copiedFieldKey = ref('')
+const showFullIds = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
+let fieldCopyTimer: ReturnType<typeof setTimeout> | undefined
 
 const currentWorkspace = computed(
   () =>
@@ -100,6 +112,17 @@ function rememberFilterOptions(events: AuditEvent[]) {
   applicationOptions.value = [...applications.entries()]
 }
 
+const knownUserNames = computed<Record<string, string>>(() => {
+  const names: Record<string, string> = Object.fromEntries(actorOptions.value)
+  const currentUser = authState.user
+  const label = currentUser?.display_name || currentUser?.username
+  if (currentUser && label) {
+    if (currentUser.subject) names[currentUser.subject] = label
+    if (currentUser.id) names[currentUser.id] = label
+  }
+  return names
+})
+
 const selectedEvent = ref<AuditEvent | null>(null)
 const detailsOpen = computed({
   get: () => selectedEvent.value !== null,
@@ -135,6 +158,24 @@ async function copyInvocationId() {
   }
 }
 
+async function copyFieldCode(key: string, value: string) {
+  try {
+    await navigator.clipboard.writeText(value)
+    copiedFieldKey.value = key
+    if (fieldCopyTimer) clearTimeout(fieldCopyTimer)
+    fieldCopyTimer = setTimeout(() => {
+      copiedFieldKey.value = ''
+    }, 2000)
+  } catch {
+    copiedFieldKey.value = ''
+  }
+}
+
+function formatCode(value: string, copyable?: boolean): string {
+  if (!copyable || showFullIds.value) return value
+  return shortId(value)
+}
+
 function onDrawerKeydown(event: KeyboardEvent) {
   if (!detailsOpen.value) return
   if (event.key === 'ArrowDown') {
@@ -152,19 +193,6 @@ const hasInvocationFilters = computed(
     Boolean(userFilter.value || applicationFilter.value || clientFilter.value || sinceFilter.value),
 )
 
-function clientLabel(value?: string | null): string {
-  if (!value) return ''
-  const names: Record<string, string> = {
-    codex: 'Codex',
-    workbuddy: 'WorkBuddy',
-    zcode: 'Zcode',
-    'dsh-desktop': 'DSH Desktop',
-    'claude-code': 'Claude Code',
-    cursor: 'Cursor',
-    mcp: 'MCP',
-  }
-  return names[value] || value
-}
 const clientOptions = computed(() => [
   { value: '', label: t('All clients') },
   ...['codex', 'workbuddy', 'zcode', 'dsh-desktop', 'claude-code', 'cursor', 'mcp'].map(
@@ -175,21 +203,7 @@ const clientOptions = computed(() => [
   ),
 ])
 function operationLabel(event: AuditEvent): string {
-  const operation = event.context?.operation || event.tool_name
-  const labels: Record<string, string> = {
-    'ssh.exec': 'Execute SSH command',
-    'ssh.connect': 'Connect to SSH',
-    'http.connect': 'Connect to HTTP API',
-    'mysql.connect': 'Connect to MySQL',
-    'postgres.connect': 'Connect to PostgreSQL',
-    'redis.connect': 'Connect to Redis',
-    'redis.exec': 'Run Redis command',
-    'mysql.exec': 'Run MySQL statement',
-    'redis.get': 'Read Redis key',
-    'mysql.read': 'Query MySQL',
-    'applications.list': 'List applications',
-  }
-  return labels[operation] ? t(labels[operation]) : operation
+  return operationNameLabel(event.context?.operation || event.tool_name)
 }
 function logTitle(event: AuditEvent): string {
   const application = event.context?.application_name
@@ -197,9 +211,10 @@ function logTitle(event: AuditEvent): string {
 }
 function executionOrigin(event: AuditEvent): string {
   return [
-    event.context?.user_name || event.context?.user_id,
+    event.context?.user_name || (event.context?.user_id ? shortId(event.context.user_id) : ''),
     clientLabel(event.context?.client_type),
-    event.context?.device_name || (event.agent_id ? `Agent ${event.agent_id.slice(-8)}` : ''),
+    event.context?.device_name ||
+      (event.agent_id ? `${t('Device')} ${shortId(event.agent_id)}` : ''),
   ]
     .filter(Boolean)
     .join(' · ')
@@ -209,16 +224,23 @@ const executionFields = computed(() => {
   if (!event) return []
   const httpRequest = event.context?.connection?.http_request
   return [
-    { label: 'User', value: event.context?.user_name || event.context?.user_id },
+    {
+      label: 'User',
+      value:
+        event.context?.user_name ||
+        (event.context?.user_id ? shortId(event.context.user_id) : undefined),
+    },
     { label: 'Client', value: clientLabel(event.context?.client_type) },
     { label: 'Device', value: event.context?.device_name },
     {
       label: 'Application',
-      value: event.context?.application_name || event.context?.application_id,
+      value:
+        event.context?.application_name ||
+        (event.context?.application_id ? shortId(event.context.application_id) : undefined),
     },
-    { label: 'Operation', value: event.context?.operation },
-    { label: 'Application type', value: event.context?.application_type },
-    { label: 'Tool Name', value: event.tool_name },
+    { label: 'Operation', value: operationWithCode(event.context?.operation) },
+    { label: 'Application type', value: applicationTypeLabel(event.context?.application_type) },
+    { label: 'Tool Name', value: operationWithCode(event.tool_name) },
     { label: 'Timestamp', value: formatDateTime(event.occurred_at) },
     { label: 'Latency', value: `${event.latency_ms} ms` },
     { label: 'Input size', value: `${event.bytes_in} B` },
@@ -231,30 +253,178 @@ const executionFields = computed(() => {
     { label: 'Error Code', value: event.error_code },
   ].filter(({ value }) => value !== undefined && value !== null && value !== '')
 })
-const traceFields = computed(() => {
+
+interface TraceField {
+  key: string
+  label: string
+  summary?: string
+  hint?: string
+  code?: string
+  copyable?: boolean
+}
+
+const traceFields = computed<TraceField[]>(() => {
   const event = selectedEvent.value
   if (!event) return []
-  return [
-    { label: 'Invocation ID', value: event.id },
-    { label: 'Agent ID', value: event.agent_id },
-    { label: 'User ID', value: event.context?.user_id },
-    { label: 'Application ID', value: event.context?.application_id },
-    { label: 'Session ID', value: event.session_id },
-    { label: 'Connection ID', value: event.context?.connection?.id },
-    { label: 'Runtime session', value: event.context?.runtime_session_id },
-    { label: 'MCP Request ID', value: event.mcp_request_id },
-    { label: 'Capability ID', value: event.capability_id },
-    { label: 'Contract version', value: event.contract_version },
-    { label: 'Connector Ref', value: event.connector_ref },
-    {
+  const fields: TraceField[] = []
+  const push = (field: TraceField) => {
+    if (field.summary || field.code) fields.push(field)
+  }
+
+  push({
+    key: 'invocation',
+    label: 'Invocation trace',
+    summary: t('Single call audit ID'),
+    code: event.id,
+    copyable: true,
+  })
+
+  if (event.agent_id) {
+    push({
+      key: 'device',
+      label: 'Registered device',
+      summary: event.context?.device_name || t('Device identifier'),
+      hint: event.context?.device_name ? t('Matches Device ID on the Devices page') : undefined,
+      code: event.agent_id,
+      copyable: true,
+    })
+  }
+
+  if (event.context?.user_id) {
+    push({
+      key: 'user',
+      label: 'User account',
+      summary:
+        event.context.user_name ||
+        knownUserNames.value[event.context.user_id] ||
+        t('Account identifier'),
+      code: event.context.user_id,
+      copyable: true,
+    })
+  }
+
+  if (event.context?.application_id) {
+    push({
+      key: 'application',
+      label: 'Target application',
+      summary: event.context.application_name || t('Application identifier'),
+      code: event.context.application_id,
+      copyable: true,
+    })
+  }
+
+  if (event.context?.connection?.id) {
+    const source = event.context.connection.source
+    push({
+      key: 'connection',
+      label: 'Connection session',
+      summary:
+        source.kind === 'shared'
+          ? t('Shared space: {name}', { name: source.workspace_name })
+          : t('Personal application connection'),
+      code: event.context.connection.id,
+      copyable: true,
+    })
+  }
+
+  if (event.context?.runtime_session_id) {
+    const client = clientLabel(event.context.client_type)
+    push({
+      key: 'runtime',
+      label: 'Client runtime session',
+      summary: client
+        ? t('{client} process session', { client })
+        : t('Agent client process session'),
+      hint: t('Listed under Devices → Device details → Agent sessions'),
+      code: event.context.runtime_session_id,
+      copyable: true,
+    })
+  }
+
+  if (event.session_id) {
+    push({
+      key: 'token',
+      label: 'Access token',
+      summary: t('Short-lived DPoP token'),
+      hint: t('Auto-renewed request credential'),
+      code: event.session_id,
+      copyable: true,
+    })
+  }
+
+  if (event.capability_id) {
+    push({
+      key: 'capability',
+      label: 'Authorization grant',
+      summary: event.context?.device_name
+        ? t('Paired device grant ({device})', { device: event.context.device_name })
+        : t('Capability policy grant'),
+      code: event.capability_id,
+      copyable: true,
+    })
+  }
+
+  if (event.mcp_request_id !== null && event.mcp_request_id !== '') {
+    const numeric = /^\d+$/.test(event.mcp_request_id)
+    push({
+      key: 'mcp_request',
+      label: 'MCP request #',
+      summary: numeric
+        ? t('Request #{id} in this client connection', { id: event.mcp_request_id })
+        : t('Client request correlation ID'),
+      code: numeric ? undefined : event.mcp_request_id,
+      copyable: !numeric,
+    })
+  }
+
+  if (event.contract_version !== null || event.tool_name) {
+    const toolNameLabel = operationNameLabel(event.tool_name)
+    push({
+      key: 'contract',
+      label: 'Tool contract',
+      summary: toolNameLabel !== event.tool_name ? toolNameLabel : undefined,
+      code:
+        event.contract_version !== null
+          ? `${event.tool_name} · v${event.contract_version}`
+          : event.tool_name,
+    })
+  }
+
+  if (event.connector_ref) {
+    push({
+      key: 'connector',
+      label: 'Gateway module',
+      summary: connectorLabel(event.connector_ref) || undefined,
+      code: event.connector_ref,
+    })
+  }
+
+  if (event.implementation) {
+    push({
+      key: 'implementation',
       label: 'Implementation',
-      value: event.implementation
-        ? `${event.implementation.id}@${event.implementation.version}`
-        : null,
-    },
-    { label: 'Artifact digest', value: event.implementation?.artifact_digest },
-    { label: 'Signer key ID', value: event.implementation?.signer_key_id },
-  ].filter(({ value }) => value !== undefined && value !== null && value !== '')
+      summary: connectorLabel(event.implementation.id) || undefined,
+      code: `${event.implementation.id}@${event.implementation.version}`,
+    })
+    if (event.implementation.artifact_digest) {
+      push({
+        key: 'digest',
+        label: 'Artifact digest',
+        code: event.implementation.artifact_digest,
+        copyable: true,
+      })
+    }
+    if (event.implementation.signer_key_id) {
+      push({
+        key: 'signer',
+        label: 'Signer key ID',
+        code: event.implementation.signer_key_id,
+        copyable: true,
+      })
+    }
+  }
+
+  return fields
 })
 
 function failure(cause: unknown, fallback: string): string {
@@ -390,6 +560,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onDrawerKeydown)
   if (copyTimer) clearTimeout(copyTimer)
+  if (fieldCopyTimer) clearTimeout(fieldCopyTimer)
   invocationsRequest++
   changesRequest++
 })
@@ -654,7 +825,10 @@ onBeforeUnmount(() => {
                   t(event.action)
                 }}</strong>
                 <p class="mt-1 tabular-nums text-muted">
-                  {{ formatDateTime(event.occurred_at) }} · {{ event.subject || '--' }}
+                  {{ formatDateTime(event.occurred_at) }} ·
+                  <span :title="event.subject || undefined">{{
+                    event.subject ? principalLabel(event.subject, knownUserNames) : '--'
+                  }}</span>
                 </p>
               </div>
               <StatusTag :status="event.outcome" />
@@ -722,19 +896,80 @@ onBeforeUnmount(() => {
             {{ t('Technical details') }}
             <BaseIcon name="chevron" :size="14" class="disclosure-chevron" />
           </summary>
-          <dl class="disclosure-content space-y-3">
-            <div
-              v-for="field in traceFields"
-              :key="field.label"
-              class="grid gap-1 sm:grid-cols-[9rem_1fr] sm:gap-4"
-            >
-              <dt class="text-muted">{{ t(field.label) }}</dt>
-              <dd class="break-all font-mono text-ink">{{ field.value }}</dd>
+          <div class="disclosure-content space-y-3">
+            <div class="flex items-center justify-between gap-2 border-b border-line pb-2.5">
+              <p class="text-[11px] text-muted">
+                {{ t('Click any short identifier to copy its full ID.') }}
+              </p>
+              <button
+                type="button"
+                class="shrink-0 text-[11px] font-medium text-accent hover:underline"
+                @click="showFullIds = !showFullIds"
+              >
+                {{ t(showFullIds ? 'Short IDs' : 'Show full IDs') }}
+              </button>
             </div>
-          </dl>
+            <dl class="space-y-3">
+              <div
+                v-for="field in traceFields"
+                :key="field.key"
+                class="grid gap-1 sm:grid-cols-[9rem_1fr] sm:items-start sm:gap-4"
+              >
+                <dt class="pt-0.5 text-muted">{{ t(field.label) }}</dt>
+                <dd class="min-w-0 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span v-if="field.summary" class="break-words font-medium text-ink">
+                      {{ field.summary }}
+                    </span>
+                    <button
+                      v-if="field.code && field.copyable"
+                      type="button"
+                      class="inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted transition-colors hover:border-accent/50 hover:text-ink"
+                      :title="`${t('Copy full ID')}: ${field.code}`"
+                      @click="copyFieldCode(field.key, field.code)"
+                    >
+                      <span class="break-all">{{ formatCode(field.code, true) }}</span>
+                      <BaseIcon
+                        :name="copiedFieldKey === field.key ? 'check' : 'copy'"
+                        :size="11"
+                        :class="{ 'text-ok': copiedFieldKey === field.key }"
+                      />
+                    </button>
+                    <code
+                      v-else-if="field.code"
+                      class="inline-block max-w-full break-all rounded-md bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted"
+                    >
+                      {{ field.code }}
+                    </code>
+                  </div>
+                  <p v-if="field.hint" class="text-[11px] leading-snug text-muted">
+                    {{ field.hint }}
+                  </p>
+                </dd>
+              </div>
+            </dl>
+          </div>
         </details>
+        <section
+          v-if="
+            currentWorkspace &&
+            !selectedEvent.context?.connection &&
+            isDiscoveryTool(selectedEvent.tool_name)
+          "
+          class="space-y-2"
+          :aria-label="t('Execution content')"
+        >
+          <h3 class="text-sm font-semibold text-ink">{{ t('Execution content') }}</h3>
+          <p class="rounded-lg bg-surface-2 p-3 leading-relaxed text-muted">
+            {{
+              t(
+                'Application catalog queries only read metadata and do not execute remote commands or SQL.',
+              )
+            }}
+          </p>
+        </section>
         <ExecutionContent
-          v-if="currentWorkspace && !selectedEvent.context?.connection"
+          v-else-if="currentWorkspace && !selectedEvent.context?.connection"
           :slug="currentWorkspace.slug"
           :invocation-id="selectedEvent.id"
         />

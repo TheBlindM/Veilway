@@ -16,6 +16,7 @@ import {
   type Installation,
 } from '../../lib/api'
 import { authState } from '../../lib/auth-session'
+import { operationNameLabel } from '../../lib/audit-display'
 import { formatDateTime, t } from '../../lib/i18n'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
@@ -236,21 +237,7 @@ function toggleIssuesFilter() {
 }
 
 function operationLabel(operation: string): string {
-  const labels: Record<string, string> = {
-    'ssh.exec': 'Execute SSH command',
-    'ssh.connect': 'Connect to SSH',
-    'http.connect': 'Connect to HTTP API',
-    'mysql.connect': 'Connect to MySQL',
-    'postgres.connect': 'Connect to PostgreSQL',
-    'redis.connect': 'Connect to Redis',
-    'redis.exec': 'Run Redis command',
-    'mysql.exec': 'Run MySQL statement',
-    'redis.get': 'Read Redis key',
-    'mysql.read': 'Query MySQL',
-    'applications.list': 'List applications',
-    connection: 'Native connection',
-  }
-  return labels[operation] ? t(labels[operation]) : operation
+  return operationNameLabel(operation)
 }
 
 function formatUnix(value: number | null): string {
