@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  currentWorkspace as selectedWorkspace,
   personalWorkspace,
   refreshWorkspaces,
+  useObservabilityScope,
+  workspaceScopeLabel,
   workspaceState,
+  type WithScope,
 } from '../../app/workspace'
 import { api, ApiError, type AuditEvent, type ConfigurationEvent } from '../../lib/api'
 import { authState } from '../../lib/auth-session'
+import { collectPagesUpTo, mergeScopedRecords } from './scoped-logs'
 import {
   applicationTypeLabel,
   clientLabel,
@@ -17,6 +20,7 @@ import {
   operationWithCode,
 } from '../../lib/audit-display'
 import { t, formatDateTime } from '../../lib/i18n'
+import { formatBytes, formatDuration } from '../../lib/format'
 import { principalLabel, shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
@@ -35,22 +39,29 @@ import ConnectionSessions from './ConnectionSessions.vue'
 const INVOCATION_PAGE_SIZE = 50
 const CONFIGURATION_PAGE_SIZE = 20
 
+type ScopedAuditEvent = WithScope<AuditEvent>
+type ScopedConfigurationEvent = WithScope<ConfigurationEvent>
+
 const streamView = ref<'all' | 'executions' | 'connections' | 'changes'>('all')
-const invocations = ref<AuditEvent[]>([])
-const changes = ref<ConfigurationEvent[]>([])
+const invocations = ref<ScopedAuditEvent[]>([])
+const changes = ref<ScopedConfigurationEvent[]>([])
 const invocationsTotal = ref(0)
 const changesTotal = ref(0)
 const invocationsLoading = ref(false)
 const changesLoading = ref(false)
 const invocationsError = ref('')
 const changesError = ref('')
-const routeQuery = (
-  getCurrentInstance()?.proxy as { $route?: { query?: Record<string, unknown> } } | null
-)?.$route?.query
-const initialScopeQuery = typeof routeQuery?.scope === 'string' ? routeQuery.scope : ''
+const {
+  initialQuery,
+  scopeSlug,
+  activeScope,
+  isAllScopes,
+  targetWorkspaces,
+  hasTargetScopes,
+  scopeOptions,
+} = useObservabilityScope(() => t('Personal activity'))
 const initialApplicationQuery =
-  typeof routeQuery?.application === 'string' ? routeQuery.application : ''
-const scopeSlug = ref(initialScopeQuery)
+  typeof initialQuery?.application === 'string' ? initialQuery.application : ''
 let pendingInitialApplication = initialApplicationQuery
 const copiedTraceId = ref(false)
 const copiedFieldKey = ref('')
@@ -58,11 +69,6 @@ const showFullIds = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let fieldCopyTimer: ReturnType<typeof setTimeout> | undefined
 
-const currentWorkspace = computed(
-  () =>
-    workspaceState.workspaces.find((workspace) => workspace.slug === scopeSlug.value) ??
-    (authState.mode === 'local' ? personalWorkspace.value : selectedWorkspace.value),
-)
 const connectionSessions = ref<InstanceType<typeof ConnectionSessions>>()
 // Per-list request counters discard out-of-order responses when the operator
 // pages or filters faster than the network answers.
@@ -71,24 +77,6 @@ let changesRequest = 0
 
 const page = ref(1)
 const changesPage = ref(1)
-const scopeOptions = computed(() => [
-  ...(personalWorkspace.value
-    ? [
-        {
-          value: personalWorkspace.value.slug,
-          label: t('Personal'),
-          description: t('Personal activity'),
-        },
-      ]
-    : []),
-  ...workspaceState.workspaces
-    .filter((workspace) => workspace.slug !== personalWorkspace.value?.slug)
-    .map((workspace) => ({
-      value: workspace.slug,
-      label: workspace.display_name,
-      description: workspace.slug,
-    })),
-])
 const sinceFilter = ref('')
 const userFilter = ref(''),
   applicationFilter = ref(''),
@@ -123,7 +111,7 @@ const knownUserNames = computed<Record<string, string>>(() => {
   return names
 })
 
-const selectedEvent = ref<AuditEvent | null>(null)
+const selectedEvent = ref<ScopedAuditEvent | null>(null)
 const detailsOpen = computed({
   get: () => selectedEvent.value !== null,
   set: (val: boolean) => {
@@ -209,9 +197,10 @@ function logTitle(event: AuditEvent): string {
   const application = event.context?.application_name
   return application ? `${application} · ${operationLabel(event)}` : operationLabel(event)
 }
-function executionOrigin(event: AuditEvent): string {
+function executionOrigin(event: ScopedAuditEvent): string {
   return [
     event.context?.user_name || (event.context?.user_id ? shortId(event.context.user_id) : ''),
+    event.scopeLabel,
     clientLabel(event.context?.client_type),
     event.context?.device_name ||
       (event.agent_id ? `${t('Device')} ${shortId(event.agent_id)}` : ''),
@@ -230,6 +219,7 @@ const executionFields = computed(() => {
         event.context?.user_name ||
         (event.context?.user_id ? shortId(event.context.user_id) : undefined),
     },
+    { label: 'Scope', value: event.scopeLabel },
     { label: 'Client', value: clientLabel(event.context?.client_type) },
     { label: 'Device', value: event.context?.device_name },
     {
@@ -242,9 +232,9 @@ const executionFields = computed(() => {
     { label: 'Application type', value: applicationTypeLabel(event.context?.application_type) },
     { label: 'Tool Name', value: operationWithCode(event.tool_name) },
     { label: 'Timestamp', value: formatDateTime(event.occurred_at) },
-    { label: 'Latency', value: `${event.latency_ms} ms` },
-    { label: 'Input size', value: `${event.bytes_in} B` },
-    { label: 'Output size', value: `${event.bytes_out} B` },
+    { label: 'Latency', value: formatDuration(event.latency_ms) },
+    { label: 'Input size', value: formatBytes(event.bytes_in) },
+    { label: 'Output size', value: formatBytes(event.bytes_out) },
     { label: 'HTTP status', value: httpRequest?.status },
     { label: 'Configured route', value: httpRequest?.route_id },
     { label: 'Authentication', value: httpRequest?.authentication },
@@ -432,9 +422,12 @@ function failure(cause: unknown, fallback: string): string {
 }
 
 async function loadInvocations() {
-  const workspace = currentWorkspace.value
+  const scopes = targetWorkspaces.value
+  const allScopes = isAllScopes.value
+  const allWorkspaces = workspaceState.workspaces
+  const personalSlug = personalWorkspace.value?.slug
   const request = ++invocationsRequest
-  if (!workspace) {
+  if (!scopes.length) {
     invocations.value = []
     invocationsTotal.value = 0
     invocationsLoading.value = false
@@ -443,22 +436,65 @@ async function loadInvocations() {
   }
   invocationsLoading.value = true
   invocationsError.value = ''
+  const baseFilter: Record<string, string | number> = {
+    ...(statusFilter.value !== 'all' ? { status: statusFilter.value } : {}),
+    ...(userFilter.value ? { user_id: userFilter.value } : {}),
+    ...(applicationFilter.value ? { application_id: applicationFilter.value } : {}),
+    ...(clientFilter.value ? { client_type: clientFilter.value } : {}),
+    ...(sinceFilter.value
+      ? { since: Math.floor(Date.now() / 1000) - Number(sinceFilter.value) }
+      : {}),
+  }
+  const offset = (page.value - 1) * INVOCATION_PAGE_SIZE
   try {
-    const result = await api.listFilteredAuditEvents(workspace.slug, {
-      limit: INVOCATION_PAGE_SIZE,
-      offset: (page.value - 1) * INVOCATION_PAGE_SIZE,
-      ...(statusFilter.value !== 'all' ? { status: statusFilter.value } : {}),
-      ...(userFilter.value ? { user_id: userFilter.value } : {}),
-      ...(applicationFilter.value ? { application_id: applicationFilter.value } : {}),
-      ...(clientFilter.value ? { client_type: clientFilter.value } : {}),
-      ...(sinceFilter.value
-        ? { since: Math.floor(Date.now() / 1000) - Number(sinceFilter.value) }
-        : {}),
-    })
+    if (!allScopes) {
+      const workspace = scopes[0]
+      const result = await api.listFilteredAuditEvents(workspace.slug, {
+        ...baseFilter,
+        limit: INVOCATION_PAGE_SIZE,
+        offset,
+      })
+      if (request !== invocationsRequest) return
+      invocations.value = result.events.map((event) => ({
+        ...event,
+        workspaceSlug: workspace.slug,
+      }))
+      invocationsTotal.value = result.total
+      rememberFilterOptions(result.events)
+      return
+    }
+
+    const needed = offset + INVOCATION_PAGE_SIZE
+    const perScope = await Promise.all(
+      scopes.map(async (workspace) => {
+        const result = await collectPagesUpTo(needed, async (limit, nextOffset) => {
+          const pageResult = await api.listFilteredAuditEvents(workspace.slug, {
+            ...baseFilter,
+            limit,
+            offset: nextOffset,
+          })
+          return { items: pageResult.events, total: pageResult.total }
+        })
+        const label = workspaceScopeLabel(workspace, allWorkspaces, personalSlug)
+        return {
+          total: result.total,
+          events: result.items.map<ScopedAuditEvent>((event) => ({
+            ...event,
+            workspaceSlug: workspace.slug,
+            scopeLabel: label,
+          })),
+        }
+      }),
+    )
     if (request !== invocationsRequest) return
-    invocations.value = result.events
-    invocationsTotal.value = result.total
-    rememberFilterOptions(result.events)
+    const merged = mergeScopedRecords(
+      perScope.map((entry) => entry.events),
+      (event) => event.id,
+      (event) => Date.parse(event.occurred_at) || 0,
+    )
+    rememberFilterOptions(merged)
+    invocations.value = merged.slice(offset, offset + INVOCATION_PAGE_SIZE)
+    invocationsTotal.value = perScope.reduce((sum, entry) => sum + entry.total, 0)
   } catch (cause) {
     if (request === invocationsRequest)
       invocationsError.value = failure(cause, 'Unable to load logs.')
@@ -468,9 +504,12 @@ async function loadInvocations() {
 }
 
 async function loadChanges() {
-  const workspace = currentWorkspace.value
+  const scopes = targetWorkspaces.value
+  const allScopes = isAllScopes.value
+  const allWorkspaces = workspaceState.workspaces
+  const personalSlug = personalWorkspace.value?.slug
   const request = ++changesRequest
-  if (!workspace) {
+  if (!scopes.length) {
     changes.value = []
     changesTotal.value = 0
     changesLoading.value = false
@@ -479,16 +518,51 @@ async function loadChanges() {
   }
   changesLoading.value = true
   changesError.value = ''
+  const offset = (changesPage.value - 1) * CONFIGURATION_PAGE_SIZE
   try {
-    const result = await api.listConfigurationEvents(
-      workspace.slug,
-      CONFIGURATION_PAGE_SIZE,
-      (changesPage.value - 1) * CONFIGURATION_PAGE_SIZE,
-    )
-    if (request === changesRequest) {
-      changes.value = result.events
-      changesTotal.value = result.total
+    if (!allScopes) {
+      const workspace = scopes[0]
+      const result = await api.listConfigurationEvents(
+        workspace.slug,
+        CONFIGURATION_PAGE_SIZE,
+        offset,
+      )
+      if (request === changesRequest) {
+        changes.value = result.events.map((event) => ({
+          ...event,
+          workspaceSlug: workspace.slug,
+        }))
+        changesTotal.value = result.total
+      }
+      return
     }
+
+    const needed = offset + CONFIGURATION_PAGE_SIZE
+    const perScope = await Promise.all(
+      scopes.map(async (workspace) => {
+        const result = await collectPagesUpTo(needed, async (limit, nextOffset) => {
+          const pageResult = await api.listConfigurationEvents(workspace.slug, limit, nextOffset)
+          return { items: pageResult.events, total: pageResult.total }
+        })
+        const label = workspaceScopeLabel(workspace, allWorkspaces, personalSlug)
+        return {
+          total: result.total,
+          events: result.items.map<ScopedConfigurationEvent>((event) => ({
+            ...event,
+            workspaceSlug: workspace.slug,
+            scopeLabel: label,
+          })),
+        }
+      }),
+    )
+    if (request !== changesRequest) return
+    const merged = mergeScopedRecords(
+      perScope.map((entry) => entry.events),
+      (event) => event.id,
+      (event) => event.occurred_at,
+    )
+    changes.value = merged.slice(offset, offset + CONFIGURATION_PAGE_SIZE)
+    changesTotal.value = perScope.reduce((sum, entry) => sum + entry.total, 0)
   } catch (cause) {
     if (request === changesRequest)
       changesError.value = failure(cause, 'Unable to load configuration logs.')
@@ -525,8 +599,12 @@ function clearInvocationFilters() {
   sinceFilter.value = ''
 }
 
+const scopeKey = computed(
+  () => `${activeScope.value}::${targetWorkspaces.value.map((w) => w.slug).join(',')}`,
+)
+
 watch(
-  currentWorkspace,
+  scopeKey,
   () => {
     selectedEvent.value = null
     page.value = 1
@@ -547,7 +625,7 @@ watch(
   { immediate: true, flush: 'sync' },
 )
 watch(
-  [currentWorkspace, statusFilter, userFilter, applicationFilter, clientFilter, sinceFilter],
+  [scopeKey, statusFilter, userFilter, applicationFilter, clientFilter, sinceFilter],
   () => {
     page.value = 1
     void loadInvocations()
@@ -594,14 +672,15 @@ onBeforeUnmount(() => {
         <BaseSelect
           v-if="workspaceState.workspaces.length > 1"
           class="w-44"
+          menu-class="left-0 min-w-56"
           compact
-          :model-value="currentWorkspace?.slug || ''"
+          :model-value="activeScope"
           :options="scopeOptions"
           :aria-label="t('Scope')"
-          @update:model-value="scopeSlug = $event"
+          @update:model-value="scopeSlug = String($event ?? '')"
         />
         <BaseButton
-          v-if="currentWorkspace"
+          v-if="hasTargetScopes"
           variant="secondary"
           :loading="logsLoading"
           @click="refresh"
@@ -612,7 +691,7 @@ onBeforeUnmount(() => {
       </template>
     </BasePageHeader>
 
-    <BaseFeedback v-if="workspaceState.error && !currentWorkspace" tone="danger">
+    <BaseFeedback v-if="workspaceState.error && !hasTargetScopes" tone="danger">
       {{ t(workspaceState.error) }}
       <template #actions>
         <BaseButton size="sm" variant="secondary" @click="refreshWorkspaces">{{
@@ -621,11 +700,11 @@ onBeforeUnmount(() => {
       </template>
     </BaseFeedback>
     <BaseSkeleton
-      v-else-if="!currentWorkspace && workspaceState.loading"
+      v-else-if="!hasTargetScopes && workspaceState.loading"
       class="base-card p-6"
       :label="t('Loading…')"
     />
-    <EmptyState v-else-if="!currentWorkspace" icon="activity" :title="t('No workspace yet')">
+    <EmptyState v-else-if="!hasTargetScopes" icon="activity" :title="t('No shared spaces yet')">
       <RouterLink to="/workspaces" class="console-action-link">{{ t('Shared spaces') }}</RouterLink>
     </EmptyState>
     <template v-else>
@@ -754,7 +833,7 @@ onBeforeUnmount(() => {
                     {{ executionOrigin(event) }}
                   </p>
                   <p class="mt-0.5 tabular-nums text-muted">
-                    {{ formatDateTime(event.occurred_at) }} · {{ event.latency_ms }} ms
+                    {{ formatDateTime(event.occurred_at) }} · {{ formatDuration(event.latency_ms) }}
                   </p>
                 </div>
                 <div class="flex items-center gap-2.5">
@@ -783,8 +862,8 @@ onBeforeUnmount(() => {
       <div v-show="streamView === 'all' || streamView === 'connections'">
         <ConnectionSessions
           ref="connectionSessions"
-          :key="currentWorkspace.slug"
-          :scope="currentWorkspace.slug"
+          :key="activeScope"
+          :scope="activeScope"
           :initial-application="initialApplicationQuery"
         />
       </div>
@@ -828,7 +907,8 @@ onBeforeUnmount(() => {
                   {{ formatDateTime(event.occurred_at) }} ·
                   <span :title="event.subject || undefined">{{
                     event.subject ? principalLabel(event.subject, knownUserNames) : '--'
-                  }}</span>
+                  }}</span
+                  ><template v-if="event.scopeLabel"> · {{ event.scopeLabel }}</template>
                 </p>
               </div>
               <StatusTag :status="event.outcome" />
@@ -952,7 +1032,7 @@ onBeforeUnmount(() => {
         </details>
         <section
           v-if="
-            currentWorkspace &&
+            selectedEvent.workspaceSlug &&
             !selectedEvent.context?.connection &&
             isDiscoveryTool(selectedEvent.tool_name)
           "
@@ -969,8 +1049,8 @@ onBeforeUnmount(() => {
           </p>
         </section>
         <ExecutionContent
-          v-else-if="currentWorkspace && !selectedEvent.context?.connection"
-          :slug="currentWorkspace.slug"
+          v-else-if="selectedEvent.workspaceSlug && !selectedEvent.context?.connection"
+          :slug="selectedEvent.workspaceSlug"
           :invocation-id="selectedEvent.id"
         />
       </div>

@@ -1,13 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
+  ALL_SCOPES_VALUE,
+  personalWorkspace,
+  workspaceScopeLabel,
+  workspaceState,
+  type WithScope,
+} from '../../app/workspace'
+import {
   api,
   ApiError,
   type ConnectionAuditRecord,
   type SessionActivityEvent,
   type SessionRecordingSummary,
 } from '../../lib/api'
+import { collectPagesUpTo, mergeScopedRecords } from './scoped-logs'
 import { clientLabel } from '../../lib/audit-display'
+import { formatBytes, formatDuration } from '../../lib/format'
 import { formatDateTime, t } from '../../lib/i18n'
 import { shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
@@ -22,15 +31,17 @@ import StatusTag from '../../components/base/StatusTag.vue'
 import TerminalReplayPlayer from './TerminalReplayPlayer.vue'
 import SessionRecordingPolicyModal from './SessionRecordingPolicyModal.vue'
 
+type ScopedConnectionRecord = WithScope<ConnectionAuditRecord>
+
 const props = defineProps<{ scope: string; initialApplication?: string }>()
-const records = ref<ConnectionAuditRecord[]>([])
+const records = ref<ScopedConnectionRecord[]>([])
 const application = ref(props.initialApplication ?? '')
 let consumedInitialApplication = false
 const protocol = ref('')
-const source = ref('')
 const status = ref('')
 const range = ref('')
 const offset = ref(0)
+const hasMore = ref(false)
 const pageSize = 30
 const loading = ref(false)
 const error = ref('')
@@ -38,7 +49,8 @@ let generation = 0
 
 // Detail drawer state
 const policyOpen = ref(false)
-const selectedSession = ref<ConnectionAuditRecord | null>(null)
+const selectedSession = ref<ScopedConnectionRecord | null>(null)
+const selectedSessionScope = ref('')
 const detailRecord = ref<ConnectionAuditRecord | null>(null)
 const detailTab = ref<'activities' | 'replay'>('activities')
 const activities = ref<SessionActivityEvent[]>([])
@@ -82,6 +94,7 @@ const drawerOpen = computed({
   set: (value: boolean) => {
     if (!value) {
       selectedSession.value = null
+      selectedSessionScope.value = ''
       detailRecord.value = null
       activities.value = []
       activitiesError.value = ''
@@ -128,18 +141,67 @@ async function load() {
   const attempt = ++generation
   loading.value = true
   error.value = ''
+  const baseFilter: Record<string, string | number> = {
+    ...(application.value && { application_id: application.value }),
+    ...(protocol.value && { protocol: protocol.value }),
+    ...(status.value && { status: status.value }),
+    ...(range.value && { since: Math.floor(Date.now() / 1000) - Number(range.value) }),
+  }
   try {
+    if (props.scope === ALL_SCOPES_VALUE) {
+      const scopes = workspaceState.workspaces
+      if (!scopes.length) {
+        records.value = []
+        hasMore.value = false
+        return
+      }
+      const personalSlug = personalWorkspace.value?.slug
+      const needed = offset.value + pageSize + 1
+      const perScope = await Promise.all(
+        scopes.map(async (workspace) => {
+          const result = await collectPagesUpTo(needed, async (limit, nextOffset) => ({
+            items: await api.listConnectionSessions(workspace.slug, {
+              ...baseFilter,
+              limit,
+              offset: nextOffset,
+            }),
+          }))
+          const label = workspaceScopeLabel(workspace, scopes, personalSlug)
+          return result.items.map<ScopedConnectionRecord>((item) => ({
+            ...item,
+            workspaceSlug: workspace.slug,
+            scopeLabel: label,
+          }))
+        }),
+      )
+      if (attempt !== generation) return
+      const merged = mergeScopedRecords(
+        perScope,
+        (record) => record.context.connection.id,
+        (record) => Date.parse(record.started_at) || 0,
+      )
+      for (const record of merged) {
+        const appId = record.context.application_id
+        if (appId) applicationOptions.value.set(appId, record.context.application_name || appId)
+      }
+      hasMore.value = merged.length > offset.value + pageSize
+      records.value = merged.slice(offset.value, offset.value + pageSize)
+      return
+    }
+
+    if (!props.scope) {
+      records.value = []
+      hasMore.value = false
+      return
+    }
     const data = await api.listConnectionSessions(props.scope, {
+      ...baseFilter,
       limit: pageSize,
       offset: offset.value,
-      ...(application.value && { application_id: application.value }),
-      ...(protocol.value && { protocol: protocol.value }),
-      ...(source.value && { source: source.value }),
-      ...(status.value && { status: status.value }),
-      ...(range.value && { since: Math.floor(Date.now() / 1000) - Number(range.value) }),
     })
     if (attempt !== generation) return
-    records.value = data
+    records.value = data.map((record) => ({ ...record, workspaceSlug: props.scope }))
+    hasMore.value = data.length === pageSize
     for (const record of data) {
       const id = record.context.application_id
       if (id) applicationOptions.value.set(id, record.context.application_name || id)
@@ -153,8 +215,10 @@ async function load() {
   }
 }
 
-async function inspectSession(record: ConnectionAuditRecord) {
+async function inspectSession(record: ScopedConnectionRecord) {
+  const sessionScope = record.workspaceSlug || props.scope
   selectedSession.value = record
+  selectedSessionScope.value = sessionScope
   detailRecord.value = record
   detailTab.value = 'activities'
   activitySearch.value = ''
@@ -167,8 +231,8 @@ async function inspectSession(record: ConnectionAuditRecord) {
   const sessionId = record.context.connection.id
   try {
     const [full, actPage] = await Promise.all([
-      api.getConnectionSession(props.scope, sessionId),
-      api.listConnectionSessionActivities(props.scope, sessionId, { limit: 200 }).catch((err) => {
+      api.getConnectionSession(sessionScope, sessionId),
+      api.listConnectionSessionActivities(sessionScope, sessionId, { limit: 200 }).catch((err) => {
         if (err instanceof ApiError && err.status === 403) {
           throw err
         }
@@ -207,10 +271,17 @@ function openTerminalReplay(recordingId: string) {
 }
 
 watch(
-  () => props.scope,
+  [
+    () => props.scope,
+    () =>
+      props.scope === ALL_SCOPES_VALUE
+        ? workspaceState.workspaces.map((workspace) => workspace.slug).join(',')
+        : '',
+  ],
   () => {
     generation++
     records.value = []
+    hasMore.value = false
     applicationOptions.value.clear()
     application.value =
       !consumedInitialApplication && props.initialApplication ? props.initialApplication : ''
@@ -223,7 +294,7 @@ watch(
 
 defineExpose({ load, loading })
 
-watch([application, protocol, source, status, range], () => {
+watch([application, protocol, status, range], () => {
   offset.value = 0
   void load()
 })
@@ -234,7 +305,7 @@ function movePage(direction: number) {
 }
 
 function statusLabel(record: ConnectionAuditRecord) {
-  if (record.status === 'active') return t('Active')
+  if (record.status === 'active') return t('In progress')
   if (record.status === 'closed') return t('Closed')
   if (record.status === 'failed') return t('Connection failed')
   return t('End not recorded')
@@ -243,31 +314,6 @@ function statusLabel(record: ConnectionAuditRecord) {
 function protocolBadge(record: ConnectionAuditRecord): string {
   const proto = record.protocol || record.context.application_type?.replace(/-tunnel$/, '') || 'tcp'
   return proto.toUpperCase()
-}
-
-function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined) return '--'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-}
-
-function formatDuration(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || ms < 0) return '--'
-  if (ms < 1000) return `${Math.round(ms)} ms`
-  if (ms < 60_000) {
-    const sec = (ms / 1000).toFixed(1).replace(/\.0$/, '')
-    return `${sec} s`
-  }
-  const totalSeconds = Math.round(ms / 1000)
-  if (totalSeconds < 3600) {
-    const minutes = Math.floor(totalSeconds / 60)
-    const seconds = totalSeconds % 60
-    return `${minutes}m ${String(seconds).padStart(2, '0')}s`
-  }
-  const hours = Math.floor(totalSeconds / 3600)
-  const minutes = Math.floor((totalSeconds % 3600) / 60)
-  return `${hours}h ${String(minutes).padStart(2, '0')}m`
 }
 
 function activityKindLabel(event: SessionActivityEvent): string {
@@ -437,20 +483,11 @@ function activityIsError(event: SessionActivityEvent): boolean {
           ]"
         />
         <BaseSelect
-          v-model="source"
-          :label="t('Source')"
-          :options="[
-            { value: '', label: t('All sources') },
-            { value: 'personal', label: t('Personal') },
-            { value: 'shared', label: t('Shared space') },
-          ]"
-        />
-        <BaseSelect
           v-model="status"
           :label="t('Status')"
           :options="[
             { value: '', label: t('All statuses') },
-            { value: 'active', label: t('Active') },
+            { value: 'active', label: t('In progress') },
             { value: 'closed', label: t('Closed') },
             { value: 'failed', label: t('Connection failed') },
             { value: 'end_unknown', label: t('End not recorded') },
@@ -503,13 +540,9 @@ function activityIsError(event: SessionActivityEvent): boolean {
               </BaseTag>
             </div>
             <p class="text-xs text-muted">
-              {{ record.context.user_name || shortId(record.context.user_id || '') }} ·
-              {{
-                record.context.connection.source.kind === 'shared'
-                  ? record.context.connection.source.workspace_name
-                  : t('Personal')
-              }}
-              · {{ formatDateTime(record.started_at) }}
+              {{ record.context.user_name || shortId(record.context.user_id || '')
+              }}<template v-if="record.scopeLabel"> · {{ record.scopeLabel }}</template> ·
+              {{ formatDateTime(record.started_at) }}
               <template v-if="record.duration_ms !== null">
                 · {{ formatDuration(record.duration_ms) }}</template
               >
@@ -521,7 +554,7 @@ function activityIsError(event: SessionActivityEvent): boolean {
           />
         </button>
       </div>
-      <div v-if="offset > 0 || records.length === pageSize" class="mt-4 flex justify-end gap-2">
+      <div v-if="offset > 0 || hasMore" class="mt-4 flex justify-end gap-2">
         <BaseButton
           size="sm"
           variant="secondary"
@@ -532,7 +565,7 @@ function activityIsError(event: SessionActivityEvent): boolean {
         <BaseButton
           size="sm"
           variant="secondary"
-          :disabled="loading || records.length < pageSize"
+          :disabled="loading || !hasMore"
           @click="movePage(1)"
           >{{ t('Next') }}</BaseButton
         >
@@ -737,7 +770,7 @@ function activityIsError(event: SessionActivityEvent): boolean {
         </div>
         <TerminalReplayPlayer
           v-if="activeRecordingId"
-          :scope="scope"
+          :scope="selectedSessionScope || scope"
           :session-id="detailRecord.context.connection.id"
           :recording-id="activeRecordingId"
         />

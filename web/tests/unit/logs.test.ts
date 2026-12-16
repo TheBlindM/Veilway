@@ -365,3 +365,204 @@ it('pairs trace UUIDs with human names, short copyable badges, and readable zh-C
   workspace.clearWorkspaces()
   i18n.setLocale('en')
 })
+
+it('defaults Logs to All scopes when shared spaces exist, attributes rows with disambiguated scope names, and routes execution content to the owning scope', async () => {
+  const corp1 = '019b2f4a-1111-7000-8000-000000001111'
+  const corp2 = '019b2f4b-2222-7000-8000-000000002222'
+  const contentRequests: string[] = []
+
+  const personalExec = {
+    id: 'exec-personal-1',
+    agent_id: 'dev-1',
+    session_id: 'sess-1',
+    tool_name: 'applications.invoke',
+    contract_version: 2,
+    capability_id: null,
+    decision_allow: true,
+    mcp_request_id: '1',
+    status: 'success',
+    error_code: null,
+    connector_ref: 'mysql',
+    implementation: null,
+    latency_ms: 12,
+    bytes_in: 64,
+    bytes_out: 128,
+    occurred_at: '2026-12-16T05:00:00Z',
+    context: {
+      user_id: 'u-1',
+      user_name: 'Alice',
+      device_name: 'MacBook Pro',
+      runtime_session_id: 'rt-1',
+      client_type: 'codex',
+      application_id: 'app-personal',
+      application_name: 'Personal DB',
+      operation: 'mysql.query',
+    },
+  }
+
+  const corp1Exec = {
+    ...personalExec,
+    id: 'exec-corp1-1',
+    occurred_at: '2026-12-16T05:10:00Z',
+    context: {
+      ...personalExec.context,
+      user_id: 'u-2',
+      user_name: 'Bob',
+      application_id: 'app-corp',
+      application_name: 'Corp Bastion',
+      operation: 'ssh.exec',
+    },
+  }
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path === '/api/v1/workspaces') {
+        return new Response(
+          JSON.stringify([
+            { id: 'w-personal', slug: 'ws-u1', display_name: 'Personal', role: 'owner' },
+            { id: corp1, slug: corp1, display_name: '公司', role: 'owner' },
+            { id: corp2, slug: corp2, display_name: '公司', role: 'member' },
+          ]),
+          { status: 200 },
+        )
+      }
+      if (path.startsWith('/api/v1/workspaces/ws-u1/audit-events?')) {
+        return new Response(JSON.stringify({ events: [personalExec], total: 1 }), { status: 200 })
+      }
+      if (path.startsWith(`/api/v1/workspaces/${corp1}/audit-events?`)) {
+        return new Response(JSON.stringify({ events: [corp1Exec], total: 1 }), { status: 200 })
+      }
+      if (path.startsWith(`/api/v1/workspaces/${corp2}/audit-events?`)) {
+        return new Response(JSON.stringify({ events: [], total: 0 }), { status: 200 })
+      }
+      if (path.endsWith('/content')) {
+        contentRequests.push(path)
+        return new Response(JSON.stringify({ content: null }), { status: 200 })
+      }
+      if (path.startsWith('/api/v1/workspaces/ws-u1/configuration-events')) {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: 'cfg-personal',
+                action: 'ssh.checked',
+                outcome: 'success',
+                occurred_at: 1_797_400_000,
+                subject: 'Alice',
+              },
+            ],
+            total: 1,
+          }),
+          { status: 200 },
+        )
+      }
+      if (path.startsWith(`/api/v1/workspaces/${corp1}/configuration-events`)) {
+        return new Response(
+          JSON.stringify({
+            events: [
+              {
+                id: 'cfg-corp1',
+                action: 'ssh.checked',
+                outcome: 'success',
+                occurred_at: 1_797_400_600,
+                subject: 'Bob',
+              },
+            ],
+            total: 1,
+          }),
+          { status: 200 },
+        )
+      }
+      if (path.startsWith(`/api/v1/workspaces/${corp2}/configuration-events`)) {
+        return new Response(JSON.stringify({ events: [], total: 0 }), { status: 200 })
+      }
+      if (path.includes('/connection-sessions?')) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      throw new Error(`Unexpected request: ${path}`)
+    }),
+  )
+
+  const workspace = await import('../../src/app/workspace')
+  await workspace.refreshWorkspaces()
+  const Page = (await import('../../src/features/usage/ActivityPage.vue')).default
+  const wrapper = mount(Page, {
+    attachTo: document.body,
+    global: { stubs: { RouterLink: true } },
+  })
+  await flushPromises()
+
+  // Defaults to All scopes
+  const scopeTrigger = wrapper.get('button[aria-label="Scope"]')
+  expect(scopeTrigger.text()).toContain('All scopes')
+
+  // Execution logs merge chronologically across scopes and disambiguate duplicate shared space names
+  expect(wrapper.text()).toContain('Page 1 of 1 · 2 results')
+  const corpExecRow = wrapper.findAll('button').find((btn) => btn.text().includes('Corp Bastion'))!
+  expect(corpExecRow.text()).toContain('公司 · 019b2f4a…1111')
+  const personalExecRow = wrapper
+    .findAll('button')
+    .find((btn) => btn.text().includes('Personal DB'))!
+  expect(personalExecRow.text()).toContain('Personal')
+
+  // Configuration logs also merge across scopes and display scope attribution
+  const configSection = wrapper
+    .findAll('section')
+    .find((sec) => sec.text().includes('Configuration and connection logs'))!
+  expect(configSection.text()).toContain('Bob · 公司 · 019b2f4a…1111')
+  expect(configSection.text()).toContain('Alice · Personal')
+
+  // Clicking Corp Bastion execution row fetches execution content from corp1's workspace
+  await corpExecRow.trigger('click')
+  await flushPromises()
+  expect(contentRequests).toEqual([`/api/v1/workspaces/${corp1}/audit-events/exec-corp1-1/content`])
+
+  // Switch header Scope selector to single scope corp1 -> hides redundant scope attribution on rows
+  const closeBtn = Array.from(document.querySelectorAll('dialog[open] button')).find(
+    (btn) => btn.textContent?.trim() === 'Close',
+  )!
+  ;(closeBtn as HTMLElement).click()
+  await flushPromises()
+
+  await scopeTrigger.trigger('click')
+  const corp1Option = wrapper
+    .findAll('[role="option"]')
+    .find((opt) => opt.text().includes('019b2f4a…1111'))!
+  await corp1Option.trigger('click')
+  await flushPromises()
+
+  const singleExecRow = wrapper
+    .findAll('button')
+    .find((btn) => btn.text().includes('Corp Bastion'))!
+  expect(singleExecRow.text()).not.toContain('公司')
+  const singleConfigSection = wrapper
+    .findAll('section')
+    .find((sec) => sec.text().includes('Configuration and connection logs'))!
+  expect(singleConfigSection.text()).not.toContain('公司')
+
+  wrapper.unmount()
+
+  // Respects explicit ?scope=<slug>&application=<id> navigation from Overview or Applications
+  const { createMemoryHistory, createRouter } = await import('vue-router')
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/activity', component: Page }],
+  })
+  await router.push({ path: '/activity', query: { scope: corp1, application: 'app-corp' } })
+  const targeted = mount(Page, {
+    attachTo: document.body,
+    global: { plugins: [router] },
+  })
+  await flushPromises()
+  expect(targeted.get('button[aria-label="Scope"]').text()).toContain('公司')
+  expect(targeted.get('button[aria-label="Scope"]').text()).not.toContain('All scopes')
+
+  // In-place route navigation (e.g. clicking sidebar Logs link clearing ?scope=) updates active scope
+  await router.push('/activity')
+  await flushPromises()
+  expect(targeted.get('button[aria-label="Scope"]').text()).toContain('All scopes')
+
+  targeted.unmount()
+  workspace.clearWorkspaces()
+})

@@ -314,6 +314,130 @@ describe('buildGatewayFlowModel', () => {
     expect(model.devices[0].trafficCount).toBe(2)
     expect(model.services[0].trafficCount).toBe(1)
   })
+
+  it('deduplicates applications and devices across personal and shared scopes while merging traffic and retaining scope attribution', () => {
+    const sharedCopyOfDb: ApplicationSummary = {
+      ...sampleApps[0],
+      shared: true,
+      connection_sources: [
+        {
+          kind: 'shared',
+          share_id: 'share-corp-db',
+          workspace_id: 'w-corp',
+          workspace_slug: 'w-corp',
+          workspace_name: '公司',
+        },
+      ],
+    }
+    const model = buildGatewayFlowModel({
+      installations: [sampleDevices[0], { ...sampleDevices[0], last_seen_at: 1800000000 }],
+      applications: [sampleApps[0], sharedCopyOfDb],
+      sessions: [
+        {
+          ...sampleSessions[0],
+          bytes_in: 100,
+          bytes_out: 400,
+          scopeLabel: 'Personal',
+        },
+        {
+          ...sampleSessions[0],
+          started_at: '2026-12-14T03:04:00Z',
+          bytes_in: 200,
+          bytes_out: 800,
+          scopeLabel: '公司',
+          context: {
+            ...sampleSessions[0].context,
+            connection: {
+              id: 'conn-corp-1',
+              config_version: 1,
+              resource_owner_user_id: 'u1',
+              source: {
+                kind: 'shared',
+                share_id: 'share-corp-db',
+                workspace_id: 'w-corp',
+                workspace_slug: 'w-corp',
+                workspace_name: '公司',
+              },
+            },
+          },
+        },
+      ],
+      events: [
+        {
+          ...sampleEvents[0],
+          id: 'evt-corp-denied',
+          agent_id: 'dev-1',
+          bytes_in: 50,
+          bytes_out: 0,
+          occurred_at: '2026-12-14T03:06:00Z',
+          scopeLabel: '公司',
+          context: {
+            ...sampleEvents[0].context,
+            device_name: 'MacBook Pro',
+            application_id: 'app-db',
+            application_name: 'Orders MySQL',
+          },
+        },
+      ],
+      latencies: { 'app-db': 18 },
+    })
+
+    expect(model.summary).toMatchObject({
+      activeDevices: 1,
+      totalApplications: 1,
+      healthyApplications: 1,
+      failedApplications: 0,
+      totalTraffic: 3,
+      errorTraffic: 1,
+      deniedTraffic: 1,
+      bytesTotal: 1550,
+    })
+
+    const db = model.services[0]
+    expect(db.id).toBe('app-db')
+    expect(db.shared).toBe(false)
+    expect(db.connectionCommand).toBe('veilway tunnel app-db')
+    expect(db.trafficCount).toBe(3)
+    expect(db.bytesTotal).toBe(1550)
+    expect(model.devices[0].lastSeenAt).toBe(1800000000)
+    expect(model.recentActivity.map((item) => item.scopeLabel)).toEqual([
+      '公司',
+      '公司',
+      'Personal',
+    ])
+  })
+
+  it('keeps distinct devices separate by device ID even when two users share the same device display name', () => {
+    const model = buildGatewayFlowModel({
+      installations: [sampleDevices[0]], // dev-1 named "MacBook Pro"
+      applications: [sampleApps[0]],
+      sessions: [
+        sampleSessions[0], // dev-1 ("MacBook Pro")
+        {
+          ...sampleSessions[0],
+          device_id: 'dev-teammate-99',
+          started_at: '2026-12-14T03:08:00Z',
+          context: {
+            ...sampleSessions[0].context,
+            user_id: 'u-2',
+            user_name: 'Bob',
+            device_name: 'MacBook Pro',
+            connection: {
+              ...sampleSessions[0].context.connection,
+              id: 'conn-teammate-99',
+            },
+          },
+        },
+      ],
+      events: [],
+      latencies: {},
+    })
+
+    expect(model.allDevicesCount).toBe(2)
+    expect(model.devices.map((d) => d.id).sort()).toEqual(['dev-1', 'dev-teammate-99'])
+    expect(model.devices.find((d) => d.id === 'dev-1')?.trafficCount).toBe(1)
+    expect(model.devices.find((d) => d.id === 'dev-teammate-99')?.trafficCount).toBe(1)
+  })
 })
 
 describe('OverviewPage', () => {
@@ -359,6 +483,10 @@ describe('OverviewPage', () => {
     expect(wrapper.text()).toContain('Orders MySQL')
     expect(wrapper.text()).toContain('Prod Bastion')
     expect(wrapper.text()).toContain('18 ms')
+    // Recent traffic scales session duration (1800 ms -> 1.8 s) and bytes (2560 B -> 2.5 KB)
+    expect(wrapper.text()).toContain('1.8 s')
+    expect(wrapper.text()).toContain('2.5 KB')
+    expect(wrapper.text()).not.toContain('1800 ms')
 
     // Click MacBook Pro -> focuses only its traffic and opens the device inspector.
     const macButton = wrapper
@@ -389,5 +517,159 @@ describe('OverviewPage', () => {
     expect(wrapper.text()).toContain('Connect a device')
     expect(wrapper.text()).toContain('Add an application')
     expect(wrapper.text()).toContain('Ready to connect')
+  })
+
+  it('labels shared spaces concisely in the scope selector and only appends short IDs on duplicate names', async () => {
+    const uniqueId = '01a27dc7-d6aa-771f-9e4c-62bfd1e78d1d'
+    const dupFirstId = '019b2f4a-1111-7000-8000-000000001111'
+    const dupSecondId = '019b2f4b-2222-7000-8000-000000002222'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/v1/workspaces') {
+          return json([
+            { id: 'w-personal', slug: 'ws-u1', display_name: 'Personal', role: 'owner' },
+            { id: uniqueId, slug: uniqueId, display_name: 'Finance', role: 'owner' },
+            { id: dupFirstId, slug: dupFirstId, display_name: '公司', role: 'owner' },
+            { id: dupSecondId, slug: dupSecondId, display_name: '公司', role: 'member' },
+          ])
+        }
+        if (path.endsWith('/installations')) return json([])
+        if (path.endsWith('/applications')) return json([])
+        if (path.includes('/connection-sessions')) return json([])
+        if (path.includes('/audit-events')) return json({ events: [], total: 0 })
+        if (path.endsWith('/applications/latencies')) return json({})
+        throw new Error(`Unexpected request ${path}`)
+      }),
+    )
+    await refreshWorkspaces()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/overview', component: OverviewPage }],
+    })
+    await router.push('/overview')
+    const wrapper = mount(OverviewPage, { global: { plugins: [router] } })
+    await flushPromises()
+
+    await wrapper.get('button[aria-label="Scope"]').trigger('click')
+    const listboxText = wrapper.get('[role="listbox"]').text()
+
+    expect(listboxText).toContain('Personal applications')
+    expect(listboxText).toContain('Finance')
+    expect(listboxText).not.toContain(uniqueId)
+    expect(listboxText).not.toContain('01a27dc7…8d1d')
+    expect(listboxText).toContain('Shared space · 019b2f4a…1111')
+    expect(listboxText).toContain('Shared space · 019b2f4b…2222')
+  })
+
+  it('defaults to All scopes across personal and shared spaces, shows row scope labels only in All scopes, and carries scope to Logs', async () => {
+    const corpSlug = '019b2f4a-1111-7000-8000-000000001111'
+    const sharedAppInCorp: ApplicationSummary = {
+      ...sampleApps[0],
+      shared: true,
+      connection_sources: [
+        {
+          kind: 'shared',
+          share_id: 'share-corp-1',
+          workspace_id: corpSlug,
+          workspace_slug: corpSlug,
+          workspace_name: '公司',
+        },
+      ],
+    }
+    const corpSession = {
+      ...sampleSessions[0],
+      started_at: '2026-12-14T03:10:00Z',
+      bytes_in: 300,
+      bytes_out: 700,
+      context: {
+        ...sampleSessions[0].context,
+        user_name: 'Bob',
+        connection: {
+          id: 'conn-corp-99',
+          config_version: 1,
+          resource_owner_user_id: 'u1',
+          source: {
+            kind: 'shared',
+            share_id: 'share-corp-1',
+            workspace_id: corpSlug,
+            workspace_name: '公司',
+          },
+        },
+      },
+    }
+
+    const latencyCalls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/v1/workspaces') {
+          return json([
+            { id: 'w1', slug: 'ws-u1', display_name: 'Personal', role: 'owner' },
+            { id: corpSlug, slug: corpSlug, display_name: '公司', role: 'member' },
+          ])
+        }
+        if (path === '/api/v1/workspaces/ws-u1/installations') return json([sampleDevices[0]])
+        if (path === `/api/v1/workspaces/${corpSlug}/installations`) return json([])
+        if (path === '/api/v1/workspaces/ws-u1/applications') return json([sampleApps[0]])
+        if (path === `/api/v1/workspaces/${corpSlug}/applications`) return json([sharedAppInCorp])
+        if (path.startsWith('/api/v1/workspaces/ws-u1/connection-sessions'))
+          return json(sampleSessions)
+        if (path.startsWith(`/api/v1/workspaces/${corpSlug}/connection-sessions`))
+          return json([corpSession])
+        if (path.startsWith('/api/v1/workspaces/ws-u1/audit-events'))
+          return json({ events: [], total: 0 })
+        if (path.startsWith(`/api/v1/workspaces/${corpSlug}/audit-events`))
+          return json({ events: [], total: 0 })
+        if (path.endsWith('/applications/latencies')) {
+          latencyCalls.push(path)
+          return json({ 'app-db': 12 })
+        }
+        throw new Error(`Unexpected request ${path}`)
+      }),
+    )
+    await refreshWorkspaces()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/overview', component: OverviewPage },
+        { path: '/activity', component: { template: '<div />' } },
+        { path: '/applications/new', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/overview')
+    const wrapper = mount(OverviewPage, { global: { plugins: [router] } })
+    await flushPromises()
+
+    // Defaults to All scopes and deduplicates Orders MySQL across personal + 公司
+    const scopeTrigger = wrapper.get('button[aria-label="Scope"]')
+    expect(scopeTrigger.text()).toContain('All scopes')
+    expect(wrapper.findAll('[data-flow-service]')).toHaveLength(1)
+    expect(latencyCalls).toEqual(['/api/v1/workspaces/ws-u1/applications/latencies'])
+
+    // Recent traffic rows include scope attribution under All scopes
+    const rows = wrapper.findAll('.audit-stream-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('公司')
+    expect(rows[1].text()).toContain('Personal')
+
+    const logsLink = wrapper.findAll('a').find((link) => link.text().includes('View all logs'))!
+    expect(logsLink.attributes('href')).toBe('/activity?scope=all')
+
+    // Switch to single scope 公司 -> hides per-row scope attribution and carries scope to Logs link
+    await scopeTrigger.trigger('click')
+    const corpOption = wrapper
+      .findAll('[role="option"]')
+      .find((opt) => opt.text().includes('公司'))!
+    await corpOption.trigger('click')
+    await flushPromises()
+
+    const singleScopeRows = wrapper.findAll('.audit-stream-row')
+    expect(singleScopeRows).toHaveLength(1)
+    expect(singleScopeRows[0].text()).not.toContain('· 公司')
+    const updatedLogsLink = wrapper
+      .findAll('a')
+      .find((link) => link.text().includes('View all logs'))!
+    expect(updatedLogsLink.attributes('href')).toBe(`/activity?scope=${corpSlug}`)
   })
 })

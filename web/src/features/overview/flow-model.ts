@@ -4,6 +4,9 @@ import type {
   ConnectionAuditRecord,
   Installation,
 } from '../../lib/api'
+import { formatCompactBytes } from '../../lib/format'
+
+export { formatCompactBytes }
 
 export type FlowTone = 'active' | 'warning' | 'danger' | 'idle'
 
@@ -62,6 +65,7 @@ export interface OverviewActivityItem {
   timestamp: number
   latencyMs: number | null
   bytesTotal: number
+  scopeLabel?: string
 }
 
 export interface FlowTimeBucket {
@@ -118,18 +122,6 @@ export function formatClientName(value?: string | null): string {
   return CLIENT_LABELS[value] || value
 }
 
-export function formatCompactBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let value = bytes
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit += 1
-  }
-  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
-}
-
 function connectionCommandFor(app: ApplicationSummary): string {
   const source = app.connection_sources?.[0]
   if (!source) return ''
@@ -179,8 +171,8 @@ function parseTimestampMs(value?: string | number | null): number {
 export function buildGatewayFlowModel(input: {
   installations: Installation[]
   applications: ApplicationSummary[]
-  sessions: ConnectionAuditRecord[]
-  events: AuditEvent[]
+  sessions: Array<ConnectionAuditRecord & { scopeLabel?: string }>
+  events: Array<AuditEvent & { scopeLabel?: string }>
   latencies: Record<string, number | null>
   windowSeconds?: number
   nowMs?: number
@@ -197,6 +189,16 @@ export function buildGatewayFlowModel(input: {
   const deviceByName = new Map<string, string>()
 
   for (const inst of activeInstallations) {
+    const existing = deviceMap.get(inst.id)
+    if (existing) {
+      if (
+        inst.last_seen_at !== null &&
+        (existing.lastSeenAt === null || inst.last_seen_at > existing.lastSeenAt)
+      ) {
+        existing.lastSeenAt = inst.last_seen_at
+      }
+      continue
+    }
     deviceMap.set(inst.id, {
       id: inst.id,
       label: inst.device_name,
@@ -214,12 +216,21 @@ export function buildGatewayFlowModel(input: {
       deviceByName.set(inst.device_name, inst.id)
     }
   }
+  const registeredDeviceCount = deviceMap.size
+
+  const uniqueApplications = new Map<string, ApplicationSummary>()
+  for (const app of input.applications) {
+    const existing = uniqueApplications.get(app.id)
+    if (!existing || (existing.shared && !app.shared)) {
+      uniqueApplications.set(app.id, app)
+    }
+  }
 
   const serviceMap = new Map<string, FlowServiceNode>()
   let healthyApplications = 0
   let failedApplications = 0
 
-  for (const app of input.applications) {
+  for (const app of uniqueApplications.values()) {
     const connState = normalizeConnectionState(app)
     const liveLatency = input.latencies[app.id]
     const unreachable = liveLatency === null
@@ -253,7 +264,7 @@ export function buildGatewayFlowModel(input: {
     tsMs: number,
   ): string | null {
     if (rawId && deviceMap.has(rawId)) return rawId
-    if (rawName && deviceByName.has(rawName)) return deviceByName.get(rawName)!
+    if (!rawId && rawName && deviceByName.has(rawName)) return deviceByName.get(rawName)!
     const key = rawId || (rawName ? `name:${rawName}` : '')
     if (!key) return null
     if (!deviceMap.has(key)) {
@@ -270,7 +281,7 @@ export function buildGatewayFlowModel(input: {
         tone: 'idle',
         connectedServiceIds: [],
       })
-      if (rawName) deviceByName.set(rawName, key)
+      if (!rawId && rawName) deviceByName.set(rawName, key)
     }
     return key
   }
@@ -363,7 +374,11 @@ export function buildGatewayFlowModel(input: {
   let deniedTraffic = 0
   let bytesTotal = 0
 
+  const seenSessionIds = new Set<string>()
   for (const session of input.sessions) {
+    const sessionConnId = session.context.connection.id
+    if (seenSessionIds.has(sessionConnId)) continue
+    seenSessionIds.add(sessionConnId)
     const tsMs = parseTimestampMs(session.started_at)
     const bytes = (session.bytes_in ?? 0) + (session.bytes_out ?? 0)
     const isError = session.status === 'failed'
@@ -406,15 +421,18 @@ export function buildGatewayFlowModel(input: {
       timestamp: tsMs,
       latencyMs: session.duration_ms,
       bytesTotal: bytes,
+      ...(session.scopeLabel !== undefined ? { scopeLabel: session.scopeLabel } : {}),
     })
   }
 
   // Deduplicate connection-level audit events when already represented in sessions.
-  const sessionConnIds = new Set(input.sessions.map((s) => s.context.connection.id))
+  const seenEventIds = new Set<string>()
 
   for (const event of input.events) {
+    if (seenEventIds.has(event.id)) continue
+    seenEventIds.add(event.id)
     const connId = event.context?.connection?.id
-    if (connId && sessionConnIds.has(connId)) continue
+    if (connId && seenSessionIds.has(connId)) continue
 
     const tsMs = parseTimestampMs(event.occurred_at)
     const bytes = (event.bytes_in ?? 0) + (event.bytes_out ?? 0)
@@ -464,6 +482,7 @@ export function buildGatewayFlowModel(input: {
       timestamp: tsMs,
       latencyMs: event.latency_ms,
       bytesTotal: bytes,
+      ...(event.scopeLabel !== undefined ? { scopeLabel: event.scopeLabel } : {}),
     })
   }
 
@@ -537,9 +556,9 @@ export function buildGatewayFlowModel(input: {
     recentActivity,
     buckets,
     summary: {
-      activeDevices: activeInstallations.length,
+      activeDevices: registeredDeviceCount,
       activeTrafficDevices,
-      totalApplications: input.applications.length,
+      totalApplications: uniqueApplications.size,
       healthyApplications,
       failedApplications,
       totalTraffic,

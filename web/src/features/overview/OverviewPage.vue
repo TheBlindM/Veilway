@@ -2,9 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   canEditScope,
-  currentWorkspace as selectedWorkspace,
   personalWorkspace,
   refreshWorkspaces,
+  useObservabilityScope,
+  workspaceScopeLabel,
   workspaceState,
 } from '../../app/workspace'
 import {
@@ -15,8 +16,8 @@ import {
   type ConnectionAuditRecord,
   type Installation,
 } from '../../lib/api'
-import { authState } from '../../lib/auth-session'
 import { operationNameLabel } from '../../lib/audit-display'
+import { formatCompactBytes, formatDuration } from '../../lib/format'
 import { formatDateTime, t } from '../../lib/i18n'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
@@ -29,7 +30,7 @@ import LatencyMeter from '../../components/base/LatencyMeter.vue'
 import StatusTag from '../../components/base/StatusTag.vue'
 import { useApplicationLatencies } from '../applications/useApplicationLatencies'
 import GatewayFlowMap, { type FlowSelection } from './GatewayFlowMap.vue'
-import { buildGatewayFlowModel, formatCompactBytes, type FlowServiceNode } from './flow-model'
+import { buildGatewayFlowModel, type FlowServiceNode } from './flow-model'
 
 const WINDOWS = [
   { id: '1h', seconds: 3600, label: 'Last hour' },
@@ -39,7 +40,16 @@ const WINDOWS = [
 
 type WindowId = (typeof WINDOWS)[number]['id']
 
-const scopeSlug = ref('')
+const {
+  scopeSlug,
+  activeScope,
+  isAllScopes,
+  currentWorkspace,
+  targetWorkspaces,
+  hasTargetScopes,
+  scopeOptions,
+} = useObservabilityScope(() => t('Personal applications'))
+
 const windowId = ref<WindowId>('24h')
 const selection = ref<FlowSelection>(null)
 const trafficFilter = ref<'all' | 'issues'>('all')
@@ -48,36 +58,26 @@ const copiedServiceId = ref('')
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
-const currentWorkspace = computed(
-  () =>
-    workspaceState.workspaces.find((workspace) => workspace.slug === scopeSlug.value) ??
-    (authState.mode === 'local' ? personalWorkspace.value : selectedWorkspace.value),
+const canEditWorkspace = computed(() =>
+  targetWorkspaces.value.some((workspace) => canEditScope(workspace)),
 )
-const canEditWorkspace = computed(() => canEditScope(currentWorkspace.value))
+const activityLink = computed(() =>
+  workspaceState.workspaces.length > 1 && activeScope.value
+    ? { path: '/activity', query: { scope: activeScope.value } }
+    : '/activity',
+)
 
-const scopeOptions = computed(() => [
-  ...(personalWorkspace.value
-    ? [
-        {
-          value: personalWorkspace.value.slug,
-          label: t('Personal'),
-          description: t('Personal applications'),
-        },
-      ]
-    : []),
-  ...workspaceState.workspaces
-    .filter((workspace) => workspace.slug !== personalWorkspace.value?.slug)
-    .map((workspace) => ({
-      value: workspace.slug,
-      label: workspace.display_name,
-      description: workspace.slug,
-    })),
-])
+type ScopedApplicationSummary = ApplicationSummary & {
+  workspaceSlug: string
+  workspaceEditable: boolean
+}
+type ScopedConnectionRecord = ConnectionAuditRecord & { scopeLabel?: string }
+type ScopedAuditEvent = AuditEvent & { scopeLabel?: string }
 
 const installations = ref<Installation[]>([])
-const applications = ref<ApplicationSummary[]>([])
-const sessions = ref<ConnectionAuditRecord[]>([])
-const events = ref<AuditEvent[]>([])
+const applications = ref<ScopedApplicationSummary[]>([])
+const sessions = ref<ScopedConnectionRecord[]>([])
+const events = ref<ScopedAuditEvent[]>([])
 const loading = ref(false)
 const refreshing = ref(false)
 const loadedOnce = ref(false)
@@ -88,19 +88,19 @@ const activeWindow = computed(
 )
 
 const latencyTargets = computed(() =>
-  canEditWorkspace.value
-    ? applications.value
-        .filter(
-          (app) =>
-            !app.shared &&
-            app.policy.enabled &&
-            (app.connection_state === 'connected' || app.console_state?.check_status === 'passed'),
-        )
-        .map((app) => ({
-          id: app.id,
-          version: app.console_state?.version ?? app.config_version,
-        }))
-    : [],
+  applications.value
+    .filter(
+      (app) =>
+        app.workspaceEditable &&
+        !app.shared &&
+        app.policy.enabled &&
+        (app.connection_state === 'connected' || app.console_state?.check_status === 'passed'),
+    )
+    .map((app) => ({
+      id: app.id,
+      version: app.console_state?.version ?? app.config_version,
+      workspaceSlug: app.workspaceSlug,
+    })),
 )
 
 const latencies = useApplicationLatencies(
@@ -146,9 +146,12 @@ const filteredActivity = computed(() => {
 let generation = 0
 
 async function load(silent = false) {
-  const workspace = currentWorkspace.value
+  const scopes = targetWorkspaces.value
+  const allScopes = isAllScopes.value
+  const allWorkspaces = workspaceState.workspaces
+  const personalSlug = personalWorkspace.value?.slug
   const version = ++generation
-  if (!workspace) {
+  if (!scopes.length) {
     installations.value = []
     applications.value = []
     sessions.value = []
@@ -163,21 +166,43 @@ async function load(silent = false) {
 
   const since = Math.floor(Date.now() / 1000) - activeWindow.value.seconds
   try {
-    const [deviceList, appList, sessionList, auditResult] = await Promise.all([
-      api.listInstallations(workspace.slug).catch(() => [] as Installation[]),
-      api.listApplications(workspace.slug),
-      api
-        .listConnectionSessions(workspace.slug, { limit: 60, since })
-        .catch(() => [] as ConnectionAuditRecord[]),
-      api
-        .listFilteredAuditEvents(workspace.slug, { limit: 60, since })
-        .catch(() => ({ events: [] as AuditEvent[], total: 0 })),
-    ])
+    const perScope = await Promise.all(
+      scopes.map(async (workspace) => {
+        const label = allScopes
+          ? workspaceScopeLabel(workspace, allWorkspaces, personalSlug)
+          : undefined
+        const editable = canEditScope(workspace)
+        const [deviceList, appList, sessionList, auditResult] = await Promise.all([
+          api.listInstallations(workspace.slug).catch(() => [] as Installation[]),
+          api.listApplications(workspace.slug),
+          api
+            .listConnectionSessions(workspace.slug, { limit: 60, since })
+            .catch(() => [] as ConnectionAuditRecord[]),
+          api
+            .listFilteredAuditEvents(workspace.slug, { limit: 60, since })
+            .catch(() => ({ events: [] as AuditEvent[], total: 0 })),
+        ])
+        return {
+          devices: deviceList,
+          apps: appList.map((app) => ({
+            ...app,
+            workspaceSlug: workspace.slug,
+            workspaceEditable: editable,
+          })),
+          sessions: label
+            ? sessionList.map((session) => ({ ...session, scopeLabel: label }))
+            : sessionList,
+          events: label
+            ? auditResult.events.map((event) => ({ ...event, scopeLabel: label }))
+            : auditResult.events,
+        }
+      }),
+    )
     if (version !== generation) return
-    installations.value = deviceList
-    applications.value = appList
-    sessions.value = sessionList
-    events.value = auditResult.events
+    installations.value = perScope.flatMap((entry) => entry.devices)
+    applications.value = perScope.flatMap((entry) => entry.apps)
+    sessions.value = perScope.flatMap((entry) => entry.sessions)
+    events.value = perScope.flatMap((entry) => entry.events)
     loadedOnce.value = true
   } catch (cause) {
     if (version === generation) {
@@ -192,7 +217,7 @@ async function load(silent = false) {
 }
 
 watch(
-  [currentWorkspace, windowId],
+  [() => targetWorkspaces.value.map((w) => w.slug).join(','), isAllScopes, windowId],
   () => {
     selection.value = null
     trafficFilter.value = 'all'
@@ -206,7 +231,7 @@ onMounted(() => {
   pollTimer = setInterval(() => {
     if (!autoRefresh.value) return
     if (typeof document !== 'undefined' && document.hidden) return
-    if (!loading.value && !refreshing.value && currentWorkspace.value) {
+    if (!loading.value && !refreshing.value && hasTargetScopes.value) {
       void load(true)
     }
   }, 30_000)
@@ -279,8 +304,9 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
         <BaseSelect
           v-if="workspaceState.workspaces.length > 1"
           class="w-44"
+          menu-class="left-0 min-w-56"
           compact
-          :model-value="currentWorkspace?.slug || ''"
+          :model-value="activeScope"
           :options="scopeOptions"
           :aria-label="t('Scope')"
           @update:model-value="scopeSlug = String($event ?? '')"
@@ -299,7 +325,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
           </button>
         </div>
         <button
-          v-if="currentWorkspace"
+          v-if="hasTargetScopes"
           type="button"
           class="live-cadence-btn"
           :class="{ 'is-paused': !autoRefresh }"
@@ -314,7 +340,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
           <span>{{ t(autoRefresh ? 'Auto · 30s' : 'Auto-refresh paused') }}</span>
         </button>
         <BaseButton
-          v-if="currentWorkspace"
+          v-if="hasTargetScopes"
           variant="secondary"
           :loading="refreshing"
           :disabled="loading"
@@ -328,7 +354,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
       </template>
     </BasePageHeader>
 
-    <BaseFeedback v-if="workspaceState.error && !currentWorkspace" tone="danger">
+    <BaseFeedback v-if="workspaceState.error && !hasTargetScopes" tone="danger">
       {{ t(workspaceState.error) }}
       <template #actions>
         <BaseButton size="sm" variant="secondary" @click="refreshWorkspaces">{{
@@ -337,12 +363,12 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
       </template>
     </BaseFeedback>
     <BaseSkeleton
-      v-else-if="(loading && !loadedOnce) || (!currentWorkspace && workspaceState.loading)"
+      v-else-if="(loading && !loadedOnce) || (!hasTargetScopes && workspaceState.loading)"
       class="base-card p-6"
       :lines="6"
       :label="t('Loading…')"
     />
-    <EmptyState v-else-if="!currentWorkspace" icon="overview" :title="t('No workspace yet')">
+    <EmptyState v-else-if="!hasTargetScopes" icon="overview" :title="t('No shared spaces yet')">
       <RouterLink to="/workspaces" class="console-action-link">{{ t('Shared spaces') }}</RouterLink>
     </EmptyState>
     <template v-else>
@@ -558,7 +584,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
               </button>
             </div>
             <RouterLink
-              to="/activity"
+              :to="activityLink"
               class="text-xs font-semibold text-accent transition-colors hover:underline"
             >
               {{ t('View all logs') }}
@@ -614,14 +640,16 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
                   {{ item.serviceLabel || operationLabel(item.operation) }}
                 </p>
                 <p class="truncate text-xs text-muted">
-                  {{ operationLabel(item.operation) }}
+                  {{
+                    [operationLabel(item.operation), item.scopeLabel].filter(Boolean).join(' · ')
+                  }}
                 </p>
               </div>
               <div class="audit-col-metrics text-xs tabular-nums text-muted">
                 <span v-if="item.latencyMs !== null" class="font-medium text-ink">
-                  {{ item.latencyMs }} ms
+                  {{ formatDuration(item.latencyMs) }}
                 </span>
-                <span v-else class="text-muted">0 ms</span>
+                <span v-else class="text-muted">--</span>
                 <span v-if="item.bytesTotal > 0">
                   · {{ formatCompactBytes(item.bytesTotal) }}
                 </span>

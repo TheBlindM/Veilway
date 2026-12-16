@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import {
+  ALL_SCOPES_VALUE,
+  buildObservabilityScopeOptions,
+  ownsScope,
+  personalWorkspace,
+  workspaceState,
+} from '../../app/workspace'
 import { api, ApiError, type ExecutionLogPolicy } from '../../lib/api'
 import { t } from '../../lib/i18n'
 import BaseButton from '../../components/base/BaseButton.vue'
@@ -23,6 +30,8 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const saved = ref('')
+const selectedPolicyScope = ref('')
+let loadGeneration = 0
 
 const enabled = ref(true)
 const recordProtocolActivity = ref(true)
@@ -33,12 +42,45 @@ const maxBodyBytes = ref(16384)
 const maxSummaryBytes = ref('4096')
 const minimumRole = ref<'owner' | 'editor' | 'member'>('owner')
 
+const showScopeSelector = computed(
+  () => props.scope === ALL_SCOPES_VALUE && workspaceState.workspaces.length > 0,
+)
+
+const policyScopeOptions = computed(() =>
+  buildObservabilityScopeOptions(
+    workspaceState.workspaces,
+    personalWorkspace.value,
+    t('Personal activity'),
+    { includeAll: false },
+  ),
+)
+
+const effectiveScope = computed(() => {
+  if (props.scope !== ALL_SCOPES_VALUE) return props.scope
+  if (
+    selectedPolicyScope.value &&
+    workspaceState.workspaces.some((workspace) => workspace.slug === selectedPolicyScope.value)
+  ) {
+    return selectedPolicyScope.value
+  }
+  return personalWorkspace.value?.slug ?? workspaceState.workspaces[0]?.slug ?? ''
+})
+
+const activeWorkspace = computed(() =>
+  workspaceState.workspaces.find((workspace) => workspace.slug === effectiveScope.value),
+)
+const canEditPolicy = computed(() => !activeWorkspace.value || ownsScope(activeWorkspace.value))
+
 async function loadPolicy() {
+  const targetScope = effectiveScope.value
+  if (!targetScope) return
+  const attempt = ++loadGeneration
   loading.value = true
   error.value = ''
   saved.value = ''
   try {
-    const policy = await api.getExecutionLogPolicy(props.scope)
+    const policy = await api.getExecutionLogPolicy(targetScope)
+    if (attempt !== loadGeneration) return
     enabled.value = policy.enabled
     recordProtocolActivity.value = policy.record_protocol_activity ?? true
     recordTerminalOutput.value = policy.record_terminal_output ?? true
@@ -48,13 +90,18 @@ async function loadPolicy() {
     maxSummaryBytes.value = String(policy.max_summary_bytes ?? 4096)
     minimumRole.value = policy.minimum_role
   } catch (cause) {
-    error.value = cause instanceof ApiError ? cause.message : t('Unable to load recording policy.')
+    if (attempt === loadGeneration) {
+      error.value =
+        cause instanceof ApiError ? cause.message : t('Unable to load recording policy.')
+    }
   } finally {
-    loading.value = false
+    if (attempt === loadGeneration) loading.value = false
   }
 }
 
 async function savePolicy() {
+  const targetScope = effectiveScope.value
+  if (!targetScope || !canEditPolicy.value) return
   saving.value = true
   error.value = ''
   saved.value = ''
@@ -69,7 +116,7 @@ async function savePolicy() {
       backpressure_mode: backpressureMode.value,
       max_summary_bytes: Number(maxSummaryBytes.value),
     }
-    await api.updateExecutionLogPolicy(props.scope, body)
+    await api.updateExecutionLogPolicy(targetScope, body)
     saved.value = t('Recording policy saved.')
   } catch (cause) {
     error.value =
@@ -80,10 +127,25 @@ async function savePolicy() {
 }
 
 watch(
-  () => [props.open, props.scope],
-  ([isOpen]) => {
-    if (isOpen) void loadPolicy()
+  () => [props.open, props.scope] as const,
+  ([isOpen, nextScope], prev) => {
+    if (!isOpen) return
+    if (!prev?.[0] || prev[1] !== nextScope) {
+      selectedPolicyScope.value =
+        nextScope === ALL_SCOPES_VALUE
+          ? (personalWorkspace.value?.slug ?? workspaceState.workspaces[0]?.slug ?? '')
+          : nextScope
+    }
   },
+  { immediate: true },
+)
+
+watch(
+  () => [props.open, effectiveScope.value] as const,
+  ([isOpen, targetScope]) => {
+    if (isOpen && targetScope) void loadPolicy()
+  },
+  { immediate: true },
 )
 </script>
 
@@ -93,105 +155,133 @@ watch(
     :title="t('Session recording & audit policy')"
     @update:model-value="emit('update:open', $event)"
   >
-    <BaseSkeleton v-if="loading" class="py-4" :label="t('Loading…')" />
-    <div v-else class="space-y-4 text-sm">
-      <BaseFeedback v-if="error" tone="danger" :diagnostic="error" />
-      <BaseFeedback v-if="saved" tone="success">{{ saved }}</BaseFeedback>
-
-      <div class="flex items-center justify-between gap-4">
-        <div>
-          <p class="font-medium text-ink">{{ t('Enable encrypted session recording') }}</p>
-          <p class="text-xs text-muted">
-            {{ t('Master switch for protocol activity logs and SSH terminal output recordings.') }}
-          </p>
-        </div>
-        <BaseSwitch v-model="enabled" :label="t('Enable encrypted session recording')" />
-      </div>
-
-      <div class="flex items-center justify-between gap-4">
-        <div>
-          <p class="font-medium text-ink">{{ t('Record protocol activity') }}</p>
-          <p class="text-xs text-muted">
-            {{
-              t(
-                'Capture SQL statements (incl. prepared statements), Redis commands, redacted HTTP requests, and SSH exec metadata.',
-              )
-            }}
-          </p>
-        </div>
-        <BaseSwitch
-          v-model="recordProtocolActivity"
-          :disabled="!enabled"
-          :label="t('Record protocol activity')"
-        />
-      </div>
-
-      <div class="flex items-center justify-between gap-4">
-        <div>
-          <p class="font-medium text-ink">{{ t('Record SSH terminal output') }}</p>
-          <p class="text-xs text-muted">
-            {{
-              t(
-                'Output-only interactive shell recording. Raw client keystrokes and sudo passwords are never recorded.',
-              )
-            }}
-          </p>
-        </div>
-        <BaseSwitch
-          v-model="recordTerminalOutput"
-          :disabled="!enabled"
-          :label="t('Record SSH terminal output')"
-        />
-      </div>
-
+    <div class="space-y-4 text-sm">
       <BaseSelect
-        v-model="backpressureMode"
-        :label="t('Queue saturation behavior')"
-        :options="[
-          {
-            value: 'best_effort',
-            label: t('Best effort (never block data plane; count dropped events)'),
-          },
-          {
-            value: 'strict',
-            label: t('Strict (apply backpressure; close session if audit write fails)'),
-          },
-        ]"
+        v-if="showScopeSelector"
+        :model-value="effectiveScope"
+        :label="t('Policy scope')"
+        :options="policyScopeOptions"
+        @update:model-value="selectedPolicyScope = String($event ?? '')"
       />
 
-      <BaseSelect
-        v-model="minimumRole"
-        :label="t('Minimum role to inspect recordings')"
-        :options="[
-          { value: 'owner', label: t('Owner') },
-          { value: 'editor', label: t('Editor') },
-          { value: 'member', label: t('Member') },
-        ]"
-      />
+      <BaseSkeleton v-if="loading" class="py-4" :label="t('Loading…')" />
+      <template v-else>
+        <BaseFeedback v-if="!canEditPolicy" tone="warning">
+          {{ t('Only the shared space owner can change this recording policy.') }}
+        </BaseFeedback>
+        <BaseFeedback v-if="error" tone="danger" :diagnostic="error" />
+        <BaseFeedback v-if="saved" tone="success">{{ saved }}</BaseFeedback>
 
-      <div class="grid gap-3 sm:grid-cols-2">
-        <BaseInput
-          v-model="retentionDays"
-          type="number"
-          :label="t('Retention days (1–90)')"
-          min="1"
-          max="90"
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="font-medium text-ink">{{ t('Enable encrypted session recording') }}</p>
+            <p class="text-xs text-muted">
+              {{
+                t('Master switch for protocol activity logs and SSH terminal output recordings.')
+              }}
+            </p>
+          </div>
+          <BaseSwitch
+            v-model="enabled"
+            :disabled="!canEditPolicy"
+            :label="t('Enable encrypted session recording')"
+          />
+        </div>
+
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="font-medium text-ink">{{ t('Record protocol activity') }}</p>
+            <p class="text-xs text-muted">
+              {{
+                t(
+                  'Capture SQL statements (incl. prepared statements), Redis commands, redacted HTTP requests, and SSH exec metadata.',
+                )
+              }}
+            </p>
+          </div>
+          <BaseSwitch
+            v-model="recordProtocolActivity"
+            :disabled="!enabled || !canEditPolicy"
+            :label="t('Record protocol activity')"
+          />
+        </div>
+
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="font-medium text-ink">{{ t('Record SSH terminal output') }}</p>
+            <p class="text-xs text-muted">
+              {{
+                t(
+                  'Output-only interactive shell recording. Raw client keystrokes and sudo passwords are never recorded.',
+                )
+              }}
+            </p>
+          </div>
+          <BaseSwitch
+            v-model="recordTerminalOutput"
+            :disabled="!enabled || !canEditPolicy"
+            :label="t('Record SSH terminal output')"
+          />
+        </div>
+
+        <BaseSelect
+          v-model="backpressureMode"
+          :disabled="!canEditPolicy"
+          :label="t('Queue saturation behavior')"
+          :options="[
+            {
+              value: 'best_effort',
+              label: t('Best effort (never block data plane; count dropped events)'),
+            },
+            {
+              value: 'strict',
+              label: t('Strict (apply backpressure; close session if audit write fails)'),
+            },
+          ]"
         />
-        <BaseInput
-          v-model="maxSummaryBytes"
-          type="number"
-          :label="t('Max statement summary bytes (256–16384)')"
-          min="256"
-          max="16384"
+
+        <BaseSelect
+          v-model="minimumRole"
+          :disabled="!canEditPolicy"
+          :label="t('Minimum role to inspect recordings')"
+          :options="[
+            { value: 'owner', label: t('Owner') },
+            { value: 'editor', label: t('Editor') },
+            { value: 'member', label: t('Member') },
+          ]"
         />
-      </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <BaseInput
+            v-model="retentionDays"
+            type="number"
+            :disabled="!canEditPolicy"
+            :label="t('Retention days (1–90)')"
+            min="1"
+            max="90"
+          />
+          <BaseInput
+            v-model="maxSummaryBytes"
+            type="number"
+            :disabled="!canEditPolicy"
+            :label="t('Max statement summary bytes (256–16384)')"
+            min="256"
+            max="16384"
+          />
+        </div>
+      </template>
     </div>
 
     <template #footer>
       <BaseButton variant="ghost" @click="emit('update:open', false)">
         {{ t('Close') }}
       </BaseButton>
-      <BaseButton variant="primary" :loading="saving" :disabled="loading" @click="savePolicy">
+      <BaseButton
+        variant="primary"
+        :loading="saving"
+        :disabled="loading || !canEditPolicy"
+        @click="savePolicy"
+      >
         {{ t('Save policy') }}
       </BaseButton>
     </template>

@@ -1,6 +1,167 @@
-import { computed, readonly, shallowReactive } from 'vue'
+import { computed, getCurrentInstance, readonly, ref, shallowReactive, watch } from 'vue'
 import { api, ApiError, type Workspace } from '../lib/api'
 import { authState } from '../lib/auth-session'
+import { t } from '../lib/i18n'
+import { shortId } from '../lib/principal'
+
+export const ALL_SCOPES_VALUE = 'all'
+
+export type WithScope<T> = T & {
+  workspaceSlug: string
+  scopeLabel?: string
+}
+
+export function hasDuplicateWorkspaceName(
+  workspace: Pick<Workspace, 'display_name'>,
+  workspaces: ReadonlyArray<Pick<Workspace, 'display_name'>>,
+): boolean {
+  const target = workspace.display_name.trim().toLowerCase()
+  let matches = 0
+  for (const item of workspaces) {
+    if (item.display_name.trim().toLowerCase() === target && ++matches > 1) {
+      return true
+    }
+  }
+  return false
+}
+
+export function sharedSpaceDescription(
+  workspace: Pick<Workspace, 'id' | 'display_name'>,
+  workspaces: ReadonlyArray<Pick<Workspace, 'display_name'>>,
+): string {
+  const base = t('Shared space')
+  return hasDuplicateWorkspaceName(workspace, workspaces)
+    ? `${base} · ${shortId(workspace.id)}`
+    : base
+}
+
+export function workspaceScopeLabel(
+  workspace: Pick<Workspace, 'id' | 'slug' | 'display_name'>,
+  workspaces: ReadonlyArray<Pick<Workspace, 'id' | 'slug' | 'display_name'>>,
+  personalSlug?: string,
+): string {
+  if (personalSlug && workspace.slug === personalSlug) {
+    return t('Personal')
+  }
+  const sharedSpaces = workspaces.filter((item) => item.slug !== personalSlug)
+  return hasDuplicateWorkspaceName(workspace, sharedSpaces)
+    ? `${workspace.display_name} · ${shortId(workspace.id)}`
+    : workspace.display_name
+}
+
+export function resolveObservabilityScope(
+  requestedSlug: string,
+  workspaces: ReadonlyArray<Workspace>,
+  personal: Workspace | undefined,
+  fallback: Workspace | undefined,
+): string {
+  if (!workspaces.length) return ''
+  if (requestedSlug === ALL_SCOPES_VALUE && workspaces.length > 1) {
+    return ALL_SCOPES_VALUE
+  }
+  if (requestedSlug && workspaces.some((workspace) => workspace.slug === requestedSlug)) {
+    return requestedSlug
+  }
+  if (workspaces.length > 1) {
+    return ALL_SCOPES_VALUE
+  }
+  return ((authState.mode === 'local' ? personal : fallback) ?? workspaces[0])?.slug ?? ''
+}
+
+export function buildObservabilityScopeOptions(
+  workspaces: ReadonlyArray<Workspace>,
+  personal: Workspace | undefined,
+  personalDescription: string,
+  options?: { includeAll?: boolean },
+) {
+  const includeAll = options?.includeAll ?? true
+  const sharedSpaces = workspaces.filter((workspace) => workspace.slug !== personal?.slug)
+  return [
+    ...(includeAll && workspaces.length > 1
+      ? [
+          {
+            value: ALL_SCOPES_VALUE,
+            label: t('All scopes'),
+            description: t('Personal and shared spaces'),
+          },
+        ]
+      : []),
+    ...(personal
+      ? [
+          {
+            value: personal.slug,
+            label: t('Personal'),
+            description: personalDescription,
+          },
+        ]
+      : []),
+    ...sharedSpaces.map((workspace) => ({
+      value: workspace.slug,
+      label: workspace.display_name,
+      description: sharedSpaceDescription(workspace, sharedSpaces),
+    })),
+  ]
+}
+
+export function useObservabilityScope(personalDescription: () => string) {
+  const instance = getCurrentInstance()
+  const readRouteQuery = () =>
+    (instance?.proxy as { $route?: { query?: Record<string, unknown> } } | null)?.$route?.query
+  const initialQuery = readRouteQuery()
+  const scopeSlug = ref(typeof initialQuery?.scope === 'string' ? initialQuery.scope : '')
+
+  watch(
+    () => readRouteQuery()?.scope,
+    (nextScope, prevScope) => {
+      if (nextScope === prevScope) return
+      scopeSlug.value = typeof nextScope === 'string' ? nextScope : ''
+    },
+  )
+
+  const activeScope = computed(() =>
+    resolveObservabilityScope(
+      scopeSlug.value,
+      workspaceState.workspaces,
+      personalWorkspace.value,
+      currentWorkspace.value,
+    ),
+  )
+  const isAllScopes = computed(
+    () => activeScope.value === ALL_SCOPES_VALUE && workspaceState.workspaces.length > 1,
+  )
+  const activeWorkspace = computed(() =>
+    isAllScopes.value
+      ? undefined
+      : (workspaceState.workspaces.find((workspace) => workspace.slug === activeScope.value) ??
+        (authState.mode === 'local' ? personalWorkspace.value : currentWorkspace.value)),
+  )
+  const targetWorkspaces = computed(() =>
+    isAllScopes.value
+      ? [...workspaceState.workspaces]
+      : activeWorkspace.value
+        ? [activeWorkspace.value]
+        : [],
+  )
+  const hasTargetScopes = computed(() => targetWorkspaces.value.length > 0)
+  const scopeOptions = computed(() =>
+    buildObservabilityScopeOptions(
+      workspaceState.workspaces,
+      personalWorkspace.value,
+      personalDescription(),
+    ),
+  )
+
+  return {
+    initialQuery,
+    scopeSlug,
+    activeScope,
+    isAllScopes,
+    currentWorkspace: activeWorkspace,
+    targetWorkspaces,
+    hasTargetScopes,
+    scopeOptions,
+  }
+}
 
 const state = shallowReactive({
   workspaces: [] as Workspace[],

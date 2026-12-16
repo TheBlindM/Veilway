@@ -1046,6 +1046,10 @@
   "Shared spaces": "共享空间",
   "Personal": "个人",
   "Scope": "范围",
+  "All scopes": "全部范围",
+  "Personal and shared spaces": "个人与所有共享空间",
+  "Policy scope": "作用范围",
+  "Only the shared space owner can change this recording policy.": "仅共享空间所有者可修改此录制策略。",
   "Personal applications": "个人应用",
   "Join a shared space": "加入共享空间",
   "New shared space": "新建共享空间",
@@ -1735,5 +1739,6 @@
   "Short IDs": "显示短 ID",
   "Show full IDs": "显示完整 ID",
   "Copy full ID": "复制完整 ID",
-  "Application catalog queries only read metadata and do not execute remote commands or SQL.": "应用目录与元数据查询不执行远端命令或 SQL，因此无执行正文。"
+  "Application catalog queries only read metadata and do not execute remote commands or SQL.": "应用目录与元数据查询不执行远端命令或 SQL，因此无执行正文。",
+  "In progress": "进行中"
 }
