@@ -19,6 +19,7 @@ pub enum CredentialKind {
     Keypair,
     Token,
     Certificate,
+    SshCa,
 }
 
 impl std::fmt::Display for CredentialKind {
@@ -28,8 +29,13 @@ impl std::fmt::Display for CredentialKind {
             Self::Keypair => write!(f, "keypair"),
             Self::Token => write!(f, "token"),
             Self::Certificate => write!(f, "certificate"),
+            Self::SshCa => write!(f, "ssh_ca"),
         }
     }
+}
+
+fn default_ssh_ca_mount() -> String {
+    "ssh".into()
 }
 
 /// In-memory cleartext data for a credential when creating, updating, or revealing.
@@ -58,6 +64,14 @@ pub enum CredentialData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ca_cert: Option<String>,
     },
+    SshCa {
+        backend: String,
+        #[serde(default = "default_ssh_ca_mount")]
+        mount: String,
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_key_sha256: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for CredentialData {
@@ -76,7 +90,52 @@ impl CredentialData {
             Self::Keypair { .. } => CredentialKind::Keypair,
             Self::Token { .. } => CredentialKind::Token,
             Self::Certificate { .. } => CredentialKind::Certificate,
+            Self::SshCa { .. } => CredentialKind::SshCa,
         }
+    }
+
+    /// Names of `SecretBackend` instances referenced either via `SshCa` or `secret://` fields.
+    pub fn referenced_secret_backends(&self) -> Vec<String> {
+        let mut backends = Vec::new();
+        let mut push_ref = |value: &str| {
+            if crate::SecretRef::is_scheme_candidate(value)
+                && let Ok(parsed) = crate::SecretRef::parse(value.trim())
+                && !backends.contains(&parsed.backend)
+            {
+                backends.push(parsed.backend);
+            }
+        };
+        match self {
+            Self::Password { password, .. } => push_ref(password),
+            Self::Keypair {
+                private_key,
+                passphrase,
+                ..
+            } => {
+                push_ref(private_key);
+                if let Some(p) = passphrase {
+                    push_ref(p);
+                }
+            }
+            Self::Token { secret } => push_ref(secret),
+            Self::Certificate {
+                client_cert,
+                private_key,
+                ca_cert,
+            } => {
+                push_ref(client_cert);
+                push_ref(private_key);
+                if let Some(ca) = ca_cert {
+                    push_ref(ca);
+                }
+            }
+            Self::SshCa { backend, .. } => {
+                if !backends.contains(backend) {
+                    backends.push(backend.clone());
+                }
+            }
+        }
+        backends
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
@@ -89,11 +148,18 @@ impl CredentialData {
                 "credential material exceeds 128 KiB",
             ));
         }
+        let check_ref_syntax = |value: &str| -> Result<(), DomainError> {
+            if crate::SecretRef::is_scheme_candidate(value) {
+                crate::SecretRef::parse(value.trim())?;
+            }
+            Ok(())
+        };
         match self {
             Self::Password { username, password } => {
                 if password.is_empty() {
                     return Err(DomainError::validation("password must not be empty"));
                 }
+                check_ref_syntax(password)?;
                 if let Some(user) = username
                     && user.len() > 128
                 {
@@ -110,17 +176,19 @@ impl CredentialData {
                 if private_key.trim().is_empty() {
                     return Err(DomainError::validation("private key must not be empty"));
                 }
+                check_ref_syntax(private_key)?;
                 if looks_like_openssh_public_key(private_key) {
                     return Err(DomainError::validation(
                         "SSH public key was provided instead of a private key",
                     ));
                 }
-                if let Some(p) = passphrase
-                    && p.len() > 512
-                {
-                    return Err(DomainError::validation(
-                        "passphrase must not exceed 512 characters",
-                    ));
+                if let Some(p) = passphrase {
+                    if p.len() > 512 {
+                        return Err(DomainError::validation(
+                            "passphrase must not exceed 512 characters",
+                        ));
+                    }
+                    check_ref_syntax(p)?;
                 }
                 if let Some(pub_k) = public_key
                     && pub_k.len() > 8192
@@ -134,6 +202,7 @@ impl CredentialData {
                 if secret.trim().is_empty() {
                     return Err(DomainError::validation("token secret must not be empty"));
                 }
+                check_ref_syntax(secret)?;
             }
             Self::Certificate {
                 client_cert,
@@ -145,17 +214,33 @@ impl CredentialData {
                         "client certificate must not be empty",
                     ));
                 }
+                check_ref_syntax(client_cert)?;
                 if private_key.trim().is_empty() {
                     return Err(DomainError::validation(
                         "certificate private key must not be empty",
                     ));
                 }
-                if let Some(ca) = ca_cert
-                    && ca.trim().is_empty()
-                {
-                    return Err(DomainError::validation(
-                        "CA certificate if provided must not be empty",
-                    ));
+                check_ref_syntax(private_key)?;
+                if let Some(ca) = ca_cert {
+                    if ca.trim().is_empty() {
+                        return Err(DomainError::validation(
+                            "CA certificate if provided must not be empty",
+                        ));
+                    }
+                    check_ref_syntax(ca)?;
+                }
+            }
+            Self::SshCa {
+                backend,
+                mount,
+                role,
+                ca_key_sha256,
+            } => {
+                crate::validate_secret_backend_name(backend)?;
+                crate::validate_ssh_ca_segment("SSH CA mount", mount)?;
+                crate::validate_ssh_ca_segment("SSH CA role", role)?;
+                if let Some(pin) = ca_key_sha256.as_deref().filter(|s| !s.trim().is_empty()) {
+                    crate::validate_host_key_pin(pin)?;
                 }
             }
         }

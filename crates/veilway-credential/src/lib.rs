@@ -10,12 +10,19 @@ pub mod http_provider;
 #[cfg(feature = "http")]
 pub mod infisical_provider;
 #[cfg(feature = "http")]
+pub mod secret_backend;
+#[cfg(feature = "http")]
 pub mod vault_provider;
 
 #[cfg(feature = "http")]
 pub use http_provider::EnvCredentialProvider;
 #[cfg(feature = "http")]
 pub use infisical_provider::InfisicalCredentialProvider;
+#[cfg(feature = "http")]
+pub use secret_backend::{
+    IssuedSshCertificate, SSH_CERTIFICATE_TTL, SecretBackendRegistry, VaultBackendClient,
+    build_ssh_key_id, verify_issued_ssh_certificate,
+};
 #[cfg(feature = "http")]
 pub use vault_provider::VaultCredentialProvider;
 
@@ -33,6 +40,15 @@ pub trait VaultCredentialResolver: Send + Sync {
         workspace_id: veilway_domain::WorkspaceId,
         id: &str,
     ) -> Result<Option<veilway_domain::CredentialData>, DomainError>;
+}
+
+/// Repository seam for resolving configured Vault / OpenBao secret backends by name.
+#[async_trait]
+pub trait SecretBackendStore: Send + Sync {
+    async fn resolve_secret_backend_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<veilway_domain::SecretBackend>, DomainError>;
 }
 
 /// Opaque reference to a controlled credential source. Contains no secret
@@ -226,6 +242,8 @@ pub struct CompositeCredentialProvider {
     vault: Option<VaultCredentialProvider>,
     #[cfg(feature = "http")]
     infisical: Option<InfisicalCredentialProvider>,
+    #[cfg(feature = "http")]
+    secret_backends: Option<Arc<SecretBackendRegistry>>,
     vault_resolver: Option<Arc<dyn VaultCredentialResolver>>,
 }
 
@@ -239,12 +257,20 @@ impl CompositeCredentialProvider {
             vault: None,
             #[cfg(feature = "http")]
             infisical: None,
+            #[cfg(feature = "http")]
+            secret_backends: None,
             vault_resolver: None,
         }
     }
 
     pub fn with_vault_resolver(mut self, resolver: Arc<dyn VaultCredentialResolver>) -> Self {
         self.vault_resolver = Some(resolver);
+        self
+    }
+
+    #[cfg(feature = "http")]
+    pub fn with_secret_backends(mut self, registry: Arc<SecretBackendRegistry>) -> Self {
+        self.secret_backends = Some(registry);
         self
     }
 
@@ -266,6 +292,7 @@ impl CompositeCredentialProvider {
             env: EnvCredentialProvider::from_config_env()?,
             vault,
             infisical,
+            secret_backends: None,
             vault_resolver: None,
         })
     }
@@ -299,7 +326,16 @@ impl CredentialProvider for CompositeCredentialProvider {
                 .ok_or_else(DomainError::internal)?;
             if let Some(resolver) = &self.vault_resolver {
                 let cred_data = resolver.resolve_vault_credential(workspace_id, id).await?;
-                if let Some(data) = cred_data {
+                if let Some(raw_data) = cred_data {
+                    #[cfg(feature = "http")]
+                    let data = if let Some(registry) = &self.secret_backends {
+                        registry.resolve_credential_fields(raw_data).await?
+                    } else {
+                        raw_data
+                    };
+                    #[cfg(not(feature = "http"))]
+                    let data = raw_data;
+
                     let secret = match &data {
                         veilway_domain::CredentialData::Password { username, password } => {
                             match username {
@@ -342,6 +378,62 @@ impl CredentialProvider for CompositeCredentialProvider {
                                 })?
                             } else {
                                 serde_json::json!({ "certificate_chain_pem": client_cert, "private_key_pem": private_key }).to_string()
+                            }
+                        }
+                        veilway_domain::CredentialData::SshCa {
+                            backend,
+                            mount,
+                            role,
+                            ca_key_sha256,
+                        } => {
+                            #[cfg(feature = "http")]
+                            {
+                                let registry = self.secret_backends.as_ref().ok_or_else(|| {
+                                    DomainError::new(
+                                        ErrorCode::UpstreamUnavailable,
+                                        "secret backend registry is not configured",
+                                    )
+                                })?;
+                                let principal = request
+                                    .params
+                                    .get("ssh_principal")
+                                    .map(String::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        DomainError::validation(
+                                            "SSH CA certificate signing requires a target SSH username",
+                                        )
+                                    })?;
+                                let actor = request
+                                    .params
+                                    .get("ssh_actor")
+                                    .map(String::as_str)
+                                    .or(Some("workspace"));
+                                let session_label = request
+                                    .params
+                                    .get("ssh_session")
+                                    .cloned()
+                                    .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+                                registry
+                                    .issue_ssh_ca_bundle(
+                                        backend,
+                                        mount,
+                                        role,
+                                        ca_key_sha256.as_deref(),
+                                        principal,
+                                        actor,
+                                        &session_label,
+                                    )
+                                    .await?
+                                    .as_str()
+                                    .to_owned()
+                            }
+                            #[cfg(not(feature = "http"))]
+                            {
+                                let _ = (backend, mount, role, ca_key_sha256);
+                                return Err(DomainError::capability_denied(
+                                    "Vault SSH CA requires HTTP support",
+                                ));
                             }
                         }
                     };
@@ -390,6 +482,30 @@ impl CredentialProvider for CompositeCredentialProvider {
                     "vault credential resolver is not configured",
                 ));
             }
+        }
+
+        #[cfg(feature = "http")]
+        if veilway_domain::SecretRef::is_scheme_candidate(&cred_ref.0) {
+            if !matches!(request.operation.as_str(), "resolve_secret" | "http") {
+                return Err(DomainError::capability_denied(
+                    "unsupported secret reference operation",
+                ));
+            }
+            let registry = self.secret_backends.as_ref().ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::UpstreamUnavailable,
+                    "secret backend registry is not configured",
+                )
+            })?;
+            let parsed = veilway_domain::SecretRef::parse(cred_ref.0.trim())?;
+            let secret = registry.resolve_reference(&parsed).await?;
+            if request.operation == "http" {
+                return self.env.execute_with_secret(&secret, request).await;
+            }
+            return Ok(OutboundResponse {
+                status: 200,
+                body: serde_json::json!({ "secret": secret.as_str() }),
+            });
         }
 
         #[cfg(feature = "http")]

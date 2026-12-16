@@ -193,10 +193,10 @@ impl FixedActionExecutor {
         // provider executes an opaque "return the secret for injection"
         // operation understood only by trust-domain executors.
         let ssh_secret = self
-            .read_secret(workspace_id, &target.credential_ref, true)
+            .read_secret(workspace_id, &target.credential_ref, Some(&target.user))
             .await?;
         let acr_secret = self
-            .read_secret(workspace_id, &acr.credential_ref, false)
+            .read_secret(workspace_id, &acr.credential_ref, None)
             .await?;
 
         let result = runner
@@ -233,12 +233,13 @@ impl FixedActionExecutor {
         &self,
         workspace_id: WorkspaceId,
         cred_ref: &str,
-        ssh: bool,
+        ssh_principal: Option<&str>,
     ) -> Result<String, DomainError> {
         let mut params = BTreeMap::new();
         params.insert("mode".to_string(), "raw".to_string());
-        if ssh {
+        if let Some(principal) = ssh_principal {
             params.insert("credential_format".into(), "ssh".into());
+            params.insert("ssh_principal".into(), principal.into());
         }
         let resp = self
             .provider

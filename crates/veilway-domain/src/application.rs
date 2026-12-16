@@ -499,6 +499,8 @@ pub enum ApplicationConnectionState {
         checked_config_version: u64,
         checked_at: OffsetDateTime,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        latency_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
     /// The declared check failed for the recorded configuration version.
@@ -1731,6 +1733,7 @@ mod tests {
         let state = ApplicationConnectionState::Connected {
             checked_config_version: 3,
             checked_at: OffsetDateTime::now_utc(),
+            latency_ms: None,
             message: None,
         };
         assert!(state.permits_execution(3));

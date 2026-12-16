@@ -431,20 +431,20 @@ async fn connect_pinned(
 async fn connect_pinned_with_retry<S, F>(
     mut open_stream: impl FnMut() -> F,
     pin: &str,
-    inactivity_timeout: Option<Duration>,
+    mode: SshConnectionMode,
 ) -> Result<PinnedSession, DomainError>
 where
     S: ConnectionStream + 'static,
     F: Future<Output = Result<S, DomainError>>,
 {
-    let mut preferred = ssh_client_config_with_timeouts(inactivity_timeout, None).preferred;
+    let mut preferred = mode.client_config().preferred;
     let mut mismatch = None;
     loop {
         let stream = open_stream().await?;
         let (report, mut rejected) = oneshot::channel();
         let config = client::Config {
             preferred: preferred.clone(),
-            ..ssh_client_config_with_timeouts(inactivity_timeout, None)
+            ..mode.client_config()
         };
         let error = match connect_pinned(stream, config, pin, Some(report)).await {
             Ok(handle) => return Ok(handle),
@@ -474,6 +474,24 @@ where
 }
 
 const CONTROL_SSH_INACTIVITY: Option<Duration> = Some(Duration::from_secs(120));
+
+#[derive(Clone, Copy)]
+enum SshConnectionMode {
+    Control,
+    Tunnel,
+}
+
+impl SshConnectionMode {
+    fn client_config(self) -> client::Config {
+        match self {
+            Self::Control => ssh_client_config(),
+            Self::Tunnel => client::Config {
+                keepalive_max: 10,
+                ..ssh_client_config_with_timeouts(None, Some(Duration::from_secs(5)))
+            },
+        }
+    }
+}
 
 fn ssh_client_config() -> client::Config {
     ssh_client_config_with_timeouts(CONTROL_SSH_INACTIVITY, None)
@@ -1009,7 +1027,7 @@ impl ConnectionDialer {
     ) -> Result<RoutedStream, DomainError> {
         tokio::time::timeout(Duration::from_secs(30), async {
             let plan = self.prepare(target, route).await?;
-            self.connect_inner(&plan, CONTROL_SSH_INACTIVITY).await
+            self.connect_inner(&plan, SshConnectionMode::Control).await
         })
         .await
         .map_err(|_| unavailable("connection route timed out"))?
@@ -1081,7 +1099,7 @@ impl ConnectionDialer {
     pub async fn reconnect(&self, plan: &ConnectionPlan) -> Result<RoutedStream, DomainError> {
         tokio::time::timeout(
             Duration::from_secs(30),
-            self.connect_inner(plan, CONTROL_SSH_INACTIVITY),
+            self.connect_inner(plan, SshConnectionMode::Control),
         )
         .await
         .map_err(|_| unavailable("connection route timed out"))?
@@ -1169,7 +1187,7 @@ impl ConnectionDialer {
 
     async fn discover_on_plan(&self, plan: &ConnectionPlan) -> Result<String, DomainError> {
         let result = Arc::new(std::sync::Mutex::new(None));
-        let stream = self.connect_inner(plan, CONTROL_SSH_INACTIVITY).await?;
+        let stream = self.connect_inner(plan, SshConnectionMode::Control).await?;
         let (stream, _abort) = AbortableStream::new(stream);
         let _ = client::connect_stream(
             Arc::new(ssh_client_config()),
@@ -1208,7 +1226,7 @@ impl ConnectionDialer {
                 user,
                 authentication,
                 secret,
-                CONTROL_SSH_INACTIVITY,
+                SshConnectionMode::Control,
             )
             .await
         })
@@ -1219,8 +1237,8 @@ impl ConnectionDialer {
         })?
     }
 
-    /// The tunnel owns the absolute setup deadline and monitors idle activity
-    /// for the whole session, including all hops.
+    /// The tunnel manages session policy. SSH keepalives check the target
+    /// and each jump for transport failure when no data is received.
     pub async fn connect_ssh_for_tunnel(
         &self,
         target: &NetworkEndpoint,
@@ -1230,8 +1248,16 @@ impl ConnectionDialer {
         authentication: SshAuthentication,
         secret: &str,
     ) -> Result<SshConnection, DomainError> {
-        self.establish_ssh(target, route, pin, user, authentication, secret, None)
-            .await
+        self.establish_ssh(
+            target,
+            route,
+            pin,
+            user,
+            authentication,
+            secret,
+            SshConnectionMode::Tunnel,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1243,15 +1269,11 @@ impl ConnectionDialer {
         user: &str,
         authentication: SshAuthentication,
         secret: &str,
-        inactivity_timeout: Option<Duration>,
+        mode: SshConnectionMode,
     ) -> Result<SshConnection, DomainError> {
         let plan = self.prepare(target, route).await?;
         SshConnection::establish(
-            connect_pinned_with_retry(
-                || self.connect_inner(&plan, inactivity_timeout),
-                pin,
-                inactivity_timeout,
-            ),
+            connect_pinned_with_retry(|| self.connect_inner(&plan, mode), pin, mode),
             pin,
             user,
             authentication,
@@ -1282,9 +1304,19 @@ impl ConnectionDialer {
                 .ok_or_else(DomainError::internal)?;
             let socket = TcpStream::connect((address.host.as_str(), address.port))
                 .await
-                .map_err(|_| {
-                    unavailable("proxy connection failed")
-                        .at_connection_stage(ConnectionStage::Proxy)
+                .map_err(|io_err| {
+                    let message = match io_err.kind() {
+                        std::io::ErrorKind::ConnectionRefused => {
+                            "proxy connection refused (proxy port is closed or rejected the connection)"
+                        }
+                        std::io::ErrorKind::TimedOut => "proxy connection timed out",
+                        std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::HostUnreachable => {
+                            "proxy network or host is unreachable"
+                        }
+                        _ => "proxy connection failed",
+                    };
+                    unavailable(message).at_connection_stage(ConnectionStage::Proxy)
                 })?;
             socket.set_nodelay(true).map_err(|_| {
                 unavailable("proxy socket configuration failed")
@@ -1321,9 +1353,23 @@ impl ConnectionDialer {
         } else {
             let socket = TcpStream::connect((first.host.as_str(), first.port))
                 .await
-                .map_err(|_| {
-                    let error = unavailable("upstream connection failed")
-                        .at_connection_stage(ConnectionStage::Connect);
+                .map_err(|io_err| {
+                    let (message, stage) = match io_err.kind() {
+                        std::io::ErrorKind::ConnectionRefused => (
+                            "upstream connection refused (target port is closed or rejected the connection)",
+                            ConnectionStage::Connect,
+                        ),
+                        std::io::ErrorKind::TimedOut => {
+                            ("upstream connection timed out", ConnectionStage::Timeout)
+                        }
+                        std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::HostUnreachable => (
+                            "upstream network or host is unreachable",
+                            ConnectionStage::Connect,
+                        ),
+                        _ => ("upstream connection failed", ConnectionStage::Connect),
+                    };
+                    let error = unavailable(message).at_connection_stage(stage);
                     if route.jump_hosts.is_empty() {
                         error
                     } else {
@@ -1347,7 +1393,7 @@ impl ConnectionDialer {
     async fn connect_inner(
         &self,
         plan: &ConnectionPlan,
-        inactivity_timeout: Option<Duration>,
+        mode: SshConnectionMode,
     ) -> Result<RoutedStream, DomainError> {
         let mut jumps: Vec<SshConnection> = Vec::new();
         for (index, hop) in plan.route.jump_hosts.iter().enumerate() {
@@ -1365,7 +1411,7 @@ impl ConnectionDialer {
                 }
             };
             let secret = self
-                .read_secret(&hop.credential_ref, "ssh")
+                .read_ssh_secret(&hop.credential_ref, &hop.user)
                 .await
                 .map_err(|error| {
                     error
@@ -1373,7 +1419,7 @@ impl ConnectionDialer {
                         .at_ssh_jump(index + 1)
                 })?;
             let session = SshConnection::establish(
-                connect_pinned_with_retry(open_stream, &hop.host_key_sha256, inactivity_timeout),
+                connect_pinned_with_retry(open_stream, &hop.host_key_sha256, mode),
                 &hop.host_key_sha256,
                 &hop.user,
                 hop.authentication,
@@ -1443,11 +1489,36 @@ impl ConnectionDialer {
     }
 
     async fn read_secret(&self, reference: &str, format: &str) -> Result<String, DomainError> {
+        self.read_secret_with_params(reference, format, None).await
+    }
+
+    async fn read_ssh_secret(
+        &self,
+        reference: &str,
+        ssh_principal: &str,
+    ) -> Result<String, DomainError> {
+        self.read_secret_with_params(reference, "ssh", Some(ssh_principal))
+            .await
+    }
+
+    async fn read_secret_with_params(
+        &self,
+        reference: &str,
+        format: &str,
+        ssh_principal: Option<&str>,
+    ) -> Result<String, DomainError> {
         validate_credential_reference(reference)?;
         let provider = self
             .provider
             .as_ref()
             .ok_or_else(|| unavailable("route credential provider is not configured"))?;
+        let mut params = BTreeMap::from([
+            ("mode".into(), "raw".into()),
+            ("credential_format".into(), format.into()),
+        ]);
+        if let Some(principal) = ssh_principal {
+            params.insert("ssh_principal".into(), principal.into());
+        }
         let response = provider
             .execute_with_credential(
                 &CredentialRef::new(reference),
@@ -1455,10 +1526,7 @@ impl ConnectionDialer {
                     workspace_id: None,
                     operation: "resolve_secret".into(),
                     target: String::new(),
-                    params: BTreeMap::from([
-                        ("mode".into(), "raw".into()),
-                        ("credential_format".into(), format.into()),
-                    ]),
+                    params,
                 },
             )
             .await?;

@@ -13,4 +13,5 @@ time.workspace = true
 thiserror.workspace = true
 regex.workspace = true
 sha2.workspace = true
+url.workspace = true
 async-trait = "0.1"

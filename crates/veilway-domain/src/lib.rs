@@ -15,6 +15,7 @@ pub mod error;
 pub mod ids;
 pub mod principal;
 pub mod proxy_rule;
+pub mod secret_backend;
 pub mod session;
 pub mod target;
 pub mod tool_contract;
@@ -56,10 +57,15 @@ pub use deploy::{AcrCredential, SshTarget, validate_image_ref};
 pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{
     AgentId, ApplicationGroupId, ApplicationShareId, CapabilityId, ClientKeyId, ConnectorId,
-    CredentialId, InvocationId, SessionId, ToolContractId, UserId, WorkspaceId,
+    CredentialId, InvocationId, SecretBackendId, SessionId, ToolContractId, UserId, WorkspaceId,
 };
 pub use principal::Principal;
 pub use proxy_rule::{InjectionMode, ProxyRule};
+pub use secret_backend::{
+    SECRET_REFERENCE_SCHEME, SecretBackend, SecretBackendSummary, SecretBackendType, SecretRef,
+    VaultAuthConfig, path_allowed, validate_allowed_path_prefix, validate_backend_address,
+    validate_secret_backend_name, validate_ssh_ca_segment,
+};
 pub use session::{
     AgentSession, ClientKey, ClientKeySessionPolicy, SessionIssueRequest, SessionIssuerPolicy,
     SessionRequirement, SessionScope, SessionStatus, ValidatedSession, hash_token,

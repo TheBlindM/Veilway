@@ -174,6 +174,7 @@ impl ActionExecutor for CredentialExecutor {
                 "keypair" => CredentialKind::Keypair,
                 "token" => CredentialKind::Token,
                 "certificate" => CredentialKind::Certificate,
+                "ssh_ca" => CredentialKind::SshCa,
                 _ => return Err(DomainError::validation("invalid credential kind")),
             };
 

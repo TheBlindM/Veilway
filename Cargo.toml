@@ -71,6 +71,7 @@ aes-gcm = "0.10"
 jsonschema = "0.28"
 regex = "1"
 once_cell = "1"
+url = "2"
 
 # Errors
 thiserror = "2"

@@ -75,3 +75,7 @@ define_id!(
 );
 
 define_id!(UserId, "Unique identifier of a human User.");
+define_id!(
+    SecretBackendId,
+    "Unique identifier of a configured Secret Backend."
+);

@@ -111,7 +111,7 @@ for pass in 1 2; do
     grep -q '"username":"smoke_owner"' "$scratch/owner.json"
     docker exec "$container_id" curl --fail --silent http://127.0.0.1:8080/api/v1/auth/config \
         | grep -q '"needs_setup":false'
-    docker exec "$container_id" sh -c 'sha256sum /data/master.key /data/agent-identity/private.pem' \
+    docker exec "$container_id" sh -c 'test ! -e /data/master.key && sha256sum /data/agent-identity/private.pem' \
         > "$scratch/keys-$pass"
     docker stop --time 10 "$container_id" >/dev/null
     docker rm "$container_id" >/dev/null
