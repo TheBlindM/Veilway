@@ -431,6 +431,10 @@ export function buildGatewayFlowModel(input: {
       event.context?.application_name,
       event.context?.application_type,
     )
+    // Read-only MCP catalog queries (such as applications.list) have no target
+    // application. Excluding successful unbound discovery keeps Device -> Veilway -> Service
+    // counts conserved 1:1 while still surfacing any denied or failed requests.
+    if (!serviceId && !isError && !isDenied) continue
     totalTraffic += 1
     if (isError) errorTraffic += 1
     if (isDenied) deniedTraffic += 1

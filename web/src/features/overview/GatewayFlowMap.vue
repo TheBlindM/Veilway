@@ -18,7 +18,6 @@ export type FlowSelection = { kind: 'device'; id: string } | { kind: 'service'; 
 
 const props = defineProps<{
   model: GatewayFlowModel
-  windowLabel: string
   windowId?: '1h' | '24h' | '7d'
   copiedServiceId?: string
 }>()
@@ -208,14 +207,6 @@ function deviceSubtitle(device: FlowDeviceNode): string {
   return parts.join(' · ')
 }
 
-const selectedLabel = computed(() => {
-  if (!selection.value) return ''
-  if (selection.value.kind === 'device') {
-    return props.model.devices.find((d) => d.id === selection.value?.id)?.label ?? ''
-  }
-  return props.model.services.find((s) => s.id === selection.value?.id)?.label ?? ''
-})
-
 const maxBucketCount = computed(() =>
   Math.max(1, ...props.model.buckets.map((b) => b.allowedCount + b.issueCount)),
 )
@@ -278,42 +269,7 @@ const axisLabels = computed(() => {
 <template>
   <section class="flow-window" :aria-label="t('Gateway data flow')">
     <slot name="telemetry" />
-
-    <header class="flow-window-header">
-      <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-        <h2 class="sr-only">{{ t('Data flow') }}</h2>
-        <span class="text-xs text-muted">
-          <template v-if="selectedLabel">
-            <strong class="font-semibold text-ink">{{
-              t('Focusing: {name}', { name: selectedLabel })
-            }}</strong>
-          </template>
-          <template v-else> {{ t('Devices → Veilway → Services') }} · {{ windowLabel }} </template>
-        </span>
-        <button
-          v-if="selection"
-          type="button"
-          class="text-xs font-semibold text-accent transition-colors hover:underline"
-          @click="selection = null"
-        >
-          {{ t('Show all') }}
-        </button>
-      </div>
-      <div class="flow-legend" aria-hidden="true">
-        <span class="flow-legend-item">
-          <span class="size-2 rounded-full bg-[var(--color-ok-dot)]" />
-          {{ t('Active flow') }}
-        </span>
-        <span v-if="model.summary.deniedTraffic > 0" class="flow-legend-item">
-          <span class="flow-legend-stop" />
-          {{ t('Stopped at veil') }}
-        </span>
-        <span class="flow-legend-item">
-          <span class="flow-legend-dash" />
-          {{ t('Idle') }}
-        </span>
-      </div>
-    </header>
+    <h2 class="sr-only">{{ t('Data flow') }}</h2>
 
     <!-- Desktop 3-plane 1:1 optical routing stage -->
     <div class="flow-stage-desktop" :style="{ '--flow-height': `${canvasHeight}px` }">
@@ -542,7 +498,7 @@ const axisLabels = computed(() => {
         />
       </svg>
 
-      <!-- Column 3: Crisp Light-Surface Architectural Veilway Isolation Vault -->
+      <!-- Column 3: Layered Architectural Gateway Hub (Iconic Mark + Telemetry + Isolation Pill) -->
       <div class="flow-hub-slot">
         <button
           type="button"
@@ -552,16 +508,12 @@ const axisLabels = computed(() => {
             'is-cold': isColdStart,
             'has-denials': model.summary.deniedTraffic > 0,
           }"
+          :aria-label="selection ? t('Reset flow filter') : 'Veilway'"
           :title="selection ? t('Reset flow filter') : undefined"
           @click="selection = null"
         >
-          <BrandMark size="sm" />
-          <span class="mt-2 block text-base font-bold tracking-tight text-[var(--color-vault-ink)]">
-            Veilway
-          </span>
-          <span
-            class="mt-0.5 block text-xs font-semibold tabular-nums text-[var(--color-vault-muted)]"
-          >
+          <BrandMark size="xl" transparent />
+          <span class="mt-2 block text-xs font-semibold tabular-nums text-ink">
             <template v-if="model.summary.totalTraffic > 0">
               {{ t('{count} events', { count: model.summary.totalTraffic }) }}
               <template v-if="model.summary.bytesTotal > 0">
@@ -593,7 +545,11 @@ const axisLabels = computed(() => {
             </template>
           </span>
           <span class="flow-monolith-foot">
-            <BaseIcon name="lock" :size="12" />
+            <BaseIcon
+              name="lock"
+              :size="11"
+              :class="model.summary.deniedTraffic > 0 ? 'text-danger' : 'text-ok'"
+            />
             <span>{{ t('Secrets isolated') }}</span>
           </span>
         </button>
@@ -840,10 +796,14 @@ const axisLabels = computed(() => {
 
       <div class="flow-mobile-bridge">
         <span class="flow-mobile-line" aria-hidden="true" />
-        <button type="button" class="flow-mobile-monolith" @click="selection = null">
-          <BrandMark size="sm" />
-          <span class="text-sm font-bold text-[var(--color-vault-ink)]">Veilway</span>
-          <span class="text-xs font-medium tabular-nums text-[var(--color-vault-muted)]">
+        <button
+          type="button"
+          class="flow-mobile-monolith"
+          aria-label="Veilway"
+          @click="selection = null"
+        >
+          <BrandMark size="sm" transparent />
+          <span class="text-xs font-semibold tabular-nums text-ink">
             {{
               model.summary.totalTraffic > 0
                 ? t('{count} events', { count: model.summary.totalTraffic })
@@ -999,53 +959,10 @@ const axisLabels = computed(() => {
   overflow: hidden;
   box-shadow: var(--shadow-card);
 }
-.flow-window-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  padding: 10px 20px;
-  border-bottom: 1px solid var(--color-line);
-}
-.flow-legend {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 14px;
-  font-size: var(--type-caption);
-  color: var(--color-muted);
-}
-.flow-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.flow-legend-stop {
-  position: relative;
-  display: inline-block;
-  width: 11px;
-  height: 2px;
-  background: var(--color-danger);
-}
-.flow-legend-stop::after {
-  content: '';
-  position: absolute;
-  right: 0;
-  top: -4px;
-  width: 2px;
-  height: 10px;
-  background: var(--color-danger);
-}
-.flow-legend-dash {
-  width: 14px;
-  border-top: 1.5px dashed var(--color-muted);
-  opacity: 0.75;
-}
 .flow-stage-desktop {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 96px 168px 96px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 96px 156px 96px minmax(0, 1fr);
   align-items: center;
   min-height: var(--flow-height);
   padding: 12px 20px;
@@ -1065,7 +982,12 @@ const axisLabels = computed(() => {
   bottom: 0;
   width: 1px;
   transform: translateX(-0.5px);
-  background: linear-gradient(to bottom, transparent, var(--color-line-strong), transparent);
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--color-line-strong) 55%, transparent),
+    transparent
+  );
   pointer-events: none;
 }
 .flow-column {
@@ -1228,59 +1150,50 @@ const axisLabels = computed(() => {
   align-items: center;
   justify-content: center;
   width: 100%;
-  min-height: 132px;
-  padding: 14px 16px 11px;
-  border: 1.5px solid var(--color-vault-border);
-  border-radius: 12px;
-  background: var(--color-vault-bg);
-  color: var(--color-vault-ink);
-  box-shadow: 0 4px 14px -8px rgb(0 0 0 / 12%);
+  padding: 14px 12px 12px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 14px;
+  background: var(--color-surface-1);
+  color: var(--color-ink);
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--color-ink) 3.5%, transparent),
+    0 10px 26px -12px rgb(15 23 42 / 14%),
+    0 2px 6px -2px rgb(15 23 42 / 6%);
   text-align: center;
-  transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.flow-monolith::before,
-.flow-monolith::after {
-  content: '';
-  position: absolute;
-  top: 18px;
-  bottom: 18px;
-  width: 2.5px;
-  border-radius: 999px;
-  background: var(--color-line-strong);
-  opacity: 0.7;
-  pointer-events: none;
   transition:
-    background-color 160ms ease,
-    opacity 160ms ease;
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.flow-monolith::before {
-  left: 5px;
-}
-.flow-monolith::after {
-  right: 5px;
-}
-.flow-monolith.has-denials::before {
-  background: var(--color-danger);
-  opacity: 0.9;
+.flow-monolith.has-denials {
+  border-color: color-mix(in srgb, var(--color-danger) 42%, var(--color-line-strong));
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--color-danger) 8%, transparent),
+    0 10px 26px -12px rgb(15 23 42 / 14%);
 }
 .flow-monolith.is-cold {
-  min-height: 120px;
-  padding: 12px;
+  padding: 12px 10px;
 }
 .flow-monolith:hover {
   border-color: var(--color-accent);
+  box-shadow:
+    0 0 0 4px color-mix(in srgb, var(--color-accent) 10%, transparent),
+    0 10px 26px -12px rgb(15 23 42 / 16%);
 }
 .flow-monolith-foot {
-  margin-top: 9px;
-  padding-top: 8px;
-  width: 100%;
-  border-top: 1px solid var(--color-line);
+  margin-top: 8px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  font-size: var(--type-caption);
-  color: var(--color-muted);
+  gap: 4.5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--color-subtle-ink);
+  white-space: nowrap;
 }
 .flow-histogram {
   padding: 11px 20px 12px;
@@ -1373,9 +1286,6 @@ const axisLabels = computed(() => {
   }
 }
 @media (max-width: 960px) {
-  .flow-window-header {
-    padding: 10px 16px;
-  }
   .flow-stage-desktop {
     display: none;
   }
@@ -1399,10 +1309,11 @@ const axisLabels = computed(() => {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 9px 15px;
-    border: 1.5px solid var(--color-vault-border);
-    border-radius: 10px;
-    background: var(--color-vault-bg);
+    padding: 8px 14px;
+    border: 1px solid var(--color-line-strong);
+    border-radius: 11px;
+    background: var(--color-surface-1);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ink) 3.5%, transparent);
   }
   .flow-histogram {
     padding-inline: 16px;

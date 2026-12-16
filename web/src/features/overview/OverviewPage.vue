@@ -359,7 +359,6 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
         v-model:selection="selection"
         class="mb-5"
         :model="flowModel"
-        :window-label="t(activeWindow.label)"
         :window-id="windowId"
         :copied-service-id="copiedServiceId"
         @filter-issues="trafficFilter = 'issues'"
@@ -443,7 +442,9 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
             class="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-surface-2 px-5 py-3 text-xs"
           >
             <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted">
-              <strong class="text-sm font-semibold text-ink">{{ selectedDevice.label }}</strong>
+              <strong class="text-sm font-semibold text-ink">{{
+                t('Focusing: {name}', { name: selectedDevice.label })
+              }}</strong>
               <span v-if="selectedDevice.clientLabel">{{ selectedDevice.clientLabel }}</span>
               <span class="tabular-nums">
                 {{ t('Last seen') }}: {{ formatUnix(selectedDevice.lastSeenAt) }}
@@ -456,19 +457,30 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
                 }}
               </span>
             </div>
-            <RouterLink
-              to="/devices"
-              class="text-xs font-semibold text-accent transition-colors hover:underline"
-            >
-              {{ t('Manage devices') }}
-            </RouterLink>
+            <div class="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                class="text-xs font-semibold text-muted transition-colors hover:text-ink"
+                @click="selection = null"
+              >
+                {{ t('Show all') }}
+              </button>
+              <RouterLink
+                to="/devices"
+                class="text-xs font-semibold text-accent transition-colors hover:underline"
+              >
+                {{ t('Manage devices') }}
+              </RouterLink>
+            </div>
           </div>
           <div
             v-else-if="selectedService"
             class="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-surface-2 px-5 py-3 text-xs"
           >
             <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted">
-              <strong class="text-sm font-semibold text-ink">{{ selectedService.label }}</strong>
+              <strong class="text-sm font-semibold text-ink">{{
+                t('Focusing: {name}', { name: selectedService.label })
+              }}</strong>
               <LatencyMeter
                 :latency-ms="selectedService.latencyMs"
                 :fallback-label="serviceFallbackLabel(selectedService)"
@@ -483,6 +495,13 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
               </span>
             </div>
             <div class="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                class="text-xs font-semibold text-muted transition-colors hover:text-ink"
+                @click="selection = null"
+              >
+                {{ t('Show all') }}
+              </button>
               <BaseButton
                 v-if="selectedService.connectionCommand"
                 size="sm"

@@ -243,6 +243,77 @@ describe('buildGatewayFlowModel', () => {
     const visibleTraffic = model.services.reduce((sum, s) => sum + s.trafficCount, 0)
     expect(visibleTraffic + model.overflowServicesTraffic).toBe(model.summary.totalTraffic)
   })
+
+  it('excludes successful unbound catalog discovery queries while preserving unbound denials', () => {
+    const model = buildGatewayFlowModel({
+      installations: [sampleDevices[0]],
+      applications: [sampleApps[0]],
+      sessions: sampleSessions,
+      events: [
+        {
+          id: 'evt-catalog-ok',
+          agent_id: 'dev-1',
+          session_id: 's-cat-1',
+          tool_name: 'applications.list',
+          contract_version: 1,
+          decision_allow: true,
+          mcp_request_id: 'req-cat-1',
+          status: 'success',
+          error_code: null,
+          connector_ref: null,
+          implementation: null,
+          latency_ms: 4,
+          bytes_in: 32,
+          bytes_out: 256,
+          occurred_at: '2026-12-14T03:01:00Z',
+          context: {
+            user_id: 'u1',
+            user_name: 'Alice',
+            device_name: 'MacBook Pro',
+            runtime_session_id: 'rs-1',
+            client_type: 'codex',
+            application_id: null,
+            application_name: null,
+            operation: null,
+          },
+        },
+        {
+          id: 'evt-catalog-denied',
+          agent_id: 'dev-1',
+          session_id: 's-cat-2',
+          tool_name: 'applications.list',
+          contract_version: 1,
+          decision_allow: false,
+          mcp_request_id: 'req-cat-2',
+          status: 'denied',
+          error_code: 'TOKEN_REVOKED',
+          connector_ref: null,
+          implementation: null,
+          latency_ms: 2,
+          bytes_in: 32,
+          bytes_out: 0,
+          occurred_at: '2026-12-14T03:02:00Z',
+          context: {
+            user_id: 'u1',
+            user_name: 'Alice',
+            device_name: 'MacBook Pro',
+            runtime_session_id: 'rs-1',
+            client_type: 'codex',
+            application_id: null,
+            application_name: null,
+            operation: null,
+          },
+        },
+      ],
+      latencies: { 'app-db': 18 },
+    })
+
+    // Only the real connection session + the unbound denial count; successful applications.list does not inflate counts
+    expect(model.summary.totalTraffic).toBe(2)
+    expect(model.summary.deniedTraffic).toBe(1)
+    expect(model.devices[0].trafficCount).toBe(2)
+    expect(model.services[0].trafficCount).toBe(1)
+  })
 })
 
 describe('OverviewPage', () => {
@@ -297,8 +368,12 @@ describe('OverviewPage', () => {
     expect(wrapper.text()).toContain('Focusing: MacBook Pro')
     expect(wrapper.text()).toContain('1 services reached')
 
-    // Click center Veilway hub -> resets focus.
-    await wrapper.get('[data-flow-gateway]').trigger('click')
+    // Click center Veilway hub -> icon-only hub carries accessible label without redundant text and resets focus.
+    const gatewayHub = wrapper.get('[data-flow-gateway]')
+    expect(gatewayHub.text()).not.toContain('Veilway')
+    expect(gatewayHub.attributes('aria-label')).toBe('Reset flow filter')
+    await gatewayHub.trigger('click')
+    expect(gatewayHub.attributes('aria-label')).toBe('Veilway')
     expect(wrapper.text()).not.toContain('Focusing: MacBook Pro')
 
     // Click Orders MySQL -> shows service inspector with tunnel copy action.
