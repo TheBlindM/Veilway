@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, getCurrentInstance, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   currentWorkspace as selectedWorkspace,
   personalWorkspace,
@@ -26,6 +26,7 @@ import ConnectionSessions from './ConnectionSessions.vue'
 const INVOCATION_PAGE_SIZE = 50
 const CONFIGURATION_PAGE_SIZE = 20
 
+const streamView = ref<'all' | 'executions' | 'connections' | 'changes'>('all')
 const invocations = ref<AuditEvent[]>([])
 const changes = ref<ConfigurationEvent[]>([])
 const invocationsTotal = ref(0)
@@ -34,7 +35,17 @@ const invocationsLoading = ref(false)
 const changesLoading = ref(false)
 const invocationsError = ref('')
 const changesError = ref('')
-const scopeSlug = ref('')
+const routeQuery = (
+  getCurrentInstance()?.proxy as { $route?: { query?: Record<string, unknown> } } | null
+)?.$route?.query
+const initialScopeQuery = typeof routeQuery?.scope === 'string' ? routeQuery.scope : ''
+const initialApplicationQuery =
+  typeof routeQuery?.application === 'string' ? routeQuery.application : ''
+const scopeSlug = ref(initialScopeQuery)
+let pendingInitialApplication = initialApplicationQuery
+const copiedTraceId = ref(false)
+let copyTimer: ReturnType<typeof setTimeout> | undefined
+
 const currentWorkspace = computed(
   () =>
     workspaceState.workspaces.find((workspace) => workspace.slug === scopeSlug.value) ??
@@ -96,6 +107,44 @@ const detailsOpen = computed({
     if (!val) selectedEvent.value = null
   },
 })
+
+const selectedIndex = computed(() =>
+  selectedEvent.value
+    ? invocations.value.findIndex((item) => item.id === selectedEvent.value?.id)
+    : -1,
+)
+
+function stepSelectedEvent(delta: number) {
+  const idx = selectedIndex.value
+  if (idx < 0) return
+  const next = invocations.value[idx + delta]
+  if (next) selectedEvent.value = next
+}
+
+async function copyInvocationId() {
+  if (!selectedEvent.value) return
+  try {
+    await navigator.clipboard.writeText(selectedEvent.value.id)
+    copiedTraceId.value = true
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
+      copiedTraceId.value = false
+    }, 2200)
+  } catch {
+    copiedTraceId.value = false
+  }
+}
+
+function onDrawerKeydown(event: KeyboardEvent) {
+  if (!detailsOpen.value) return
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    stepSelectedEvent(1)
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    stepSelectedEvent(-1)
+  }
+}
 
 const hasInvocationFilters = computed(
   () =>
@@ -313,6 +362,10 @@ watch(
     page.value = 1
     changesPage.value = 1
     clearInvocationFilters()
+    if (pendingInitialApplication) {
+      applicationFilter.value = pendingInitialApplication
+      pendingInitialApplication = ''
+    }
     actorOptions.value = []
     applicationOptions.value = []
     invocations.value = []
@@ -331,7 +384,12 @@ watch(
   },
   { immediate: true },
 )
+onMounted(() => {
+  window.addEventListener('keydown', onDrawerKeydown)
+})
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onDrawerKeydown)
+  if (copyTimer) clearTimeout(copyTimer)
   invocationsRequest++
   changesRequest++
 })
@@ -344,9 +402,27 @@ onBeforeUnmount(() => {
       :description="t('Review connections, Agent runs, and configuration changes.')"
     >
       <template #actions>
+        <div class="segmented-group" role="group" :aria-label="t('Log stream')">
+          <button
+            v-for="tab in [
+              { id: 'all', label: 'All streams' },
+              { id: 'executions', label: 'Agent execution logs' },
+              { id: 'connections', label: 'Native connection sessions' },
+              { id: 'changes', label: 'Configuration and connection logs' },
+            ] as const"
+            :key="tab.id"
+            type="button"
+            class="segmented-option"
+            :class="{ 'is-active': streamView === tab.id }"
+            :aria-pressed="streamView === tab.id"
+            @click="streamView = tab.id"
+          >
+            {{ t(tab.label) }}
+          </button>
+        </div>
         <BaseSelect
           v-if="workspaceState.workspaces.length > 1"
-          class="w-48"
+          class="w-44"
           compact
           :model-value="currentWorkspace?.slug || ''"
           :options="scopeOptions"
@@ -382,24 +458,19 @@ onBeforeUnmount(() => {
       <RouterLink to="/workspaces" class="console-action-link">{{ t('Shared spaces') }}</RouterLink>
     </EmptyState>
     <template v-else>
-      <ConnectionSessions
-        ref="connectionSessions"
-        :key="currentWorkspace.slug"
-        :scope="currentWorkspace.slug"
-      />
-
-      <section class="base-card mb-5 p-5">
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <section
+        v-show="streamView === 'all' || streamView === 'executions'"
+        class="base-card mb-5 overflow-hidden"
+      >
+        <div
+          class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4"
+        >
           <h2 class="section-title">{{ t('Agent execution logs') }}</h2>
-          <div class="flex flex-wrap items-center gap-1.5 text-sm">
+          <div class="segmented-group" role="group" :aria-label="t('Status')">
             <button
               type="button"
-              class="inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium transition"
-              :class="
-                statusFilter === 'all'
-                  ? 'bg-accent-dim text-accent'
-                  : 'bg-surface-2 text-muted hover:text-ink'
-              "
+              class="segmented-option"
+              :class="{ 'is-active': statusFilter === 'all' }"
               :aria-pressed="statusFilter === 'all'"
               @click="statusFilter = 'all'"
             >
@@ -407,192 +478,206 @@ onBeforeUnmount(() => {
             </button>
             <button
               type="button"
-              class="inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium transition"
-              :class="
-                statusFilter === 'success'
-                  ? 'bg-accent-dim text-accent'
-                  : 'bg-surface-2 text-muted hover:text-ink'
-              "
+              class="segmented-option"
+              :class="{ 'is-active': statusFilter === 'success' }"
               :aria-pressed="statusFilter === 'success'"
               @click="statusFilter = 'success'"
             >
+              <span class="size-1.5 shrink-0 rounded-full bg-ok" aria-hidden="true" />
               {{ t('Success') }}
             </button>
             <button
               type="button"
-              class="inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium transition"
-              :class="
-                statusFilter === 'denied'
-                  ? 'bg-accent-dim text-accent'
-                  : 'bg-surface-2 text-muted hover:text-ink'
-              "
+              class="segmented-option"
+              :class="{ 'is-active': statusFilter === 'denied' }"
               :aria-pressed="statusFilter === 'denied'"
               @click="statusFilter = 'denied'"
             >
+              <span class="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden="true" />
               {{ t('Denied') }}
             </button>
             <button
               type="button"
-              class="inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium transition"
-              :class="
-                statusFilter === 'error'
-                  ? 'bg-accent-dim text-accent'
-                  : 'bg-surface-2 text-muted hover:text-ink'
-              "
+              class="segmented-option"
+              :class="{ 'is-active': statusFilter === 'error' }"
               :aria-pressed="statusFilter === 'error'"
               @click="statusFilter = 'error'"
             >
+              <span class="size-1.5 shrink-0 rounded-full bg-danger" aria-hidden="true" />
               {{ t('Error') }}
             </button>
           </div>
         </div>
 
-        <div class="log-filters mb-4">
-          <BaseSelect
-            v-model="sinceFilter"
-            :label="t('Time')"
-            :options="[
-              { value: '', label: t('Any time') },
-              { value: '3600', label: t('Last hour') },
-              { value: '86400', label: t('Last day') },
-              { value: '604800', label: t('Last week') },
-            ]"
+        <div class="p-5">
+          <div class="log-filters mb-4">
+            <BaseSelect
+              v-model="sinceFilter"
+              :label="t('Time')"
+              :options="[
+                { value: '', label: t('Any time') },
+                { value: '3600', label: t('Last hour') },
+                { value: '86400', label: t('Last day') },
+                { value: '604800', label: t('Last week') },
+              ]"
+            />
+            <BaseSelect
+              v-model="userFilter"
+              :label="t('User')"
+              :options="[
+                { value: '', label: t('All users') },
+                ...actorOptions.map(([value, label]) => ({ value, label })),
+              ]"
+            />
+            <BaseSelect
+              v-model="applicationFilter"
+              :label="t('Application')"
+              :options="[
+                { value: '', label: t('All applications') },
+                ...applicationOptions.map(([value, label]) => ({ value, label })),
+              ]"
+            />
+            <BaseSelect v-model="clientFilter" :label="t('Client')" :options="clientOptions" />
+          </div>
+          <BaseFeedback v-if="invocationsError" tone="danger" class="mb-3">
+            {{ t(invocationsError) }}
+            <template #actions>
+              <BaseButton size="sm" variant="secondary" @click="loadInvocations">{{
+                t('Try again')
+              }}</BaseButton>
+            </template>
+          </BaseFeedback>
+          <BaseSkeleton
+            v-if="invocationsLoading && !invocations.length"
+            class="py-4"
+            :label="t('Loading…')"
           />
-          <BaseSelect
-            v-model="userFilter"
-            :label="t('User')"
-            :options="[
-              { value: '', label: t('All users') },
-              ...actorOptions.map(([value, label]) => ({ value, label })),
-            ]"
-          />
-          <BaseSelect
-            v-model="applicationFilter"
-            :label="t('Application')"
-            :options="[
-              { value: '', label: t('All applications') },
-              ...applicationOptions.map(([value, label]) => ({ value, label })),
-            ]"
-          />
-          <BaseSelect v-model="clientFilter" :label="t('Client')" :options="clientOptions" />
-        </div>
-        <BaseFeedback v-if="invocationsError" tone="danger" class="mb-3">
-          {{ t(invocationsError) }}
-          <template #actions>
-            <BaseButton size="sm" variant="secondary" @click="loadInvocations">{{
-              t('Try again')
-            }}</BaseButton>
-          </template>
-        </BaseFeedback>
-        <BaseSkeleton
-          v-if="invocationsLoading && !invocations.length"
-          class="py-4"
-          :label="t('Loading…')"
-        />
-        <div v-else-if="!invocations.length && !invocationsError" class="log-empty">
-          <p>
-            {{ t(hasInvocationFilters ? 'No logs matching this filter' : 'No execution logs yet') }}
-          </p>
-          <BaseButton
-            v-if="hasInvocationFilters"
-            variant="secondary"
-            size="sm"
-            @click="clearInvocationFilters"
-          >
-            {{ t('Clear filters') }}
-          </BaseButton>
-        </div>
-        <ul v-else-if="invocations.length" class="divide-y divide-line">
-          <li v-for="event in invocations" :key="event.id">
-            <button
-              type="button"
-              class="flex w-full flex-wrap items-center justify-between gap-3 rounded-lg px-2 py-4 text-left text-xs transition hover:bg-surface-2/60 focus-visible:outline-2 focus-visible:outline-accent"
-              @click="selectedEvent = event"
+          <div v-else-if="!invocations.length && !invocationsError" class="log-empty">
+            <p>
+              {{
+                t(hasInvocationFilters ? 'No logs matching this filter' : 'No execution logs yet')
+              }}
+            </p>
+            <BaseButton
+              v-if="hasInvocationFilters"
+              variant="secondary"
+              size="sm"
+              @click="clearInvocationFilters"
             >
-              <div class="min-w-0 flex-1">
-                <strong class="block break-words text-sm font-semibold text-ink">{{
-                  logTitle(event)
-                }}</strong>
-                <p v-if="executionOrigin(event)" class="mt-1.5 break-words text-muted">
-                  {{ executionOrigin(event) }}
-                </p>
-                <p class="mt-1 text-muted">
-                  {{ formatDateTime(event.occurred_at) }} · {{ event.latency_ms }} ms
-                </p>
-              </div>
-              <div class="flex items-center gap-2">
-                <span v-if="event.error_code" class="font-mono text-danger">{{
-                  event.error_code
-                }}</span>
-                <StatusTag :status="event.status" />
-                <BaseIcon name="chevron" :size="14" class="text-muted" />
-              </div>
-            </button>
-          </li>
-        </ul>
-        <BasePagination
-          v-if="invocationsTotal > 0"
-          :page="page"
-          :total="invocationsTotal"
-          :page-size="INVOCATION_PAGE_SIZE"
-          :loading="invocationsLoading"
-          :label="t('Execution logs pagination')"
-          class="mt-4"
-          @update:page="changePage"
-        />
+              {{ t('Clear filters') }}
+            </BaseButton>
+          </div>
+          <ul v-else-if="invocations.length" class="divide-y divide-line border-t border-line">
+            <li v-for="event in invocations" :key="event.id">
+              <button
+                type="button"
+                class="flex w-full flex-wrap items-center justify-between gap-3 rounded-lg px-2 py-3.5 text-left text-xs transition-colors duration-100 hover:bg-surface-2/70 focus-visible:outline-2 focus-visible:outline-accent"
+                :class="{ 'bg-accent-dim': selectedEvent?.id === event.id }"
+                @click="selectedEvent = event"
+              >
+                <div class="min-w-0 flex-1">
+                  <strong class="block break-words text-sm font-semibold text-ink">{{
+                    logTitle(event)
+                  }}</strong>
+                  <p v-if="executionOrigin(event)" class="mt-1 break-words text-muted">
+                    {{ executionOrigin(event) }}
+                  </p>
+                  <p class="mt-0.5 tabular-nums text-muted">
+                    {{ formatDateTime(event.occurred_at) }} · {{ event.latency_ms }} ms
+                  </p>
+                </div>
+                <div class="flex items-center gap-2.5">
+                  <span v-if="event.error_code" class="font-mono text-danger">{{
+                    event.error_code
+                  }}</span>
+                  <StatusTag :status="event.status" />
+                  <BaseIcon name="chevron" :size="14" class="text-muted" />
+                </div>
+              </button>
+            </li>
+          </ul>
+          <BasePagination
+            v-if="invocationsTotal > 0"
+            :page="page"
+            :total="invocationsTotal"
+            :page-size="INVOCATION_PAGE_SIZE"
+            :loading="invocationsLoading"
+            :label="t('Execution logs pagination')"
+            class="mt-4"
+            @update:page="changePage"
+          />
+        </div>
       </section>
 
+      <div v-show="streamView === 'all' || streamView === 'connections'">
+        <ConnectionSessions
+          ref="connectionSessions"
+          :key="currentWorkspace.slug"
+          :scope="currentWorkspace.slug"
+          :initial-application="initialApplicationQuery"
+        />
+      </div>
+
       <!-- Configuration Events Section -->
-      <section class="base-card p-5">
-        <h2 class="section-title mb-4">{{ t('Configuration and connection logs') }}</h2>
-        <BaseFeedback v-if="changesError" tone="danger" class="mb-3">
-          {{ t(changesError) }}
-          <template #actions>
-            <BaseButton size="sm" variant="secondary" @click="loadChanges">{{
-              t('Try again')
-            }}</BaseButton>
-          </template>
-        </BaseFeedback>
-        <BaseSkeleton
-          v-if="changesLoading && !changes.length"
-          class="py-4"
-          :label="t('Loading…')"
-        />
-        <p v-else-if="!changes.length && !changesError" class="log-empty">
-          {{ t('No records yet') }}
-        </p>
-        <ul v-else-if="changes.length" class="divide-y divide-line">
-          <li
-            v-for="event in changes"
-            :key="event.id"
-            class="flex flex-wrap items-center justify-between gap-3 py-3 text-xs"
-          >
-            <div>
-              <strong class="text-ink" :title="event.action">{{ t(event.action) }}</strong>
-              <p class="mt-1 text-muted">
-                {{ formatDateTime(event.occurred_at) }} · {{ event.subject || '—' }}
-              </p>
-            </div>
-            <StatusTag :status="event.outcome" />
-          </li>
-        </ul>
-        <BasePagination
-          v-if="changesTotal > 0"
-          :page="changesPage"
-          :total="changesTotal"
-          :page-size="CONFIGURATION_PAGE_SIZE"
-          :loading="changesLoading"
-          :label="t('Configuration logs pagination')"
-          class="mt-4"
-          @update:page="changeConfigurationPage"
-        />
+      <section
+        v-show="streamView === 'all' || streamView === 'changes'"
+        class="base-card overflow-hidden"
+      >
+        <header class="border-b border-line px-5 py-4">
+          <h2 class="section-title">{{ t('Configuration and connection logs') }}</h2>
+        </header>
+        <div class="p-5">
+          <BaseFeedback v-if="changesError" tone="danger" class="mb-3">
+            {{ t(changesError) }}
+            <template #actions>
+              <BaseButton size="sm" variant="secondary" @click="loadChanges">{{
+                t('Try again')
+              }}</BaseButton>
+            </template>
+          </BaseFeedback>
+          <BaseSkeleton
+            v-if="changesLoading && !changes.length"
+            class="py-4"
+            :label="t('Loading…')"
+          />
+          <p v-else-if="!changes.length && !changesError" class="log-empty">
+            {{ t('No records yet') }}
+          </p>
+          <ul v-else-if="changes.length" class="divide-y divide-line">
+            <li
+              v-for="event in changes"
+              :key="event.id"
+              class="flex flex-wrap items-center justify-between gap-3 py-3 text-xs first:pt-0 last:pb-0"
+            >
+              <div>
+                <strong class="text-sm font-semibold text-ink" :title="event.action">{{
+                  t(event.action)
+                }}</strong>
+                <p class="mt-1 tabular-nums text-muted">
+                  {{ formatDateTime(event.occurred_at) }} · {{ event.subject || '--' }}
+                </p>
+              </div>
+              <StatusTag :status="event.outcome" />
+            </li>
+          </ul>
+          <BasePagination
+            v-if="changesTotal > 0"
+            :page="changesPage"
+            :total="changesTotal"
+            :page-size="CONFIGURATION_PAGE_SIZE"
+            :loading="changesLoading"
+            :label="t('Configuration logs pagination')"
+            class="mt-4"
+            @update:page="changeConfigurationPage"
+          />
+        </div>
       </section>
     </template>
 
-    <!-- Invocation Details Modal -->
-    <BaseModal v-model="detailsOpen" :title="t('Log details')" size="2xl">
+    <!-- Right-Docked Slide-Over Invocation Trace Drawer with ↑/↓ Keyboard Stepping -->
+    <BaseModal v-model="detailsOpen" variant="drawer" :title="t('Log details')">
       <div v-if="selectedEvent" class="space-y-5 text-xs">
-        <div class="flex items-start justify-between gap-4 rounded-lg bg-surface-2 p-4">
+        <div class="flex items-start justify-between gap-4 border-b border-line pb-4">
           <div class="min-w-0">
             <h3 class="break-words text-base font-semibold text-ink">
               {{ logTitle(selectedEvent) }}
@@ -604,11 +689,17 @@ onBeforeUnmount(() => {
           <StatusTag :status="selectedEvent.status" />
         </div>
         <section>
-          <h3 class="mb-3 text-sm font-semibold text-ink">{{ t('Execution information') }}</h3>
-          <dl class="grid grid-cols-1 gap-4 rounded-lg border border-line p-4 sm:grid-cols-2">
+          <div class="mb-3 flex items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold text-ink">{{ t('Execution information') }}</h3>
+            <BaseButton size="sm" variant="secondary" @click="copyInvocationId">
+              <BaseIcon :name="copiedTraceId ? 'check' : 'copy'" :size="13" />
+              {{ t(copiedTraceId ? 'Copied' : 'Copy ID') }}
+            </BaseButton>
+          </div>
+          <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div v-for="field in executionFields" :key="field.label" class="min-w-0">
               <dt class="text-muted">{{ t(field.label) }}</dt>
-              <dd class="mt-1 break-words font-medium text-ink">{{ field.value }}</dd>
+              <dd class="mt-1 break-words font-medium tabular-nums text-ink">{{ field.value }}</dd>
             </div>
             <div>
               <dt class="text-muted">{{ t('Decision') }}</dt>
@@ -626,11 +717,12 @@ onBeforeUnmount(() => {
         >
           {{ t('Additional execution details were not recorded for this event.') }}
         </p>
-        <details class="rounded-lg border border-line p-4">
-          <summary class="cursor-pointer font-medium text-ink">
+        <details class="console-disclosure bg-surface-1">
+          <summary>
             {{ t('Technical details') }}
+            <BaseIcon name="chevron" :size="14" class="disclosure-chevron" />
           </summary>
-          <dl class="mt-4 space-y-3">
+          <dl class="disclosure-content space-y-3">
             <div
               v-for="field in traceFields"
               :key="field.label"
@@ -648,6 +740,24 @@ onBeforeUnmount(() => {
         />
       </div>
       <template #footer>
+        <div v-if="invocations.length > 1" class="mr-auto flex items-center gap-2">
+          <BaseButton
+            size="sm"
+            variant="secondary"
+            :disabled="selectedIndex <= 0"
+            @click="stepSelectedEvent(-1)"
+          >
+            {{ t('Previous') }}
+          </BaseButton>
+          <BaseButton
+            size="sm"
+            variant="secondary"
+            :disabled="selectedIndex < 0 || selectedIndex >= invocations.length - 1"
+            @click="stepSelectedEvent(1)"
+          >
+            {{ t('Next') }}
+          </BaseButton>
+        </div>
         <BaseButton variant="ghost" @click="detailsOpen = false">{{ t('Close') }}</BaseButton>
       </template>
     </BaseModal>

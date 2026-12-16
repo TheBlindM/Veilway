@@ -1,15 +1,29 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { api, ApiError, type ConnectionAuditRecord } from '../../lib/api'
+import {
+  api,
+  ApiError,
+  type ConnectionAuditRecord,
+  type SessionActivityEvent,
+  type SessionRecordingSummary,
+} from '../../lib/api'
 import { formatDateTime, t } from '../../lib/i18n'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseButton from '../../components/base/BaseButton.vue'
+import BaseInput from '../../components/base/BaseInput.vue'
+import BaseModal from '../../components/base/BaseModal.vue'
 import BaseSelect from '../../components/base/BaseSelect.vue'
+import BaseTag from '../../components/base/BaseTag.vue'
+import StatusTag from '../../components/base/StatusTag.vue'
+import TerminalReplayPlayer from './TerminalReplayPlayer.vue'
+import SessionRecordingPolicyModal from './SessionRecordingPolicyModal.vue'
 
-const props = defineProps<{ scope: string }>()
+const props = defineProps<{ scope: string; initialApplication?: string }>()
 const records = ref<ConnectionAuditRecord[]>([])
-const application = ref('')
+const application = ref(props.initialApplication ?? '')
+let consumedInitialApplication = false
+const protocol = ref('')
 const source = ref('')
 const status = ref('')
 const range = ref('')
@@ -19,11 +33,65 @@ const loading = ref(false)
 const error = ref('')
 let generation = 0
 
+// Detail drawer state
+const policyOpen = ref(false)
+const selectedSession = ref<ConnectionAuditRecord | null>(null)
+const detailRecord = ref<ConnectionAuditRecord | null>(null)
+const detailTab = ref<'activities' | 'replay'>('activities')
+const activities = ref<SessionActivityEvent[]>([])
+const activitiesTotal = ref(0)
+const activitiesLoading = ref(false)
+const activitiesError = ref('')
+const activitySearch = ref('')
+const activeRecordingId = ref<string | null>(null)
+let detailGen = 0
+
+const drawerOpen = computed({
+  get: () => selectedSession.value !== null,
+  set: (value: boolean) => {
+    if (!value) {
+      selectedSession.value = null
+      detailRecord.value = null
+      activities.value = []
+      activitiesError.value = ''
+      activeRecordingId.value = null
+    }
+  },
+})
+
+const terminalRecordings = computed<SessionRecordingSummary[]>(() =>
+  (detailRecord.value?.recordings ?? []).filter((rec) => rec.kind === 'terminal'),
+)
+
+const effectiveActivityCount = computed(() =>
+  Math.max(detailRecord.value?.activity_count ?? 0, activitiesTotal.value),
+)
+
+const effectiveRecordingBytes = computed(() => {
+  const fromSummaries = (detailRecord.value?.recordings ?? []).reduce(
+    (sum, rec) => sum + (rec.size_bytes || 0),
+    0,
+  )
+  return Math.max(detailRecord.value?.recording_bytes ?? 0, fromSummaries)
+})
+
+const filteredActivities = computed(() => {
+  const q = activitySearch.value.trim().toLowerCase()
+  if (!q) return activities.value
+  return activities.value.filter((event) => activitySummary(event).toLowerCase().includes(q))
+})
+
 const applicationOptions = ref(new Map<string, string>())
-const appOptions = computed(() => [
-  { value: '', label: t('All applications') },
-  ...[...applicationOptions.value].map(([value, label]) => ({ value, label })),
-])
+const appOptions = computed(() => {
+  const entries = new Map(applicationOptions.value)
+  if (application.value && !entries.has(application.value)) {
+    entries.set(application.value, application.value)
+  }
+  return [
+    { value: '', label: t('All applications') },
+    ...[...entries].map(([value, label]) => ({ value, label })),
+  ]
+})
 
 async function load() {
   const attempt = ++generation
@@ -34,6 +102,7 @@ async function load() {
       limit: pageSize,
       offset: offset.value,
       ...(application.value && { application_id: application.value }),
+      ...(protocol.value && { protocol: protocol.value }),
       ...(source.value && { source: source.value }),
       ...(status.value && { status: status.value }),
       ...(range.value && { since: Math.floor(Date.now() / 1000) - Number(range.value) }),
@@ -53,13 +122,68 @@ async function load() {
   }
 }
 
+async function inspectSession(record: ConnectionAuditRecord) {
+  selectedSession.value = record
+  detailRecord.value = record
+  detailTab.value = 'activities'
+  activitySearch.value = ''
+  activeRecordingId.value = null
+  activities.value = []
+  activitiesTotal.value = 0
+  activitiesError.value = ''
+  const gen = ++detailGen
+  activitiesLoading.value = true
+  const sessionId = record.context.connection.id
+  try {
+    const [full, actPage] = await Promise.all([
+      api.getConnectionSession(props.scope, sessionId),
+      api.listConnectionSessionActivities(props.scope, sessionId, { limit: 200 }).catch((err) => {
+        if (err instanceof ApiError && err.status === 403) {
+          throw err
+        }
+        return null
+      }),
+    ])
+    if (gen !== detailGen) return
+    detailRecord.value = full
+    const firstTerm = (full.recordings ?? []).find((rec) => rec.kind === 'terminal')
+    if (firstTerm) {
+      activeRecordingId.value = firstTerm.id
+    }
+    if (actPage) {
+      activities.value = actPage.events
+      activitiesTotal.value = actPage.total
+    }
+    if ((!actPage || actPage.total === 0) && firstTerm) {
+      detailTab.value = 'replay'
+    }
+  } catch (cause) {
+    if (gen !== detailGen) return
+    activitiesError.value =
+      cause instanceof ApiError && cause.status === 403
+        ? t('The workspace owner has restricted access to session recordings.')
+        : cause instanceof ApiError
+          ? cause.message
+          : t('Unable to load session activity.')
+  } finally {
+    if (gen === detailGen) activitiesLoading.value = false
+  }
+}
+
+function openTerminalReplay(recordingId: string) {
+  activeRecordingId.value = recordingId
+  detailTab.value = 'replay'
+}
+
 watch(
   () => props.scope,
   () => {
     generation++
     records.value = []
     applicationOptions.value.clear()
-    application.value = ''
+    application.value =
+      !consumedInitialApplication && props.initialApplication ? props.initialApplication : ''
+    consumedInitialApplication = true
     offset.value = 0
     void load()
   },
@@ -68,7 +192,7 @@ watch(
 
 defineExpose({ load, loading })
 
-watch([application, source, status, range], () => {
+watch([application, protocol, source, status, range], () => {
   offset.value = 0
   void load()
 })
@@ -79,135 +203,501 @@ function movePage(direction: number) {
 }
 
 function statusLabel(record: ConnectionAuditRecord) {
+  if (record.status === 'active') return t('Active')
   if (record.status === 'closed') return t('Closed')
   if (record.status === 'failed') return t('Connection failed')
   return t('End not recorded')
 }
+
+function protocolBadge(record: ConnectionAuditRecord): string {
+  const proto = record.protocol || record.context.application_type?.replace(/-tunnel$/, '') || 'tcp'
+  return proto.toUpperCase()
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return '--'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || ms < 0) return '--'
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  if (ms < 60_000) {
+    const sec = (ms / 1000).toFixed(1).replace(/\.0$/, '')
+    return `${sec} s`
+  }
+  const totalSeconds = Math.round(ms / 1000)
+  if (totalSeconds < 3600) {
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = totalSeconds % 60
+    return `${minutes}m ${String(seconds).padStart(2, '0')}s`
+  }
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  return `${hours}h ${String(minutes).padStart(2, '0')}m`
+}
+
+function activityKindLabel(event: SessionActivityEvent): string {
+  switch (event.kind) {
+    case 'mysql_query':
+      return 'SQL'
+    case 'mysql_init_db':
+      return 'USE DB'
+    case 'mysql_stmt_prepare':
+      return 'PREPARE'
+    case 'mysql_stmt_execute':
+      return `EXEC #${event.stmt_id}`
+    case 'mysql_stmt_close':
+      return `CLOSE #${event.stmt_id}`
+    case 'mysql_reset_connection':
+      return 'RESET'
+    case 'postgres_query':
+      return 'SQL'
+    case 'postgres_parse':
+      return 'PARSE'
+    case 'postgres_execute':
+      return 'EXECUTE'
+    case 'postgres_close':
+      return 'CLOSE'
+    case 'redis_command':
+      return event.command
+    case 'http_request':
+      return event.method
+    case 'ssh_exec':
+      return 'SSH EXEC'
+    case 'ssh_shell':
+      return 'SSH SHELL'
+    case 'ssh_subsystem':
+      return `SSH ${event.name.toUpperCase()}`
+    case 'ssh_forwarding':
+      return `FWD ${event.direction.toUpperCase()}`
+    case 'observer_degraded':
+      return 'DEGRADED'
+  }
+}
+
+function activitySummary(event: SessionActivityEvent): string {
+  switch (event.kind) {
+    case 'mysql_query':
+    case 'postgres_query':
+      return event.sql
+    case 'mysql_init_db':
+      return `USE ${event.database}`
+    case 'mysql_stmt_prepare':
+      return event.sql
+    case 'mysql_stmt_execute':
+      return event.sql || `statement #${event.stmt_id}`
+    case 'mysql_stmt_close':
+      return `Close prepared statement #${event.stmt_id}`
+    case 'mysql_reset_connection':
+      return 'Reset connection state'
+    case 'postgres_parse':
+      return `${event.statement_name || '(unnamed)'}: ${event.sql}`
+    case 'postgres_execute':
+      return event.sql || `portal ${event.portal_name || '(unnamed)'}`
+    case 'postgres_close':
+      return `Close ${event.target_kind} ${event.name || '(unnamed)'}`
+    case 'redis_command':
+      return event.preview
+    case 'http_request':
+      return `${event.method} ${event.path}`
+    case 'ssh_exec':
+      return event.command
+    case 'ssh_shell':
+      return `Interactive shell (${event.term}, ${event.cols}×${event.rows})`
+    case 'ssh_subsystem':
+      return `Subsystem ${event.name}`
+    case 'ssh_forwarding':
+      return `${event.direction} -> ${event.destination}`
+    case 'observer_degraded':
+      return event.reason
+  }
+}
+
+function activityMeta(event: SessionActivityEvent): string {
+  const parts: string[] = []
+  if ('latency_ms' in event && event.latency_ms !== null && event.latency_ms !== undefined) {
+    parts.push(formatDuration(event.latency_ms))
+  } else if ('duration_ms' in event) {
+    parts.push(formatDuration(event.duration_ms))
+  }
+  if (
+    'affected_rows' in event &&
+    event.affected_rows !== null &&
+    event.affected_rows !== undefined
+  ) {
+    parts.push(`${event.affected_rows} rows`)
+  }
+  if ('command_tag' in event && event.command_tag) {
+    parts.push(event.command_tag)
+  }
+  if (event.kind === 'http_request') {
+    if (event.status !== null && event.status !== undefined) parts.push(`HTTP ${event.status}`)
+    parts.push(`${formatBytes(event.bytes_in)} / ${formatBytes(event.bytes_out)}`)
+  }
+  if (event.kind === 'ssh_exec' || event.kind === 'ssh_shell' || event.kind === 'ssh_subsystem') {
+    if (event.exit_status !== null && event.exit_status !== undefined) {
+      parts.push(`exit ${event.exit_status}`)
+    } else if (event.exit_signal) {
+      parts.push(`SIG${event.exit_signal}`)
+    }
+  }
+  if ('error_code' in event && event.error_code !== null && event.error_code !== undefined) {
+    parts.push(`err ${event.error_code}`)
+  }
+  if ('error_message' in event && event.error_message) {
+    parts.push(event.error_message)
+  }
+  return parts.join(' · ')
+}
+
+function activityIsError(event: SessionActivityEvent): boolean {
+  if (event.kind === 'observer_degraded') return true
+  if (event.kind === 'http_request') {
+    return (
+      event.outcome !== 'completed' ||
+      (event.status !== null && event.status !== undefined && event.status >= 400)
+    )
+  }
+  if ('status' in event && typeof event.status === 'string') {
+    return event.status === 'error' || event.status === 'interrupted'
+  }
+  if ('exit_status' in event && event.exit_status !== null && event.exit_status !== undefined) {
+    return event.exit_status !== 0
+  }
+  return false
+}
 </script>
 
 <template>
-  <section class="base-card mb-5 space-y-4 p-5">
-    <header class="flex flex-wrap items-center justify-between gap-2">
+  <section class="base-card mb-5 overflow-hidden">
+    <header
+      class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4"
+    >
       <div>
         <h2 class="section-title">{{ t('Native connection sessions') }}</h2>
-        <p class="text-sm text-muted">
-          {{ t('Connection metadata only. SQL and results are not collected.') }}
+        <p class="mt-1 text-sm text-muted">
+          {{
+            t(
+              'First-class session audit with protocol activity timelines and output-only SSH terminal playback.',
+            )
+          }}
         </p>
       </div>
+      <BaseButton size="sm" variant="secondary" @click="policyOpen = true">
+        {{ t('Recording policy') }}
+      </BaseButton>
     </header>
-    <div class="log-filters">
-      <BaseSelect v-model="application" :label="t('Application')" :options="appOptions" />
-      <BaseSelect
-        v-model="source"
-        :label="t('Source')"
-        :options="[
-          { value: '', label: t('All sources') },
-          { value: 'personal', label: t('Personal') },
-          { value: 'shared', label: t('Shared space') },
-        ]"
-      />
-      <BaseSelect
-        v-model="status"
-        :label="t('Status')"
-        :options="[
-          { value: '', label: t('All statuses') },
-          { value: 'closed', label: t('Closed') },
-          { value: 'failed', label: t('Connection failed') },
-          { value: 'end_unknown', label: t('End not recorded') },
-        ]"
-      />
-      <BaseSelect
-        v-model="range"
-        :label="t('Time')"
-        :options="[
-          { value: '', label: t('Any time') },
-          { value: '86400', label: t('Last 24 hours') },
-          { value: '604800', label: t('Last 7 days') },
-        ]"
-      />
+    <div class="p-5">
+      <div class="log-filters mb-4">
+        <BaseSelect v-model="application" :label="t('Application')" :options="appOptions" />
+        <BaseSelect
+          v-model="protocol"
+          :label="t('Protocol')"
+          :options="[
+            { value: '', label: t('All protocols') },
+            { value: 'mysql', label: 'MySQL' },
+            { value: 'postgres', label: 'PostgreSQL' },
+            { value: 'redis', label: 'Redis' },
+            { value: 'ssh', label: 'SSH' },
+            { value: 'http', label: 'HTTP' },
+          ]"
+        />
+        <BaseSelect
+          v-model="source"
+          :label="t('Source')"
+          :options="[
+            { value: '', label: t('All sources') },
+            { value: 'personal', label: t('Personal') },
+            { value: 'shared', label: t('Shared space') },
+          ]"
+        />
+        <BaseSelect
+          v-model="status"
+          :label="t('Status')"
+          :options="[
+            { value: '', label: t('All statuses') },
+            { value: 'active', label: t('Active') },
+            { value: 'closed', label: t('Closed') },
+            { value: 'failed', label: t('Connection failed') },
+            { value: 'end_unknown', label: t('End not recorded') },
+          ]"
+        />
+        <BaseSelect
+          v-model="range"
+          :label="t('Time')"
+          :options="[
+            { value: '', label: t('Any time') },
+            { value: '86400', label: t('Last 24 hours') },
+            { value: '604800', label: t('Last 7 days') },
+          ]"
+        />
+      </div>
+      <BaseFeedback v-if="error" tone="danger" :diagnostic="error">
+        <template #actions>
+          <BaseButton size="sm" variant="secondary" @click="load">{{ t('Try again') }}</BaseButton>
+        </template>
+      </BaseFeedback>
+      <BaseSkeleton v-else-if="loading && !records.length" class="py-4" :label="t('Loading…')" />
+      <p v-else-if="records.length === 0" class="log-empty">
+        {{ t('No connection sessions in this view.') }}
+      </p>
+      <div v-else class="divide-y divide-line border-t border-line">
+        <button
+          v-for="record in records"
+          :key="record.context.connection.id"
+          type="button"
+          class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-3 rounded-lg px-2 py-3 text-left text-sm transition-colors hover:bg-surface-2/70"
+          @click="inspectSession(record)"
+        >
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <strong class="font-semibold text-ink">{{
+                record.context.application_name || record.context.application_id
+              }}</strong>
+              <BaseTag tone="neutral">{{ protocolBadge(record) }}</BaseTag>
+              <BaseTag v-if="record.activity_count" tone="neutral">
+                {{ t('{count} activities', { count: record.activity_count }) }}
+              </BaseTag>
+              <BaseTag v-if="record.has_recording" tone="success">
+                {{ t('Recorded') }}
+              </BaseTag>
+              <BaseTag v-if="record.observer_degraded" tone="warning">
+                {{ t('Observer degraded') }}
+              </BaseTag>
+              <BaseTag v-if="record.dropped_events" tone="warning">
+                {{ t('{count} dropped', { count: record.dropped_events }) }}
+              </BaseTag>
+            </div>
+            <p class="text-xs text-muted">
+              {{ record.context.user_name || record.context.user_id }} ·
+              {{
+                record.context.connection.source.kind === 'shared'
+                  ? record.context.connection.source.workspace_name
+                  : t('Personal')
+              }}
+              · {{ formatDateTime(record.started_at) }}
+              <template v-if="record.duration_ms !== null">
+                · {{ formatDuration(record.duration_ms) }}</template
+              >
+            </p>
+          </div>
+          <StatusTag
+            :status="record.status === 'active' ? 'success' : record.status"
+            :label="statusLabel(record)"
+          />
+        </button>
+      </div>
+      <div v-if="offset > 0 || records.length === pageSize" class="mt-4 flex justify-end gap-2">
+        <BaseButton
+          size="sm"
+          variant="secondary"
+          :disabled="loading || offset === 0"
+          @click="movePage(-1)"
+          >{{ t('Previous') }}</BaseButton
+        >
+        <BaseButton
+          size="sm"
+          variant="secondary"
+          :disabled="loading || records.length < pageSize"
+          @click="movePage(1)"
+          >{{ t('Next') }}</BaseButton
+        >
+      </div>
     </div>
-    <BaseFeedback v-if="error" tone="danger" :diagnostic="error">
-      <template #actions>
-        <BaseButton size="sm" variant="secondary" @click="load">{{ t('Try again') }}</BaseButton>
-      </template>
-    </BaseFeedback>
-    <BaseSkeleton v-else-if="loading && !records.length" class="py-4" :label="t('Loading…')" />
-    <p v-else-if="records.length === 0" class="log-empty">
-      {{ t('No connection sessions in this view.') }}
-    </p>
-    <details
-      v-for="record in records"
-      :key="record.context.connection.id"
-      class="rounded-lg border border-line p-3"
-    >
-      <summary class="cursor-pointer text-sm">
-        <strong>{{ record.context.application_name || record.context.application_id }}</strong>
-        · {{ record.context.user_name || record.context.user_id }} ·
-        {{
-          record.context.connection.source.kind === 'shared'
-            ? record.context.connection.source.workspace_name
-            : t('Personal')
-        }}
-        · {{ statusLabel(record) }} · {{ formatDateTime(record.started_at) }}
-      </summary>
-      <dl class="mt-3 grid gap-2 text-xs sm:grid-cols-2">
+  </section>
+
+  <BaseModal
+    v-model="drawerOpen"
+    variant="drawer"
+    size="3xl"
+    :title="t('Connection session details')"
+  >
+    <div v-if="detailRecord" class="space-y-5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="text-base font-semibold text-ink">
+            {{ detailRecord.context.application_name || detailRecord.context.application_id }}
+          </h3>
+          <p class="text-xs text-muted">
+            {{ protocolBadge(detailRecord) }} ·
+            {{ detailRecord.context.user_name || detailRecord.context.user_id }} ·
+            {{ formatDateTime(detailRecord.started_at) }}
+          </p>
+        </div>
+        <StatusTag
+          :status="detailRecord.status === 'active' ? 'success' : detailRecord.status"
+          :label="statusLabel(detailRecord)"
+        />
+      </div>
+
+      <dl class="grid gap-2.5 rounded-lg bg-surface-2 p-3.5 text-xs sm:grid-cols-2">
         <div>
           <dt class="text-muted">{{ t('Connection ID') }}</dt>
-          <dd class="break-all font-mono">{{ record.context.connection.id }}</dd>
+          <dd class="mt-0.5 break-all font-mono">{{ detailRecord.context.connection.id }}</dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Device') }}</dt>
-          <dd>{{ record.context.device_name || record.device_id }}</dd>
-        </div>
-        <div>
-          <dt class="text-muted">{{ t('Resource owner') }}</dt>
-          <dd>{{ record.context.connection.resource_owner_user_id }}</dd>
-        </div>
-        <div>
-          <dt class="text-muted">{{ t('Configuration version') }}</dt>
-          <dd>{{ record.context.connection.config_version }}</dd>
+          <dd class="mt-0.5">{{ detailRecord.context.device_name || detailRecord.device_id }}</dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Established') }}</dt>
-          <dd>{{ record.established_at ? formatDateTime(record.established_at) : '—' }}</dd>
+          <dd class="mt-0.5 tabular-nums">
+            {{ detailRecord.established_at ? formatDateTime(detailRecord.established_at) : '--' }}
+          </dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('End') }}</dt>
-          <dd>{{ record.ended_at ? formatDateTime(record.ended_at) : t('End not recorded') }}</dd>
+          <dd class="mt-0.5 tabular-nums">
+            {{
+              detailRecord.ended_at ? formatDateTime(detailRecord.ended_at) : t('End not recorded')
+            }}
+          </dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Close reason') }}</dt>
-          <dd>{{ t(record.close_reason ?? undefined) || '—' }}</dd>
+          <dd class="mt-0.5">{{ t(detailRecord.close_reason ?? undefined) || '--' }}</dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Duration') }}</dt>
-          <dd>{{ record.duration_ms === null ? '—' : `${record.duration_ms} ms` }}</dd>
+          <dd class="mt-0.5 tabular-nums">
+            {{ formatDuration(detailRecord.duration_ms) }}
+          </dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Bytes sent') }}</dt>
-          <dd>{{ record.bytes_in ?? '—' }}</dd>
+          <dd class="mt-0.5 tabular-nums">{{ formatBytes(detailRecord.bytes_in) }}</dd>
         </div>
         <div>
           <dt class="text-muted">{{ t('Bytes received') }}</dt>
-          <dd>{{ record.bytes_out ?? '—' }}</dd>
+          <dd class="mt-0.5 tabular-nums">{{ formatBytes(detailRecord.bytes_out) }}</dd>
+        </div>
+        <div>
+          <dt class="text-muted">{{ t('Captured activities') }}</dt>
+          <dd class="mt-0.5 tabular-nums">{{ effectiveActivityCount }}</dd>
+        </div>
+        <div>
+          <dt class="text-muted">{{ t('Encrypted recording size') }}</dt>
+          <dd class="mt-0.5 tabular-nums">{{ formatBytes(effectiveRecordingBytes) }}</dd>
         </div>
       </dl>
-    </details>
-    <div v-if="offset > 0 || records.length === pageSize" class="flex justify-end gap-2">
-      <BaseButton
-        size="sm"
-        variant="secondary"
-        :disabled="loading || offset === 0"
-        @click="movePage(-1)"
-        >{{ t('Previous') }}</BaseButton
+
+      <div
+        role="tablist"
+        class="inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-line bg-surface-0 p-1"
       >
-      <BaseButton
-        size="sm"
-        variant="secondary"
-        :disabled="loading || records.length < pageSize"
-        @click="movePage(1)"
-        >{{ t('Next') }}</BaseButton
-      >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="detailTab === 'activities'"
+          class="rounded-md px-3 py-1.5 text-xs transition-[background-color,color,box-shadow] duration-150"
+          :class="
+            detailTab === 'activities'
+              ? 'bg-surface-1 font-medium text-ink shadow-xs'
+              : 'text-muted hover:text-ink'
+          "
+          @click="detailTab = 'activities'"
+        >
+          {{ t('Activity timeline') }} ({{ activitiesTotal }})
+        </button>
+        <button
+          v-if="terminalRecordings.length"
+          type="button"
+          role="tab"
+          :aria-selected="detailTab === 'replay'"
+          class="rounded-md px-3 py-1.5 text-xs transition-[background-color,color,box-shadow] duration-150"
+          :class="
+            detailTab === 'replay'
+              ? 'bg-surface-1 font-medium text-ink shadow-xs'
+              : 'text-muted hover:text-ink'
+          "
+          @click="detailTab = 'replay'"
+        >
+          {{ t('Terminal playback') }} ({{ terminalRecordings.length }})
+        </button>
+      </div>
+
+      <div v-if="detailTab === 'activities'" class="space-y-3">
+        <BaseInput
+          v-if="activities.length > 0"
+          v-model="activitySearch"
+          :label="t('Filter activities')"
+          :placeholder="t('Search SQL, command, path…')"
+        />
+        <BaseFeedback v-if="activitiesError" tone="danger" :diagnostic="activitiesError" />
+        <BaseSkeleton
+          v-else-if="activitiesLoading"
+          class="py-4"
+          :label="t('Loading session activity…')"
+        />
+        <p v-else-if="filteredActivities.length === 0" class="text-xs text-muted">
+          {{ t('No protocol activity was recorded for this session.') }}
+        </p>
+        <ul v-else class="divide-y divide-line rounded-lg border border-line">
+          <li v-for="event in filteredActivities" :key="event.seq" class="space-y-1.5 p-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <BaseTag :tone="activityIsError(event) ? 'danger' : 'neutral'">
+                  {{ activityKindLabel(event) }}
+                </BaseTag>
+                <BaseTag v-if="'redacted' in event && event.redacted" tone="warning">
+                  {{ t('Redacted') }}
+                </BaseTag>
+                <BaseTag v-if="'truncated' in event && event.truncated" tone="warning">
+                  {{ t('Truncated') }}
+                </BaseTag>
+              </div>
+              <span class="font-mono text-[11px] text-muted tabular-nums">
+                {{ formatDateTime(event.occurred_at_ms) }}
+              </span>
+            </div>
+            <pre
+              class="overflow-x-auto rounded bg-surface-2 px-2.5 py-1.5 font-mono text-xs whitespace-pre-wrap break-all text-ink"
+              >{{ activitySummary(event) }}</pre>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <p v-if="activityMeta(event)" class="font-mono text-[11px] text-muted tabular-nums">
+                {{ activityMeta(event) }}
+              </p>
+              <BaseButton
+                v-if="event.kind === 'ssh_shell' && event.recording_id"
+                size="sm"
+                variant="secondary"
+                @click="openTerminalReplay(event.recording_id)"
+              >
+                {{ t('Replay terminal') }}
+              </BaseButton>
+            </div>
+          </li>
+        </ul>
+      </div>
+
+      <div v-else-if="detailTab === 'replay'" class="space-y-3">
+        <div v-if="terminalRecordings.length > 1" class="flex flex-wrap gap-2">
+          <BaseButton
+            v-for="rec in terminalRecordings"
+            :key="rec.id"
+            size="sm"
+            :variant="activeRecordingId === rec.id ? 'primary' : 'secondary'"
+            @click="activeRecordingId = rec.id"
+          >
+            {{ rec.channel_label || rec.id.slice(0, 8) }}
+          </BaseButton>
+        </div>
+        <TerminalReplayPlayer
+          v-if="activeRecordingId"
+          :scope="scope"
+          :session-id="detailRecord.context.connection.id"
+          :recording-id="activeRecordingId"
+        />
+      </div>
     </div>
-  </section>
+
+    <template #footer>
+      <BaseButton variant="ghost" @click="drawerOpen = false">{{ t('Close') }}</BaseButton>
+    </template>
+  </BaseModal>
+
+  <SessionRecordingPolicyModal v-model:open="policyOpen" :scope="scope" />
 </template>
