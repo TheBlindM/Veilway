@@ -18,7 +18,10 @@
     "stdio.mjs",
     "client.mjs",
     "README.md",
-    "tunnel.mjs"
+    "tunnel.mjs",
+    "ssh-tty.mjs",
+    "terminal-launch.mjs",
+    "runtime-update.mjs"
   ],
   "dependencies": {
     "ws": "8.22.0"

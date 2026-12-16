@@ -3,8 +3,9 @@
 Veilway keeps upstream SSH keys, passwords and API credentials in the gateway.
 This package is a Node.js 22+ MCP stdio adapter with browser device pairing.
 The public npm prerelease must be published before Registry-based npx examples
-are usable. During development the console exports a tested gateway-hosted npm
-package identified by its SHA-256 digest.
+are usable. The console exports a stable, gateway-hosted launcher. It installs
+the Agent package for the configured gateway and verifies the SHA-256 digest
+published in that gateway's release metadata.
 
 Use the console's exported configuration with the gateway origin in
 `VEILWAY_URL` and your public account ID in `VEILWAY_USER_ID`.
@@ -20,7 +21,7 @@ No installation code, client key, JWT or private key is included in the MCP conf
   "mcpServers": {
     "veilway": {
       "command": "npx",
-      "args": ["--yes", "--package", "<gateway package URL>", "veilway", "connect"],
+      "args": ["--yes", "--package", "<gateway launcher URL>", "veilway-launcher", "connect"],
       "env": {
         "VEILWAY_URL": "https://gateway.example.com",
         "VEILWAY_USER_ID": "<account UUID from the console>"
@@ -35,11 +36,35 @@ Select your operating system on the console's MCP page. The Windows JSON runs
 different installation with its own P-256 key.
 A private identity file is never a shareable MCP configuration.
 
+## Updates
+
+Replace an older MCP configuration that points directly to a digest-specific
+Agent package with the launcher configuration once. The launcher reuses the
+existing device identity and runs the locally selected Agent package.
+
+The Agent checks for updates on MCP startup and every five minutes. Update
+notices appear in MCP logs on clients that display them. `veilway_status`
+reports the available release and its digest. Run the launcher from a terminal
+with the same gateway URL and state directory as the MCP configuration:
+
+```sh
+VEILWAY_URL=https://gateway.example.com npx --yes --package '<launcher URL>' veilway-launcher update '<release digest>'
+```
+
+Use the launcher URL from the console. On PowerShell, set `$env:VEILWAY_URL`
+before running `npx`. Restart the MCP connection to use the selected release.
+Current calls and SSH tunnels can continue until you restart. If the new
+release fails to initialize, run the same launcher command with `rollback`
+in place of `update '<release digest>'` and restart the MCP connection again.
+Rollback selects the most recent release that initialized MCP successfully.
+If the gateway no longer serves the launcher URL in an older configuration,
+copy the current configuration from the console.
+
 ## Commands
 
 - `veilway connect` (also the default): MCP stdio. Initialization does not wait
   for login. First startup opens the pairing browser automatically;
-  `veilway.status` shows the current state. An explicit `veilway.login` reopens a
+  `veilway_status` shows the current state. An explicit `veilway_login` reopens a
   pending request or starts a fresh pairing after device revocation or expiry.
 - `veilway login`: open the system browser with the pairing code already filled in,
   then wait for approval. Sign in to the console if necessary; sign-in returns
@@ -52,6 +77,14 @@ A private identity file is never a shareable MCP configuration.
   Manage all registered computers in the console's Devices page.
 - `veilway logout`: clear the local identity. The gateway device remains registered
   until explicitly revoked in the console.
+- `veilway tty <attach|exec|revoke> --tty-config <path>`: coordinate a local
+  persistent elevated SSH PTY session bound to an open SSH tunnel (`parameters.tty_config_path`).
+  `exec` probes the session's `sudo` ticket, opens a visible local terminal window
+  once for human password entry when needed, and reuses that same remote PTY across
+  subsequent `sudo` commands; closing the window, pressing `Ctrl+D` while idle, or
+  running `revoke` immediately runs `sudo -k` and terminates the elevated PTY.
+  Set `VEILWAY_OPEN_TERMINAL=0` in headless environments to use the returned manual
+  `tty attach` command instead.
 
 `VEILWAY_CLIENT_TYPE` is optional display metadata that the client can set in its
 environment. It defaults to `mcp`. Authorization uses the account and device
@@ -115,8 +148,8 @@ It removes its gateway, devices and data when it exits.
 
 在个人作用域新建应用、绑定凭据并执行连接检查。已配对设备运行
 `veilway tunnel <application-id>` 打开回环端口。使用共享来源时添加
-`--share <share-id>`，也可通过 `veilway.tunnel.open` 的 `share_id` 参数指定。
-MCP 返回的 `handle` 可交给同一进程的 `veilway.tunnel.close`。
+`--share <share-id>`，也可通过 `veilway_tunnel_open` 的 `share_id` 参数指定。
+MCP 返回的 `handle` 可交给同一进程的 `veilway_tunnel_close`。
 
 每个监听器有独立的临时客户端凭据。SSH 继续使用 `parameters.ssh_config_path`，
 其他协议使用 `parameters.client_config_path`。CLI 启动时也会打印配置路径。
@@ -124,7 +157,7 @@ MCP 返回的 `handle` 可交给同一进程的 `veilway.tunnel.close`。
 并把本机明文回环链路限制在可信环境中。升级后需同时使用支持本机鉴权的网关和 Agent。
 
 连接失败时，终端的 stderr 会显示网关可提供的原因及请求或连接编号。使用 MCP 时，可调用
-`veilway.tunnel.list` 查看当前进程中每个隧道最近一次失败的 `last_failure`，用其中的
+`veilway_tunnel_list` 查看当前进程中每个隧道最近一次失败的 `last_failure`，用其中的
 `connection_id` 在有权限的控制台查看连接记录。意外断网时客户端只能报告传输中断。
 HTTP 客户端可从网关错误响应读取 `error.request_id` 和 `error.details.connection_id`。
 
@@ -146,6 +179,13 @@ ssh -F <ssh_config_path> -t -p <port> veilway@127.0.0.1
 ```
 
 普通账户可以在本机终端按目标机的 sudo 策略输入密码。连接保留终端尺寸变更、数据、EOF、信号和退出结果。
+当 Agent 需要连续执行多步需要密码的 `sudo` 操作时，保持当前隧道开启，先通过普通非交互 `ssh` 将多行配置或脚本写入远端私有目录（如 `~/.veilway-staging/`，目录 `0700`、脚本 `0600`），再调用随隧道返回的本地持久 TTY 入口：
+
+```sh
+node '<tty_cli_entry>' tty exec --tty-config '<tty_config_path>' -- 'sudo /bin/bash ~/.veilway-staging/<task>.sh'
+```
+
+首次需要密码时会自动拉起本机可见终端窗口（或通过 `tty attach --tty-config '<tty_config_path>'` 手动接入）供用户输入一次 `sudo` 密码；密码直接经本地终端无回显发往远端 PTY，不经过模型上下文或日志。同一持久 PTY 会话内的后续 `sudo` 步骤会自动复用远端 `sudo` 票据，并在可见终端中实时显示输出（运行中按 `Ctrl+C` 可中断当前命令；空闲时按 `Ctrl+D`、关闭终端窗口、执行 `tty revoke` 或关闭隧道均会立即执行 `sudo -k` 并结束提权会话）。
 交互 shell 和 SFTP 使用连接的空闲期限、会话期限和流量背压。应用可启用命令输出字节透传供使用 exec 传输二进制协议的客户端使用。
 应用开启本地端口转发后，可使用 OpenSSH 的 `-L`、`-D`、`-W`，实际连接由目标 sshd 建立。
 撤权、超时、取消和超出每流输出上限时，网关结束连接并尽力向运行中的上游命令发送 TERM。
@@ -160,7 +200,7 @@ ssh -F <ssh_config_path> -t -p <port> veilway@127.0.0.1
 mysql --defaults-file='<client_config_path>' --protocol=TCP --ssl-mode=DISABLED
 ```
 
-所有者可在控制台将 MySQL 应用共享到多个空间。成员的已有设备会在 `applications.list` 中发现同一应用及其 `connection_sources`。共享空间应用卡会展示带来源的命令 `veilway tunnel <application-id> --share <share-id>`。个人来源直接使用应用 ID。连接记录同时保存实际执行用户、设备、资源所有者和所选来源。
+所有者可在控制台将 MySQL 应用共享到多个空间。成员的已有设备会在 `applications_list` 中发现同一应用及其 `connection_sources`。共享空间应用卡会展示带来源的命令 `veilway tunnel <application-id> --share <share-id>`。个人来源直接使用应用 ID。连接记录同时保存实际执行用户、设备、资源所有者和所选来源。
 
 网关通过 MySQL 的 `caching_sha2_password` 挑战验证本机客户端。业务数据在本机段仍走回环，跨机器经 WSS 到网关。网关使用独立的上游 TLS 和数据库凭据。用完按 Ctrl+C 关闭。
 

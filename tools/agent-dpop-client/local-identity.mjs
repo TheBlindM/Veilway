@@ -191,7 +191,7 @@ export function identityStore(
         continue;
       }
       try {
-        return await action({ read, write });
+        return await action({ read, write, directory });
       } finally {
         await new Promise((done) => lock.close(done));
       }
@@ -213,6 +213,10 @@ export function identityStore(
   return {
     locked,
     fresh,
+    async inspect(action) {
+      await ensure();
+      return action(directory);
+    },
     async snapshot() {
       await ensure();
       return read();

@@ -3,23 +3,11 @@ import { hostname } from "node:os";
 import { publicJwk, requestWithDpop } from "./client.mjs";
 import { identityStore } from "./local-identity.mjs";
 import { openPairingBrowser } from "./browser-login.mjs";
+import { gatewayOrigin, resolveGatewayCa } from "./runtime-update.mjs";
 
 export function publicSettings(env = process.env) {
-  const url = new URL(env.VEILWAY_URL || "");
-  const loopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(
-    url.hostname,
-  );
-  if (
-    (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
-    url.username ||
-    url.password ||
-    url.pathname !== "/" ||
-    url.search ||
-    url.hash
-  )
-    throw new Error(
-      "VEILWAY_URL must be an HTTPS gateway origin (loopback HTTP is allowed for development).",
-    );
+  const origin = gatewayOrigin(env.VEILWAY_URL);
+  const ca = resolveGatewayCa(env);
   const userId = env.VEILWAY_USER_ID;
   if (userId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(userId)) throw new Error("VEILWAY_USER_ID must be the account ID exported by the console.");
   const workspace = userId ? undefined : env.VEILWAY_WORKSPACE;
@@ -27,7 +15,8 @@ export function publicSettings(env = process.env) {
     throw new Error("Copy the Veilway configuration from the console.");
   return {
     ...(userId ? { userId } : {}),
-    origin: url.origin,
+    ...(ca ? { ca } : {}),
+    origin,
     workspace,
     clientType: env.VEILWAY_CLIENT_TYPE || "mcp",
   };
@@ -39,6 +28,7 @@ export function createAuthManager(settings) {
   const wire = (profile) => ({
     publicOrigin: settings.origin,
     privateKey: createPrivateKey(profile.private_key),
+    ...(settings.ca ? { ca: settings.ca } : {}),
     nonceCache,
     signal: controller.signal,
   });

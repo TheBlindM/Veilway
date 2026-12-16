@@ -76,8 +76,11 @@ test("an unregistered MCP host initializes and sees login tools without waiting 
   );
   assert.deepEqual(
     replies.find((v) => v.id === 2).result.tools.map((t) => t.name),
-    ["veilway.status", "veilway.login"],
+    ["veilway_status", "veilway_login"],
   );
+  for (const tool of replies.find((v) => v.id === 2).result.tools) {
+    assert.match(tool.name, /^[a-zA-Z0-9_-]{1,64}$/);
+  }
   assert.ok(!/PRIVATE KEY|vwd_|vwk_|vwe_/.test(result.stdout + result.stderr));
 });
 
@@ -151,9 +154,10 @@ for (const [phase, status] of [
       });
     }
 
+    assert.equal((await mcp("veilway_status"))[0].status, status);
     assert.equal((await mcp("veilway.status"))[0].status, status);
     assert.deepEqual(registrations, []);
-    const [first, repeated, pending] = await mcp("veilway.login", "veilway.login", "veilway.status");
+    const [first, repeated, pending] = await mcp("veilway_login", "veilway_login", "veilway_status");
     for (const reply of [first, repeated, pending]) {
       assert.equal(reply.status, "ENROLLMENT_PENDING");
       assert.equal(reply.verification_uri_complete, origin + "/device#code=ABCD-EFGH");
@@ -165,7 +169,7 @@ for (const [phase, status] of [
     approved = true;
     const login = await run(["login"], env);
     assert.equal(login.code, 0, login.stderr);
-    assert.equal((await mcp("veilway.status"))[0].installation_id, nextDevice.id);
+    assert.equal((await mcp("veilway_status"))[0].installation_id, nextDevice.id);
     assert.equal(registrations.length, 1);
   });
 }
@@ -218,4 +222,136 @@ test("two Veilway accounts on one OS account do not inherit each other's device 
   await first.locked(async ({write}) => write(first.fresh()));
   assert.equal(Boolean(await second.snapshot()), false);
   assert.equal((await first.snapshot()).phase, "pending");
+});
+
+test("device MCP exposes underscore tool names, deduplicates remote tools, and maps calls back to canonical names", async (t) => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { runDeviceStdio } = await import("../stdio.mjs");
+  const { spawn } = await import("node:child_process");
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const installationId = randomUUID();
+  const calledNames = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/auth/token") {
+      response.end(JSON.stringify({
+        installation_id: installationId,
+        runtime_session_id: randomUUID(),
+        token_type: "DPoP",
+        session_token: "fixture.jwt.token",
+        audience: "fixture",
+        expires_at: new Date(Date.now() + 300000).toISOString(),
+      }));
+      return;
+    }
+    if (body.method === "initialize") {
+      response.setHeader("mcp-session-id", "proto-1");
+      response.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } },
+      }));
+      return;
+    }
+    if (!Object.hasOwn(body, "id")) {
+      response.writeHead(202).end();
+      return;
+    }
+    if (body.method === "tools/list") {
+      response.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: {
+          tools: [
+            { name: "applications.list", description: "List apps", inputSchema: { type: "object" } },
+            { name: "applications.list", description: "Duplicate", inputSchema: { type: "object" } },
+            { name: "applications.describe", description: "Describe app", inputSchema: { type: "object" } },
+          ],
+        },
+      }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      calledNames.push(body.params.name);
+      response.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { content: [{ type: "text", text: JSON.stringify({ called: body.params.name }) }] },
+      }));
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await new Promise((done) => server.once("listening", done));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((done) => server.close(done));
+  });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const keyPem = privateKey.export({ format: "pem", type: "pkcs8" });
+  const stdioUrl = new URL("../stdio.mjs", import.meta.url).href;
+  const driver = `
+    import { createPrivateKey } from "node:crypto";
+    import { runDeviceStdio } from ${JSON.stringify(stdioUrl)};
+    const privateKey = createPrivateKey(${JSON.stringify(keyPem)});
+    await runDeviceStdio({
+      status: async () => ({ status: "ENROLLED", installation_id: ${JSON.stringify(installationId)} }),
+      context: async () => ({
+        config: { publicOrigin: ${JSON.stringify(origin)}, installationId: ${JSON.stringify(installationId)}, privateKey },
+        grant: {},
+      }),
+      invalidate: async () => {},
+      close() {},
+    });
+  `;
+  const runSession = (messages) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", driver], { stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(messages.map((m) => JSON.stringify(m) + "\n").join(""));
+  });
+
+  // Session 1: tools/list then call normalized & legacy names
+  const s1 = await runSession([
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "applications_list", arguments: {} } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "applications.describe", arguments: {} } },
+  ]);
+  assert.equal(s1.code, 0, s1.stderr);
+  const replies1 = s1.stdout.trim().split("\n").map(JSON.parse);
+  const listed = replies1.find((r) => r.id === 2).result.tools.map((tool) => tool.name);
+  assert.deepEqual(listed, [
+    "veilway_status",
+    "veilway_login",
+    "veilway_tunnel_open",
+    "veilway_tunnel_list",
+    "veilway_tunnel_close",
+    "applications_list",
+    "applications_describe",
+  ]);
+  for (const name of listed) {
+    assert.match(`mcp_veilway_${name}`, /^[a-zA-Z0-9_-]{1,64}$/);
+  }
+  assert.equal(JSON.parse(replies1.find((r) => r.id === 3).result.content[0].text).called, "applications.list");
+  assert.equal(JSON.parse(replies1.find((r) => r.id === 4).result.content[0].text).called, "applications.describe");
+
+  // Session 2: call applications_list directly without prior tools/list
+  const s2 = await runSession([
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "applications_list", arguments: {} } },
+  ]);
+  assert.equal(s2.code, 0, s2.stderr);
+  const replies2 = s2.stdout.trim().split("\n").map(JSON.parse);
+  assert.equal(JSON.parse(replies2.find((r) => r.id === 2).result.content[0].text).called, "applications.list");
+  assert.deepEqual(calledNames, ["applications.list", "applications.describe", "applications.list"]);
+  void runDeviceStdio;
 });

@@ -50,9 +50,9 @@ async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
         assert.equal(req.headers['mcp-session-id'], 'protocol-session');
         assert.equal(req.headers['mcp-protocol-version'], '2025-06-18');
         if (!Object.hasOwn(message, 'id')) { res.writeHead(202); res.end(); return; }
-        if (message.method === 'tools/list') result = { tools: [{ name: 'test.read', description: 'Read a test value', inputSchema: { type: 'object' } }] };
+        if (message.method === 'tools/list') result = { tools: [{ name: 'test.read', description: 'Read a test value', inputSchema: { type: 'object' } }, { name: 'test.read', description: 'Duplicate entry', inputSchema: { type: 'object' } }] };
         else if (denyCall) { res.writeHead(403); res.end(); return; }
-        else result = { content: [{ type: 'text', text: 'value-from-upstream' }], isError: false };
+        else { assert.equal(message.params.name, 'test.read'); result = { content: [{ type: 'text', text: 'value-from-upstream' }], isError: false }; }
       }
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
@@ -74,7 +74,7 @@ async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-host', version: '1' } } },
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 2, method: 'tools/list' },
-    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'test.read', arguments: {} } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'test_read', arguments: {} } },
   ];
   child.stdin.end(messages.map((message) => JSON.stringify(message)).join('\n') + '\n');
   assert.equal(await completed, 0, stderr);
@@ -82,7 +82,7 @@ async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
   const replies = stdout.trim().split('\n').map(JSON.parse);
   assert.deepEqual(replies.map((reply) => reply.id), [1, 2, 3]);
   assert.equal(replies[0].result.capabilities.tools.listChanged, false);
-  assert.equal(replies[1].result.tools[0].name, 'test.read');
+  assert.deepEqual(replies[1].result.tools.map((tool) => tool.name), ['test_read']);
   if (denyCall) assert.equal(replies[2].error.code, -32001);
   else assert.equal(replies[2].result.content[0].text, 'value-from-upstream');
   assert.equal(exchangeCount, expireFirst ? 2 : 1);

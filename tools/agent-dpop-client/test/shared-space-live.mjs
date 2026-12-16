@@ -208,7 +208,7 @@ try {
   await request(outsider, `${team}/applications`, 'GET', undefined, 403);
   check('joining, role promotion, owner-only controls and outsider isolation');
   const earlyDevice = await pair(owner, 'before-applications');
-  assert.equal(value(await earlyDevice.client.call('applications.list')).applications.length, 0);
+  assert.equal(value(await earlyDevice.client.call('applications_list')).applications.length, 0);
   const credential = (await request(owner, `/workspaces/${owner.personal}/credentials`, 'POST', { name: 'qa-api-key', kind: 'token', data: { secret: upstreamSecret } }, 201)).body;
   const config = { scheme: 'https', host: upstreamHost, port: upstreamPort, tls_ca_pem: tlsCa,
     allowed_path_prefix: '/qa', allowed_methods: 'GET,POST', allowed_headers: 'content-type',
@@ -225,7 +225,7 @@ try {
   const listed = (await request(member, `${team}/applications`)).body;
   assert.equal(listed.find(a => a.id === app.id).name, 'QA state API');
   assert.ok(!JSON.stringify(listed).includes(upstreamSecret));
-  assert.ok(value(await earlyDevice.client.call('applications.list')).applications.some(a => a.id === app.id));
+  assert.ok(value(await earlyDevice.client.call('applications_list')).applications.some(a => a.id === app.id));
   check('existing devices discover an app shared into two spaces');
   async function pair(a, profile = a.username) {
     const env = { PATH: process.env.PATH, VEILWAY_URL: origin, VEILWAY_USER_ID: a.user.id, VEILWAY_STATE_DIR: join(directory, profile), VEILWAY_OPEN_BROWSER: '0', VEILWAY_CLIENT_TYPE: 'shared-space-qa' };
@@ -244,13 +244,13 @@ try {
   const memberApp = (await request(member, `/workspaces/${member.personal}/applications`, 'POST', { ...newApplication,
     credential_bindings: { primary: `cred_${memberCredential.id}` } }, 201)).body;
   await request(member, `/workspaces/${member.personal}/applications/${memberApp.id}/check`, 'POST', {});
-  const appList = value(await memberDevice.client.call('applications.list')).applications;
+  const appList = value(await memberDevice.client.call('applications_list')).applications;
   assert.deepEqual(appList.map(a => a.id).sort(), [app.id, memberApp.id].sort());
   assert.deepEqual(appList.find(a => a.id === app.id).connection_sources.map(s => s.share_id).sort(),
     [firstShare.id, secondShare.id].sort());
   assert.equal(appList.find(a => a.id === memberApp.id).connection_sources[0].kind, 'personal');
 
-  const open = (client, applicationId, shareId) => client.call('veilway.tunnel.open',
+  const open = (client, applicationId, shareId) => client.call('veilway_tunnel_open',
     { application_id: applicationId, ...(shareId ? { share_id: shareId } : {}) });
   async function tunnelAuthorization(tunnel) {
     const config = await readFile(tunnel.parameters.client_config_path, 'utf8');
@@ -264,7 +264,7 @@ try {
         ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
       assert.equal(response.status, 200);
       return await response.json();
-    } finally { value(await client.call('veilway.tunnel.close', { handle: tunnel.handle })); }
+    } finally { value(await client.call('veilway_tunnel_close', { handle: tunnel.handle })); }
   }
   const expected = `live-${randomBytes(16).toString('hex')}`;
   assert.deepEqual(await invoke(memberDevice.client, app.id, firstShare.id, { value: expected }), { value: expected });
@@ -273,7 +273,7 @@ try {
   check('three paired MCP clients can use explicit personal and shared paths to the same upstream');
 
   const selfDevice = await pair(member, 'self-revocation');
-  const selfStatus = value(await selfDevice.client.call('veilway.status'));
+  const selfStatus = value(await selfDevice.client.call('veilway_status'));
   await request(editor, `/workspaces/${member.personal}/installations/${selfStatus.installation_id}/revoke`, 'POST', {}, 403);
   await request(member, `/workspaces/${member.personal}/installations/${selfStatus.installation_id}/revoke`, 'POST', {});
   denied(await open(selfDevice.client, app.id, firstShare.id));
@@ -301,7 +301,7 @@ try {
     });
     assert.equal(crossListener.status, 401);
   } finally {
-    value(await memberDevice.client.call('veilway.tunnel.close', { handle: secondListener.handle }));
+    value(await memberDevice.client.call('veilway_tunnel_close', { handle: secondListener.handle }));
   }
   assert.equal(upstreamRequests, beforeUnauthorized);
   check('HTTP rejects missing, incorrect and cross-listener credentials before sending upstream requests');
@@ -328,7 +328,7 @@ try {
   await activeClosed;
   let observedFailure;
   await until(async () => {
-    observedFailure = value(await memberDevice.client.call('veilway.tunnel.list'))
+    observedFailure = value(await memberDevice.client.call('veilway_tunnel_list'))
       .tunnels.find(tunnel => tunnel.handle === observed.handle)?.last_failure;
     return observedFailure?.code === 'access_revoked';
   }, 5000);
@@ -336,7 +336,7 @@ try {
   await until(async () => (await request(owner, `${team}/connection-sessions`)).body.some(
     row => row.context.connection.id === observedFailure.connection_id && row.close_reason === 'access_revoked'
   ), 5000);
-  value(await memberDevice.client.call('veilway.tunnel.close', { handle: observed.handle }));
+  value(await memberDevice.client.call('veilway_tunnel_close', { handle: observed.handle }));
   check('native HTTP preserves upstream status and exposes gateway errors and revoked connection diagnostics');
   denied(await open(memberDevice.client, app.id, firstShare.id));
   assert.deepEqual(await invoke(memberDevice.client, app.id, secondShare.id), { value: expected });

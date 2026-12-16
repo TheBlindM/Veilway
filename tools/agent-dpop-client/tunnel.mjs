@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { once } from "node:events";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -9,12 +10,16 @@ import { createServer } from "node:net";
 import WebSocket from "ws";
 import { createProof, diagnosticId, gatewayError, gatewayFailure, requestSession, requestWithDpop } from "./client.mjs";
 import { windowsAcl } from "./local-identity.mjs";
+import { createSshTtyBroker } from "./ssh-tty.mjs";
+
+const CLI_ENTRY_PATH = fileURLToPath(new URL("./agent.mjs", import.meta.url));
 
 const MAX_DATA = 16 * 1024;
 const MAX_CLIENTS = 64;
 const MAX_REJECTION_BYTES = 8 * 1024;
-// The gateway gives its bounded native bridge up to one second to drain.
+// The bridge can drain for one second, and SSH can take three more to clean up.
 const GATEWAY_CLOSE_GRACE_MS = 1500;
+const SSH_CLOSE_GRACE_MS = 4500;
 
 async function upgradeRejection(response) {
   const deadline = setTimeout(() => response.destroy(), 1000);
@@ -63,13 +68,15 @@ function upgrade(url, config, token, nonce, signal, identity) {
     });
     socket.on("error", reject);
     let connectionId;
+    let sshRenewal;
     socket.once("upgrade", (response) => {
       connectionId = diagnosticId(response.headers["veilway-connection-id"]);
+      sshRenewal = response.headers["veilway-ssh-renewal"] === "1";
       socket.pause();
     });
     socket.once("open", () => {
       socket.pause();
-      resolve({ socket, connectionId });
+      resolve({ socket, connectionId, sshRenewal });
     });
     socket.once("unexpected-response", (_request, response) => {
       const challenge = response.headers["dpop-nonce"];
@@ -128,6 +135,7 @@ const CLOSE_FAILURES = Object.freeze({
   ssh_authentication_failed: "SSH authentication with the gateway failed",
   ssh_upstream_failed: "SSH connection to the upstream failed",
   ssh_channel_open_failed: "Upstream SSH channel could not be opened",
+  ssh_exec_timeout: "SSH command execution time limit reached",
   upstream_resolution_failed: "Upstream address could not be resolved",
   upstream_connect_failed: "Upstream connection failed",
   upstream_proxy_failed: "Outbound proxy connection failed",
@@ -154,8 +162,66 @@ function closeFailure(status, reason, connectionId, downstreamEof) {
   };
 }
 
+async function issueTunnelSession(config) {
+  const started = performance.now();
+  const session = await requestSession(config, {});
+  const seconds = session.expires_in;
+  const expiresAt = Number.isSafeInteger(seconds) && seconds > 0
+    ? started + seconds * 1000 : undefined;
+  return { session, expiresAt };
+}
+
+function renewSshAuthorization(config, result, url, expiresAt, onIssued) {
+  const ws = result.socket;
+  const path = `${url.pathname}/${result.connectionId}/renew`;
+  const stopping = new AbortController();
+  let timer;
+  let candidate;
+  const schedule = (delay) => {
+    if (!stopping.signal.aborted) {
+      timer = setTimeout(renew, delay);
+      timer.unref();
+    }
+  };
+  const scheduleBeforeExpiry = () => {
+    const remaining = expiresAt - performance.now();
+    if (remaining > 0) schedule(Math.max(1000, remaining - Math.min(30000, remaining / 2)));
+  };
+  async function renew() {
+    if (stopping.signal.aborted || performance.now() >= (candidate?.expiresAt ?? expiresAt)) return;
+    const signal = AbortSignal.any([stopping.signal, AbortSignal.timeout(10000)]);
+    const attempt = { ...config, signal };
+    try {
+      if (!candidate) {
+        const next = await issueTunnelSession(attempt);
+        if (!next.expiresAt || next.session.runtime_session_id !== config.runtimeSessionId)
+          throw new Error("Invalid SSH session renewal");
+        candidate = next;
+        onIssued(candidate.session);
+      }
+      await requestWithDpop(attempt, {
+        method: "POST", path, accessToken: candidate.session.session_token,
+      });
+      expiresAt = candidate.expiresAt;
+      candidate = undefined;
+      scheduleBeforeExpiry();
+    } catch {
+      // The gateway may have accepted this grant even when the response was lost.
+      if ((candidate?.expiresAt ?? expiresAt) - performance.now() > 3000) schedule(3000);
+    }
+  }
+  ws.once("close", () => {
+    stopping.abort();
+    clearTimeout(timer);
+  });
+  scheduleBeforeExpiry();
+}
+
 async function relay(client, config, id, share, signal, identity, reportFailure) {
-  const session = await requestSession({ ...config, signal, nonceCache: {} }, {});
+  const sshPublicKey = identity.publicKey;
+  const sessionConfig = { ...config, runtimeSessionId: undefined, signal, nonceCache: {} };
+  const issued = await issueTunnelSession(sessionConfig);
+  let session = issued.session;
   if (client.destroyed) {
     await closeRuntime(config, session);
     return;
@@ -176,6 +242,9 @@ async function relay(client, config, id, share, signal, identity, reportFailure)
   let closeGrace;
   client.off("close", endSession);
   ws.once("close", endSession);
+  if (sshPublicKey && result.connectionId && result.sshRenewal && issued.expiresAt) {
+    renewSshAuthorization(sessionConfig, result, url, issued.expiresAt, (updated) => { session = updated; });
+  }
   const kill = () => { ws.terminate(); client.destroy(); };
   client.once("close", () => {
     if (client.readableEnded && client.writableFinished) {
@@ -184,7 +253,9 @@ async function relay(client, config, id, share, signal, identity, reportFailure)
         if (downstreamEof && result.connectionId) {
           // A native client may finish immediately after EOF. Leave enough time
           // for the gateway's control close to arrive before ending the session.
-          closeGrace = setTimeout(() => ws.terminate(), GATEWAY_CLOSE_GRACE_MS);
+          closeGrace = setTimeout(
+            () => ws.terminate(), sshPublicKey ? SSH_CLOSE_GRACE_MS : GATEWAY_CLOSE_GRACE_MS,
+          );
           closeGrace.unref();
         } else {
           ws.close();
@@ -265,6 +336,7 @@ async function sshIdentity(hostKey) {
   const directory = await mkdtemp(join(tmpdir(), "veilway-ssh-"));
   const dispose = () => rm(directory, { recursive: true, force: true });
   try {
+    if (process.platform === "win32") await windowsAcl(directory, true);
     const identity = join(directory, "identity");
     const config = join(directory, "ssh_config");
     const knownHosts = join(directory, "known_hosts");
@@ -294,7 +366,7 @@ async function sshIdentity(hostKey) {
       "  ForwardAgent no",
       "",
     ].join("\n"), { mode: 0o600, flag: "wx" });
-    return { publicKey, config, dispose };
+    return { publicKey, config, directory, dispose };
   } catch (error) {
     await dispose();
     throw error;
@@ -389,26 +461,51 @@ export async function openTunnel(auth, id, share) {
       client.destroy();
     });
   });
+  let ttyBroker;
   try {
     listener.listen(0, "127.0.0.1");
     await once(listener, "listening");
     await identity.configure?.(listener.address().port);
+    if (isSsh) {
+      ttyBroker = await createSshTtyBroker({
+        directory: identity.directory,
+        sshConfigPath: identity.config,
+        port: listener.address().port,
+        applicationId: metadata.application_id,
+        cliEntryPath: CLI_ENTRY_PATH,
+      });
+    }
   } catch (error) {
+    await ttyBroker?.close().catch(() => {});
     listener.close();
     for (const client of clients) client.destroy();
     await identity.dispose();
     throw error;
   }
-  const finished = once(listener, "close").then(() => identity.dispose());
+  const listenerClosed = once(listener, "close");
   let stopping = false;
+  let closingPromise;
   const close = () => {
     if (!stopping) {
       stopping = true;
-      listener.close();
-      for (const client of clients) client.destroy();
+      closingPromise = (async () => {
+        await ttyBroker?.close().catch(() => {});
+        listener.close();
+        for (const client of clients) client.destroy();
+        await listenerClosed;
+        await identity.dispose();
+      })();
     }
-    return finished;
+    return closingPromise;
   };
+  const finished = listenerClosed.then(async () => {
+    if (closingPromise) {
+      await closingPromise;
+      return;
+    }
+    await ttyBroker?.close().catch(() => {});
+    await identity.dispose();
+  });
   const listenerId = randomUUID();
   const port = listener.address().port;
   return {
@@ -417,7 +514,14 @@ export async function openTunnel(auth, id, share) {
         handle: listenerId, application_id: metadata.application_id, source: metadata.source,
         protocol: metadata.protocol, host: "127.0.0.1", port,
         parameters: isSsh
-          ? { username: "veilway", ssh_config_path: identity.config }
+          ? {
+              username: "veilway",
+              ssh_config_path: identity.config,
+              ...(ttyBroker && {
+                tty_config_path: ttyBroker.configPath,
+                tty_cli_entry: CLI_ENTRY_PATH,
+              }),
+            }
           : { ...metadata.parameters, client_config_path: identity.config },
         ...(lastFailure && { last_failure: lastFailure }),
         ...(metadata.protocol === "http" ? { url: `http://127.0.0.1:${port}` } : {}), active_clients: clients.size, max_clients: MAX_CLIENTS,
@@ -469,7 +573,9 @@ export async function runTunnel(auth, id, share) {
   try {
     const { port, protocol, parameters } = tunnel.describe();
     if (protocol === "ssh") {
-      process.stdout.write(`SSH listening at 127.0.0.1:${port} (OpenSSH config: ${parameters.ssh_config_path})\n`);
+      process.stdout.write(
+        `SSH listening at 127.0.0.1:${port} (OpenSSH config: ${parameters.ssh_config_path}; TTY config: ${parameters.tty_config_path})\n`,
+      );
     } else {
       const description = { redis: "Redis", mysql: "MySQL", postgres: "PostgreSQL", http: "HTTP" }[protocol];
       const user = ["mysql","postgres"].includes(protocol) ? "user veilway, " : "";

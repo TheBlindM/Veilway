@@ -1,0 +1,10 @@
+{
+  "name": "@veilway/agent-launcher",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22" },
+  "bin": { "veilway-launcher": "launcher.mjs" },
+  "files": ["launcher.mjs", "local-identity.mjs", "runtime-update.mjs"]
+}

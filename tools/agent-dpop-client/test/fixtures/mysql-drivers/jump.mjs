@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { connect } from "node:net";
 import ssh2 from "ssh2";
 
-export async function withJump({ key, alternateHostKeys = [], targetPort, login, password, publicKey, exec, debug, interceptAuthentication }, run) {
+export async function withJump({ key, alternateHostKeys = [], targetPort, login, password, publicKey, exec, shell, debug, interceptAuthentication }, run) {
   const fingerprint = "SHA256:" + createHash("sha256").update(ssh2.utils.parseKey(key).getPublicSSH()).digest("base64").replace(/=+$/, "");
   const allowedKey = publicKey && ssh2.utils.parseKey(publicKey);
   const clients = new Set();
@@ -24,12 +24,16 @@ export async function withJump({ key, alternateHostKeys = [], targetPort, login,
         (!context.signature || allowedKey.verify(context.blob, context.signature, context.hashAlgo) === true)) context.accept();
       else context.reject(allowedKey ? ["password", "publickey"] : ["password"]);
     });
-    if (exec) {
+    if (exec || shell) {
       client.on("session", accept => {
         const session = accept();
-        session.on("exec", (accept, reject, request) => {
+        if (exec) session.on("exec", (accept, reject, request) => {
           exec(request.command, accept, reject, client);
         });
+        if (shell) {
+          session.on("pty", accept => accept());
+          session.on("shell", accept => shell(accept()));
+        }
       });
     }
     client.on("tcpip", (accept, reject, destination) => {

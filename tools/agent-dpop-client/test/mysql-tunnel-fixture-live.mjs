@@ -31,6 +31,8 @@ const children = new Map();
 const secret = randomBytes(24).toString("hex");
 const rand = () => randomBytes(32).toString("hex");
 const driverMatrix = process.env.VEILWAY_TEST_MYSQL_MATRIX === "1";
+const sshRenewal = process.env.VEILWAY_TEST_SSH_RENEWAL === "1";
+let verifySshShutdown;
 
 function fixtureDatabase(path, options) {
   const database = new DatabaseSync(path, options);
@@ -184,6 +186,7 @@ try {
     VEILWAY_MASTER_KEY: rand(), VEILWAY_PUBLIC_ORIGIN: origin, VEILWAY_AGENT_ISSUER: origin,
     VEILWAY_AGENT_AUDIENCE: origin, VEILWAY_AGENT_PUBLIC_BASE_URL: origin,
     VEILWAY_AGENT_KEYRING_PATH: keyring, RUST_LOG: "info,veilway_transport::mysql_tunnel=debug",
+    ...(sshRenewal && { VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES: "1" }),
     // The protocol matrix opens many short-lived sessions inside one nonce lifetime.
     VEILWAY_AGENT_DPOP_MAX_JKT_NONCES: "256",
   });
@@ -456,7 +459,7 @@ try {
       const listed = await requestWithDpop(memberConfig, {
         accessToken: session.session_token, method: "POST", path: "/mcp",
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-          params: { name: "applications.list", arguments: {} } }),
+          params: { name: "applications_list", arguments: {} } }),
       });
       const visible = JSON.parse(JSON.parse(listed.body.toString("utf8")).result.content[0].text).applications;
       const sameNames = visible.filter(item => item.name === app.name);
@@ -504,8 +507,8 @@ try {
         const adapter = await openMcp(memberEnv);
         const other = await openMcp(memberEnv);
         try {
-          assert.ok((await adapter.call("tools/list")).tools.some(tool => tool.name === "veilway.tunnel.open"));
-          const opened = await adapter.tool("veilway.tunnel.open", { application_id: sameName.id });
+          assert.ok((await adapter.call("tools/list")).tools.some(tool => tool.name === "veilway_tunnel_open"));
+          const opened = await adapter.tool("veilway_tunnel_open", { application_id: sameName.id });
           assert.equal(opened.host, "127.0.0.1");
           assert.equal(opened.parameters.password_required, true);
           assert.equal(opened.source.kind, "personal");
@@ -519,11 +522,11 @@ try {
           const a = await queryAtPort();
           const b = await queryAtPort();
           assert.notEqual(a, b);
-          assert.equal((await adapter.tool("veilway.tunnel.list")).tunnels[0].handle, opened.handle);
-          assert.equal((await other.tool("veilway.tunnel.close", { handle: opened.handle })).isError, true);
-          assert.equal((await adapter.tool("veilway.tunnel.close", { handle: opened.handle })).closed, true);
-          assert.deepEqual((await adapter.tool("veilway.tunnel.list")).tunnels, []);
-          const remaining = await adapter.tool("veilway.tunnel.open", { application_id: sameName.id });
+          assert.equal((await adapter.tool("veilway_tunnel_list")).tunnels[0].handle, opened.handle);
+          assert.equal((await other.tool("veilway_tunnel_close", { handle: opened.handle })).isError, true);
+          assert.equal((await adapter.tool("veilway_tunnel_close", { handle: opened.handle })).closed, true);
+          assert.deepEqual((await adapter.tool("veilway_tunnel_list")).tunnels, []);
+          const remaining = await adapter.tool("veilway_tunnel_open", { application_id: sameName.id });
           adapter.host.proc.stdin.end();
           assert.equal(await adapter.host.done, 0, adapter.host.output);
           const disconnected = connect(Number(remaining.port), "127.0.0.1");
@@ -651,8 +654,11 @@ try {
   if (process.env.VEILWAY_TEST_MYSQL_AUDIT === "1") {
     const auditStore = fixtureDatabase(storage);
     async function testAuditFailure(phase, expectedCode, status) {
-      auditStore.exec(`CREATE TRIGGER fixture_audit_failure BEFORE INSERT ON audit_events
-        WHEN NEW.connection_phase = '${phase}'
+      const condition = phase === "established"
+        ? "NEW.established_at IS NOT NULL AND OLD.established_at IS NULL"
+        : "NEW.ended_at IS NOT NULL AND OLD.ended_at IS NULL";
+      auditStore.exec(`CREATE TRIGGER fixture_audit_failure BEFORE UPDATE ON connection_sessions
+        WHEN ${condition}
         BEGIN SELECT RAISE(FAIL, 'fixture audit unavailable'); END`);
       try {
         await withTunnel(app.id, async (port, clientConfig) => {
@@ -1512,17 +1518,21 @@ try {
           const reply = await fetch(`http://127.0.0.1:${port}/allowed/ok`, { headers: { authorization: await localAuthorization(clientConfig) }, signal: AbortSignal.timeout(8000) });
           assert.equal(await reply.text(), "ok");
         });
-        const records = fixtureDatabase(storage, { readOnly: true });
-        try {
-          await until(() => {
-            const rows = records.prepare("SELECT context_json, status, bytes_out FROM audit_events WHERE tool_name = 'http.request'").all();
-            const requests = rows.map(row => ({ ...row, info: JSON.parse(row.context_json).connection.http_request }));
-            return requests.some(row => row.info?.status === 200 && row.status === "success" && row.bytes_out === large.length) &&
-              requests.some(row => row.status === "error" && row.info?.outcome === "credential_echo_blocked") &&
-              requests.some(row => row.status === "error" && row.info?.outcome === "response_incomplete") &&
-              requests.some(row => row.status === "error" && row.info?.outcome === "request_interrupted");
-          });
-        } finally { records.close(); }
+        await until(async () => {
+          const sessions = (await request(`${prefix}/connection-sessions?protocol=http&limit=50`, account)).body;
+          const allRequests = [];
+          for (const session of sessions) {
+            if (!session.activity_count) continue;
+            const page = (await request(`${prefix}/connection-sessions/${session.context.connection.id}/activities?limit=200`, account)).body;
+            for (const event of page.events || []) {
+              if (event.kind === "http_request") allRequests.push(event);
+            }
+          }
+          return allRequests.some(row => row.status === 200 && row.outcome === "completed" && row.bytes_out === large.length) &&
+            allRequests.some(row => row.outcome === "credential_echo_blocked") &&
+            allRequests.some(row => row.outcome === "response_incomplete") &&
+            allRequests.some(row => row.outcome === "request_interrupted");
+        });
         console.log("PASS: HTTP streaming with header, bearer and query, Basic mTLS, limits, status, revocation and request audit");
       }
       if (httpRouted) {
@@ -1571,10 +1581,12 @@ try {
       if (!["fixture-output", "fixture-wait", "fixture-redaction", "fixture-limit", "fixture-close", "fixture-drop", "fixture-long-idle"].includes(command)) return reject();
       const channel = accept();
       channel.on("error", () => {});
+      channel.stderr.on("error", () => {});
       if (command === "fixture-output") {
         let input = "";
         channel.on("data", chunk => { input += chunk; });
         channel.once("end", () => {
+          if (!channel.writable || !channel.stderr.writable) return;
           channel.write(input === "native input" ? "output" : "invalid input");
           channel.stderr.write("warning");
           channel.exit(7);
@@ -1612,6 +1624,15 @@ try {
     };
     const debug = line => {
       if (/Inbound: CHANNEL_REQUEST .*signal: TERM/.test(line)) remoteTerm = "TERM";
+    };
+    const shell = channel => {
+      channel.on("error", () => {});
+      channel.write("terminal ready\n");
+      channel.once("data", chunk => {
+        channel.write(`received: ${chunk}`);
+        channel.exit(0);
+        channel.end();
+      });
     };
     await withJump({ key, login, password, publicKey, targetPort: dbPort, exec, debug }, async hop => {
       async function application(name, fingerprint, code, mode = "password", credential = loginCredential, outbound = {}) {
@@ -1696,6 +1717,57 @@ try {
         const result = { stdout: "output", stderr: "warning", exitCode: 7 };
         assert.deepEqual(await runSsh(app), result);
         assert.deepEqual(await runSsh(keyApp), result);
+        await withJump({ key, login, password, targetPort: dbPort, exec, shell }, async shellTarget => {
+          const shortExec = await application("SSH with short command limit", shellTarget.host_key_sha256, 200,
+            "password", loginCredential, { target: shellTarget.endpoint, policySeconds: 1, limits: { max_connections: 1 } });
+          assert.equal((await runSsh(shortExec, "fixture-wait", "ssh_exec_timeout")).exitCode, 255);
+          await until(() => active === null, 5000);
+          const terminal = await openTunnel(auth, shortExec.id);
+          try {
+            const opened = terminal.describe();
+            const control = join(dir, "ssh-control");
+            const master = child("ssh", [
+              "-F", opened.parameters.ssh_config_path, "-M", "-S", control, "-tt",
+              "-p", String(opened.port), "veilway@127.0.0.1",
+            ], { PATH: process.env.PATH }, sshRenewal ? 85000 : 12000, "pipe");
+            try {
+              await until(() => master.output.includes("terminal ready"), 5000);
+              const sibling = invokeSsh(opened, "fixture-wait", ["-S", control]);
+              await until(() => active, 5000);
+              assert.equal((await sibling).exitCode, 255);
+              if (sshRenewal) {
+                const sessionPath = prefix + `/connection-sessions?application_id=${shortExec.id}`;
+                const connection = await until(async () => (await request(sessionPath, account)).body
+                  .find(item => item.established_at && !item.ended_at), 5000);
+                const otherRuntime = { ...(await auth.context()).config, runtimeSessionId: undefined };
+                const otherSession = await requestSession(otherRuntime, {});
+                try {
+                  await assert.rejects(requestWithDpop(otherRuntime, {
+                    method: "POST",
+                    path: `/api/v1/applications/${shortExec.id}/tunnel/${connection.context.connection.id}/renew`,
+                    accessToken: otherSession.session_token,
+                  }), error => error.status === 404);
+                } finally {
+                  await requestWithDpop(otherRuntime, {
+                    method: "POST",
+                    path: `/api/v1/runtime-sessions/${otherSession.runtime_session_id}/end`,
+                    accessToken: otherSession.session_token,
+                  });
+                }
+                await delay(62000); // Cross the original one-minute grant without unrelated traffic.
+              }
+              master.proc.stdin.end("after sibling command timeout\n");
+              assert.equal(await master.done, 0, master.output);
+              assert.match(master.output, /received: after sibling command timeout/);
+              if (sshRenewal) console.log("PASS: the same SSH shell survived grant expiry and rejected renewal from a different runtime");
+            } finally {
+              await stop(master);
+            }
+          } finally {
+            await terminal.close();
+          }
+          await until(() => active === null, 5000);
+        });
         assert.deepEqual(await runSsh(app, "fixture-redaction"), {
           stdout: "[REDACTED]", stderr: "[REDACTED]", exitCode: 0,
         });
@@ -1729,13 +1801,13 @@ try {
         const adapter = await openMcp(memberEnv);
         try {
           const tools = (await adapter.call("tools/list")).tools;
-          assert.ok(tools.some(tool => tool.name === "veilway.tunnel.open"));
-          assert.ok(!tools.some(tool => tool.name === "veilway.ssh.exec"));
-          const denied = await adapter.tool("veilway.tunnel.open", { application_id: app.id });
+          assert.ok(tools.some(tool => tool.name === "veilway_tunnel_open"));
+          assert.ok(!tools.some(tool => tool.name === "veilway.ssh.exec" || tool.name === "veilway_ssh_exec"));
+          const denied = await adapter.tool("veilway_tunnel_open", { application_id: app.id });
           assert.equal(denied.isError, true);
           const args = { application_id: app.id, share_id: share.id };
-          const opened = await adapter.tool("veilway.tunnel.open", args);
-          const other = await adapter.tool("veilway.tunnel.open", args);
+          const opened = await adapter.tool("veilway_tunnel_open", args);
+          const other = await adapter.tool("veilway_tunnel_open", args);
           assert.equal(opened.source.share_id, share.id);
           assert.equal(opened.protocol, "ssh");
           assert.deepEqual(await invokeSsh(opened, "fixture-output"), result);
@@ -1751,6 +1823,12 @@ try {
           assert.match(wrongHost.stderr, /Host key verification failed/);
           const pty = await invokeSsh(opened, "fixture-output", ["-tt"]);
           assert.match(pty.stderr, /PTY allocation request failed/i);
+          await until(async () => {
+            const { body: records } = await request(
+              `${sharedScope}/connection-sessions?application_id=${app.id}&source=shared`, member,
+            );
+            return records.length && records.every(record => record.ended_at);
+          }, 5000);
           const subsystem = await invokeSsh(opened, "sftp", ["-s"]);
           assert.equal(subsystem.exitCode, 255);
           assert.match(subsystem.stderr, /subsystem request failed/i);
@@ -1765,11 +1843,11 @@ try {
           await request(shares + "/" + share.id, { ...account, method: "DELETE", code: 204 });
           assert.equal((await sharedCommand).exitCode, 255);
           await until(() => active === null, 5000);
-          const revoked = await adapter.tool("veilway.tunnel.open", args);
+          const revoked = await adapter.tool("veilway_tunnel_open", args);
           assert.equal(revoked.isError, true);
-          assert.equal((await adapter.tool("veilway.tunnel.close", { handle: opened.handle })).closed, true);
+          assert.equal((await adapter.tool("veilway_tunnel_close", { handle: opened.handle })).closed, true);
           await assert.rejects(readFile(opened.parameters.ssh_config_path), { code: "ENOENT" });
-          assert.equal((await adapter.tool("veilway.tunnel.close", { handle: other.handle })).closed, true);
+          assert.equal((await adapter.tool("veilway_tunnel_close", { handle: other.handle })).closed, true);
         } finally {
           await stop(adapter.host);
         }
@@ -1820,7 +1898,7 @@ try {
                 const quiet = await application("SSH long idle through two jumps", hop.host_key_sha256,
                   200, "private_key", keyCredential, {
                     jumps: [first, jump], proxy: routeThrough(proxyPort),
-                    limits: { connect_timeout_seconds: 45, idle_timeout_seconds: 600, session_timeout_seconds: 600 },
+                    limits: { connect_timeout_seconds: 45 },
                     policySeconds: 600,
                   });
                 assert.deepEqual(await runSsh(quiet, "fixture-long-idle", undefined, 145000), {
@@ -1859,6 +1937,54 @@ try {
         await until(() => active === null, 5000);
         assert.equal(remoteTerm, "TERM");
         assert.ok(!gateway.output.includes(password) && !gateway.output.includes("fixture-output"));
+        if (process.env.VEILWAY_TEST_GATEWAY_SHUTDOWN === "1" && process.platform !== "win32") {
+          verifySshShutdown = () => withJump({ key, login, password, targetPort: dbPort, shell }, async target => {
+            const app = await application("SSH during gateway shutdown", target.host_key_sha256, 200, "password", loginCredential, {
+              target: target.endpoint, limits: { allow_tcp_forwarding: true },
+            });
+            const previousDir = process.env.VEILWAY_STATE_DIR;
+            process.env.VEILWAY_STATE_DIR = env.VEILWAY_STATE_DIR;
+            const auth = createAuthManager(publicSettings(env));
+            if (previousDir === undefined) delete process.env.VEILWAY_STATE_DIR;
+            else process.env.VEILWAY_STATE_DIR = previousDir;
+            const tunnel = await openTunnel(auth, app.id);
+            const opened = tunnel.describe();
+            const forward = await port();
+            const terminal = child("ssh", [
+              "-F", opened.parameters.ssh_config_path, "-tt", "-p", String(opened.port),
+              "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${forward}:127.0.0.1:${dbPort}`,
+              "veilway@127.0.0.1",
+            ], { PATH: process.env.PATH }, 20000, "pipe");
+            let forwarded;
+            try {
+              await until(() => terminal.output.includes("terminal ready"), 5000);
+              forwarded = connect(forward, "127.0.0.1");
+              forwarded.on("error", () => {});
+              await once(forwarded, "data");
+              const forwardClosed = once(forwarded, "close");
+              gateway.proc.kill("SIGTERM");
+              const [exit, sshExit] = await Promise.race([
+                Promise.all([gateway.done, terminal.done, forwardClosed]), delay(7000, [], { ref: false }),
+              ]);
+              assert.equal(exit, 0, "gateway must exit within the shutdown budget");
+              assert.equal(sshExit, 255, terminal.output);
+              const failure = await until(() => tunnel.describe().last_failure, 5000);
+              assert.equal(failure.code, "gateway_shutdown");
+              const database = fixtureDatabase(storage, { readOnly: true });
+              try {
+                const ends = database.prepare(`SELECT close_reason AS reason
+                  FROM connection_sessions WHERE id = ? AND ended_at IS NOT NULL`).all(failure.connection_id);
+                assert.deepEqual(ends.map(({ reason }) => reason), ["gateway_shutdown"]);
+              } finally { database.close(); }
+            } finally {
+              forwarded?.destroy();
+              await stop(terminal);
+              await tunnel.close();
+              auth.close();
+            }
+            console.log("PASS: SIGTERM drained an OpenSSH shell and its active TCP forwarding channel");
+          });
+        }
       } finally {
         auth.close();
         if (previousDir === undefined) delete process.env.VEILWAY_STATE_DIR;
@@ -1903,6 +2029,7 @@ try {
       }
     });
   }
+  await verifySshShutdown?.();
   assert.ok(!gateway.output.includes(secret));
   console.log("PASS: MySQL 8.4 over authenticated WSS, upstream TLS, real pairing, independent CLI sessions, handshake failure, early disconnect, and metadata without secrets");
 } catch (error) {

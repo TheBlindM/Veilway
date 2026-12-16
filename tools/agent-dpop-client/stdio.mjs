@@ -8,6 +8,35 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const LIMIT = 64 * 1024;
+const MCP_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const LEGACY_LOCAL_TOOL_NAMES = new Map([
+  ["veilway.status", "veilway_status"],
+  ["veilway.login", "veilway_login"],
+  ["veilway.update", "veilway_update"],
+  ["veilway.tunnel.open", "veilway_tunnel_open"],
+  ["veilway.tunnel.list", "veilway_tunnel_list"],
+  ["veilway.tunnel.close", "veilway_tunnel_close"],
+]);
+
+function exposeToolName(name) {
+  if (typeof name !== "string" || !name) return name;
+  if (MCP_TOOL_NAME_RE.test(name)) return name;
+  return name.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 64);
+}
+
+function normalizeRemoteTools(tools, remoteToolNames, seen = new Set()) {
+  const exposed = [];
+  for (const tool of tools) {
+    if (!tool || typeof tool.name !== "string") continue;
+    const name = exposeToolName(tool.name);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    remoteToolNames.set(name, tool.name);
+    exposed.push(name === tool.name ? tool : { ...tool, name });
+  }
+  return exposed;
+}
+
 const errorReply = (id, code, message) => ({
   jsonrpc: "2.0",
   id,
@@ -42,6 +71,8 @@ export async function runStdio(config, grant) {
     protocolVersion = "2025-06-18";
   let initialization,
     expiresAt = 0;
+  const remoteToolNames = new Map();
+  let remoteToolsLoaded = false;
 
   async function authenticate() {
     const session = await client.exchangeSession(grant);
@@ -113,6 +144,8 @@ export async function runStdio(config, grant) {
         await authenticate();
         protocolSession = undefined;
         initialized = false;
+        remoteToolNames.clear();
+        remoteToolsLoaded = false;
         const renewed = await forward({
           ...initialization,
           id: "veilway-reinitialize",
@@ -122,9 +155,51 @@ export async function runStdio(config, grant) {
         await forward({ jsonrpc: "2.0", method: "notifications/initialized" });
         if (message.method === "notifications/initialized") return;
       }
-      const reply = await forward(message);
+      let outbound = message;
+      if (
+        message.method === "tools/call" &&
+        typeof message.params?.name === "string"
+      ) {
+        const requestedName = message.params.name;
+        if (
+          !remoteToolNames.has(requestedName) &&
+          !remoteToolsLoaded &&
+          !requestedName.includes(".")
+        ) {
+          const listing = await forward({
+            jsonrpc: "2.0",
+            id: "veilway-tools-list",
+            method: "tools/list",
+            params: {},
+          });
+          if (Array.isArray(listing?.result?.tools)) {
+            remoteToolNames.clear();
+            normalizeRemoteTools(listing.result.tools, remoteToolNames);
+            remoteToolsLoaded = true;
+          }
+        }
+        const upstreamName = remoteToolNames.get(requestedName) ?? requestedName;
+        if (upstreamName !== requestedName) {
+          outbound = {
+            ...message,
+            params: { ...message.params, name: upstreamName },
+          };
+        }
+      }
+      const reply = await forward(outbound);
       if (message.method === "initialize" && reply?.result)
         initialization = message;
+      if (
+        message.method === "tools/list" &&
+        Array.isArray(reply?.result?.tools)
+      ) {
+        if (!message.params?.cursor) remoteToolNames.clear();
+        reply.result = {
+          ...reply.result,
+          tools: normalizeRemoteTools(reply.result.tools, remoteToolNames),
+        };
+        remoteToolsLoaded = true;
+      }
       if (request) {
         if (!reply || reply.jsonrpc !== "2.0" || reply.id !== message.id)
           throw new Error("Invalid upstream response");
@@ -172,10 +247,10 @@ if (
     process.exitCode = 1;
   });
 
-export async function runDeviceStdio(auth) {
+export async function runDeviceStdio(auth, updates) {
   const localTools = [
     {
-      name: "veilway.status",
+      name: "veilway_status",
       description:
         "Check device authorization status. No credentials are returned.",
       inputSchema: {
@@ -185,7 +260,7 @@ export async function runDeviceStdio(auth) {
       },
     },
     {
-      name: "veilway.login",
+      name: "veilway_login",
       description:
         "Open the browser for device approval, or request a new device if the previous one was revoked or expired. Sign in if needed and approve only the request you initiated. If no browser is available, use the returned URL or the terminal login command on the Veilway connection page.",
       inputSchema: {
@@ -198,22 +273,24 @@ export async function runDeviceStdio(auth) {
   const tunnels = manageTunnels(auth);
   const tunnelTools = [
     {
-      name: "veilway.tunnel.open",
-      description: "Open a local loopback listener for an application from applications.list. Pass share_id for a shared source. Use the returned private client configuration path with the native client.",
+      name: "veilway_tunnel_open",
+      description: "Open a local loopback listener for an application from applications_list. Pass share_id for a shared source. Use the returned private client configuration path with the native client. For SSH operations requiring an interactive sudo password, keep the tunnel open, stage multi-line scripts under ~/.veilway-staging/ via standard ssh, and run `node <parameters.tty_cli_entry> tty exec --tty-config <parameters.tty_config_path> -- <sudo command>` to prompt once in a local terminal and reuse the elevated TTY across steps.",
       inputSchema: { type: "object", additionalProperties: false, required: ["application_id"],
         properties: { application_id: { type: "string" }, share_id: { type: "string" } } },
     },
     {
-      name: "veilway.tunnel.list",
+      name: "veilway_tunnel_list",
       description: "List this MCP process's open tunnels, local client counts, and the last connection failure observed for each tunnel, when available.",
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
     {
-      name: "veilway.tunnel.close",
+      name: "veilway_tunnel_close",
       description: "Close a tunnel owned by this MCP process and disconnect its clients.",
       inputSchema: { type: "object", additionalProperties: false, required: ["handle"], properties: { handle: { type: "string" } } },
     },
   ];
+  const remoteToolNames = new Map();
+  let remoteToolsLoaded = false;
   let initialized = false,
     initialization,
     remote,
@@ -224,6 +301,28 @@ export async function runDeviceStdio(auth) {
     closed = false,
     background,
     lastInstallation;
+  const logLevels = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"];
+  let logLevel = "notice", updateScan, updateTimer, announced;
+  function checkUpdate() {
+    if (!updates) return;
+    updateScan ??= updates.check().then(notice => {
+      const marker = notice && `${notice.digest}:${notice.state}`;
+      if (!closed && updateTimer && marker && marker !== announced) {
+        const message = notice.state === "available"
+          ? `Veilway Agent ${notice.version} is available. Check veilway_status for the release digest and install it from a terminal.`
+          : `Veilway Agent ${notice.version} was installed. Restart the MCP connection to use it.`;
+        process.stderr.write(message + "\n");
+        if (logLevels.indexOf(logLevel) <= logLevels.indexOf("notice")) send({
+          jsonrpc: "2.0",
+          method: "notifications/message",
+          params: { level: "notice", logger: "veilway.update", data: { message, ...notice } },
+        });
+        announced = marker;
+      } else if (!marker) announced = undefined;
+      return notice;
+    }).catch(() => undefined).finally(() => { updateScan = undefined; });
+    return updateScan;
+  }
   const stop = new AbortController();
   const pause = () =>
     delay(1000, undefined, { signal: stop.signal }).catch(() => {});
@@ -263,6 +362,8 @@ export async function runDeviceStdio(auth) {
       remote = undefined;
       protocolSession = undefined;
       expiresAt = 0;
+      remoteToolNames.clear();
+      remoteToolsLoaded = false;
     }
     if (!remote) {
       remote = createSessionClient(context.config);
@@ -338,10 +439,23 @@ export async function runDeviceStdio(auth) {
           id: m.id,
           result: {
             protocolVersion,
-            capabilities: { tools: { listChanged: true } },
+            capabilities: { tools: { listChanged: true }, ...(updates && { logging: {} }) },
             serverInfo: { name: "Veilway", version: "0.3.0" },
+            instructions: [
+              ...(updates
+                ? [
+                    "Show Veilway Agent update notices to the user. Agent installation and rollback use the launcher in a terminal.",
+                  ]
+                : []),
+              "For SSH tunnels where sudo requires a password: keep the tunnel open, stage multi-line configs or scripts under ~/.veilway-staging/ (0700 dir, 0600 files) via non-interactive ssh, then invoke `node <parameters.tty_cli_entry> tty exec --tty-config <parameters.tty_config_path> -- <single-line sudo command>` so the user enters their sudo password once in a visible local terminal and subsequent sudo steps reuse that persistent TTY ticket. Run `tty revoke` (or close the tunnel) when privileged operations finish.",
+            ].join(" "),
           },
         });
+        if (updates) {
+          void updates.markStarted().catch(() => {
+            process.stderr.write("Veilway could not save the working Agent release for rollback.\n");
+          });
+        }
         pairing();
         return;
       }
@@ -353,6 +467,11 @@ export async function runDeviceStdio(auth) {
         return;
       }
       if (!request) {
+        if (updates && m.method === "notifications/initialized" && !updateTimer) {
+          updateTimer = setInterval(checkUpdate, 5 * 60 * 1000);
+          updateTimer.unref();
+          checkUpdate();
+        }
         // Cancellation shares the in-flight call's JWT and MCP session. Never
         // renew here: replacing its session would cancel a different context.
         if (
@@ -375,9 +494,30 @@ export async function runDeviceStdio(auth) {
         send({ jsonrpc: "2.0", id: m.id, result: {} });
         return;
       }
+      if (updates && m.method === "logging/setLevel") {
+        const level = m.params?.level;
+        if (!logLevels.includes(level)) {
+          send(errorReply(m.id, -32602, "Invalid log level."));
+        } else {
+          logLevel = level;
+          send({ jsonrpc: "2.0", id: m.id, result: {} });
+        }
+        return;
+      }
+      const requestedToolName =
+        m.method === "tools/call" ? m.params?.name : undefined;
+      const localToolName =
+        LEGACY_LOCAL_TOOL_NAMES.get(requestedToolName) ?? requestedToolName;
+      if (m.method === "tools/call" && localToolName === "veilway_update") {
+        send({ jsonrpc: "2.0", id: m.id, result: {
+          isError: true,
+          content: [{ type: "text", text: JSON.stringify({ message: "Install the release from a terminal using the Veilway launcher and the digest from veilway_status." }) }],
+        } });
+        return;
+      }
       if (
         m.method === "tools/call" &&
-        ["veilway.status", "veilway.login"].includes(m.params?.name)
+        ["veilway_status", "veilway_login"].includes(localToolName)
       ) {
         if (
           m.params.arguments &&
@@ -387,18 +527,19 @@ export async function runDeviceStdio(auth) {
         )
           throw new Error("Login tools take no arguments");
         const status =
-          m.params.name === "veilway.login"
+          localToolName === "veilway_login"
             ? await auth.login()
             : await auth.status();
+        const update = localToolName === "veilway_status" ? await checkUpdate() : undefined;
         pairing();
         send({
           jsonrpc: "2.0",
           id: m.id,
-          result: { content: [{ type: "text", text: JSON.stringify(status) }] },
+          result: { content: [{ type: "text", text: JSON.stringify({ ...status, ...(update && { update }) }) }] },
         });
         return;
       }
-      const tunnelTool = m.method === "tools/call" && tunnelTools.find(tool => tool.name === m.params?.name);
+      const tunnelTool = m.method === "tools/call" && tunnelTools.find(tool => tool.name === localToolName);
       if (tunnelTool) {
         const args = m.params.arguments ?? {};
         let result;
@@ -408,9 +549,9 @@ export async function runDeviceStdio(auth) {
               || (tunnelTool.inputSchema.required ?? []).some(key => !isTunnelId(args[key]))
               || (args.share_id !== undefined && !isTunnelId(args.share_id))) {
             result = { isError: true, message: "Pass only the IDs declared by this tool." };
-          } else if (tunnelTool.name === "veilway.tunnel.list") {
+          } else if (tunnelTool.name === "veilway_tunnel_list") {
             result = { tunnels: tunnels.list() };
-          } else if (tunnelTool.name === "veilway.tunnel.close") {
+          } else if (tunnelTool.name === "veilway_tunnel_close") {
             await tunnels.close(args.handle);
             result = { handle: args.handle, closed: true };
           } else {
@@ -438,6 +579,8 @@ export async function runDeviceStdio(auth) {
       if (m.method === "tools/list") {
         const ready = await ensureRemote();
         if (cancelled()) return;
+        const builtin = [...localTools, ...(ready ? tunnelTools : [])];
+        const seen = new Set(builtin.map(tool => tool.name));
         let tools = [];
         if (ready) {
           call.forwarded = true;
@@ -451,12 +594,14 @@ export async function runDeviceStdio(auth) {
           const reply = JSON.parse(response.body.toString("utf8"));
           if (!Array.isArray(reply.result?.tools))
             throw new Error("Invalid tool directory");
-          tools = reply.result.tools;
+          if (!m.params?.cursor) remoteToolNames.clear();
+          tools = normalizeRemoteTools(reply.result.tools, remoteToolNames, seen);
+          remoteToolsLoaded = true;
         }
         send({
           jsonrpc: "2.0",
           id: m.id,
-          result: { tools: [...localTools, ...(ready ? tunnelTools : []), ...tools] },
+          result: { tools: [...builtin, ...tools] },
         });
         return;
       }
@@ -469,7 +614,7 @@ export async function runDeviceStdio(auth) {
             content: [
               {
                 type: "text",
-                text: "AUTH_REQUIRED: Complete Veilway browser approval using veilway.login, or use the terminal login command on the Veilway connection page.",
+                text: "AUTH_REQUIRED: Complete Veilway browser approval using veilway_login, or use the terminal login command on the Veilway connection page.",
               },
             ],
           },
@@ -477,11 +622,50 @@ export async function runDeviceStdio(auth) {
         return;
       }
       if (cancelled()) return;
+      let outbound = m;
+      if (
+        m.method === "tools/call" &&
+        typeof requestedToolName === "string"
+      ) {
+        if (
+          !remoteToolNames.has(requestedToolName) &&
+          !remoteToolsLoaded &&
+          !requestedToolName.includes(".")
+        ) {
+          const listingResponse = await remote.resourceRequest({
+            method: "POST",
+            path: "/mcp",
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: "veilway-tools-list",
+              method: "tools/list",
+              params: {},
+            }),
+            mcpSessionId: protocolSession,
+            mcpProtocolVersion: protocolVersion,
+          });
+          if (cancelled()) return;
+          const listingReply = JSON.parse(listingResponse.body.toString("utf8"));
+          if (Array.isArray(listingReply.result?.tools)) {
+            remoteToolNames.clear();
+            normalizeRemoteTools(listingReply.result.tools, remoteToolNames);
+            remoteToolsLoaded = true;
+          }
+        }
+        const upstreamName =
+          remoteToolNames.get(requestedToolName) ?? requestedToolName;
+        if (upstreamName !== requestedToolName) {
+          outbound = {
+            ...m,
+            params: { ...m.params, name: upstreamName },
+          };
+        }
+      }
       call.forwarded = true;
       const response = await remote.resourceRequest({
         method: "POST",
         path: "/mcp",
-        body: JSON.stringify(m),
+        body: JSON.stringify(outbound),
         mcpSessionId: protocolSession,
         mcpProtocolVersion: protocolVersion,
       });
@@ -506,9 +690,9 @@ export async function runDeviceStdio(auth) {
             m.id,
             -32001,
             error.code === "INSTALLATION_REVOKED"
-              ? "INSTALLATION_REVOKED: This device was revoked. Call veilway.login or run veilway login, then approve a new device."
+              ? "INSTALLATION_REVOKED: This device was revoked. Call veilway_login or run veilway login, then approve a new device."
               : error.code === "INSTALLATION_EXPIRED"
-                ? "INSTALLATION_EXPIRED: Device access expired. Call veilway.login or run veilway login, then approve a new device."
+                ? "INSTALLATION_EXPIRED: Device access expired. Call veilway_login or run veilway login, then approve a new device."
                 : error.status === 401
                   ? "AUTH_REQUIRED: Device access is unavailable. Check device authorization in Veilway."
                   : "Veilway connection failed. The operation was not retried; execution status may be unknown.",
@@ -586,6 +770,7 @@ export async function runDeviceStdio(auth) {
     await Promise.all(notifications);
   } finally {
     closed = true;
+    clearInterval(updateTimer);
     stop.abort();
     await tunnels.closeAll();
     await remote?.close().catch(() => {});
