@@ -11,20 +11,10 @@ withDefaults(defineProps<{ size?: 'sm' | 'md' | 'lg' }>(), { size: 'md' })
     }"
     aria-hidden="true"
   >
-    <svg
-      :width="size === 'lg' ? 24 : size === 'sm' ? 16 : 18"
-      :height="size === 'lg' ? 24 : size === 'sm' ? 16 : 18"
-      viewBox="0 0 24 24"
-      fill="none"
-    >
-      <path d="M3 8.5H9.5M3 15.5H9.5" stroke="#FAFAFA" stroke-width="2" stroke-linecap="square" />
-      <path
-        d="M14.5 8.5H21M14.5 15.5H21"
-        stroke="#FAFAFA"
-        stroke-width="2"
-        stroke-linecap="square"
-      />
-      <rect x="11" y="3.5" width="2" height="17" rx="1" fill="#10B981" />
+    <svg class="size-full" viewBox="0 0 32 32" fill="none">
+      <path d="M6.2 8.2H11.4L14.7 18V24.2H11.6L6.2 8.2Z" fill="#FAFAFA" />
+      <path d="M25.8 8.2H20.6L17.3 18V24.2H20.4L25.8 8.2Z" fill="#FAFAFA" />
+      <path d="M16 7.6L18.15 11.1L16 14.6L13.85 11.1Z" fill="#3B82F6" />
     </svg>
   </span>
 </template>
