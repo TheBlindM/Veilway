@@ -1039,7 +1039,7 @@ async fn editor_can_bind_space_credentials_and_update_ssh_connections_directly()
         )
         .await
         .0,
-        200
+        404
     );
     assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"editor-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":format!("cred_{}",new_credential["id"].as_str().unwrap()),"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
     assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"shared-credential-host","host":"127.0.0.2","user":"fixture","credential_ref":reference,"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
@@ -1467,6 +1467,108 @@ async fn signed_in_human_can_read_the_application_type_catalog() {
     )
     .await;
     assert_ne!(code, 403);
+}
+
+#[tokio::test]
+async fn application_latency_samples_tcp_without_changing_connection_verification() {
+    use tokio::io::AsyncReadExt;
+    use veilway_domain::ApplicationConnectionState;
+
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let store = Arc::new(SqliteStore::with_master_key(
+        veilway_persistence::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+        veilway_persistence::MasterKey::from_bytes([42; 32]),
+    ));
+    let agent_auth = veilway_transport::agent_auth::AgentAuth::new(
+        agent_identity::token_service(agent_identity::AUDIENCE),
+        "http://127.0.0.1:8088".into(),
+        30,
+        veilway_domain::DpopReplayPolicy::default(),
+    )
+    .unwrap();
+    let (app, store) = app_with_agent_auth(None, auth, store, agent_auth).await;
+    let (status, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let cookie = cookie.as_deref();
+    let (_, session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        cookie,
+        None,
+    )
+    .await;
+    let csrf = session["csrf_token"].as_str();
+    let slug = format!("ws-{}", session["user"]["id"].as_str().unwrap());
+    let base = format!("/api/v1/workspaces/{slug}/applications");
+    let workspace = store.get_workspace_by_slug(&slug).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (status, application, _) = call(
+        &app,
+        "POST",
+        &base,
+        json!({
+            "name":"Latency fixture", "type_id":"http-tunnel",
+            "config":{"scheme":"http","host":"127.0.0.1","port":port},
+            "policy":{"enabled":true,"max_duration_seconds":30},
+        }),
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 201, "{application}");
+    let id = application["id"].as_str().unwrap();
+    let probe_path = format!("{base}/latencies");
+    let request = json!({"ids":[id]});
+    let (status, result, _) = call(&app, "POST", &probe_path, request.clone(), cookie, csrf).await;
+    assert_eq!(status, 200);
+    assert_eq!(result, json!({}), "a draft must not be probed");
+    let verified = ApplicationConnectionState::Connected {
+        checked_config_version: 1,
+        checked_at: OffsetDateTime::now_utc(),
+        latency_ms: None,
+        message: None,
+    };
+    store
+        .set_application_connection_state(workspace.id, id.parse().unwrap(), 1, verified.clone())
+        .await
+        .unwrap();
+    let (status, result, _) = call(&app, "POST", &probe_path, request.clone(), cookie, csrf).await;
+    assert_eq!(status, 200, "{result}");
+    assert!(result[id].is_u64(), "{result}");
+    let (mut stream, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        stream.read(&mut [0; 1]).await.unwrap(),
+        0,
+        "probe must not send an HTTP request"
+    );
+    drop(listener);
+    let (status, result, _) = call(&app, "POST", &probe_path, request, cookie, csrf).await;
+    assert_eq!(status, 200);
+    assert_eq!(result.get(id), Some(&Value::Null));
+    let current = store
+        .get_application(workspace.id, id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.connection_state, verified);
 }
 
 #[tokio::test]

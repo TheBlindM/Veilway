@@ -132,7 +132,9 @@ fn development_http_listener(listen_addr: &str) -> anyhow::Result<bool> {
     if !boolean_env("VEILWAY_DEV_MODE")? {
         return Ok(false);
     }
-    let address = listen_addr.parse::<std::net::SocketAddr>()?;
+    let Ok(address) = listen_addr.parse::<std::net::SocketAddr>() else {
+        return Ok(false);
+    };
     // A bridge-networked container needs a wildcard listener internally.
     // The local Docker launcher publishes it on the host loopback interface.
     Ok(address.ip().is_loopback()

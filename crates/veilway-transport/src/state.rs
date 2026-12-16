@@ -47,4 +47,32 @@ impl AppState {
             Err(e) => Err(e),
         }
     }
+
+    pub fn secret_backends(
+        &self,
+    ) -> Result<Arc<veilway_credential::SecretBackendRegistry>, veilway_domain::DomainError> {
+        let store: Arc<dyn veilway_credential::SecretBackendStore> = self.store.clone();
+        self.store.get_or_init_secret_backends(|| {
+            Ok(Arc::new(veilway_credential::SecretBackendRegistry::new(
+                Some(store),
+            )?))
+        })
+    }
+
+    /// Resolve application credentials from SQLite and expand any `secret://` Vault references.
+    pub async fn resolved_application_secrets(
+        &self,
+        app: &veilway_domain::Application,
+    ) -> Result<
+        std::collections::BTreeMap<String, veilway_domain::CredentialData>,
+        veilway_domain::DomainError,
+    > {
+        let raw = self.store.application_secret_material(app).await?;
+        let registry = self.secret_backends()?;
+        let mut resolved = std::collections::BTreeMap::new();
+        for (alias, data) in raw {
+            resolved.insert(alias, registry.resolve_credential_fields(data).await?);
+        }
+        Ok(resolved)
+    }
 }

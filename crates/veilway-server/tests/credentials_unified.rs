@@ -291,46 +291,6 @@ async fn admin_request(app: &axum::Router, method: &str, path: &str, body: Value
     )
 }
 
-async fn pair_console_device(app: &axum::Router, _ids: &[&str]) -> (String, String) {
-    let (status,start)=device_request(app,"/api/v1/device-enrollments",json!({"workspace":"ops","device_name":"SSH test device","client_name":"codex","registration_id":uuid::Uuid::new_v4().to_string(),"public_key_jwk":agent_identity::public_jwk()}),None).await;
-    assert_eq!(status, 201);
-    let (_, preview) = admin_request(
-        app,
-        "POST",
-        "/api/v1/device-enrollments/lookup",
-        json!({"user_code":start["user_code"]}),
-    )
-    .await;
-    let (status, _) = admin_request(
-        app,
-        "POST",
-        &format!(
-            "/api/v1/device-enrollments/{}/approve",
-            start["enrollment_id"].as_str().unwrap()
-        ),
-        json!({"expected_version":preview["version"]}),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let (_, enrolled) = device_request(
-        app,
-        "/api/v1/device-enrollments/token",
-        json!({"enrollment_id":start["enrollment_id"]}),
-        start["device_code"].as_str(),
-    )
-    .await;
-    let id = enrolled["installation"]["id"].as_str().unwrap().to_owned();
-    let (status, session) = device_request(
-        app,
-        "/api/v1/auth/token",
-        json!({"installation_id":id,"client_type":"codex"}),
-        None,
-    )
-    .await;
-    assert_eq!(status, 201);
-    (id, session["session_token"].as_str().unwrap().to_owned())
-}
-
 #[tokio::test]
 async fn credentials_unified_end_to_end_flow() {
     let fx = fixture().await;
@@ -807,9 +767,10 @@ async fn local_credentials_preserve_protocol_material_and_rotation() {
 mod routed_ssh;
 
 #[tokio::test]
-async fn ssh_deployment_target_keeps_connection_review_and_rejects_legacy_application_invoke() {
+async fn legacy_ssh_check_is_retired_without_dialing_or_updating_trust() {
     let fx = fixture().await;
-    let network = routed_ssh::Network::start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
     let (status, credential) = admin_request(
         &fx.app,
         "POST",
@@ -819,143 +780,56 @@ async fn ssh_deployment_target_keeps_connection_review_and_rejects_legacy_applic
     .await;
     assert_eq!(status, 201);
     let reference = format!("cred_{}", credential["id"].as_str().unwrap());
-    let (status, target) = admin_request(&fx.app, "POST", "/api/v1/workspaces/ops/ssh-targets", json!({"name":"console-host","host":network.target.host,"port":network.target.port,"user":"deploy","credential_ref":reference,"authentication":"password","host_key_sha256":""})).await;
-    assert_eq!(
-        status, 201,
-        "a new console application can be saved without a host pin"
-    );
-    let id = target["id"].as_str().unwrap();
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "PUT",
-            &format!("/api/v1/workspaces/ops/applications/{id}/policy"),
-            json!({"enabled":true,"max_duration_seconds":30})
-        )
-        .await
-        .0,
-        409,
-        "a draft cannot be enabled through the legacy policy API"
-    );
-    let (status, checked) = admin_request(
+    let (status, target) = admin_request(
         &fx.app,
         "POST",
-        "/api/v1/workspaces/ops/ssh-targets/console-host/check",
+        "/api/v1/workspaces/ops/ssh-targets",
+        json!({
+            "name": "console-host",
+            "host": endpoint.ip().to_string(),
+            "port": endpoint.port(),
+            "user": "deploy",
+            "credential_ref": reference,
+            "authentication": "password",
+        }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    for body in [
         json!({}),
+        json!({"replace_host_trust":true,"expected_version":1}),
+    ] {
+        let (status, _) = admin_request(
+            &fx.app,
+            "POST",
+            "/api/v1/workspaces/ops/ssh-targets/console-host/check",
+            body,
+        )
+        .await;
+        assert_eq!(status, 404);
+    }
+    let (status, inventory) = admin_request(
+        &fx.app,
+        "GET",
+        "/api/v1/workspaces/ops/ssh-console",
+        Value::Null,
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(checked["check_status"], "passed");
-    assert_eq!(checked["phase"], "ready");
-    assert_eq!(checked["fingerprint"], network.target_pin);
-    assert!(!checked.to_string().contains("ssh-password-abc"));
-    assert_eq!(network.observed.lock().unwrap().auth_count, 1);
+    let saved = inventory
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == target["id"])
+        .unwrap();
+    assert_eq!(saved["console_state"]["phase"], "draft");
+    assert_eq!(saved["console_state"]["fingerprint"], "");
     assert!(
-        network.observed.lock().unwrap().command.is_empty(),
-        "connection checks never execute a command"
+        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "the retired endpoint must not make a TCP connection"
     );
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "PUT",
-            &format!("/api/v1/workspaces/ops/applications/{id}/policy"),
-            json!({"enabled":true,"max_duration_seconds":30})
-        )
-        .await
-        .0,
-        204
-    );
-    let (_, token) = pair_console_device(&fx.app, &[id]).await;
-    let token = token.as_str();
-    let (failed, outcome) = call_tool(&fx.app, token, "applications.invoke", json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf ssh-console-live"}})).await;
-    assert!(failed, "Legacy SSH application execution is retired");
-    assert!(!outcome.to_string().contains("ssh-password-abc"));
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "PUT",
-            "/api/v1/workspaces/ops/ssh-targets/console-host",
-            json!({"user":"other-account"})
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "PUT",
-            &format!("/api/v1/workspaces/ops/applications/{id}/policy"),
-            json!({"enabled":true,"max_duration_seconds":30})
-        )
-        .await
-        .0,
-        409,
-        "a changed account cannot bypass review by enabling its policy"
-    );
-    let calls = network.observed.lock().unwrap().auth_count;
-    assert!(call_tool(&fx.app, token, "applications.invoke", json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf must-not-run"}})).await.0);
-    assert_eq!(
-        network.observed.lock().unwrap().auth_count,
-        calls,
-        "review blocks execution before SSH authentication"
-    );
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "PUT",
-            "/api/v1/workspaces/ops/ssh-targets/console-host",
-            json!({"user":"deploy"})
-        )
-        .await
-        .0,
-        200
-    );
-    let (_, checked) = admin_request(
-        &fx.app,
-        "POST",
-        "/api/v1/workspaces/ops/ssh-targets/console-host/check",
-        json!({}),
-    )
-    .await;
-    assert_eq!(checked["phase"], "ready");
-    assert_eq!(checked["check_status"], "passed");
-    assert!(call_tool(&fx.app, token, "applications.invoke", json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf restored"}})).await.0);
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "PUT",
-            "/api/v1/workspaces/ops/ssh-targets/console-host",
-            json!({"host_key_sha256":network.route.jump_hosts[0].host_key_sha256})
-        )
-        .await
-        .0,
-        200
-    );
-    let calls = network.observed.lock().unwrap().auth_count;
-    let (_, rejected) = admin_request(
-        &fx.app,
-        "POST",
-        "/api/v1/workspaces/ops/ssh-targets/console-host/check",
-        json!({}),
-    )
-    .await;
-    assert_eq!(rejected["check_status"], "failed");
-    assert_eq!(
-        network.observed.lock().unwrap().auth_count,
-        calls,
-        "an unexpected host never receives credentials"
-    );
-    let (_, trusted) = admin_request(
-        &fx.app,
-        "POST",
-        "/api/v1/workspaces/ops/ssh-targets/console-host/check",
-        json!({"replace_host_trust":true,"expected_version":rejected["version"]}),
-    )
-    .await;
-    assert_eq!(trusted["fingerprint"], network.target_pin);
-    assert_eq!(trusted["check_status"], "passed");
-    assert_eq!(trusted["phase"], "ready");
 }
 
 #[tokio::test]
@@ -1113,19 +987,8 @@ async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejec
         json!({"name":"device-password","kind":"password","data":{"password":"ssh-password-abc"}}),
     )
     .await;
-    let (status,target)=admin_request(&f.app,"POST","/api/v1/workspaces/ops/ssh-targets",json!({"name":"device-host","host":network.target.host,"port":network.target.port,"user":"deploy","credential_ref":format!("cred_{}",credential["id"].as_str().unwrap()),"authentication":"password","managed":true})).await;
+    let (status,target)=admin_request(&f.app,"POST","/api/v1/workspaces/ops/ssh-targets",json!({"name":"device-host","host":network.target.host,"port":network.target.port,"user":"deploy","credential_ref":format!("cred_{}",credential["id"].as_str().unwrap()),"authentication":"password","host_key_sha256":network.target_pin})).await;
     assert_eq!(status, 201);
-    assert_eq!(
-        admin_request(
-            &f.app,
-            "POST",
-            "/api/v1/workspaces/ops/ssh-targets/device-host/check",
-            json!({})
-        )
-        .await
-        .1["phase"],
-        "ready"
-    );
     let id = target["id"].as_str().unwrap();
     assert_eq!(
         admin_request(

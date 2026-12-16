@@ -31,6 +31,14 @@ pub(crate) async fn dialer(
     let database_url = std::env::var("VEILWAY_DATABASE_URL").ok();
     let vault_url = std::env::var("VEILWAY_VAULT_ADDR").ok();
     let infisical_url = std::env::var("VEILWAY_INFISICAL_ADDR").ok();
+    let configured_backends: Vec<String> = state
+        .store
+        .list_secret_backends()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| b.address)
+        .collect();
     for endpoint in [
         Some(state.agent_auth.public_origin()),
         database_url.as_deref(),
@@ -39,6 +47,7 @@ pub(crate) async fn dialer(
     ]
     .into_iter()
     .flatten()
+    .chain(configured_backends.iter().map(String::as_str))
     {
         if let Ok(url) = url::Url::parse(endpoint)
             && let Some(host) = url.host_str()

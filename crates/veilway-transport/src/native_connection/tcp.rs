@@ -11,8 +11,13 @@ use crate::{
 };
 
 use super::{
-    CancelRegistry, client_auth::ClientVerifier, mysql, postgres, redis, upstream::Target,
+    CancelRegistry,
+    client_auth::ClientVerifier,
+    mysql, postgres, redis,
+    relay::{NoopObserver, WireObserver},
+    upstream::Target,
 };
+use veilway_persistence::session_recording::ActivityEmitter;
 
 pub(super) type Stream = Box<dyn ConnectionStream>;
 
@@ -90,6 +95,11 @@ pub(super) trait Protocol: Send + Sync {
     ) -> Result<(), &'static str>;
 
     async fn reject(&mut self, client: &mut DuplexStream, exhausted: bool, message: &str);
+
+    fn create_observer(&self, emitter: ActivityEmitter) -> Box<dyn WireObserver> {
+        let _ = emitter;
+        Box::new(NoopObserver)
+    }
 }
 
 pub(super) fn for_type(type_id: &str) -> Option<Box<dyn Protocol>> {

@@ -17,6 +17,7 @@ enum End {
     Limit,
     Shell,
     PtyExec,
+    PtyExecNoReply,
     PtyDenied,
     ShellDenied,
     ShellClosedBeforeReply,
@@ -88,7 +89,7 @@ impl server::Handler for Upstream {
         _: &[(russh::Pty, u32)],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if matches!(self.0, End::Shell | End::PtyExec)
+        if matches!(self.0, End::Shell | End::PtyExec | End::PtyExecNoReply)
             && (term, columns, rows) == ("xterm", 103, 29)
         {
             session.channel_success(id)
@@ -131,6 +132,9 @@ impl server::Handler for Upstream {
     ) -> Result<(), Self::Error> {
         if matches!(self.0, End::DeferredExec) {
             return session.data(id, b"waiting for input\n".as_slice());
+        }
+        if matches!(self.0, End::PtyExecNoReply) {
+            return Ok(());
         }
         session.channel_success(id)?;
         if matches!(self.0, End::HalfClose) {
@@ -278,6 +282,17 @@ async fn pty_reply_does_not_overwrite_following_exec_reply() {
 }
 
 #[tokio::test]
+async fn pty_exec_time_limit_includes_waiting_for_the_target_reply() {
+    let (reason, messages, running) = exercise_relay(End::PtyExecNoReply).await;
+    assert_eq!(reason, "ssh_exec_timeout");
+    assert!(running);
+    assert!(matches!(
+        messages.as_slice(),
+        [ChannelMsg::Success, ChannelMsg::Failure, ChannelMsg::Close,]
+    ));
+}
+
+#[tokio::test]
 async fn shell_rejection_reaches_the_client() {
     let (reason, messages, running) = exercise_relay(End::ShellDenied).await;
     assert_eq!(reason, "ssh_shell_rejected");
@@ -365,7 +380,9 @@ fn assert_output(messages: &[ChannelMsg]) {
     assert_eq!(stderr, b"fixture stderr");
 }
 
-async fn downstream_fixture(policy: Policy) -> (
+async fn downstream_fixture(
+    policy: Policy,
+) -> (
     client::Handle<TestClient>,
     server::RunningSession<Downstream>,
     mpsc::Receiver<OpenSession>,
@@ -557,10 +574,15 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
                 "stream_exec_output": matches!(end, End::StreamExec),
             }),
             credential_bindings: Default::default(), network_bindings: Default::default(),
-            operations: vec![], policy: Default::default(), config_version: 1, connection_state: Default::default(),
+            operations: vec![],
+            policy: ApplicationPolicy {
+                max_duration_seconds: if matches!(end, End::PtyExecNoReply) { 1 } else { 30 },
+                ..Default::default()
+            },
+            config_version: 1, connection_state: Default::default(),
             legacy_kind: None, owner_user_id: None, created_by: None, created_at: now, updated_at: now,
         };
-        if matches!(end, End::Shell | End::PtyExec | End::PtyDenied) {
+        if matches!(end, End::Shell | End::PtyExec | End::PtyExecNoReply | End::PtyDenied) {
             channel.request_pty(true, "xterm", 103, 29, 0, 0, &[]).await.unwrap();
         }
         if matches!(end, End::Shell | End::ShellDenied | End::ShellClosedBeforeReply) {
@@ -587,7 +609,7 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
             }
             messages
         });
-        let reason = relay(&application, &frontend, id, &mut input, &output, &mut requests, &mut command).await;
+        let reason = relay(&application, &frontend, id, &mut input, &output, &mut requests, &mut command, ChannelAuditContext::disabled()).await;
         drop(requests);
         output.close().await.unwrap();
         let running = command.running;
@@ -598,4 +620,368 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
         server_task.abort();
         (reason, messages, running)
     }).await.unwrap()
+}
+
+#[tokio::test]
+async fn interactive_shell_recording_captures_output_only_never_client_stdin() {
+    use tempfile::tempdir;
+    use veilway_persistence::{
+        Keyring, MasterKey, connect_and_migrate, connection_audit::StartConnectionSession,
+        session_recording::SessionActivityRecorder,
+    };
+
+    let dir = tempdir().unwrap();
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store =
+        DatabaseStore::with_keyring(pool, Keyring::from_single(MasterKey::generate_ephemeral()))
+            .with_recording_dir(dir.path().join("recordings"));
+    let ws = WorkspaceId::new();
+    let owner = UserId::new();
+    let app_id = ConnectorId::new();
+    let sid = uuid::Uuid::new_v4();
+    let now = time::OffsetDateTime::now_utc();
+
+    store
+        .start_connection_session(&StartConnectionSession {
+            id: sid,
+            workspace_id: ws,
+            user_id: Some(owner),
+            resource_owner_user_id: owner,
+            device_id: AgentId::new(),
+            application_id: app_id,
+            protocol: "ssh".into(),
+            source_kind: "personal",
+            config_version: 1,
+            context: AuditContext {
+                user_id: Some(owner),
+                user_name: None,
+                device_name: None,
+                runtime_session_id: None,
+                client_type: None,
+                application_id: Some(app_id),
+                application_name: None,
+                application_type: None,
+                operation: None,
+                connection: Some(ConnectionAuditContext {
+                    id: sid,
+                    config_version: 1,
+                    credential_versions: Default::default(),
+                    source: ConnectionSource::Personal { workspace_id: ws },
+                    resource_owner_user_id: owner,
+                    close_reason: None,
+                    budget_scope: None,
+                    established: Some(true),
+                    http_request: None,
+                }),
+            },
+            started_at: now,
+        })
+        .await
+        .unwrap();
+
+    let policy = ExecutionLogPolicy::default();
+    let activity_recorder = SessionActivityRecorder::start(store.clone(), ws, sid, "ssh", &policy);
+    let totals = Arc::new(SshRecordingTotals::default());
+
+    timeout(Duration::from_secs(10), async {
+        let (connection, upstream_task) = upstream_fixture(End::Shell).await;
+        let (reader, writer) = connection.open_session().await.unwrap().split();
+        let (client, server, mut incoming, _listeners) =
+            downstream_fixture(Policy::default()).await;
+        let frontend = server.handle();
+        let server_task = tokio::spawn(server);
+        let (channel, (downstream, mut requests)) =
+            tokio::join!(client.channel_open_session(), async {
+                let OpenSession {
+                    channel,
+                    requests,
+                    reply,
+                } = incoming.recv().await.unwrap();
+                reply.accept().await;
+                (channel, requests)
+            });
+        let mut channel = channel.unwrap();
+        let id = downstream.id();
+        let (mut input, output) = downstream.split();
+        let (cleanup, cleaned) = oneshot::channel();
+        let mut command = UpstreamCommand {
+            reader: Some(reader),
+            writer: Some(writer),
+            connection,
+            running: false,
+            forwarding: SessionForwards::default(),
+            cleanup: Arc::new(CleanupSignal(Some(cleanup))),
+        };
+        let application = Application {
+            id: app_id,
+            workspace_id: ws,
+            name: "fixture".into(),
+            type_id: TYPE.into(),
+            config_schema_version: 1,
+            config: serde_json::json!({"max_output_bytes": 65536}),
+            credential_bindings: Default::default(),
+            network_bindings: Default::default(),
+            operations: vec![],
+            policy: ApplicationPolicy::default(),
+            config_version: 1,
+            connection_state: Default::default(),
+            legacy_kind: None,
+            owner_user_id: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        channel
+            .request_pty(true, "xterm", 103, 29, 0, 0, &[])
+            .await
+            .unwrap();
+        channel.request_shell(true).await.unwrap();
+        let collect = tokio::spawn(async move {
+            while let Some(message) = channel.wait().await {
+                if matches!(&message, ChannelMsg::Data { .. }) {
+                    // Simulate user typing a non-echoed sudo password over stdin!
+                    channel
+                        .data(&b"my-top-secret-sudo-password\n"[..])
+                        .await
+                        .unwrap();
+                    channel.window_change(132, 42, 0, 0).await.unwrap();
+                    channel.signal(Sig::INT).await.unwrap();
+                }
+            }
+        });
+        let audit_ctx = ChannelAuditContext {
+            store: Some(store.clone()),
+            workspace_id: ws,
+            session_id: sid,
+            policy: policy.clone(),
+            emitter: activity_recorder.emitter(),
+            totals: totals.clone(),
+            channel_seq: 1,
+        };
+        let reason = relay(
+            &application,
+            &frontend,
+            id,
+            &mut input,
+            &output,
+            &mut requests,
+            &mut command,
+            audit_ctx,
+        )
+        .await;
+        assert_eq!(reason, "closed");
+        drop(requests);
+        output.close().await.unwrap();
+        drop(command);
+        cleaned.await.unwrap();
+        collect.await.unwrap();
+        upstream_task.abort();
+        server_task.abort();
+    })
+    .await
+    .unwrap();
+
+    let stats = activity_recorder.finish().await;
+    assert_eq!(stats.item_count, 1);
+    assert_eq!(totals.terminal_recordings.load(Ordering::Relaxed), 1);
+
+    let page = store
+        .read_session_activities(ws, sid, None, 0, 10)
+        .await
+        .unwrap();
+    let rec_id = match &page.events[0].payload {
+        SessionActivityPayload::SshShell {
+            recording_id: Some(id),
+            cols,
+            rows,
+            ..
+        } => {
+            assert_eq!((*cols, *rows), (103, 29));
+            *id
+        }
+        other => panic!("expected SshShell activity, got {other:?}"),
+    };
+    let cast = store
+        .export_terminal_asciicast(ws, sid, rec_id, None)
+        .await
+        .unwrap();
+    assert!(
+        cast.contains("terminal ready"),
+        "expected terminal output in recording: {cast}"
+    );
+    assert!(
+        !cast.contains("my-top-secret-sudo-password"),
+        "client stdin password MUST NEVER appear in recording: {cast}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_shell_relay_flushes_recording_totals_and_shell_activity() {
+    use tempfile::tempdir;
+    use veilway_persistence::{
+        Keyring, MasterKey, connect_and_migrate, connection_audit::StartConnectionSession,
+        session_recording::SessionActivityRecorder,
+    };
+
+    let dir = tempdir().unwrap();
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store =
+        DatabaseStore::with_keyring(pool, Keyring::from_single(MasterKey::generate_ephemeral()))
+            .with_recording_dir(dir.path().join("recordings"));
+    let ws = WorkspaceId::new();
+    let owner = UserId::new();
+    let app_id = ConnectorId::new();
+    let sid = uuid::Uuid::new_v4();
+    let now = time::OffsetDateTime::now_utc();
+
+    store
+        .start_connection_session(&StartConnectionSession {
+            id: sid,
+            workspace_id: ws,
+            user_id: Some(owner),
+            resource_owner_user_id: owner,
+            device_id: AgentId::new(),
+            application_id: app_id,
+            protocol: "ssh".into(),
+            source_kind: "personal",
+            config_version: 1,
+            context: AuditContext {
+                user_id: Some(owner),
+                user_name: None,
+                device_name: None,
+                runtime_session_id: None,
+                client_type: None,
+                application_id: Some(app_id),
+                application_name: None,
+                application_type: None,
+                operation: None,
+                connection: Some(ConnectionAuditContext {
+                    id: sid,
+                    config_version: 1,
+                    credential_versions: Default::default(),
+                    source: ConnectionSource::Personal { workspace_id: ws },
+                    resource_owner_user_id: owner,
+                    close_reason: None,
+                    budget_scope: None,
+                    established: Some(true),
+                    http_request: None,
+                }),
+            },
+            started_at: now,
+        })
+        .await
+        .unwrap();
+
+    let policy = ExecutionLogPolicy::default();
+    let activity_recorder = SessionActivityRecorder::start(store.clone(), ws, sid, "ssh", &policy);
+    let totals = Arc::new(SshRecordingTotals::default());
+
+    timeout(Duration::from_secs(10), async {
+        let (connection, upstream_task) = upstream_fixture(End::Shell).await;
+        let (reader, writer) = connection.open_session().await.unwrap().split();
+        let (client, server, mut incoming, _listeners) =
+            downstream_fixture(Policy::default()).await;
+        let frontend = server.handle();
+        let server_task = tokio::spawn(server);
+        let (channel, (downstream, mut requests)) =
+            tokio::join!(client.channel_open_session(), async {
+                let OpenSession {
+                    channel,
+                    requests,
+                    reply,
+                } = incoming.recv().await.unwrap();
+                reply.accept().await;
+                (channel, requests)
+            });
+        let mut channel = channel.unwrap();
+        let id = downstream.id();
+        let (mut input, output) = downstream.split();
+        let (cleanup, cleaned) = oneshot::channel();
+        let mut command = UpstreamCommand {
+            reader: Some(reader),
+            writer: Some(writer),
+            connection,
+            running: false,
+            forwarding: SessionForwards::default(),
+            cleanup: Arc::new(CleanupSignal(Some(cleanup))),
+        };
+        let application = Application {
+            id: app_id,
+            workspace_id: ws,
+            name: "fixture".into(),
+            type_id: TYPE.into(),
+            config_schema_version: 1,
+            config: serde_json::json!({"max_output_bytes": 65536}),
+            credential_bindings: Default::default(),
+            network_bindings: Default::default(),
+            operations: vec![],
+            policy: ApplicationPolicy::default(),
+            config_version: 1,
+            connection_state: Default::default(),
+            legacy_kind: None,
+            owner_user_id: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        channel
+            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        channel.request_shell(true).await.unwrap();
+        let (saw_output_tx, saw_output_rx) = oneshot::channel();
+        let collect = tokio::spawn(async move {
+            let mut saw_tx = Some(saw_output_tx);
+            while let Some(message) = channel.wait().await {
+                if matches!(&message, ChannelMsg::Data { .. })
+                    && let Some(tx) = saw_tx.take()
+                {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+        });
+        let audit_ctx = ChannelAuditContext {
+            store: Some(store.clone()),
+            workspace_id: ws,
+            session_id: sid,
+            policy: policy.clone(),
+            emitter: activity_recorder.emitter(),
+            totals: totals.clone(),
+            channel_seq: 1,
+        };
+        // Simulate `client_closed` dropping the protocol session while `relay` is still active.
+        tokio::select! {
+            _ = relay(
+                &application,
+                &frontend,
+                id,
+                &mut input,
+                &output,
+                &mut requests,
+                &mut command,
+                audit_ctx,
+            ) => panic!("relay should still be running until cancelled"),
+            _ = saw_output_rx => {}
+        }
+        drop(requests);
+        drop(command);
+        cleaned.await.unwrap();
+        collect.await.unwrap();
+        upstream_task.abort();
+        server_task.abort();
+    })
+    .await
+    .unwrap();
+
+    let stats = activity_recorder.finish().await;
+    assert_eq!(
+        stats.item_count, 1,
+        "SshShell activity must be emitted on cancellation"
+    );
+    assert_eq!(totals.terminal_recordings.load(Ordering::Relaxed), 1);
+    assert!(
+        totals.terminal_bytes.load(Ordering::Relaxed) > 0,
+        "terminal recording byte size must be aggregated into SshRecordingTotals"
+    );
 }

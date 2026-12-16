@@ -88,6 +88,7 @@ async fn retired_apps_cannot_be_discovered_or_invoked() {
         connection_state: ApplicationConnectionState::Connected {
             checked_config_version: 1,
             checked_at: OffsetDateTime::now_utc(),
+            latency_ms: None,
             message: None,
         },
         legacy_kind: None,

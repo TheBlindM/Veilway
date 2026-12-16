@@ -3,10 +3,14 @@
 mod cancellation;
 mod client_auth;
 mod http;
+mod observers;
 mod postgres;
 pub(crate) use cancellation::CancelRegistry;
 mod mysql;
 mod redis;
+mod relay;
+mod renewal;
+pub(crate) use renewal::{RenewalRegistry, renew};
 pub(crate) mod ssh;
 mod tcp;
 mod upstream;
@@ -31,14 +35,19 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use veilway_domain::*;
+use veilway_persistence::{
+    connection_audit::{ConnectionStatus, FinishConnectionSession, StartConnectionSession},
+    session_recording::SessionActivityRecorder,
+};
 
 use crate::{
     AppState,
     auth::McpSessionAuth,
     connection_budget::{ConnectionBudget, ConnectionLimits, IdleActivity, Permit},
-    connection_lifecycle::ConnectionAccess,
+    connection_lifecycle::{ConnectionAccess, ConnectionGrant},
     error::{ApiError, request_id_from},
     native_routing,
+    shutdown::{GatewayShutdown, TrackedTunnel, draining_error},
 };
 
 const FRAME_BYTES: usize = 16 * 1024;
@@ -130,6 +139,7 @@ pub(super) fn definition(
             CredentialKind::Password,
             CredentialKind::Keypair,
             CredentialKind::Certificate,
+            CredentialKind::SshCa,
         ],
         required: false,
         display_name: Some(format!("SSH jump {} credential", index + 1)),
@@ -262,7 +272,7 @@ pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), Dom
     tokio::time::timeout(limits.authentication, async {
         let dialer = native_routing::dialer(state, app.workspace_id).await?;
         if is_http(app) {
-            let mut material = state.store.application_secret_material(app).await?;
+            let mut material = state.resolved_application_secrets(app).await?;
             let method = app.config["allowed_methods"]
                 .as_str()
                 .unwrap_or("GET")
@@ -361,7 +371,11 @@ pub(crate) async fn describe(
 pub(crate) async fn open(
     State(state): State<AppState>,
     Extension(budget): Extension<ConnectionBudget>,
-    Extension(cancellations): Extension<CancelRegistry>,
+    (Extension(cancellations), Extension(renewals), Extension(shutdown)): (
+        Extension<CancelRegistry>,
+        Extension<RenewalRegistry>,
+        Extension<GatewayShutdown>,
+    ),
     host_key: Option<Extension<ssh::SshHostKey>>,
     (McpSessionAuth(principal, claims, expires_at), headers): (McpSessionAuth, HeaderMap),
     Path(id): Path<ConnectorId>,
@@ -370,6 +384,9 @@ pub(crate) async fn open(
 ) -> Result<Response, ApiError> {
     let request_id = request_id_from(&headers);
     let fail = |error| ApiError::new(error, &request_id);
+    if shutdown.is_draining() {
+        return Err(fail(draining_error()));
+    }
     let access = state
         .store
         .authorize_native_connection(&principal, id, query.share)
@@ -411,7 +428,11 @@ pub(crate) async fn open(
             client_auth::ClientVerifier::from_upgrade(&headers).map_err(fail)?,
         ),
     };
+    let tracked = shutdown
+        .track_tunnel()
+        .ok_or_else(|| fail(draining_error()))?;
     let protocol = adapter.name();
+    let renewable = matches!(&adapter, Adapter::Ssh(_));
     let permit = if matches!(&adapter, Adapter::Tcp(tcp, _) if tcp.separate_startup_budget()) {
         budget.acquire_postgres_startup(access.user_id, principal.agent_id, id)
     } else {
@@ -437,6 +458,8 @@ pub(crate) async fn open(
             run(
                 state,
                 socket,
+                shutdown,
+                tracked,
                 NativeSession {
                     principal,
                     claims,
@@ -448,6 +471,7 @@ pub(crate) async fn open(
                     budget,
                     credential_versions: versions,
                     cancellations,
+                    renewals,
                     adapter,
                     connection_id,
                 },
@@ -457,6 +481,11 @@ pub(crate) async fn open(
         "veilway-connection-id",
         HeaderValue::from_str(&connection_id.to_string()).expect("UUID is a valid header value"),
     );
+    if renewable {
+        response
+            .headers_mut()
+            .insert("veilway-ssh-renewal", HeaderValue::from_static("1"));
+    }
     Ok(response)
 }
 
@@ -471,6 +500,7 @@ struct NativeSession {
     budget: ConnectionBudget,
     credential_versions: std::collections::BTreeMap<String, String>,
     cancellations: CancelRegistry,
+    renewals: RenewalRegistry,
     adapter: Adapter,
     connection_id: uuid::Uuid,
 }
@@ -491,7 +521,13 @@ impl Adapter {
     }
 }
 
-async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
+async fn run(
+    state: AppState,
+    mut socket: WebSocket,
+    shutdown: GatewayShutdown,
+    _tracked: TrackedTunnel,
+    session: NativeSession,
+) {
     let NativeSession {
         principal,
         claims,
@@ -503,6 +539,7 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
         budget,
         credential_versions,
         cancellations,
+        renewals,
         adapter,
         connection_id: session,
     } = session;
@@ -520,25 +557,28 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
     let (client, transport) = tokio::io::duplex(BUFFER_BYTES);
     let changes = state.store.watch_connection_changes();
     let started = tokio::time::Instant::now();
-    let lifetime = if matches!(&adapter, Adapter::Ssh(_)) {
-        limits
-            .lifetime
-            .min(Duration::from_secs(app.policy.max_duration_seconds.into()))
-    } else {
-        limits.lifetime
-    };
-    let session_deadline = started + lifetime;
     let activity = IdleActivity::new(started);
     let resource = AuditResource {
         application_id: app.id,
         operation: format!("{protocol}.connect"),
     };
     let deadline = (started + limits.authentication).min(expires_at);
-    let snapshot =
-        tokio::time::timeout_at(deadline, state.audit.snapshot(&principal, Some(&resource))).await;
+    let snapshot = tokio::select! {
+        biased;
+        _ = shutdown.requested() => {
+            close_tunnel(&mut socket, "gateway_shutdown").await;
+            return;
+        }
+        result = tokio::time::timeout_at(deadline, state.audit.snapshot(&principal, Some(&resource))) => result,
+    };
     let Ok(Ok(Some(mut context))) = snapshot else {
         tracing::warn!(connection_session_id = %session, "Connection metadata is unavailable");
         return;
+    };
+    let workspace_id = source.workspace_id();
+    let source_kind = match &source {
+        ConnectionSource::Personal { .. } => "personal",
+        ConnectionSource::Shared { .. } => "shared",
     };
     context.user_id = Some(user_id);
     context.connection = Some(ConnectionAuditContext {
@@ -552,47 +592,65 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
         established: None,
         http_request: None,
     });
-    let event = AuditEvent {
-        context: Some(context),
-        id: InvocationId::new(),
-        workspace_id: source.workspace_id(),
-        agent_id: principal.agent_id,
-        session_id: principal.session_id,
-        run_id: principal.run_id.clone(),
-        mcp_request_id: None,
-        tool_name: format!("{protocol}.connection.started"),
-        contract_version: Some(1),
-        capability_id: None,
-        normalized_input_hash: String::new(),
-        decision_allow: true,
-        status: AuditStatus::Success,
-        error_code: None,
-        latency_ms: 0,
-        bytes_in: 0,
-        bytes_out: 0,
-        connector_ref: None,
-        implementation: None,
-        occurred_at: time::OffsetDateTime::now_utc(),
+    let started_at = time::OffsetDateTime::now_utc();
+    let active_guard = state.store.track_active_session(session);
+    let start_input = StartConnectionSession {
+        id: session,
+        workspace_id,
+        user_id: Some(user_id),
+        resource_owner_user_id: owner,
+        device_id: principal.agent_id,
+        application_id: app.id,
+        protocol: protocol.to_owned(),
+        source_kind,
+        config_version: app.config_version,
+        context: context.clone(),
+        started_at,
     };
     if !matches!(
         tokio::time::timeout_at(
             (started + limits.authentication).min(expires_at),
-            state.audit.record(event.clone())
+            state.store.start_connection_session(&start_input),
         )
         .await,
         Ok(Ok(()))
     ) {
         tracing::warn!(connection_session_id = %session, failures = state.store.record_connection_audit_failure(), "Connection start could not be recorded");
+        drop(active_guard);
         return;
     }
-    let access = ConnectionAccess::new(
-        &state,
-        &principal,
-        &claims,
-        &app,
-        &source,
-        &credential_versions,
+    let log_policy = state
+        .store
+        .execution_log_policy(workspace_id)
+        .await
+        .unwrap_or_default();
+    let activity_recorder = SessionActivityRecorder::start(
+        (*state.store).clone(),
+        workspace_id,
+        session,
+        protocol,
+        &log_policy,
     );
+    let activity_emitter = activity_recorder.emitter();
+    let ssh_totals = std::sync::Arc::new(ssh::SshRecordingTotals::default());
+    let (grant_updates, grants) = tokio::sync::watch::channel(ConnectionGrant {
+        principal: principal.clone(),
+        claims,
+        expires_at,
+    });
+    let renewal = matches!(&adapter, Adapter::Ssh(_)).then(|| {
+        renewals.register(
+            session,
+            renewal::RenewableSshConnection {
+                application: app.id,
+                config_version: app.config_version,
+                share,
+                grants: grant_updates,
+            },
+        )
+    });
+    let access = ConnectionAccess::new(&state, &grants, &app, &source, &credential_versions);
+    let ssh_totals_for_session = ssh_totals.clone();
     let mut established = false;
     let client_eof = AtomicBool::new(false);
     let mut counts = (0, 0);
@@ -601,262 +659,310 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
     let (ssh_cleanup, ssh_closed) = matches!(&adapter, Adapter::Ssh(_))
         .then(tokio::sync::oneshot::channel)
         .unzip();
-    let protocol_session = async {
-        if let Some(reason) = access.invalidated().await {
-            return reason;
-        }
-        let mut client = client;
-        let adapter = match adapter {
-            Adapter::Ssh(admission) => {
-                return ssh::serve(
-                    client,
-                    &app,
-                    &state,
-                    admission,
-                    deadline,
-                    ssh_cleanup.expect("SSH cleanup sender"),
-                    async {
-                        if let Some(reason) = access.invalidated().await {
-                            return Err(reason);
-                        }
-                        record_established(&state, &event, protocol, deadline).await?;
-                        established = true;
-                        Ok(())
-                    },
-                )
-                .await;
-            }
-            adapter => adapter,
-        };
-        let (mut adapter, verifier) = match adapter {
-            Adapter::Tcp(adapter, verifier) => (adapter, verifier),
-            Adapter::Ssh(_) => unreachable!("SSH is handled above"),
-            Adapter::Http(verifier) => {
-                let service = hyper::service::service_fn(
-                    |request: hyper::Request<hyper::body::Incoming>| async {
-                        let request_id = InvocationId::new();
-                        let mut request_audit =
-                            http::RequestAudit::start(&state, event.clone(), &app, request_id);
-                        if !verifier.matches_http(request.headers()) {
-                            request_audit.rejected(ErrorCode::AuthRequired);
-                            return Ok::<_, std::convert::Infallible>(
-                                axum::response::IntoResponse::into_response((
-                                    axum::http::StatusCode::UNAUTHORIZED,
-                                    [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
-                                )),
-                            );
-                        }
-                        let mut request_audit = Some(request_audit);
-                        let result = async {
-                            if access.invalidated().await.is_some() {
-                                return Err(DomainError::capability_denied(
-                                    "HTTP application access expired",
-                                ));
-                            }
-                            let mut material =
-                                state.store.application_secret_material(&app).await?;
-                            let plan = http::RequestPlan::build(
-                                &app,
-                                &target.endpoint,
-                                request.method(),
-                                request.uri(),
-                                request.headers(),
-                                material.remove("primary"),
-                            )?;
-                            let dialer = native_routing::dialer(&state, app.workspace_id).await?;
-                            let stream = tokio::time::timeout(
-                                limits.authentication,
-                                http::connect(
-                                    &app,
-                                    &target,
-                                    &dialer,
-                                    material.remove("tls_client"),
-                                ),
-                            )
-                            .await
-                            .map_err(|_| {
-                                unavailable().at_connection_stage(ConnectionStage::Timeout)
-                            })??;
-                            http::forward(
-                                request,
-                                plan,
-                                stream,
-                                app.config["max_request_bytes"]
-                                    .as_u64()
-                                    .unwrap_or(8 * 1024 * 1024)
-                                    as usize,
-                                app.config["max_response_bytes"]
-                                    .as_u64()
-                                    .unwrap_or(32 * 1024 * 1024)
-                                    as usize,
-                                limits.lifetime,
-                                &mut request_audit,
-                            )
-                            .await
-                        }
-                        .await;
-                        let response = match result {
-                            Ok(response) => response,
-                            Err(error) => {
-                                if let Some(audit) = &mut request_audit {
-                                    audit.rejected(error.code);
-                                }
-                                let failure = ApiError::new(error, request_id.to_string());
-                                let mut details = failure
-                                    .details
-                                    .as_deref()
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({}));
-                                details["connection_id"] = json!(session);
-                                axum::response::IntoResponse::into_response(
-                                    failure.with_details(details),
-                                )
-                            }
-                        };
-                        Ok::<_, std::convert::Infallible>(response)
-                    },
-                );
-                let mut recorded = event.clone();
-                recorded.id = InvocationId::new();
-                recorded.tool_name = "http.connection.established".into();
-                recorded.occurred_at = time::OffsetDateTime::now_utc();
-                if state.audit.record(recorded).await.is_err() {
-                    tracing::warn!(
-                        failures = state.store.record_connection_audit_failure(),
-                        "HTTP connection establishment write failed"
-                    );
-                    return "audit_write_failed";
-                }
-                established = true;
-                return match hyper::server::conn::http1::Builder::new()
-                    .max_buf_size(32 * 1024)
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .header_read_timeout(limits.authentication)
-                    .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service)
-                    .await
-                {
-                    Ok(_) => "closed",
-                    Err(_) => "http_transport_error",
-                };
-            }
-        };
-        let authentication = tokio::time::timeout_at(deadline, async {
-            if state
-                .store
-                .application_credential_versions(&app)
-                .await
-                .map_err(|_| unavailable())?
-                != credential_versions
-            {
-                return Err(unavailable());
-            }
-            let dialer = native_routing::dialer(&state, app.workspace_id)
-                .await
-                .map_err(|_| unavailable())?;
-            adapter
-                .authenticate(
-                    &mut client,
-                    tcp::Startup {
-                        upstream: tcp::Upstream {
-                            state: &state,
-                            application: &app,
-                            target: &target,
-                            dialer: &dialer,
-                        },
-                        principal: &principal,
-                        verifier: &verifier,
-                        share,
-                        cancellations: &cancellations,
-                        budget: &budget,
-                        user_id,
-                        maximum: limits.maximum,
-                        relay_permit: &mut permit,
-                        rejected_scope: &mut budget_scope,
-                    },
-                )
-                .await
-        })
-        .await;
-        match authentication {
-            Ok(Ok(None)) => "cancel_forwarded",
-            Ok(Ok(Some(mut upstream))) => {
-                if let Some(reason) = access.invalidated().await {
-                    return reason;
-                }
-                if let Err(reason) = record_established(&state, &event, protocol, deadline).await {
-                    adapter
-                        .reject(&mut client, false, "Connection recording failed")
-                        .await;
-                    return reason;
-                }
-                // Metadata must be emitted before the client receives success.
-                tracing::info!(
-                    connection_session_id = %session, application_id = %app.id,
-                    user_id = %user_id, resource_owner_user_id = %owner, device_id = %principal.agent_id,
-                    config_version = app.config_version, source_workspace_id = %source.workspace_id(),
-                    "native.connection.established"
-                );
-                established = true;
-                if let Err(reason) = adapter.accept(&mut client, &mut upstream, deadline).await {
-                    return reason;
-                }
-                match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-                    Ok(_) => "closed",
-                    Err(error) => {
-                        tracing::debug!(kind = ?error.kind(), "Relay ended with an I/O error");
-                        if error.kind() == io::ErrorKind::UnexpectedEof
-                            && client_eof.load(Ordering::Relaxed)
-                        {
-                            "upstream_closed_after_client_eof"
-                        } else if error.kind() == io::ErrorKind::UnexpectedEof {
-                            "upstream_tls_eof"
-                        } else if error.kind() == io::ErrorKind::ConnectionReset {
-                            "upstream_reset"
-                        } else {
-                            "relay_error"
-                        }
-                    }
-                }
-            }
-            failure => {
-                // Before writing a greeting the first server packet may be an
-                // ERR. After a login, send it with the frontend's next sequence.
-                let exhausted =
-                    matches!(&failure, Ok(Err(error)) if error.code == ErrorCode::RateLimited);
-                if adapter.cancelling() {
-                    return "cancel_denied";
-                }
-                let message = match &failure {
-                    Ok(Err(error))
-                        if matches!(
-                            error.code,
-                            ErrorCode::AuthRequired
-                                | ErrorCode::UpstreamUnavailable
-                                | ErrorCode::CapabilityDenied
-                                | ErrorCode::RateLimited
-                        ) =>
-                    {
-                        error.message.as_str()
-                    }
-                    Err(_) => "Connection authentication timed out",
-                    _ => "Connection failed",
-                };
-                adapter.reject(&mut client, exhausted, message).await;
-                if exhausted {
-                    "connection_budget_reached"
-                } else if failure.is_err() {
-                    "authentication_timeout"
-                } else if let Ok(Err(error)) = failure {
-                    upstream_failure_reason(&error, "authentication_failed")
-                } else {
-                    "authentication_failed"
-                }
-            }
-        }
-    };
-    let mut socket = socket;
     let (drained, downstream_finished) = tokio::sync::oneshot::channel();
     let reason = {
+        let state_ref = &state;
+        let app_ref = &app;
+        let target_ref = &target;
+        let principal_ref = &principal;
+        let source_ref = &source;
+        let credential_versions_ref = &credential_versions;
+        let access_ref = &access;
+        let cancellations_ref = &cancellations;
+        let budget_ref = &budget;
+        let client_eof_ref = &client_eof;
+        let log_policy_ref = &log_policy;
+        let established_ref = &mut established;
+        let permit_ref = &mut permit;
+        let budget_scope_ref = &mut budget_scope;
+        let protocol_session = async move {
+            if let Some(reason) = access_ref.invalidated().await {
+                return reason;
+            }
+            let mut client = client;
+            let adapter = match adapter {
+                Adapter::Ssh(admission) => {
+                    return ssh::serve(
+                        client,
+                        app_ref,
+                        state_ref,
+                        admission,
+                        workspace_id,
+                        session,
+                        log_policy_ref.clone(),
+                        activity_emitter.clone(),
+                        ssh_totals_for_session,
+                        deadline,
+                        ssh_cleanup.expect("SSH cleanup sender"),
+                        async {
+                            if let Some(reason) = access_ref.invalidated().await {
+                                return Err(reason);
+                            }
+                            record_established(state_ref, session, deadline).await?;
+                            *established_ref = true;
+                            Ok(())
+                        },
+                    )
+                    .await;
+                }
+                adapter => adapter,
+            };
+            let (mut adapter, verifier) = match adapter {
+                Adapter::Tcp(adapter, verifier) => (adapter, verifier),
+                Adapter::Ssh(_) => unreachable!("SSH is handled above"),
+                Adapter::Http(verifier) => {
+                    let http_emitter = activity_emitter.clone();
+                    let service = hyper::service::service_fn(
+                        |request: hyper::Request<hyper::body::Incoming>| {
+                            let http_emitter = http_emitter.clone();
+                            let verifier = verifier.clone();
+                            async move {
+                                let request_id = InvocationId::new();
+                                let mut request_audit = http::RequestAudit::start(
+                                    http_emitter.clone(),
+                                    app_ref,
+                                    request.method(),
+                                    request.uri(),
+                                );
+                                if http_emitter.mode() == BackpressureMode::Strict
+                                    && http_emitter.wait_strict_capacity().await.is_err()
+                                {
+                                    request_audit.rejected(ErrorCode::Internal);
+                                    return Ok::<_, std::convert::Infallible>(
+                                        axum::response::IntoResponse::into_response(
+                                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                        ),
+                                    );
+                                }
+                                if !verifier.matches_http(request.headers()) {
+                                    request_audit.rejected(ErrorCode::AuthRequired);
+                                    return Ok::<_, std::convert::Infallible>(
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::UNAUTHORIZED,
+                                            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+                                        )),
+                                    );
+                                }
+                                let mut request_audit = Some(request_audit);
+                                let result = async {
+                                    if access_ref.invalidated().await.is_some() {
+                                        return Err(DomainError::capability_denied(
+                                            "HTTP application access expired",
+                                        ));
+                                    }
+                                    let mut material =
+                                        state_ref.resolved_application_secrets(app_ref).await?;
+                                    let plan = http::RequestPlan::build(
+                                        app_ref,
+                                        &target_ref.endpoint,
+                                        request.method(),
+                                        request.uri(),
+                                        request.headers(),
+                                        material.remove("primary"),
+                                    )?;
+                                    let dialer =
+                                        native_routing::dialer(state_ref, app_ref.workspace_id)
+                                            .await?;
+                                    let stream = tokio::time::timeout(
+                                        limits.authentication,
+                                        http::connect(
+                                            app_ref,
+                                            target_ref,
+                                            &dialer,
+                                            material.remove("tls_client"),
+                                        ),
+                                    )
+                                    .await
+                                    .map_err(|_| {
+                                        unavailable().at_connection_stage(ConnectionStage::Timeout)
+                                    })??;
+                                    http::forward(
+                                        request,
+                                        plan,
+                                        stream,
+                                        app_ref.config["max_request_bytes"]
+                                            .as_u64()
+                                            .unwrap_or(8 * 1024 * 1024)
+                                            as usize,
+                                        app_ref.config["max_response_bytes"]
+                                            .as_u64()
+                                            .unwrap_or(32 * 1024 * 1024)
+                                            as usize,
+                                        limits
+                                            .lifetime
+                                            .expect("HTTP has a default session lifetime"),
+                                        &mut request_audit,
+                                    )
+                                    .await
+                                }
+                                .await;
+                                let response = match result {
+                                    Ok(response) => response,
+                                    Err(error) => {
+                                        if let Some(audit) = &mut request_audit {
+                                            audit.rejected(error.code);
+                                        }
+                                        let failure = ApiError::new(error, request_id.to_string());
+                                        let mut details = failure
+                                            .details
+                                            .as_deref()
+                                            .cloned()
+                                            .unwrap_or_else(|| json!({}));
+                                        details["connection_id"] = json!(session);
+                                        axum::response::IntoResponse::into_response(
+                                            failure.with_details(details),
+                                        )
+                                    }
+                                };
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
+                        },
+                    );
+                    if record_established(state_ref, session, deadline)
+                        .await
+                        .is_err()
+                    {
+                        return "audit_write_failed";
+                    }
+                    *established_ref = true;
+                    return match hyper::server::conn::http1::Builder::new()
+                        .max_buf_size(32 * 1024)
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(limits.authentication)
+                        .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service)
+                        .await
+                    {
+                        Ok(_) => "closed",
+                        Err(_) => "http_transport_error",
+                    };
+                }
+            };
+            let authentication = tokio::time::timeout_at(deadline, async {
+                if state_ref
+                    .store
+                    .application_credential_versions(app_ref)
+                    .await
+                    .map_err(|_| unavailable())?
+                    != *credential_versions_ref
+                {
+                    return Err(unavailable());
+                }
+                let dialer = native_routing::dialer(state_ref, app_ref.workspace_id)
+                    .await
+                    .map_err(|_| unavailable())?;
+                adapter
+                    .authenticate(
+                        &mut client,
+                        tcp::Startup {
+                            upstream: tcp::Upstream {
+                                state: state_ref,
+                                application: app_ref,
+                                target: target_ref,
+                                dialer: &dialer,
+                            },
+                            principal: principal_ref,
+                            verifier: &verifier,
+                            share,
+                            cancellations: cancellations_ref,
+                            budget: budget_ref,
+                            user_id,
+                            maximum: limits.maximum,
+                            relay_permit: permit_ref,
+                            rejected_scope: budget_scope_ref,
+                        },
+                    )
+                    .await
+            })
+            .await;
+            match authentication {
+                Ok(Ok(None)) => "cancel_forwarded",
+                Ok(Ok(Some(mut upstream))) => {
+                    if let Some(reason) = access_ref.invalidated().await {
+                        return reason;
+                    }
+                    if let Err(reason) = record_established(state_ref, session, deadline).await {
+                        adapter
+                            .reject(&mut client, false, "Connection recording failed")
+                            .await;
+                        return reason;
+                    }
+                    // Metadata must be emitted before the client receives success.
+                    tracing::info!(
+                        connection_session_id = %session, application_id = %app_ref.id,
+                        user_id = %user_id, resource_owner_user_id = %owner, device_id = %principal_ref.agent_id,
+                        config_version = app_ref.config_version, source_workspace_id = %source_ref.workspace_id(),
+                        "native.connection.established"
+                    );
+                    *established_ref = true;
+                    if let Err(reason) = adapter.accept(&mut client, &mut upstream, deadline).await
+                    {
+                        return reason;
+                    }
+                    let mut observer = adapter.create_observer(activity_emitter.clone());
+                    match relay::copy_bidirectional_observed(
+                        &mut client,
+                        &mut upstream,
+                        &mut *observer,
+                        Some(&activity_emitter),
+                    )
+                    .await
+                    {
+                        Ok(()) => "closed",
+                        Err(relay::RelayError::AuditWriteFailed) => "audit_write_failed",
+                        Err(relay::RelayError::Io(error)) => {
+                            tracing::debug!(kind = ?error.kind(), "Relay ended with an I/O error");
+                            if error.kind() == io::ErrorKind::UnexpectedEof
+                                && client_eof_ref.load(Ordering::Relaxed)
+                            {
+                                "upstream_closed_after_client_eof"
+                            } else if error.kind() == io::ErrorKind::UnexpectedEof {
+                                "upstream_tls_eof"
+                            } else if error.kind() == io::ErrorKind::ConnectionReset {
+                                "upstream_reset"
+                            } else {
+                                "relay_error"
+                            }
+                        }
+                    }
+                }
+                failure => {
+                    // Before writing a greeting the first server packet may be an
+                    // ERR. After a login, send it with the frontend's next sequence.
+                    let exhausted =
+                        matches!(&failure, Ok(Err(error)) if error.code == ErrorCode::RateLimited);
+                    if adapter.cancelling() {
+                        return "cancel_denied";
+                    }
+                    let message = match &failure {
+                        Ok(Err(error))
+                            if matches!(
+                                error.code,
+                                ErrorCode::AuthRequired
+                                    | ErrorCode::UpstreamUnavailable
+                                    | ErrorCode::CapabilityDenied
+                                    | ErrorCode::RateLimited
+                            ) =>
+                        {
+                            error.message.as_str()
+                        }
+                        Err(_) => "Connection authentication timed out",
+                        _ => "Connection failed",
+                    };
+                    adapter.reject(&mut client, exhausted, message).await;
+                    if exhausted {
+                        "connection_budget_reached"
+                    } else if failure.is_err() {
+                        "authentication_timeout"
+                    } else if let Ok(Err(error)) = failure {
+                        upstream_failure_reason(&error, "authentication_failed")
+                    } else {
+                        "authentication_failed"
+                    }
+                }
+            }
+        };
+        // Keep the protocol future in place while selecting over its lifetime.
+        let protocol_session = std::pin::pin!(protocol_session);
         let mut link = std::pin::pin!(bridge(
             &mut socket,
             transport,
@@ -866,110 +972,162 @@ async fn run(state: AppState, socket: WebSocket, session: NativeSession) {
             drained,
         ));
         tokio::select! {
-        reason = protocol_session => {
-            // Flush native bytes without waiting for the client to close its WebSocket.
-            tokio::select! {
-                _ = &mut link => {},
-                _ = downstream_finished => {},
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-            }
-            reason
-        },
-        result = &mut link => match result {
-            Ok(()) => "client_closed",
-            Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => "client_closed",
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => "heartbeat_timeout",
-            Err(_) => "transport_error",
-        },
+            _ = shutdown.requested() => "gateway_shutdown",
+            reason = protocol_session => {
+                // Flush native bytes without waiting for the client to close its WebSocket.
+                tokio::select! {
+                    biased;
+                    _ = shutdown.requested() => "gateway_shutdown",
+                    _ = &mut link => reason,
+                    _ = downstream_finished => reason,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => reason,
+                }
+            },
+            result = &mut link => match result {
+                Ok(()) => "client_closed",
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => "client_closed",
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => "heartbeat_timeout",
+                Err(_) => "transport_error",
+            },
             reason = access.wait_for_invalidation(changes) => reason,
-        _ = tokio::time::sleep_until(expires_at) => "session_expired",
-        _ = tokio::time::sleep_until(session_deadline) => "session_lifetime_reached",
-        _ = activity.expired(limits.idle) => "idle_timeout",
+            _ = tokio::time::sleep_until(started + limits.lifetime.unwrap_or_default()), if limits.lifetime.is_some() => "session_lifetime_reached",
+            _ = activity.expired(limits.idle.unwrap_or_default()), if limits.idle.is_some() => "idle_timeout",
         }
     };
+    drop(renewal);
+    drop(grants);
     if let Some(closed) = ssh_closed {
-        let _ = tokio::time::timeout(Duration::from_secs(3), closed).await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), closed).await;
     }
     drop(permit);
-    // Diagnostic metadata travels on the WebSocket control channel only.
-    // A broken transport may prevent delivery, so the audit remains authoritative.
-    if !matches!(reason, "client_closed" | "transport_error") {
-        let frame = if matches!(
-            reason,
-            "closed" | "upstream_closed_after_client_eof" | "cancel_forwarded"
-        ) {
-            CloseFrame {
-                code: close_code::NORMAL,
-                reason: "".into(),
-            }
-        } else {
-            CloseFrame {
-                code: close_code::ERROR,
-                reason: reason.into(),
-            }
-        };
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            socket.send(Message::Close(Some(frame))),
-        )
-        .await;
-    }
-    let mut event = event;
-    event.id = InvocationId::new();
-    event.occurred_at = time::OffsetDateTime::now_utc();
-    event.tool_name = format!("{protocol}.connection.ended");
-    event.latency_ms = started.elapsed().as_millis() as u64;
-    (event.bytes_in, event.bytes_out) = counts;
-    if budget_scope.is_some() {
-        event.status = AuditStatus::Denied;
-        event.decision_allow = false;
-        event.error_code = Some(ErrorCode::RateLimited);
-    } else {
-        event.status = if matches!(
+    close_tunnel(&mut socket, reason).await;
+    drop(socket);
+
+    let activity_stats = activity_recorder.finish().await;
+    let ssh_term_count = ssh_totals.terminal_recordings.load(Ordering::Relaxed);
+    let ssh_term_bytes = ssh_totals.terminal_bytes.load(Ordering::Relaxed);
+    let ssh_term_dropped = ssh_totals.terminal_dropped.load(Ordering::Relaxed);
+    let ssh_term_failed = ssh_totals.terminal_write_failed.load(Ordering::Acquire);
+    let ssh_max_exp = ssh_totals.max_expires_at.load(Ordering::Relaxed);
+
+    let final_reason = if log_policy.backpressure_mode == BackpressureMode::Strict
+        && (activity_stats.write_failed || ssh_term_failed)
+        && matches!(
             reason,
             "closed" | "client_closed" | "upstream_closed_after_client_eof"
-        ) && established
-            || reason == "cancel_forwarded"
-        {
-            AuditStatus::Success
-        } else {
-            AuditStatus::Error
-        };
-    }
-    if let Some(connection) = event
-        .context
-        .as_mut()
-        .and_then(|context| context.connection.as_mut())
+        ) {
+        "audit_write_failed"
+    } else {
+        reason
+    };
+
+    let final_status = if budget_scope.is_some() {
+        ConnectionStatus::Failed
+    } else if matches!(
+        final_reason,
+        "closed" | "client_closed" | "upstream_closed_after_client_eof"
+    ) && established
+        || final_reason == "cancel_forwarded"
     {
-        connection.close_reason = Some(reason.into());
+        ConnectionStatus::Closed
+    } else {
+        ConnectionStatus::Failed
+    };
+    if let Some(connection) = context.connection.as_mut() {
+        connection.close_reason = Some(final_reason.into());
         connection.budget_scope = budget_scope.map(str::to_owned);
         connection.established = Some(established);
     }
-    if state.audit.record(event).await.is_err() {
+    let recording_bytes = activity_stats.size_bytes + ssh_term_bytes;
+    let has_recording = activity_stats.recording_id.is_some() || ssh_term_count > 0;
+    let recording_expires_at = match (
+        activity_stats.expires_at,
+        (ssh_max_exp > 0).then_some(ssh_max_exp),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let finish = FinishConnectionSession {
+        id: session,
+        status: final_status,
+        context,
+        ended_at: time::OffsetDateTime::now_utc(),
+        close_reason: final_reason.into(),
+        budget_scope: budget_scope.map(str::to_owned),
+        duration_ms: started.elapsed().as_millis() as u64,
+        bytes_in: counts.0,
+        bytes_out: counts.1,
+        activity_count: activity_stats.item_count,
+        dropped_events: activity_stats.dropped_events + ssh_term_dropped,
+        observer_degraded: activity_stats.degraded,
+        has_recording,
+        recording_bytes,
+        recording_expires_at,
+    };
+    if state
+        .store
+        .finish_connection_session(&finish)
+        .await
+        .is_err()
+    {
         tracing::warn!(connection_session_id = %session, failures = state.store.record_connection_audit_failure(), "Connection end could not be recorded");
     }
+    drop(active_guard);
     tracing::info!(
         connection_session_id = %session, application_id = %app.id,
         user_id = %user_id, resource_owner_user_id = %owner, device_id = %principal.agent_id,
         config_version = app.config_version, source_workspace_id = %source.workspace_id(),
-        established, reason, elapsed_ms = started.elapsed().as_millis() as u64,
+        established, reason = final_reason, elapsed_ms = started.elapsed().as_millis() as u64,
         bytes_in = counts.0, bytes_out = counts.1,
+        activity_count = activity_stats.item_count,
+        dropped_events = activity_stats.dropped_events + ssh_term_dropped,
+        observer_degraded = activity_stats.degraded,
         "native.connection.ended"
     );
 }
 
+async fn close_tunnel(socket: &mut WebSocket, reason: &'static str) {
+    // Diagnostic metadata travels on the WebSocket control channel only.
+    // A broken transport may prevent delivery, so the audit remains authoritative.
+    if matches!(reason, "client_closed" | "transport_error") {
+        return;
+    }
+    let frame = if matches!(
+        reason,
+        "closed" | "upstream_closed_after_client_eof" | "cancel_forwarded"
+    ) {
+        CloseFrame {
+            code: close_code::NORMAL,
+            reason: "".into(),
+        }
+    } else {
+        CloseFrame {
+            code: close_code::ERROR,
+            reason: reason.into(),
+        }
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_millis(250),
+        socket.send(Message::Close(Some(frame))),
+    )
+    .await;
+}
+
 async fn record_established(
     state: &AppState,
-    event: &AuditEvent,
-    protocol: &str,
+    session_id: uuid::Uuid,
     deadline: tokio::time::Instant,
 ) -> Result<(), &'static str> {
-    let mut event = event.clone();
-    event.id = InvocationId::new();
-    event.occurred_at = time::OffsetDateTime::now_utc();
-    event.tool_name = format!("{protocol}.connection.established");
     if matches!(
-        tokio::time::timeout_at(deadline, state.audit.record(event)).await,
+        tokio::time::timeout_at(
+            deadline,
+            state
+                .store
+                .mark_connection_session_established(session_id, time::OffsetDateTime::now_utc()),
+        )
+        .await,
         Ok(Ok(()))
     ) {
         return Ok(());

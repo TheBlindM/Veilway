@@ -41,7 +41,7 @@ pub(super) fn target(app: &Application) -> Result<Target, DomainError> {
 }
 
 pub(super) async fn identity(state: &AppState, app: &Application) -> Result<Identity, DomainError> {
-    let mut secrets = state.store.application_secret_material(app).await?;
+    let mut secrets = state.resolved_application_secrets(app).await?;
     let Some(CredentialData::Password { username, password }) = secrets.remove("primary") else {
         return Err(DomainError::validation(
             "A database password credential is required",

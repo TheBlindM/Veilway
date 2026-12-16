@@ -5,15 +5,26 @@ mod config;
 mod seed;
 mod ssh_adapter;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use veilway_mcp::{ActionExecutor, FixedActionExecutor, McpGateway, StoreToolCatalog, ToolCatalog};
 use veilway_persistence::{DatabaseStore, connect_and_migrate};
 use veilway_policy::CapabilityAuthorizer;
-use veilway_transport::AppState;
+use veilway_transport::{AppState, GatewayShutdown};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // The drain deadline also applies when a blocking worker has yet to return.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -43,29 +54,42 @@ async fn main() -> anyhow::Result<()> {
     // Persistence + migrations.
     let pool = connect_and_migrate(&config.database_url).await?;
     let directory = std::env::var_os("VEILWAY_DATA_DIR").map(std::path::PathBuf::from);
-    let master_key = if config.dev_mode || directory.is_some() {
-        if std::env::var_os("VEILWAY_MASTER_KEY").is_some()
-            || !DatabaseStore::new(pool.clone())
-                .has_encrypted_material()
-                .await?
-        {
-            veilway_persistence::MasterKey::load_or_derive(directory.as_deref())?
-        } else {
-            veilway_persistence::MasterKey::load_existing_file(
-                directory
-                    .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new(".veilway")),
-            )?
-        }
-    } else {
-        let value = std::env::var("VEILWAY_MASTER_KEY").map_err(|_| {
-            anyhow::anyhow!("VEILWAY_MASTER_KEY is required outside development mode")
-        })?;
-        veilway_persistence::MasterKey::from_hex_or_base64(&value)?
-    };
-    let store = Arc::new(DatabaseStore::with_master_key(pool, master_key));
+    let has_encrypted = DatabaseStore::new(pool.clone())
+        .has_encrypted_material()
+        .await?;
+    let (keyring, ephemeral_dev_key) =
+        veilway_persistence::Keyring::from_env(config.dev_mode, has_encrypted)
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    if ephemeral_dev_key {
+        tracing::warn!(
+            fingerprint = %keyring.primary().fingerprint(),
+            "development mode generated an ephemeral in-memory master key (never written to disk); set VEILWAY_MASTER_KEY to persist encrypted credentials across restarts"
+        );
+    }
+    let data_dir = directory
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(".veilway"));
+    let store = Arc::new(
+        DatabaseStore::with_keyring(pool, keyring).with_recording_dir(data_dir.join("recordings")),
+    );
     store.verify_credential_key().await?;
+    store.verify_totp_key().await?;
     store.verify_execution_log_key().await?;
+    store.verify_secret_backend_key().await?;
+    let interrupted = store.mark_interrupted_connection_sessions().await?;
+    if interrupted > 0 {
+        tracing::info!(
+            sessions = interrupted,
+            "reconciled interrupted connection sessions from prior run"
+        );
+    }
+    let reencrypted = store.backfill_encryption().await?;
+    if reencrypted > 0 {
+        tracing::info!(
+            records = reencrypted,
+            "re-encrypted stored secret records under the active master key"
+        );
+    }
     if store.local_initialized().await?
         && !matches!(
             admin_auth,
@@ -84,9 +108,16 @@ async fn main() -> anyhow::Result<()> {
     let caps: Arc<dyn veilway_policy::CapabilityStore> = store.clone();
     let contracts: Arc<dyn veilway_policy::ToolContractRegistry> = store.clone();
     let catalog: Arc<dyn ToolCatalog> = Arc::new(StoreToolCatalog::new(caps, contracts));
+    let backend_store: Arc<dyn veilway_credential::SecretBackendStore> = store.clone();
+    let secret_backends = store.get_or_init_secret_backends(|| {
+        Ok(Arc::new(veilway_credential::SecretBackendRegistry::new(
+            Some(backend_store),
+        )?))
+    })?;
     let provider: Arc<dyn veilway_credential::CredentialProvider> = Arc::new(
         veilway_credential::CompositeCredentialProvider::try_from_env()?
-            .with_vault_resolver(store.clone()),
+            .with_vault_resolver(store.clone())
+            .with_secret_backends(secret_backends),
     );
     let ssh_runner = Arc::new(ssh_adapter::RusshRunnerAdapter::new(Arc::new(
         veilway_ssh::RusshExecutor::new().with_credential_provider(provider.clone()),
@@ -137,52 +168,82 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(dir = %dir.display(), "serving admin SPA");
     }
     let ssh_host_key = veilway_transport::SshHostKey::load(
-        directory.as_deref().unwrap_or_else(|| std::path::Path::new(".veilway")),
+        directory
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(".veilway")),
     )?;
-    let app = veilway_transport::build_router_with_web(state, web_dist)
+    let shutdown = GatewayShutdown::default();
+    let app = veilway_transport::build_router_with_shutdown(state, web_dist, shutdown.clone())
         .layer(axum::Extension(ssh_host_key));
 
     let listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
     tracing::info!(addr = %config.listen_addr, "veilway listening");
     // Each replica performs bounded cleanup. Database locking and the persisted
     // clock watermark protect replay state when cleanup races with admission.
-    let (stop_cleanup, mut cleanup_stopped) = tokio::sync::watch::channel(false);
+    let cleanup_shutdown = shutdown.clone();
     let cleanup = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                _ = cleanup_stopped.changed() => break,
-                _ = interval.tick() => {
-                    if store.purge_execution_logs(1_000).await.is_err() {
-                        tracing::warn!("Execution-log cleanup failed; expired content remains inaccessible");
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = cleanup_stopped.changed() => break,
-                        result = store.purge_dpop_state(1_000) => {
-                            if result.is_err() {
-                                tracing::warn!("Agent proof-state cleanup failed; retained state will be retried");
-                            }
-                        }
-                    }
-                }
-            }
+        tokio::select! {
+            biased;
+            _ = cleanup_shutdown.requested() => {},
+            _ = clean_store(store) => {},
         }
     });
-    let stop_on_signal = stop_cleanup.clone();
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = stop_on_signal.send(true);
-        })
-        .await;
-    let _ = stop_cleanup.send(true);
-    cleanup.await?;
-    result?;
+    let http_shutdown = shutdown.clone();
+    let server = async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { http_shutdown.requested().await })
+            .await
+    };
+    tokio::pin!(server);
+    tokio::select! {
+        biased;
+        () = shutdown_signal() => {},
+        result = &mut server => {
+            cleanup.abort();
+            return result.map_err(Into::into);
+        },
+    }
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
+    shutdown.begin();
+    match tokio::time::timeout_at(deadline, async {
+        tokio::join!(server, shutdown.wait_for_tunnels(), cleanup)
+    })
+    .await
+    {
+        Ok((http, (), cleanup)) => {
+            http?;
+            cleanup?;
+        }
+        Err(_) => tracing::warn!("Gateway shutdown deadline reached before all work drained"),
+    }
     tracing::info!("veilway stopped");
     Ok(())
+}
+
+const ADMIN_AUTH_EVENT_RETENTION_DAYS: u32 = 90;
+
+async fn clean_store(store: Arc<DatabaseStore>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(30));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if store.purge_execution_logs(1_000).await.is_err() {
+            tracing::warn!("Execution-log cleanup failed; expired content remains inaccessible");
+        }
+        if store.purge_expired_recordings(1_000).await.is_err() {
+            tracing::warn!("Session recording cleanup failed; expired recordings will be retried");
+        }
+        if store.purge_dpop_state(1_000).await.is_err() {
+            tracing::warn!("Agent proof-state cleanup failed; retained state will be retried");
+        }
+        if store
+            .purge_admin_auth_events(ADMIN_AUTH_EVENT_RETENTION_DAYS, 1_000)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Management audit cleanup failed; expired events will be retried");
+        }
+    }
 }
 
 async fn shutdown_signal() {

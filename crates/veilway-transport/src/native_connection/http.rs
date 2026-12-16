@@ -24,10 +24,9 @@ use rustls::{
 };
 use veilway_connect::{ConnectionDialer, ConnectionStream};
 use veilway_domain::{
-    Application, AuditEvent, AuditSink, AuditStatus, CredentialData, DomainError, ErrorCode,
-    HttpRequestAudit, InvocationId, NetworkEndpoint,
+    Application, CredentialData, DomainError, ErrorCode, NetworkEndpoint, SessionActivityPayload,
 };
-use veilway_persistence::DatabaseStore;
+use veilway_persistence::session_recording::ActivityEmitter;
 use zeroize::Zeroizing;
 
 use super::upstream::Target;
@@ -40,33 +39,59 @@ impl Drop for AbortOnDrop {
     }
 }
 
-static AUDIT_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+pub(super) struct RequestAuditMetadata {
+    pub route_id: String,
+    pub authentication: String,
+    pub status: Option<u16>,
+    pub outcome: String,
+}
 
 pub(super) struct RequestAudit {
-    store: Arc<DatabaseStore>,
-    audit: Arc<dyn AuditSink>,
-    event: Option<AuditEvent>,
-    metadata: HttpRequestAudit,
+    emitter: Option<ActivityEmitter>,
+    method: String,
+    path: String,
+    pub metadata: RequestAuditMetadata,
     started: tokio::time::Instant,
     uploaded: Arc<AtomicU64>,
     downloaded: u64,
-    error: Option<ErrorCode>,
+}
+
+/// Strip query parameter values so audit logs record route + query keys only
+/// without ever leaking query tokens or secrets.
+pub(super) fn redact_request_path(uri: &Uri) -> String {
+    let path = uri.path();
+    let Some(query) = uri.query() else {
+        return path.to_owned();
+    };
+    if query.is_empty() {
+        return path.to_owned();
+    }
+    let mut keys = Vec::new();
+    for part in query.split('&') {
+        let key = part.split('=').next().unwrap_or_default();
+        if !key.is_empty() && keys.len() < 32 {
+            keys.push(key);
+        }
+    }
+    if keys.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", keys.join("&"))
+    }
 }
 
 impl RequestAudit {
     pub(super) fn start(
-        state: &crate::AppState,
-        mut event: AuditEvent,
+        emitter: ActivityEmitter,
         app: &Application,
-        request_id: InvocationId,
+        method: &Method,
+        uri: &Uri,
     ) -> Self {
-        event.id = request_id;
-        event.tool_name = "http.request".into();
         Self {
-            store: state.store.clone(),
-            audit: state.audit.clone(),
-            event: Some(event),
-            metadata: HttpRequestAudit {
+            emitter: Some(emitter),
+            method: method.as_str().to_owned(),
+            path: redact_request_path(uri),
+            metadata: RequestAuditMetadata {
                 route_id: "configured_path".into(),
                 authentication: app.config["authentication"]
                     .as_str()
@@ -79,58 +104,29 @@ impl RequestAudit {
             started: tokio::time::Instant::now(),
             uploaded: Arc::new(AtomicU64::new(0)),
             downloaded: 0,
-            error: Some(ErrorCode::UpstreamUnavailable),
         }
     }
 
-    pub(super) fn rejected(&mut self, code: ErrorCode) {
+    pub(super) fn rejected(&mut self, _code: ErrorCode) {
         self.metadata.outcome = "request_failed".into();
-        self.error = Some(code);
     }
 }
 
 impl Drop for RequestAudit {
     fn drop(&mut self) {
-        let Some(mut event) = self.event.take() else {
+        let Some(emitter) = self.emitter.take() else {
             return;
         };
-        event.occurred_at = time::OffsetDateTime::now_utc();
-        event.latency_ms = self.started.elapsed().as_millis() as u64;
-        event.bytes_in = self.uploaded.load(Ordering::Relaxed);
-        event.bytes_out = self.downloaded;
-        event.error_code = self.error;
-        event.status = if self.error.is_some() {
-            AuditStatus::Error
-        } else {
-            AuditStatus::Success
-        };
-        if let Some(context) = event
-            .context
-            .as_mut()
-            .and_then(|context| context.connection.as_mut())
-        {
-            context.http_request = Some(self.metadata.clone());
-        }
-        let store = self.store.clone();
-        let audit = self.audit.clone();
-        let Ok(permit) = AUDIT_WRITES.try_acquire() else {
-            tracing::warn!(
-                failures = store.record_connection_audit_failure(),
-                "HTTP access record queue is full"
-            );
-            return;
-        };
-        tokio::spawn(async move {
-            let _permit = permit;
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), audit.record(event)).await,
-                Ok(Ok(()))
-            ) {
-                tracing::warn!(
-                    failures = store.record_connection_audit_failure(),
-                    "HTTP access record write failed"
-                );
-            }
+        emitter.emit_sync(SessionActivityPayload::HttpRequest {
+            method: std::mem::take(&mut self.method),
+            path: std::mem::take(&mut self.path),
+            route_id: std::mem::take(&mut self.metadata.route_id),
+            authentication: std::mem::take(&mut self.metadata.authentication),
+            status: self.metadata.status,
+            outcome: std::mem::take(&mut self.metadata.outcome),
+            bytes_in: self.uploaded.load(Ordering::Relaxed),
+            bytes_out: self.downloaded,
+            latency_ms: self.started.elapsed().as_millis() as u64,
         });
     }
 }
@@ -572,7 +568,6 @@ pub(super) async fn forward(
     }
     if body.is_end_stream() {
         metadata.metadata.outcome = "completed".into();
-        metadata.error = None;
         return Ok(Response::from_parts(parts, Body::empty()));
     }
     let retained = secrets
@@ -620,7 +615,6 @@ pub(super) async fn forward(
             } else {
                 state.finished = true;
                 state.audit.metadata.outcome = "completed".into();
-                state.audit.error = None;
                 if state.pending.is_empty() {
                     return Ok(None);
                 }
@@ -631,4 +625,19 @@ pub(super) async fn forward(
         }
     });
     Ok(Response::from_parts(parts, Body::from_stream(stream)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_request_path_strips_query_values_preserving_keys() {
+        let uri: Uri = "/v1/orders?page=2&api_key=secret-token&status=open"
+            .parse()
+            .unwrap();
+        assert_eq!(redact_request_path(&uri), "/v1/orders?page&api_key&status");
+        let plain: Uri = "/v1/health".parse().unwrap();
+        assert_eq!(redact_request_path(&plain), "/v1/health");
+    }
 }

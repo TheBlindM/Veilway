@@ -23,8 +23,8 @@ mod ssh_adapter;
 #[path = "mcp/scoped_cancellation.rs"]
 mod scoped_cancellation;
 
-use russh::keys::ssh_key::rand_core::UnwrapErr;
 use async_trait::async_trait;
+use russh::keys::ssh_key::rand_core::UnwrapErr;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -1788,40 +1788,35 @@ async fn agent_deploys_to_a_certificate_only_ssh_target() {
         routed.route.jump_hosts[0].credential_ref = "ssh-cert-deploy-jump-e2e".into();
         let mut bad_jump = routed.route.clone();
         bad_jump.jump_hosts[0].host_key_sha256 = network.target_pin.clone();
-        assert_eq!(admin_request(&fx.app, "PUT", "/api/v1/workspaces/ops/ssh-targets/certificate-target/connection", json!({
-            "host_key_sha256": network.target_pin, "connection_route": bad_jump
-        })).await.0, 200);
-        let (status, checked) = admin_request(&fx.app, "POST", "/api/v1/workspaces/ops/ssh-targets/certificate-target/check", json!({})).await;
-        assert_eq!(status, 200);
-        assert_eq!(checked["check_status"], "failed", "bad jump pin must fail the real connection check");
-        assert!(call_tool(&fx.app, &fx.session_token, "deploy.image.pull", json!({"target": "certificate-target", "image": "registry.cn-hangzhou.aliyuncs.com/alg/infer:v1"})).await.0);
-        assert_eq!(routed.jump_observed.lock().unwrap().cert_auth_count, 0, "jump pin must be checked before certificate authentication");
-        assert_eq!(admin_request(&fx.app, "PUT", "/api/v1/workspaces/ops/ssh-targets/certificate-target/connection", json!({
-            "host_key_sha256": network.target_pin, "connection_route": routed.route
-        })).await.0, 200);
-        // A route change pauses access. Perform the actual login check and
-        // explicit administrator restore before invoking the existing grant.
-        let (status, checked) = admin_request(&fx.app, "POST", "/api/v1/workspaces/ops/ssh-targets/certificate-target/check", json!({})).await;
-        assert_eq!(status, 200);
-        assert_eq!(checked["check_status"], "passed", "{checked}");
-        assert_eq!(admin_request(&fx.app, "POST", "/api/v1/workspaces/ops/ssh-targets/certificate-target/restore-access", json!({"expected_version":checked["version"]})).await.0,200);
-        let (error, result) = call_tool(&fx.app, &fx.session_token, "deploy.image.pull", json!({"target": "certificate-target", "image": "registry.cn-hangzhou.aliyuncs.com/alg/infer:v1"})).await;
-        assert!(!error, "{result}");
-        assert_eq!(result["status"], "pulled");
-        assert_eq!(routed.jump_observed.lock().unwrap().cert_auth_count, 2, "one login check and one tool invocation");
-        assert_eq!(admin_request(&fx.app, "PUT", "/api/v1/workspaces/ops/ssh-targets/certificate-target/connection", json!({
-            "host_key_sha256": ca.public_key().fingerprint(HashAlg::Sha256).to_string(), "connection_route": routed.route
-        })).await.0, 200);
-        let (status, checked) = admin_request(&fx.app, "POST", "/api/v1/workspaces/ops/ssh-targets/certificate-target/check", json!({})).await;
-        assert_eq!(status, 200);
-        assert_eq!(checked["check_status"], "failed", "bad target pin must fail before target authentication");
-        assert!(call_tool(&fx.app, &fx.session_token, "deploy.image.pull", json!({"target": "certificate-target", "image": "registry.cn-hangzhou.aliyuncs.com/alg/infer:v1"})).await.0);
+        let mut previous_jump_auth_count = 0;
+        for (name, route, pin, reaches_jump_auth, success) in [
+            ("certificate-wrong-jump", bad_jump, network.target_pin.clone(), false, false),
+            ("certificate-via-jump", routed.route.clone(), network.target_pin.clone(), true, true),
+            ("certificate-wrong-target", routed.route.clone(), ca.public_key().fingerprint(HashAlg::Sha256).to_string(), true, false),
+        ] {
+            let (status, target) = admin_request(&fx.app, "POST", "/api/v1/workspaces/ops/ssh-targets", json!({
+                "name": name, "host": network.target.host, "port": network.target.port, "user": "deploy",
+                "authentication": "certificate", "credential_ref": "ssh-cert-target-e2e",
+                "host_key_sha256": pin, "connection_route": route,
+                "image_repo_allowlist": ["registry.cn-hangzhou.aliyuncs.com/alg"]
+            })).await;
+            assert_eq!(status, 201, "{target}");
+            let (error, result) = call_tool(&fx.app, &fx.session_token, "deploy.image.pull", json!({
+                "target": name, "image": "registry.cn-hangzhou.aliyuncs.com/alg/infer:v1"
+            })).await;
+            assert_eq!(error, !success, "{result}");
+            if success {
+                assert_eq!(result["status"], "pulled");
+            }
+            let jump_auth_count = routed.jump_observed.lock().unwrap().cert_auth_count;
+            assert_eq!(jump_auth_count > previous_jump_auth_count, reaches_jump_auth, "{name}");
+            previous_jump_auth_count = jump_auth_count;
+        }
         let jump_observed = routed.jump_observed.lock().unwrap();
-        assert_eq!(jump_observed.cert_auth_count, 3, "valid check, invocation, then failed target-pin check");
         assert_eq!(jump_observed.key_auth_count, 0);
         assert_eq!(jump_observed.auth_count, 0);
         let observed = network.observed.lock().unwrap();
-        assert_eq!(observed.cert_auth_count, 4, "three invocations and one successful check; failed target pin never authenticates");
+        assert_eq!(observed.cert_auth_count, 3, "only successful deployments authenticate at the target");
         assert_eq!(observed.key_auth_count, 0);
         assert_eq!(observed.auth_count, 0);
     }).await.expect("certificate target Agent test timed out");

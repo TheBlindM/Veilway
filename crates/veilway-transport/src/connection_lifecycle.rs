@@ -21,19 +21,41 @@ use crate::AppState;
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone)]
+pub(crate) struct ConnectionGrant {
+    pub principal: Principal,
+    pub claims: AgentJwtClaims,
+    pub expires_at: time::Instant,
+}
+
+fn is_read_only_post(route: Option<&str>) -> bool {
+    matches!(
+        route,
+        Some(
+            "/api/v1/workspaces/{slug}/applications/latencies"
+                | "/api/v1/workspaces/{slug}/applications/ssh-host-key"
+                | "/api/v1/device-enrollments/lookup"
+        )
+    )
+}
+
 /// Publish changes after the management endpoint acknowledges a committed write.
 pub(crate) async fn notify_control_commit(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str);
     let mutating = matches!(
         *request.method(),
         axum::http::Method::POST
             | axum::http::Method::PUT
             | axum::http::Method::PATCH
             | axum::http::Method::DELETE
-    );
+    ) && !is_read_only_post(route);
     let response = next.run(request).await;
     if mutating && response.status().is_success() {
         state.store.notify_connection_change();
@@ -44,8 +66,7 @@ pub(crate) async fn notify_control_commit(
 /// The authorization facts whose validity is required for an established flow.
 pub(crate) struct ConnectionAccess<'a> {
     state: &'a AppState,
-    principal: &'a Principal,
-    claims: &'a AgentJwtClaims,
+    grants: &'a watch::Receiver<ConnectionGrant>,
     app: &'a Application,
     share: Option<ApplicationShareId>,
     versions: &'a BTreeMap<String, String>,
@@ -54,8 +75,7 @@ pub(crate) struct ConnectionAccess<'a> {
 impl<'a> ConnectionAccess<'a> {
     pub(crate) fn new(
         state: &'a AppState,
-        principal: &'a Principal,
-        claims: &'a AgentJwtClaims,
+        grants: &'a watch::Receiver<ConnectionGrant>,
         app: &'a Application,
         source: &'a ConnectionSource,
         versions: &'a BTreeMap<String, String>,
@@ -66,8 +86,7 @@ impl<'a> ConnectionAccess<'a> {
         };
         Self {
             state,
-            principal,
-            claims,
+            grants,
             app,
             share,
             versions,
@@ -75,12 +94,13 @@ impl<'a> ConnectionAccess<'a> {
     }
 
     pub(crate) async fn invalidated(&self) -> Option<&'static str> {
-        time::timeout(CHECK_TIMEOUT, self.recheck())
+        let grant = self.grants.borrow().clone();
+        time::timeout(CHECK_TIMEOUT, self.recheck(&grant))
             .await
             .unwrap_or(Some("access_recheck_timeout"))
     }
 
-    async fn recheck(&self) -> Option<&'static str> {
+    async fn recheck(&self, grant: &ConnectionGrant) -> Option<&'static str> {
         let store = &self.state.store;
         let current = match store
             .get_application(self.app.workspace_id, self.app.id)
@@ -101,7 +121,7 @@ impl<'a> ConnectionAccess<'a> {
             return Some("application_changed");
         }
         match store
-            .authorize_native_connection(self.principal, self.app.id, self.share)
+            .authorize_native_connection(&grant.principal, self.app.id, self.share)
             .await
         {
             Ok(authorized) if authorized.application.config_version == self.app.config_version => {}
@@ -117,7 +137,7 @@ impl<'a> ConnectionAccess<'a> {
         }
         match store
             .revalidate_existing_session(
-                self.claims,
+                &grant.claims,
                 &SessionRequirement {
                     expected_audience: self.state.agent_auth.issuer_policy().audience(),
                     required_scope: SessionScope::McpAccess,
@@ -125,7 +145,10 @@ impl<'a> ConnectionAccess<'a> {
             )
             .await
         {
-            Ok(session) if session.principal.session_id == self.principal.session_id => {}
+            Ok(session) if session.principal.session_id == grant.principal.session_id => {}
+            Err(error) if error.code == ErrorCode::SessionExpired => {
+                return Some("session_expired");
+            }
             Err(error) if error.code == ErrorCode::Internal => {
                 return Some("access_recheck_failed");
             }
@@ -144,16 +167,53 @@ impl<'a> ConnectionAccess<'a> {
     ) -> &'static str {
         let mut poll = time::interval(RECHECK_INTERVAL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut grants = self.grants.clone();
         loop {
-            tokio::select! {
-                _ = poll.tick() => {}
-                result = changes.changed() => {
-                    if result.is_err() { return "gateway_shutdown"; }
+            let expires_at = grants.borrow_and_update().expires_at;
+            let reason = tokio::select! {
+                biased;
+                Ok(()) = grants.changed() => continue,
+                _ = time::sleep_until(expires_at) => return "session_expired",
+                reason = async {
+                    tokio::select! {
+                        _ = poll.tick() => {}
+                        result = changes.changed() => {
+                            if result.is_err() { return Some("gateway_shutdown"); }
+                        }
+                    }
+                    self.invalidated().await
+                } => reason,
+            };
+            if let Some(reason) = reason {
+                // If renewal raced this check, verify the replacement grant.
+                if matches!(grants.has_changed(), Ok(true)) {
+                    continue;
                 }
-            }
-            if let Some(reason) = self.invalidated().await {
                 return reason;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_read_only_post;
+
+    #[test]
+    fn read_only_post_probes_do_not_broadcast_control_commits() {
+        assert!(is_read_only_post(Some(
+            "/api/v1/workspaces/{slug}/applications/latencies"
+        )));
+        assert!(is_read_only_post(Some(
+            "/api/v1/workspaces/{slug}/applications/ssh-host-key"
+        )));
+        assert!(is_read_only_post(Some("/api/v1/device-enrollments/lookup")));
+        assert!(!is_read_only_post(Some(
+            "/api/v1/workspaces/{slug}/applications/{id}/check"
+        )));
+        assert!(!is_read_only_post(Some(
+            "/api/v1/workspaces/{slug}/installations/{id}/revoke"
+        )));
+        assert!(!is_read_only_post(None));
     }
 }

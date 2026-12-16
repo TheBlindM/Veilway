@@ -98,13 +98,15 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
         && (path == "/api/v1/application-types" || path.starts_with("/api/v1/application-types/"));
     if application_types
         || read && path == "/api/v1/session-policy"
+        || read && path == "/api/v1/secret-backends/summary"
         // Every signed-in human owns their own account security settings;
         // these routes never name a workspace and never widen its role.
         || path == "/api/v1/account"
         || path.starts_with("/api/v1/account/")
         || account.platform_admin
             && (path.starts_with("/api/v1/users")
-                || path.starts_with("/api/v1/settings"))
+                || path.starts_with("/api/v1/settings")
+                || path.starts_with("/api/v1/secret-backends"))
     {
         return Ok(());
     }

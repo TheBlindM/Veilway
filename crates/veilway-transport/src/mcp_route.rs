@@ -25,6 +25,7 @@ use veilway_mcp::jsonrpc::{INVALID_REQUEST, PARSE_ERROR};
 
 use crate::auth::McpSessionAuth;
 use crate::error::{ApiError, request_id_from};
+use crate::shutdown::{GatewayShutdown, draining_error};
 use crate::state::AppState;
 
 /// Request body limit for MCP messages (defense against oversized payloads).
@@ -129,6 +130,7 @@ pub async fn mcp_endpoint(
 pub async fn mcp_event_stream(
     State(state): State<AppState>,
     Extension(sessions): Extension<Arc<McpHttpSessions>>,
+    Extension(shutdown): Extension<GatewayShutdown>,
     headers: axum::http::HeaderMap,
     auth: McpSessionAuth,
 ) -> Result<Response, ApiError> {
@@ -142,11 +144,12 @@ pub async fn mcp_event_stream(
         .map_err(|error| ApiError::new(error, &request_id))?;
     let admitted_claims = auth.1;
     let changes = WatchStream::from_changes(state.store.watch_connection_changes()).map(|_| ());
-    let initial = state
-        .gateway
-        .visible_catalog_revision(&auth.0)
-        .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
+    let initial = tokio::select! {
+        biased;
+        _ = shutdown.requested() => return Err(ApiError::new(draining_error(), &request_id)),
+        result = state.gateway.visible_catalog_revision(&auth.0) =>
+            result.map_err(|e| ApiError::new(e, &request_id))?,
+    };
     let last_seen = Arc::new(tokio::sync::Mutex::new(initial));
     let checks = IntervalStream::new(tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(30),
@@ -207,8 +210,12 @@ pub async fn mcp_event_stream(
         .filter_map(|event| event.flatten());
     // This deadline also closes an idle stream at expiry; the periodic and
     // event-triggered checks above cover revocation and stored authorization.
-    let stream =
-        futures_util::StreamExt::take_until(stream, tokio::time::sleep_until(expiry_deadline));
+    let stream = futures_util::StreamExt::take_until(stream, async move {
+        tokio::select! {
+            _ = shutdown.requested() => {},
+            _ = tokio::time::sleep_until(expiry_deadline) => {},
+        }
+    });
     let mut response = Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response();

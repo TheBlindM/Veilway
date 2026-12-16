@@ -1,20 +1,26 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, header},
+    response::{IntoResponse, Response},
 };
+use serde::Deserialize;
 use serde_json::json;
 use veilway_domain::{
     AuditEvent, AuditResource, AuditStatus, AuthorizedConnection, ConnectionAuditContext,
     DomainError, ErrorCode, InvocationId, Principal,
 };
-use veilway_persistence::connection_audit::{ConnectionAuditFilter, ConnectionAuditRecord};
+use veilway_persistence::{
+    connection_audit::{ConnectionAuditFilter, ConnectionAuditRecord},
+    session_recording::{SessionActivitiesPage, TerminalRecordingPayload},
+};
 
 use crate::{
     AppState,
     error::{ApiError, request_id_from},
+    workspace_sharing::HumanActor,
 };
 
 // Saturated connections must receive a response without waiting for audit I/O.
@@ -146,12 +152,8 @@ pub(crate) async fn detail(
         .await
         .map_err(fail)?;
     let filter = ConnectionAuditFilter {
-        application_id: None,
-        source: None,
-        status: None,
-        since: None,
-        offset: None,
         limit: Some(1),
+        ..Default::default()
     };
     let record = state
         .store
@@ -162,4 +164,97 @@ pub(crate) async fn detail(
         .next()
         .ok_or_else(|| fail(DomainError::not_found("connection session not found")))?;
     Ok(Json(record))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActivityQuery {
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub(crate) async fn activities(
+    State(state): State<AppState>,
+    Path((slug, id)): Path<(String, uuid::Uuid)>,
+    Query(query): Query<ActivityQuery>,
+    actor: Option<Extension<HumanActor>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let fail = |error| ApiError::new(error, request_id_from(&headers));
+    let workspace = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(fail)?;
+    let page: SessionActivitiesPage = state
+        .store
+        .read_session_activities(
+            workspace.id,
+            id,
+            actor.map(|value| value.0.0),
+            query.offset.unwrap_or(0),
+            query.limit.unwrap_or(200),
+        )
+        .await
+        .map_err(fail)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
+}
+
+pub(crate) async fn terminal_recording(
+    State(state): State<AppState>,
+    Path((slug, session_id, recording_id)): Path<(String, uuid::Uuid, uuid::Uuid)>,
+    actor: Option<Extension<HumanActor>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let fail = |error| ApiError::new(error, request_id_from(&headers));
+    let workspace = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(fail)?;
+    let payload: TerminalRecordingPayload = state
+        .store
+        .read_terminal_recording(
+            workspace.id,
+            session_id,
+            recording_id,
+            actor.map(|value| value.0.0),
+        )
+        .await
+        .map_err(fail)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response())
+}
+
+pub(crate) async fn terminal_recording_cast(
+    State(state): State<AppState>,
+    Path((slug, session_id, recording_id)): Path<(String, uuid::Uuid, uuid::Uuid)>,
+    actor: Option<Extension<HumanActor>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let fail = |error| ApiError::new(error, request_id_from(&headers));
+    let workspace = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(fail)?;
+    let cast = state
+        .store
+        .export_terminal_asciicast(
+            workspace.id,
+            session_id,
+            recording_id,
+            actor.map(|value| value.0.0),
+        )
+        .await
+        .map_err(fail)?;
+    let disposition = format!("attachment; filename=\"{recording_id}.cast\"");
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::CONTENT_TYPE, "application/x-asciicast".to_owned()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        cast,
+    )
+        .into_response())
 }

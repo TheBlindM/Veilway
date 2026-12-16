@@ -177,6 +177,7 @@ async fn local_login(
 #[derive(Default)]
 pub(super) struct Redis {
     hello: Option<Zeroizing<Vec<u8>>>,
+    forwarded_hello: bool,
 }
 
 impl Redis {
@@ -185,8 +186,7 @@ impl Redis {
     ) -> Result<super::tcp::Stream, veilway_domain::DomainError> {
         let material = upstream
             .state
-            .store
-            .application_secret_material(upstream.application)
+            .resolved_application_secrets(upstream.application)
             .await?
             .remove("primary");
         connect(upstream.target, material, upstream.dialer)
@@ -237,6 +237,7 @@ impl super::tcp::Protocol for Redis {
         deadline: tokio::time::Instant,
     ) -> Result<(), &'static str> {
         if let Some(hello) = self.hello.take() {
+            self.forwarded_hello = true;
             tokio::time::timeout_at(deadline, async {
                 upstream.write_all(&hello).await?;
                 upstream.flush().await
@@ -256,6 +257,19 @@ impl super::tcp::Protocol for Redis {
         let _ = client
             .write_all(format!("-ERR Veilway: {message}\r\n").as_bytes())
             .await;
+    }
+
+    fn create_observer(
+        &self,
+        emitter: veilway_persistence::session_recording::ActivityEmitter,
+    ) -> Box<dyn super::relay::WireObserver> {
+        if !emitter.is_enabled() {
+            return Box::new(super::relay::NoopObserver);
+        }
+        Box::new(super::observers::redis::RedisWireObserver::new(
+            emitter,
+            usize::from(self.forwarded_hello),
+        ))
     }
 }
 

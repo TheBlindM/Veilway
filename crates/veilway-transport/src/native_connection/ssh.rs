@@ -3,7 +3,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -25,6 +28,11 @@ use zeroize::Zeroizing;
 use crate::{AppState, connection_budget::ConnectionLimits, native_routing};
 
 use crate::native_connection;
+use veilway_persistence::{
+    DatabaseStore,
+    execution_logs::ExecutionLogPolicy,
+    session_recording::{ActivityEmitter, TerminalStreamRecorder},
+};
 
 mod forwarding;
 use forwarding::{
@@ -60,10 +68,12 @@ pub(crate) fn declaration() -> ApplicationType {
         .expect("built-in properties");
     properties.remove("tls_ca_pem");
     properties.extend([
+        ("idle_timeout_seconds".into(), serde_json::json!({"type":"integer","minimum":1,"maximum":3600,"description":"Leave blank to allow idle SSH sessions."})),
+        ("session_timeout_seconds".into(), serde_json::json!({"type":"integer","minimum":1,"maximum":28800,"description":"Leave blank for no maximum SSH session duration."})),
         ("description".into(), serde_json::json!({"type":"string","maxLength":1024,"title":"Description"})),
         ("user".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":64,"title":"SSH user"})),
         ("host_key_sha256".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":128,"title":"SSH host key SHA256 fingerprint"})),
-        ("authentication".into(), serde_json::json!({"type":"string","enum":["password","private_key"],"default":"private_key","title":"SSH authentication"})),
+        ("authentication".into(), serde_json::json!({"type":"string","enum":["password","private_key","certificate"],"default":"private_key","title":"SSH authentication"})),
         ("max_output_bytes".into(), serde_json::json!({"type":"integer","minimum":1024,"maximum":65536,"default":65536,"title":"Maximum bytes per command output stream"})),
         ("stream_exec_output".into(), serde_json::json!({"type":"boolean","default":false,"title":"Pass through SSH command output as bytes"})),
         ("allow_tcp_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow local SSH port forwarding"})),
@@ -76,8 +86,12 @@ pub(crate) fn declaration() -> ApplicationType {
         .ui
         .field_order
         .retain(|field| field != "tls_ca_pem");
-    selected.credential_slots[0].accepted_kinds =
-        vec![CredentialKind::Password, CredentialKind::Keypair];
+    selected.credential_slots[0].accepted_kinds = vec![
+        CredentialKind::Password,
+        CredentialKind::Keypair,
+        CredentialKind::Certificate,
+        CredentialKind::SshCa,
+    ];
     selected.credential_slots[0].display_name = Some("SSH login credential".into());
     selected
 }
@@ -106,11 +120,12 @@ async fn connect(
         .as_str()
         .unwrap_or("private_key")
         .parse()?;
+    let pin = field("host_key_sha256")?;
+    let user = field("user")?;
     let secret = match (
         auth,
         state
-            .store
-            .application_secret_material(app)
+            .resolved_application_secrets(app)
             .await?
             .remove("primary"),
     ) {
@@ -133,6 +148,52 @@ async fn connect(
                 Zeroizing::new(private_key)
             }
         }
+        (
+            SshAuthentication::Certificate,
+            Some(CredentialData::SshCa {
+                backend,
+                mount,
+                role,
+                ca_key_sha256,
+            }),
+        ) => {
+            let actor_label = app
+                .owner_user_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| app.workspace_id.to_string());
+            let session_label = uuid::Uuid::now_v7().to_string();
+            state
+                .secret_backends()?
+                .issue_ssh_ca_bundle(
+                    &backend,
+                    &mount,
+                    &role,
+                    ca_key_sha256.as_deref(),
+                    user,
+                    Some(&actor_label),
+                    &session_label,
+                )
+                .await?
+        }
+        (
+            SshAuthentication::Certificate,
+            Some(CredentialData::Certificate {
+                client_cert,
+                private_key,
+                ca_cert,
+            }),
+        ) => {
+            let ca_fp = resolve_openssh_ca_fingerprint(&client_cert, ca_cert.as_deref())?;
+            let private_key = Zeroizing::new(private_key);
+            Zeroizing::new(
+                serde_json::json!({
+                    "private_key_pem": private_key.as_str(),
+                    "certificate_openssh": client_cert,
+                    "ca_key_sha256": ca_fp,
+                })
+                .to_string(),
+            )
+        }
         _ => {
             return Err(DomainError::validation(
                 "SSH login credential does not match authentication method",
@@ -140,8 +201,6 @@ async fn connect(
         }
     };
     let dialer = native_routing::dialer(state, app.workspace_id).await?;
-    let pin = field("host_key_sha256")?;
-    let user = field("user")?;
     if for_tunnel {
         dialer
             .connect_ssh_for_tunnel(&address, &route, pin, user, auth, &secret)
@@ -169,6 +228,31 @@ fn timeout() -> DomainError {
         "SSH session deadline elapsed",
     )
     .at_connection_stage(veilway_domain::ConnectionStage::Timeout)
+}
+
+fn resolve_openssh_ca_fingerprint(
+    certificate_openssh: &str,
+    ca_cert_or_pin: Option<&str>,
+) -> Result<String, DomainError> {
+    use russh::keys::{Certificate, HashAlg};
+    if let Some(raw) = ca_cert_or_pin.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.starts_with("SHA256:") {
+            validate_host_key_pin(raw)?;
+            return Ok(raw.to_owned());
+        }
+        let pubkey = PublicKey::from_openssh(raw).map_err(|_| {
+            DomainError::validation(
+                "SSH CA authority must be an OpenSSH CA public key or SHA256:... fingerprint",
+            )
+        })?;
+        return Ok(pubkey.fingerprint(HashAlg::Sha256).to_string());
+    }
+    let parsed = Certificate::from_openssh(certificate_openssh.trim())
+        .map_err(|_| DomainError::validation("invalid OpenSSH user certificate"))?;
+    Ok(parsed
+        .signature_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string())
 }
 
 pub(super) const IDENTITY_HEADER: &str = "veilway-ssh-public-key";
@@ -238,6 +322,8 @@ impl SshHostKey {
                 max_auth_attempts: 4,
                 auth_rejection_time_initial: Some(Duration::ZERO),
                 auth_rejection_time: Duration::from_millis(100),
+                // The gateway applies the application's optional idle limit.
+                inactivity_timeout: None,
                 channel_buffer_size: 8,
                 window_size: 256 * 1024,
                 maximum_packet_size: 16 * 1024,
@@ -641,11 +727,168 @@ pub(super) struct Admission {
     pub identity: PublicKey,
 }
 
+#[derive(Default)]
+pub(super) struct SshRecordingTotals {
+    pub terminal_recordings: AtomicU64,
+    pub terminal_bytes: AtomicU64,
+    pub terminal_dropped: AtomicU64,
+    pub terminal_write_failed: AtomicBool,
+    pub max_expires_at: AtomicI64,
+}
+
+impl SshRecordingTotals {
+    fn add(&self, stats: &veilway_persistence::session_recording::RecordingFinishStats) {
+        if stats.recording_id.is_some() {
+            self.terminal_recordings.fetch_add(1, Ordering::Relaxed);
+            self.terminal_bytes
+                .fetch_add(stats.size_bytes, Ordering::Relaxed);
+        }
+        if stats.dropped_events > 0 {
+            self.terminal_dropped
+                .fetch_add(stats.dropped_events, Ordering::Relaxed);
+        }
+        if stats.write_failed {
+            self.terminal_write_failed.store(true, Ordering::Release);
+        }
+        if let Some(exp) = stats.expires_at {
+            self.max_expires_at.fetch_max(exp, Ordering::Relaxed);
+        }
+    }
+}
+
+struct ChannelAuditFinalizer {
+    cleanup: Arc<CleanupSignal>,
+    audit: ChannelAuditContext,
+    program: Program,
+    channel_started: Instant,
+    exec_command: Option<(String, bool)>,
+    subsystem_name: Option<String>,
+    pty: bool,
+    term_label: String,
+    initial_cols: u32,
+    initial_rows: u32,
+    terminal_recorder: Option<TerminalStreamRecorder>,
+    terminal_recording_id: Option<uuid::Uuid>,
+    exit_status: Option<u32>,
+    exit_signal: Option<String>,
+    total_bytes_out: u64,
+    finished: bool,
+}
+
+impl ChannelAuditFinalizer {
+    fn take_activity_payload(&mut self) -> SessionActivityPayload {
+        let elapsed_ms = self.channel_started.elapsed().as_millis() as u64;
+        match self.program {
+            Program::Exec => {
+                let (cmd, truncated) = self.exec_command.take().unwrap_or_default();
+                SessionActivityPayload::SshExec {
+                    channel_id: self.audit.channel_seq,
+                    command: cmd,
+                    truncated,
+                    pty: self.pty,
+                    exit_status: self.exit_status,
+                    exit_signal: self.exit_signal.take(),
+                    bytes_out: self.total_bytes_out,
+                    latency_ms: elapsed_ms,
+                }
+            }
+            Program::Shell => SessionActivityPayload::SshShell {
+                channel_id: self.audit.channel_seq,
+                recording_id: self.terminal_recording_id,
+                term: std::mem::take(&mut self.term_label),
+                cols: self.initial_cols,
+                rows: self.initial_rows,
+                exit_status: self.exit_status,
+                exit_signal: self.exit_signal.take(),
+                duration_ms: elapsed_ms,
+            },
+            Program::Subsystem => SessionActivityPayload::SshSubsystem {
+                channel_id: self.audit.channel_seq,
+                name: self
+                    .subsystem_name
+                    .take()
+                    .unwrap_or_else(|| "unknown".into()),
+                exit_status: self.exit_status,
+                exit_signal: self.exit_signal.take(),
+                duration_ms: elapsed_ms,
+            },
+        }
+    }
+
+    async fn finish(&mut self) -> Result<(), &'static str> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        if let Some(rec) = self.terminal_recorder.take() {
+            let stats = rec.finish().await;
+            self.audit.totals.add(&stats);
+        }
+        let payload = self.take_activity_payload();
+        self.audit.emitter.emit_async(payload).await
+    }
+}
+
+impl Drop for ChannelAuditFinalizer {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let terminal_recorder = self.terminal_recorder.take();
+        let payload = self.take_activity_payload();
+        let audit = self.audit.clone();
+        let cleanup = self.cleanup.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _cleanup = cleanup;
+                if let Some(rec) = terminal_recorder {
+                    let stats = rec.finish().await;
+                    audit.totals.add(&stats);
+                }
+                let _ = audit.emitter.emit_async(payload).await;
+            });
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ChannelAuditContext {
+    store: Option<DatabaseStore>,
+    workspace_id: WorkspaceId,
+    session_id: uuid::Uuid,
+    policy: ExecutionLogPolicy,
+    emitter: ActivityEmitter,
+    totals: Arc<SshRecordingTotals>,
+    channel_seq: u32,
+}
+
+impl ChannelAuditContext {
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self {
+            store: None,
+            workspace_id: WorkspaceId::new(),
+            session_id: uuid::Uuid::nil(),
+            policy: ExecutionLogPolicy::default(),
+            emitter: ActivityEmitter::disabled("ssh"),
+            totals: Arc::new(SshRecordingTotals::default()),
+            channel_seq: 1,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
     client: DuplexStream,
     application: &Application,
     state: &AppState,
     admission: Admission,
+    workspace_id: WorkspaceId,
+    session_id: uuid::Uuid,
+    log_policy: ExecutionLogPolicy,
+    emitter: ActivityEmitter,
+    totals: Arc<SshRecordingTotals>,
     deadline: Instant,
     cleanup: oneshot::Sender<()>,
     record_established: impl Future<Output = Result<(), &'static str>>,
@@ -710,13 +953,14 @@ pub(super) async fn serve(
     let mut channels = FuturesUnordered::new();
     let mut direct_channels = FuturesUnordered::new();
     let mut reverse_channels = FuturesUnordered::new();
+    let channel_counter = AtomicU32::new(0);
     let mut outcome = "client_closed";
     loop {
         tokio::select! {
             biased;
             Some(reason) = channels.next() => {
                 match reason {
-                    "upstream_transport_error" => return reason,
+                    "upstream_transport_error" | "audit_write_failed" => return reason,
                     "client_closed" => {}
                     reason => outcome = reason,
                 }
@@ -727,15 +971,37 @@ pub(super) async fn serve(
             Some(()) = direct_channels.next() => {}
             Some(()) = reverse_channels.next() => {}
             Some(open) = incoming.recv() => {
-                channels.push(serve_session(application, &frontend, open, connection.clone(), cleanup.clone(), forwards.session(policy)));
+                let channel_seq = channel_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                let audit_ctx = ChannelAuditContext {
+                    store: Some((*state.store).clone()),
+                    workspace_id,
+                    session_id,
+                    policy: log_policy.clone(),
+                    emitter: emitter.clone(),
+                    totals: totals.clone(),
+                    channel_seq,
+                };
+                channels.push(serve_session(application, &frontend, open, connection.clone(), cleanup.clone(), forwards.session(policy), audit_ctx));
             }
             Some(open) = direct_opens.recv() => {
                 if let Ok(permit) = forward_limit.try_acquire() {
+                    let (direction, destination) = match &open.destination {
+                        Destination::Tcp { host, port, .. } => ("local", format!("{host}:{port}")),
+                        Destination::Streamlocal(path) => ("streamlocal", path.clone()),
+                    };
+                    emitter.emit_sync(SessionActivityPayload::SshForwarding {
+                        direction: direction.into(),
+                        destination,
+                    });
                     direct_channels.push(forwarding::serve_direct(&connection, open, permit));
                 }
             }
             Some(open) = target_opens.recv() => {
                 if let Ok(permit) = forward_limit.try_acquire() {
+                    emitter.emit_sync(SessionActivityPayload::SshForwarding {
+                        direction: "remote".into(),
+                        destination: "forwarded_channel".into(),
+                    });
                     reverse_channels.push(forwards.serve_reverse(&frontend, open, permit));
                 }
             }
@@ -750,6 +1016,7 @@ async fn serve_session(
     connection: Arc<SshConnection>,
     cleanup: Arc<CleanupSignal>,
     forwarding: SessionForwards,
+    audit: ChannelAuditContext,
 ) -> &'static str {
     let OpenSession {
         channel,
@@ -794,6 +1061,7 @@ async fn serve_session(
         &output,
         &mut requests,
         &mut command,
+        audit,
     )
     .await;
     // Release any pending handler callback before flushing final channel messages.
@@ -813,7 +1081,13 @@ enum Program {
 #[derive(Default)]
 struct SessionStart {
     program: Program,
+    exec_deadline: Option<Instant>,
     pty: bool,
+    term: String,
+    cols: u32,
+    rows: u32,
+    exec_command: Option<(String, bool)>,
+    subsystem_name: Option<String>,
     pending_output: VecDeque<ChannelMsg>,
     pending_bytes: usize,
 }
@@ -824,12 +1098,21 @@ async fn request_accepted(
 ) -> Result<bool, &'static str> {
     // A target may send output before acknowledging a request. Preserve it
     // until the downstream reply is sent, with a bound on startup buffering.
-    let deadline = Instant::now() + CHANNEL_REPLY_TIMEOUT;
+    let reply_deadline = Instant::now() + CHANNEL_REPLY_TIMEOUT;
+    let deadline = start
+        .exec_deadline
+        .unwrap_or(reply_deadline)
+        .min(reply_deadline);
     loop {
         match tokio::time::timeout_at(deadline, reader.wait())
             .await
-            .map_err(|_| "ssh_channel_reply_timeout")?
-        {
+            .map_err(|_| {
+                if start.exec_deadline == Some(deadline) {
+                    "ssh_exec_timeout"
+                } else {
+                    "ssh_channel_reply_timeout"
+                }
+            })? {
             Some(ChannelMsg::Success) => return Ok(true),
             Some(ChannelMsg::Failure) => return Ok(false),
             Some(
@@ -863,6 +1146,8 @@ async fn start_session(
     input: &mut ChannelReadHalf,
     requests: &mut mpsc::Receiver<oneshot::Sender<bool>>,
     upstream: &mut UpstreamCommand,
+    exec_timeout: Duration,
+    max_summary_bytes: usize,
 ) -> Result<SessionStart, &'static str> {
     let reader = upstream.reader.as_mut().ok_or("ssh_channel_open_failed")?;
     let writer = upstream.writer.as_ref().ok_or("ssh_channel_open_failed")?;
@@ -904,6 +1189,11 @@ async fn start_session(
                     return Err("ssh_pty_failed");
                 }
                 start.pty = request_accepted(reader, &mut start).await?;
+                if start.pty {
+                    start.term = term;
+                    start.cols = col_width;
+                    start.rows = row_height;
+                }
                 let _ = reply.send(start.pty);
                 continue;
             }
@@ -913,6 +1203,8 @@ async fn start_session(
                 pix_width,
                 pix_height,
             }) if start.pty => {
+                start.cols = col_width;
+                start.rows = row_height;
                 if writer
                     .window_change(col_width, row_height, pix_width, pix_height)
                     .await
@@ -985,14 +1277,25 @@ async fn start_session(
             Some(ChannelMsg::RequestShell { .. }) => {
                 (Program::Shell, writer.request_shell(true).await)
             }
-            Some(ChannelMsg::RequestSubsystem { name, .. }) => (
-                Program::Subsystem,
-                writer.request_subsystem(true, name).await,
-            ),
+            Some(ChannelMsg::RequestSubsystem { name, .. }) => {
+                start.subsystem_name = Some(name.clone());
+                (
+                    Program::Subsystem,
+                    writer.request_subsystem(true, name).await,
+                )
+            }
             Some(ChannelMsg::Exec { command, .. })
                 if !command.is_empty() && command.len() <= 8192 && !command.contains(&0) =>
             {
-                (Program::Exec, writer.exec(true, command).await)
+                let summary =
+                    super::observers::truncate_utf8_summary(&command, max_summary_bytes, false);
+                start.exec_command = Some(summary);
+                let deadline = Instant::now() + exec_timeout;
+                start.exec_deadline = Some(deadline);
+                let sent = tokio::time::timeout_at(deadline, writer.exec(true, command))
+                    .await
+                    .map_err(|_| "ssh_exec_timeout")?;
+                (Program::Exec, sent)
             }
             Some(ChannelMsg::Exec { .. }) => {
                 if start.pty {
@@ -1046,6 +1349,7 @@ async fn start_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay(
     application: &Application,
     frontend: &server::Handle,
@@ -1054,13 +1358,31 @@ async fn relay(
     output: &ChannelWriteHalf<server::Msg>,
     requests: &mut mpsc::Receiver<oneshot::Sender<bool>>,
     upstream: &mut UpstreamCommand,
+    audit: ChannelAuditContext,
 ) -> &'static str {
+    let channel_started = Instant::now();
     let SessionStart {
         program,
+        exec_deadline,
         pty,
+        term,
+        cols,
+        rows,
+        exec_command,
+        subsystem_name,
         mut pending_output,
         ..
-    } = match start_session(frontend, id, input, requests, upstream).await {
+    } = match start_session(
+        frontend,
+        id,
+        input,
+        requests,
+        upstream,
+        Duration::from_secs(application.policy.max_duration_seconds.into()),
+        audit.emitter.max_summary_bytes(),
+    )
+    .await
+    {
         Ok(mode) => mode,
         Err("ssh_channel_closed") => {
             upstream.running = false;
@@ -1068,13 +1390,62 @@ async fn relay(
         }
         Err(reason) => return reason,
     };
+    let cleanup_for_audit = upstream.cleanup.clone();
     let Some((reader, writer)) = upstream.reader.as_mut().zip(upstream.writer.as_ref()) else {
         return "ssh_channel_open_failed";
     };
+
+    // Output-only interactive shell recorder: client stdin is never connected here.
+    let initial_cols = if cols > 0 { cols } else { 80 };
+    let initial_rows = if rows > 0 { rows } else { 24 };
+    let term_label = if term.is_empty() {
+        "xterm-256color".to_owned()
+    } else {
+        term
+    };
+    let terminal_recorder = if program == Program::Shell {
+        audit.store.as_ref().and_then(|store| {
+            TerminalStreamRecorder::start(
+                store.clone(),
+                audit.workspace_id,
+                audit.session_id,
+                format!("shell#{}", audit.channel_seq),
+                initial_cols,
+                initial_rows,
+                term_label.clone(),
+                &audit.policy,
+            )
+        })
+    } else {
+        None
+    };
+    let terminal_recording_id = terminal_recorder.as_ref().map(|r| r.recording_id());
+    let mut finalizer = ChannelAuditFinalizer {
+        cleanup: cleanup_for_audit,
+        audit,
+        program,
+        channel_started,
+        exec_command,
+        subsystem_name,
+        pty,
+        term_label,
+        initial_cols,
+        initial_rows,
+        terminal_recorder,
+        terminal_recording_id,
+        exit_status: None,
+        exit_signal: None,
+        total_bytes_out: 0,
+        finished: false,
+    };
+    let (resize_tx, mut resize_rx) = mpsc::channel::<(u32, u32)>(16);
+
     let upload = async {
         let mut eof = false;
         while let Some(message) = input.wait().await {
             let result = match message {
+                // Intentionally never sent to terminal_recorder so non-echoed secrets
+                // (e.g. sudo passwords) are never captured.
                 ChannelMsg::Data { data } if !eof => writer.data(&data[..]).await,
                 ChannelMsg::Eof if !eof => {
                     eof = true;
@@ -1086,6 +1457,7 @@ async fn relay(
                     pix_width,
                     pix_height,
                 } if pty => {
+                    let _ = resize_tx.try_send((col_width, row_height));
                     writer
                         .window_change(col_width, row_height, pix_width, pix_height)
                         .await
@@ -1135,9 +1507,27 @@ async fn relay(
         let mut terminal = None;
         let mut clean_close = false;
         loop {
+            while let Ok((new_cols, new_rows)) = resize_rx.try_recv() {
+                if let Some(rec) = finalizer.terminal_recorder.as_mut()
+                    && rec.record_resize(new_cols, new_rows).await.is_err()
+                {
+                    return "audit_write_failed";
+                }
+            }
             let message = match pending_output.pop_front() {
                 Some(message) => Some(message),
-                None => reader.wait().await,
+                None => tokio::select! {
+                    biased;
+                    Some((new_cols, new_rows)) = resize_rx.recv(), if finalizer.terminal_recorder.is_some() => {
+                        if let Some(rec) = finalizer.terminal_recorder.as_mut()
+                            && rec.record_resize(new_cols, new_rows).await.is_err()
+                        {
+                            return "audit_write_failed";
+                        }
+                        continue;
+                    }
+                    msg = reader.wait() => msg,
+                },
             };
             let Some(message) = message else {
                 break;
@@ -1159,10 +1549,13 @@ async fn relay(
                         continue;
                     }
                     received_eof = true;
-                    if let Some(filters) = filters.take()
-                        && flush_output(filters, output).await.is_err()
-                    {
-                        return "client_closed";
+                    if let Some(filters) = filters.take() {
+                        match flush_output(filters, output, finalizer.terminal_recorder.as_mut())
+                            .await
+                        {
+                            Ok(n) => finalizer.total_bytes_out += n,
+                            Err(reason) => return reason,
+                        }
                     }
                     if output.eof().await.is_err() {
                         return "client_closed";
@@ -1190,6 +1583,12 @@ async fn relay(
                     if data.is_empty() {
                         continue;
                     }
+                    finalizer.total_bytes_out += data.len() as u64;
+                    if let Some(rec) = finalizer.terminal_recorder.as_mut()
+                        && rec.record_output(stderr, data).await.is_err()
+                    {
+                        return "audit_write_failed";
+                    }
                     let result = if stderr {
                         output.extended_data(1, data).await
                     } else {
@@ -1199,9 +1598,25 @@ async fn relay(
                         return "client_closed";
                     }
                 }
-                ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. } => {
+                ChannelMsg::ExitStatus { exit_status } => {
                     upstream.running = false;
-                    terminal = Some(message);
+                    finalizer.exit_status = Some(exit_status);
+                    terminal = Some(ChannelMsg::ExitStatus { exit_status });
+                }
+                ChannelMsg::ExitSignal {
+                    signal_name,
+                    core_dumped,
+                    error_message,
+                    lang_tag,
+                } => {
+                    upstream.running = false;
+                    finalizer.exit_signal = Some(format!("{signal_name:?}"));
+                    terminal = Some(ChannelMsg::ExitSignal {
+                        signal_name,
+                        core_dumped,
+                        error_message,
+                        lang_tag,
+                    });
                 }
                 ChannelMsg::Close => {
                     clean_close = true;
@@ -1213,10 +1628,11 @@ async fn relay(
         if clean_close {
             upstream.running = false;
         }
-        if let Some(filters) = filters
-            && flush_output(filters, output).await.is_err()
-        {
-            return "client_closed";
+        if let Some(filters) = filters {
+            match flush_output(filters, output, finalizer.terminal_recorder.as_mut()).await {
+                Ok(n) => finalizer.total_bytes_out += n,
+                Err(reason) => return reason,
+            }
         }
         let has_exit = terminal.is_some();
         let result = match terminal {
@@ -1249,23 +1665,45 @@ async fn relay(
             "ssh_exit_unknown"
         }
     };
-    tokio::select! {
+    let reason = tokio::select! {
         biased;
+        _ = tokio::time::sleep_until(exec_deadline.unwrap_or_else(Instant::now)), if exec_deadline.is_some() => "ssh_exec_timeout",
         reason = download => reason,
         reason = upload => reason,
+    };
+
+    if finalizer.finish().await.is_err() {
+        return "audit_write_failed";
     }
+    reason
 }
 
 async fn flush_output(
     filters: [SshOutputFilter<'_>; 2],
     output: &ChannelWriteHalf<server::Msg>,
-) -> Result<(), russh::Error> {
+    mut terminal_recorder: Option<&mut TerminalStreamRecorder>,
+) -> Result<u64, &'static str> {
     let [stdout, stderr] = filters.map(SshOutputFilter::finish);
+    let mut written = 0u64;
     if !stdout.is_empty() {
-        output.data(&stdout[..]).await?;
+        written += stdout.len() as u64;
+        if let Some(rec) = terminal_recorder.as_deref_mut() {
+            rec.record_output(false, &stdout).await?;
+        }
+        output
+            .data(&stdout[..])
+            .await
+            .map_err(|_| "client_closed")?;
     }
     if !stderr.is_empty() {
-        output.extended_data(1, &stderr[..]).await?;
+        written += stderr.len() as u64;
+        if let Some(rec) = terminal_recorder {
+            rec.record_output(true, &stderr).await?;
+        }
+        output
+            .extended_data(1, &stderr[..])
+            .await
+            .map_err(|_| "client_closed")?;
     }
-    Ok(())
+    Ok(written)
 }

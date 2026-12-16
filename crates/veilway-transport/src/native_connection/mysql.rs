@@ -358,6 +358,7 @@ fn scramble_for(
 pub(super) struct MySql {
     sequence: u8,
     response: Vec<u8>,
+    database: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -400,6 +401,11 @@ impl super::tcp::Protocol for MySql {
             .await
             .map_err(|_| super::client_auth::rejected())?;
         let upstream = startup.upstream;
+        self.database = login
+            .database
+            .as_ref()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .or_else(|| upstream.target.database.clone());
         let identity = super::upstream::identity(upstream.state, upstream.application)
             .await
             .map_err(|_| super::unavailable())?;
@@ -450,6 +456,19 @@ impl super::tcp::Protocol for MySql {
         ]
         .concat();
         let _ = write_packet(client, &mut self.sequence, &packet).await;
+    }
+
+    fn create_observer(
+        &self,
+        emitter: veilway_persistence::session_recording::ActivityEmitter,
+    ) -> Box<dyn super::relay::WireObserver> {
+        if !emitter.is_enabled() {
+            return Box::new(super::relay::NoopObserver);
+        }
+        Box::new(super::observers::mysql::MysqlWireObserver::new(
+            emitter,
+            self.database.clone(),
+        ))
     }
 }
 

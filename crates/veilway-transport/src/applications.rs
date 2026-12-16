@@ -9,8 +9,13 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
 use veilway_domain::*;
 use veilway_persistence::AdminMutationContext;
 
@@ -28,6 +33,119 @@ pub async fn list(
     Ok(Json(
         state.store.list_applications(ws.id).await.map_err(fail)?,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationLatencyRequest {
+    ids: BTreeSet<ConnectorId>,
+}
+
+static LATENCY_PROBES: Semaphore = Semaphore::const_new(32);
+
+/// Measure the gateway's TCP connection through the saved route. This does not
+/// authenticate to the target or write the application connection check state.
+pub async fn measure_latencies(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApplicationLatencyRequest>,
+) -> Result<Json<BTreeMap<ConnectorId, Option<u64>>>, ApiError> {
+    let fail = |error| ApiError::new(error, request_id_from(&headers));
+    if body.ids.len() > 32 {
+        return Err(fail(DomainError::validation(
+            "At most 32 applications per latency request",
+        )));
+    }
+    let workspace = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(fail)?;
+    let dialer = native_routing::dialer(&state, workspace.id)
+        .await
+        .map_err(fail)?;
+    let mut targets = Vec::new();
+    for id in body.ids {
+        let Some(app) = state
+            .store
+            .get_application(workspace.id, id)
+            .await
+            .map_err(fail)?
+        else {
+            continue;
+        };
+        if app.workspace_id != workspace.id
+            || !app.policy.enabled
+            || !matches!(
+                app.connection_state,
+                ApplicationConnectionState::Connected { .. }
+            )
+            || !app.connection_state.permits_execution(app.config_version)
+        {
+            continue;
+        }
+        if native_connection::matches(&app) {
+            if native_connection::require_personal_scope(&app, &workspace).is_err() {
+                continue;
+            }
+            if let (Some(binding), Ok(route)) = (
+                app.network_bindings.get("database"),
+                native_routing::route(&app),
+            ) {
+                targets.push((
+                    id,
+                    NetworkEndpoint {
+                        host: binding.host.clone(),
+                        port: binding.port,
+                    },
+                    route,
+                ));
+            }
+        } else if app.legacy_kind.as_deref() == Some("ssh")
+            && let Some(target) = state
+                .store
+                .get_ssh_target_by_id(workspace.id, id)
+                .await
+                .map_err(fail)?
+            && state
+                .store
+                .ssh_console_state(&target)
+                .await
+                .map_err(fail)?
+                .check_status
+                == "passed"
+        {
+            targets.push((
+                id,
+                NetworkEndpoint {
+                    host: target.host,
+                    port: target.port,
+                },
+                target.connection_route,
+            ));
+        }
+    }
+    let results = stream::iter(targets)
+        .map(|(id, endpoint, route)| {
+            let dialer = &dialer;
+            async move {
+                let _permit = LATENCY_PROBES.try_acquire().ok()?;
+                let started = Instant::now();
+                let latency =
+                    tokio::time::timeout(Duration::from_secs(5), dialer.connect(&endpoint, &route))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|_| started.elapsed().as_millis() as u64);
+                Some((id, latency))
+            }
+        })
+        .buffer_unordered(8)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+    Ok(Json(results))
 }
 
 pub async fn set_policy(
@@ -206,12 +324,15 @@ pub async fn discover_ssh_host_key(
             .enumerate()
             .find_map(|(index, hop)| (alias == &format!("route_jump_{index}")).then_some(hop))
         {
-            let expected = match hop.authentication {
-                SshAuthentication::Password => CredentialKind::Password,
-                SshAuthentication::PrivateKey => CredentialKind::Keypair,
-                SshAuthentication::Certificate => CredentialKind::Certificate,
+            let valid_kind = match hop.authentication {
+                SshAuthentication::Password => credential.kind == CredentialKind::Password,
+                SshAuthentication::PrivateKey => credential.kind == CredentialKind::Keypair,
+                SshAuthentication::Certificate => matches!(
+                    credential.kind,
+                    CredentialKind::Certificate | CredentialKind::SshCa
+                ),
             };
-            if credential.kind != expected {
+            if !valid_kind {
                 return Err(fail(DomainError::validation(
                     "SSH jump credential does not match authentication method",
                 )));
@@ -606,12 +727,14 @@ pub async fn check_application(
         .application_credential_versions(&application)
         .await
         .map_err(fail)?;
+    let started = Instant::now();
     let outcome = native_connection::check(&state, &application).await;
     let failure = outcome.as_ref().err().cloned();
     let state_value = match &failure {
         None => veilway_domain::ApplicationConnectionState::Connected {
             checked_config_version,
             checked_at: time::OffsetDateTime::now_utc(),
+            latency_ms: Some(started.elapsed().as_millis() as u64),
             message: None,
         },
         Some(error) => veilway_domain::ApplicationConnectionState::Failed {

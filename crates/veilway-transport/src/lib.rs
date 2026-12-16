@@ -25,6 +25,8 @@ pub mod local_accounts;
 pub mod mcp_route;
 mod native_connection;
 mod native_routing;
+pub mod secret_backends;
+mod shutdown;
 pub mod ssh_console;
 pub mod state;
 pub mod totp;
@@ -32,6 +34,7 @@ pub mod user_management;
 pub mod webauthn;
 pub mod workspace_sharing;
 
+pub use shutdown::GatewayShutdown;
 pub use state::AppState;
 
 use axum::Router;
@@ -49,6 +52,15 @@ pub fn build_router(state: AppState) -> Router {
 /// Build the router, optionally serving a built SPA from `web_dist` with an
 /// `index.html` fallback (decision D-009).
 pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBuf>) -> Router {
+    build_router_with_shutdown(state, web_dist, GatewayShutdown::default())
+}
+
+/// Build a router with a shutdown handle shared by the server and long-lived routes.
+pub fn build_router_with_shutdown(
+    state: AppState,
+    web_dist: Option<std::path::PathBuf>,
+    shutdown: GatewayShutdown,
+) -> Router {
     let api = Router::new()
         .route(
             "/workspaces/{slug}/ownership",
@@ -121,10 +133,6 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             get(ssh_console::activity),
         )
         .route(
-            "/workspaces/{slug}/ssh-targets/{name}/check",
-            post(ssh_console::check),
-        )
-        .route(
             "/application-types",
             get(applications::list_application_types),
         )
@@ -135,6 +143,10 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
         .route(
             "/workspaces/{slug}/applications",
             get(applications::list).post(applications::create_application),
+        )
+        .route(
+            "/workspaces/{slug}/applications/latencies",
+            post(applications::measure_latencies),
         )
         .route(
             "/workspaces/{slug}/applications/ssh-host-key",
@@ -216,6 +228,18 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             get(connection_audit::detail),
         )
         .route(
+            "/workspaces/{slug}/connection-sessions/{id}/activities",
+            get(connection_audit::activities),
+        )
+        .route(
+            "/workspaces/{slug}/connection-sessions/{id}/recordings/{recording_id}",
+            get(connection_audit::terminal_recording),
+        )
+        .route(
+            "/workspaces/{slug}/connection-sessions/{id}/recordings/{recording_id}/cast",
+            get(connection_audit::terminal_recording_cast),
+        )
+        .route(
             "/workspaces/{slug}/audit-events",
             get(admin::list_audit_events),
         )
@@ -289,6 +313,28 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             get(user_management::get_settings).put(user_management::update_settings),
         )
         .route(
+            "/secret-backends/summary",
+            get(secret_backends::list_summaries),
+        )
+        .route(
+            "/secret-backends/test-resolve",
+            post(secret_backends::test_resolve),
+        )
+        .route(
+            "/secret-backends",
+            get(secret_backends::list).post(secret_backends::create),
+        )
+        .route(
+            "/secret-backends/{id}",
+            get(secret_backends::get)
+                .put(secret_backends::update)
+                .delete(secret_backends::delete),
+        )
+        .route(
+            "/secret-backends/{id}/check",
+            post(secret_backends::check_health),
+        )
+        .route(
             "/account/security",
             get(account_security::security_overview),
         )
@@ -332,12 +378,10 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
         .route("/device-enrollments", post(device_enrollments::start))
         .route("/device-enrollments/token", post(device_enrollments::poll))
         .route("/auth/token", post(device_enrollments::token))
-        .route("/agent-runtime/settings", get(agent_runtime::settings))
         .route(
             "/runtime-sessions/{id}/end",
             post(device_enrollments::end_runtime),
         )
-        .route("/agent-runtime/{digest}", get(agent_runtime::package))
         .route("/auth/setup", post(local_accounts::setup))
         .route("/auth/sign-in", post(local_accounts::sign_in))
         .route(
@@ -355,7 +399,10 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
         .route("/auth/logout", post(admin_auth::logout))
         .route("/auth/login", get(admin_auth::login))
         .route("/auth/callback", get(admin_auth::callback))
-        .layer(axum::middleware::from_fn(prevent_admin_response_cache));
+        .layer(axum::middleware::from_fn(prevent_admin_response_cache))
+        .route("/agent-runtime/settings", get(agent_runtime::settings))
+        .route("/agent-runtime/ca.crt", get(agent_runtime::ca_cert))
+        .route("/agent-runtime/{digest}", get(agent_runtime::package));
 
     let router = Router::new()
         .route("/healthz", get(healthz))
@@ -368,6 +415,13 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
             "/api/v1/applications/{id}/tunnel",
             get(native_connection::open),
         )
+        .route(
+            "/api/v1/applications/{id}/tunnel/{connection_id}/renew",
+            post(native_connection::renew),
+        )
+        .layer(axum::Extension(
+            native_connection::RenewalRegistry::default(),
+        ))
         .layer(axum::Extension(native_connection::CancelRegistry::default()))
         .layer(axum::Extension(
             connection_budget::ConnectionBudget::default(),
@@ -399,17 +453,48 @@ pub fn build_router_with_web(state: AppState, web_dist: Option<std::path::PathBu
     };
 
     router
+        .layer(axum::Extension(shutdown))
         .layer(
-            TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
-                // URI queries can contain OIDC codes; even path segments can
-                // contain resource secrets. Only log the router's template.
-                let route = request
-                    .extensions()
-                    .get::<axum::extract::MatchedPath>()
-                    .map(axum::extract::MatchedPath::as_str)
-                    .unwrap_or("unmatched");
-                tracing::debug_span!("http_request", method = %request.method(), route)
-            }),
+            TraceLayer::new_for_http()
+                .make_span_with(|request: &axum::extract::Request| {
+                    // URI queries can contain OIDC codes; even path segments can
+                    // contain resource secrets. Only log the router's template.
+                    let route = request
+                        .extensions()
+                        .get::<axum::extract::MatchedPath>()
+                        .map(axum::extract::MatchedPath::as_str)
+                        .unwrap_or("unmatched");
+                    tracing::debug_span!("http_request", method = %request.method(), route)
+                })
+                .on_failure(
+                    |failure: tower_http::classify::ServerErrorsFailureClass,
+                     latency: std::time::Duration,
+                     _span: &tracing::Span| {
+                        match failure {
+                            tower_http::classify::ServerErrorsFailureClass::StatusCode(status)
+                                if matches!(
+                                    status,
+                                    axum::http::StatusCode::BAD_GATEWAY
+                                        | axum::http::StatusCode::SERVICE_UNAVAILABLE
+                                        | axum::http::StatusCode::GATEWAY_TIMEOUT
+                                ) =>
+                            {
+                                tracing::warn!(
+                                    classification = %failure,
+                                    ?latency,
+                                    "upstream or readiness check failed"
+                                );
+                            }
+                            _ => {
+                                tracing::error!(
+                                    classification = %failure,
+                                    ?latency,
+                                    "response failed"
+                                );
+                            }
+                        }
+                    },
+                ),
         )
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(
@@ -429,10 +514,20 @@ async fn prevent_admin_response_cache(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
+    headers
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    headers
+        .entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("same-origin"));
     response
 }
 
@@ -496,7 +591,13 @@ async fn serve_file(path: std::path::PathBuf) -> axum::response::Response {
                 "no-cache"
             };
             (
-                [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache)],
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, cache),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::X_FRAME_OPTIONS, "DENY"),
+                    (header::REFERRER_POLICY, "same-origin"),
+                ],
                 bytes,
             )
                 .into_response()
@@ -513,6 +614,7 @@ fn mime_for(path: &std::path::Path) -> &'static str {
         Some("json") => "application/json",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("webp") => "image/webp",
         Some("woff2") => "font/woff2",
         Some("ico") => "image/x-icon",
         _ => "application/octet-stream",
@@ -521,14 +623,39 @@ fn mime_for(path: &std::path::Path) -> &'static str {
 
 async fn readyz(
     axum::extract::State(state): axum::extract::State<AppState>,
+    axum::Extension(shutdown): axum::Extension<GatewayShutdown>,
 ) -> Result<&'static str, axum::http::StatusCode> {
-    match state.store.ping().await {
-        true => Ok("ready"),
-        false => Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+    tokio::select! {
+        biased;
+        _ = shutdown.requested() => Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+        ready = state.store.ping() => if ready {
+            Ok("ready")
+        } else {
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        },
     }
 }
 
 /// Helper for embedding the router in tests without a network socket.
 pub fn app_for_test(state: AppState) -> Router {
     build_router(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mime_for;
+    use std::path::Path;
+
+    #[test]
+    fn mime_for_covers_spa_image_assets() {
+        assert_eq!(
+            mime_for(Path::new("assets/gateway-optics.webp")),
+            "image/webp"
+        );
+        assert_eq!(mime_for(Path::new("assets/mysql.png")), "image/png");
+        assert_eq!(
+            mime_for(Path::new("assets/app.js")),
+            "application/javascript; charset=utf-8"
+        );
+    }
 }

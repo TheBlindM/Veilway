@@ -446,5 +446,6 @@ pub async fn end_runtime(
         .end_runtime_session(&id, &auth.0)
         .await
         .map_err(|e| ApiError::new(e, request_id_from(&headers)))?;
+    state.store.notify_connection_change();
     Ok(StatusCode::NO_CONTENT)
 }

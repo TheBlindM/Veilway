@@ -440,6 +440,18 @@ impl super::tcp::Protocol for Postgres {
     ) {
         let _ = error(client, exhausted, message).await;
     }
+
+    fn create_observer(
+        &self,
+        emitter: veilway_persistence::session_recording::ActivityEmitter,
+    ) -> Box<dyn super::relay::WireObserver> {
+        if !emitter.is_enabled() {
+            return Box::new(super::relay::NoopObserver);
+        }
+        Box::new(super::observers::postgres::PostgresWireObserver::new(
+            emitter,
+        ))
+    }
 }
 
 pub(super) const TYPE: &str = "postgres-tunnel";

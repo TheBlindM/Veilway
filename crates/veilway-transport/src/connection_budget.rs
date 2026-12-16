@@ -17,8 +17,8 @@ const DEVICE_LIMIT: usize = 16;
 
 pub(crate) struct ConnectionLimits {
     pub authentication: Duration,
-    pub idle: Duration,
-    pub lifetime: Duration,
+    pub idle: Option<Duration>,
+    pub lifetime: Option<Duration>,
     pub maximum: usize,
 }
 
@@ -27,10 +27,17 @@ impl ConnectionLimits {
         let value = |name: &str, default: u64, max: u64| {
             app.config[name].as_u64().unwrap_or(default).clamp(1, max)
         };
+        let use_default_timeouts = app.type_id != crate::native_connection::ssh::TYPE;
+        let timeout = |name: &str, default: u64, max: u64| {
+            app.config[name]
+                .as_u64()
+                .or(use_default_timeouts.then_some(default))
+                .map(|seconds| Duration::from_secs(seconds.clamp(1, max)))
+        };
         Self {
             authentication: Duration::from_secs(value("connect_timeout_seconds", 10, 60)),
-            idle: Duration::from_secs(value("idle_timeout_seconds", 120, 3600)),
-            lifetime: Duration::from_secs(value("session_timeout_seconds", 900, 28800)),
+            idle: timeout("idle_timeout_seconds", 120, 3600),
+            lifetime: timeout("session_timeout_seconds", 900, 28800),
             maximum: value("max_connections", 8, 64) as usize,
         }
     }

@@ -192,9 +192,25 @@ pub async fn list_workspaces(
     headers: HeaderMap,
 ) -> Result<Json<Vec<WorkspaceResponse>>, ApiError> {
     let request_id = request_id_from(&headers);
-    let workspaces = match &actor {
-        Some(Extension(actor)) => state.store.user_workspaces(actor.0).await,
-        None => state.store.list_workspaces().await,
+    let workspaces: Vec<(Workspace, Option<veilway_domain::WorkspaceRole>)> = match &actor {
+        Some(Extension(actor)) => {
+            state
+                .store
+                .user_workspaces_with_roles(actor.0)
+                .await
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|(workspace, role)| (workspace, Some(role)))
+                        .collect()
+                })
+        }
+        None => state.store.list_workspaces().await.map(|items| {
+            items
+                .into_iter()
+                .map(|workspace| (workspace, None))
+                .collect()
+        }),
     }
     .map_err(|e| ApiError::new(e, &request_id))?;
     let stats = state
@@ -202,31 +218,21 @@ pub async fn list_workspaces(
         .workspace_stats()
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
-    let mut out = Vec::new();
-    for w in workspaces {
-        let role = if let Some(Extension(actor)) = &actor {
-            Some(
-                state
-                    .store
-                    .workspace_member(w.id, actor.0)
-                    .await
-                    .map_err(|e| ApiError::new(e, &request_id))?
-                    .role,
-            )
-        } else {
-            None
-        };
-        let stat = stats.get(&w.id).cloned().unwrap_or_default();
-        out.push(WorkspaceResponse {
-            id: w.id.to_string(),
-            slug: w.slug,
-            display_name: w.display_name,
-            role,
-            member_count: stat.member_count,
-            application_count: stat.application_count,
-            last_activity_at: stat.last_activity_at,
-        });
-    }
+    let out = workspaces
+        .into_iter()
+        .map(|(w, role)| {
+            let stat = stats.get(&w.id).cloned().unwrap_or_default();
+            WorkspaceResponse {
+                id: w.id.to_string(),
+                slug: w.slug,
+                display_name: w.display_name,
+                role,
+                member_count: stat.member_count,
+                application_count: stat.application_count,
+                last_activity_at: stat.last_activity_at,
+            }
+        })
+        .collect();
     Ok(Json(out))
 }
 

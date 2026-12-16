@@ -287,7 +287,7 @@ pub fn verify_assertion(
             .try_into()
             .map_err(|_| verification_failed())?,
     );
-    if stored.sign_count > 0 && sign_count > 0 && sign_count <= stored.sign_count {
+    if (stored.sign_count > 0 || sign_count > 0) && sign_count <= stored.sign_count {
         return Err(verification_failed());
     }
     let signature = bytes(response, "signature", SIGNATURE_MAX)?;

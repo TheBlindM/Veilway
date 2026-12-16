@@ -561,7 +561,8 @@ impl Target {
         let wrapper = directory.path().join("docker");
         std::fs::write(&wrapper, b"#!/bin/sh\nset -eu\n[ \"$1\" = --config ] || exit 98\nprintf '%s\\n' \"$2\" >> \"$VEILWAY_TEST_CONFIG_LOG\"\nexec \"$VEILWAY_TEST_DOCKER_RUNTIME\" --host \"$VEILWAY_TEST_DOCKER_ENDPOINT\" \"$@\"\n").unwrap();
         std::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let key = PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let key =
+            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
         let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
         let config = Arc::new(server::Config {
             keys: vec![key],
