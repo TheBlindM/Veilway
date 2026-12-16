@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { workspaceRoleLabel } from '../../lib/workspace-role'
 import { t, formatDateTime } from '../../lib/i18n'
+import { shortId } from '../../lib/principal'
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { authState } from '../../lib/auth-session'
@@ -30,29 +31,26 @@ const query = ref('')
 const filteredWorkspaces = computed(() => {
   const term = query.value.trim().toLowerCase()
   return workspaces.value.filter((workspace) =>
-    `${workspace.display_name} ${workspace.slug}`.toLowerCase().includes(term),
+    `${workspace.display_name} ${workspace.id} ${workspace.slug}`.toLowerCase().includes(term),
   )
 })
+const duplicateNames = computed(() => {
+  const counts = new Map<string, number>()
+  for (const workspace of workspaces.value) {
+    const key = workspace.display_name.trim().toLowerCase()
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return new Set([...counts.entries()].filter(([, count]) => count > 1).map(([key]) => key))
+})
+function hasDuplicateName(name: string): boolean {
+  return duplicateNames.value.has(name.trim().toLowerCase())
+}
 
 const showCreate = ref(false)
 const showJoin = ref(false)
-const customSlug = ref('')
-const fallbackSlug = ref('')
-const suggestedSlug = computed(() => {
-  const normalized = displayName.value
-    .trim()
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/\p{M}/gu, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .slice(0, 64)
-    .replace(/^-|-$/g, '')
-  return normalized || fallbackSlug.value
-})
 
 function openCreate() {
   createError.value = ''
-  fallbackSlug.value ||= `space-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`
   showCreate.value = true
 }
 const displayName = ref('')
@@ -64,14 +62,9 @@ async function create() {
   createError.value = ''
   creating.value = true
   try {
-    const ws = await api.createWorkspace(
-      customSlug.value.trim() || suggestedSlug.value,
-      displayName.value.trim(),
-    )
+    const ws = await api.createWorkspace(displayName.value.trim())
     rememberWorkspace(ws)
     showCreate.value = false
-    customSlug.value = ''
-    fallbackSlug.value = ''
     displayName.value = ''
     await router.push({ name: 'workspace-detail', params: { slug: ws.slug } })
   } catch (e) {
@@ -149,11 +142,19 @@ onMounted(load)
     >
     <ul v-else class="tile-grid">
       <li v-for="ws in filteredWorkspaces" :key="ws.id" class="min-w-0">
-        <RouterLink :to="`/workspaces/${ws.slug}`" class="workspace-tile group" :title="ws.slug">
+        <RouterLink :to="`/workspaces/${ws.slug}`" class="workspace-tile group" :title="ws.id">
           <div class="flex items-start gap-3">
             <span class="resource-icon"><BaseIcon name="layers" :size="20" /></span>
             <div class="min-w-0 flex-1">
-              <h3 class="card-title">{{ ws.display_name }}</h3>
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="card-title">{{ ws.display_name }}</h3>
+                <span
+                  v-if="hasDuplicateName(ws.display_name)"
+                  class="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted"
+                >
+                  {{ shortId(ws.id) }}
+                </span>
+              </div>
               <p class="text-sm text-muted">
                 {{
                   t(ws.member_count === 1 ? '1 member' : '{count} members', {
@@ -206,21 +207,6 @@ onMounted(load)
           :disabled="creating"
           required
         />
-        <details class="console-disclosure">
-          <summary>
-            <BaseIcon name="settings" :size="16" />{{ t('Customize space URL') }}
-            <BaseIcon name="chevron" :size="14" class="disclosure-chevron" />
-          </summary>
-          <div class="disclosure-content">
-            <BaseInput
-              v-model="customSlug"
-              :label="t('Slug')"
-              :placeholder="suggestedSlug"
-              :disabled="creating"
-              :hint="t('1-64 chars, lowercase letters, digits and dashes')"
-            />
-          </div>
-        </details>
         <BaseFeedback v-if="createError" tone="danger">{{ t(createError) }}</BaseFeedback>
         <div class="flex justify-end gap-2 pt-2">
           <BaseButton variant="secondary" :disabled="creating" @click="showCreate = false">{{

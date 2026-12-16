@@ -92,6 +92,7 @@ export interface WorkspaceMember {
 }
 
 export interface WorkspaceProfile {
+  id: string
   slug: string
   display_name: string
   description: string
@@ -140,6 +141,7 @@ export interface WorkspaceJoinRequest {
 }
 
 export interface WorkspaceDiscovery {
+  id: string
   slug: string
   display_name: string
   description: string
@@ -932,9 +934,8 @@ export const api = {
       `/api/v1/workspaces/${encodeURIComponent(slug)}/audit-events?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)])).toString()}`,
     ),
   listWorkspaces: () => request<Workspace[]>('GET', '/api/v1/workspaces'),
-  createWorkspace: (slug: string, displayName: string) =>
+  createWorkspace: (displayName: string) =>
     request<Workspace>('POST', '/api/v1/workspaces', {
-      slug,
       display_name: displayName,
     }),
 

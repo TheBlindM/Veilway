@@ -32,7 +32,8 @@ use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateWorkspaceRequest {
-    pub slug: String,
+    #[serde(default)]
+    pub slug: Option<String>,
     pub display_name: String,
 }
 
@@ -244,10 +245,17 @@ pub async fn create_workspace(
 ) -> Result<(axum::http::StatusCode, Json<WorkspaceResponse>), ApiError> {
     let request_id = request_id_from(&headers);
 
-    validate_slug(&body.slug).map_err(|e| ApiError::new(e, &request_id))?;
+    let id = WorkspaceId::new();
+    let slug = match body.slug {
+        Some(slug) => {
+            validate_slug(&slug).map_err(|e| ApiError::new(e, &request_id))?;
+            slug
+        }
+        None => id.to_string(),
+    };
     let ws = Workspace {
-        id: WorkspaceId::new(),
-        slug: body.slug.clone(),
+        id,
+        slug,
         display_name: body.display_name,
         created_at: OffsetDateTime::now_utc(),
     };

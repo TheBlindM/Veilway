@@ -32,7 +32,7 @@ it('discovers and restores an OIDC identity before sending a cookie-authenticate
   await session.discoverAuthentication()
   expect(session.authState.authenticated).toBe(true)
   expect(session.authState.user?.display_name).toBe('Ada Admin')
-  await api.createWorkspace('team', 'Team')
+  await api.createWorkspace('Team')
   expect(fetch).toHaveBeenLastCalledWith(
     '/api/v1/workspaces',
     expect.objectContaining({

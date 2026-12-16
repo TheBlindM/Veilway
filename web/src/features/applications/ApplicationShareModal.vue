@@ -8,6 +8,7 @@ import {
   type Workspace,
 } from '../../lib/api'
 import { t } from '../../lib/i18n'
+import { shortId } from '../../lib/principal'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
 import BaseSelect from '../../components/base/BaseSelect.vue'
@@ -37,7 +38,7 @@ const targetOptions = computed(() =>
     .map((workspace) => ({
       value: workspace.slug,
       label: workspace.display_name,
-      description: workspace.slug,
+      description: shortId(workspace.id),
     })),
 )
 const workspaceNames = computed(

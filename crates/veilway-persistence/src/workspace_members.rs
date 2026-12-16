@@ -375,6 +375,7 @@ async fn workspace_profile_tx(
     .map_err(db)?
     .ok_or_else(|| DomainError::not_found("workspace not found"))?;
     Ok(WorkspaceProfile {
+        id: ws,
         slug: row.get("slug"),
         display_name: row.get("display_name"),
         description: row.get("description"),
@@ -917,7 +918,7 @@ impl DatabaseStore {
     ) -> Result<Vec<WorkspaceDiscovery>, DomainError> {
         let needle = query.trim().to_lowercase();
         let pattern = like_pattern(&needle);
-        let rows = sqlx::query("SELECT w.slug,w.display_name,COALESCE(p.description,'') AS description,js.member_limit,js.require_approval,(SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id=w.id AND m.active=1) AS member_count,(SELECT COUNT(*) FROM workspace_join_requests r WHERE r.workspace_id=w.id AND r.user_id=$1 AND r.status='pending') AS pending_requests,(SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id=w.id AND m.user_id=$1 AND m.active=1) AS joined FROM workspaces w JOIN workspace_join_settings js ON js.workspace_id=w.id LEFT JOIN workspace_profiles p ON p.workspace_id=w.id WHERE js.discoverable=1 AND ($2='' OR lower(w.display_name) LIKE $3 ESCAPE '\\' OR w.slug LIKE $3 ESCAPE '\\' OR w.id LIKE $3 ESCAPE '\\' OR lower(COALESCE(p.description,'')) LIKE $3 ESCAPE '\\') ORDER BY w.created_at DESC LIMIT 100")
+        let rows = sqlx::query("SELECT w.id,w.slug,w.display_name,COALESCE(p.description,'') AS description,js.member_limit,js.require_approval,(SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id=w.id AND m.active=1) AS member_count,(SELECT COUNT(*) FROM workspace_join_requests r WHERE r.workspace_id=w.id AND r.user_id=$1 AND r.status='pending') AS pending_requests,(SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id=w.id AND m.user_id=$1 AND m.active=1) AS joined FROM workspaces w JOIN workspace_join_settings js ON js.workspace_id=w.id LEFT JOIN workspace_profiles p ON p.workspace_id=w.id WHERE js.discoverable=1 AND ($2='' OR lower(w.display_name) LIKE $3 ESCAPE '\\' OR w.slug LIKE $3 ESCAPE '\\' OR w.id LIKE $3 ESCAPE '\\' OR lower(COALESCE(p.description,'')) LIKE $3 ESCAPE '\\') ORDER BY w.created_at DESC LIMIT 100")
             .bind(user.to_string())
             .bind(&needle)
             .bind(&pattern)
@@ -927,6 +928,10 @@ impl DatabaseStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(WorkspaceDiscovery {
+                id: row
+                    .get::<String, _>("id")
+                    .parse()
+                    .map_err(|_| DomainError::internal())?,
                 slug: row.get("slug"),
                 display_name: row.get("display_name"),
                 description: row.get("description"),

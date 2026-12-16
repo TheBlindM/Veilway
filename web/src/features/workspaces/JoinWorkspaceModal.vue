@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { workspaceRoleLabel } from '../../lib/workspace-role'
 import { t, formatDateTime } from '../../lib/i18n'
+import { shortId } from '../../lib/principal'
 import { computed, ref, watch } from 'vue'
 import { api, describeApiError, type JoinPreview, type WorkspaceDiscovery } from '../../lib/api'
 import { refreshWorkspaces } from '../../app/workspace'
@@ -247,7 +248,7 @@ async function joinFromList(item: WorkspaceDiscovery) {
               v-model="search"
               type="search"
               :aria-label="t('Search shared workspaces')"
-              :placeholder="t('Search by workspace name, slug or ID')"
+              :placeholder="t('Search by shared space name or ID')"
               class="base-input h-10 w-full rounded-lg border border-line bg-surface-1 pl-9 pr-3 text-sm text-ink placeholder-muted"
               @input="onSearch"
             />
@@ -272,7 +273,7 @@ async function joinFromList(item: WorkspaceDiscovery) {
                   {{ workspace.description }}
                 </p>
                 <p class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-muted">
-                  <span class="font-mono">{{ workspace.slug }}</span>
+                  <span class="font-mono" :title="workspace.id">{{ shortId(workspace.id) }}</span>
                   <span aria-hidden="true">·</span>
                   <span>{{ t('{count} members', { count: workspace.member_count }) }}</span>
                   <BaseTag v-if="workspace.require_approval" tone="neutral">{{

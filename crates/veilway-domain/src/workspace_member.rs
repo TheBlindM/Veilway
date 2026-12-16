@@ -44,6 +44,7 @@ pub struct WorkspaceMember {
 /// Human-facing workspace identity shown in the settings dialog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceProfile {
+    pub id: WorkspaceId,
     pub slug: String,
     pub display_name: String,
     pub description: String,
@@ -109,6 +110,7 @@ pub struct WorkspaceJoinRequest {
 /// A discoverable workspace as seen by someone who is not a member yet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceDiscovery {
+    pub id: WorkspaceId,
     pub slug: String,
     pub display_name: String,
     pub description: String,

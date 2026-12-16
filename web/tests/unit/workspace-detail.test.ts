@@ -82,3 +82,49 @@ it('loads applications for the space in the URL regardless of the previous selec
     wrapper.unmount()
   }
 })
+
+it('displays a copyable short space ID for any member of the shared space', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() })
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const spaceId = '019b2f4a-8c31-7e20-9a1b-4d5e6f708192'
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path === '/api/v1/workspaces') {
+        return Response.json([
+          { id: spaceId, slug: 'legacy-team', display_name: '公司', role: 'member' },
+        ])
+      }
+      return Response.json([])
+    }),
+  )
+  await refreshWorkspaces()
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/workspaces', component: { template: '<div />' } },
+      { path: '/workspaces/:slug', component: WorkspaceDetailPage, props: true },
+      { path: '/workspaces/:slug/usage', component: { template: '<div />' } },
+    ],
+  })
+  await router.push('/workspaces/legacy-team')
+  const wrapper = mount(
+    { template: '<RouterView />' },
+    {
+      global: {
+        plugins: [router],
+        stubs: { WorkspaceSettingsModal: true, BaseModal: true },
+      },
+    },
+  )
+  try {
+    await flushPromises()
+    expect(wrapper.text()).toContain('019b2f4a…8192')
+    const copyBtn = wrapper.get('button[aria-label="Copy space ID"]')
+    await copyBtn.trigger('click')
+    expect(writeText).toHaveBeenCalledWith(spaceId)
+  } finally {
+    wrapper.unmount()
+  }
+})

@@ -410,6 +410,22 @@ async function decide(request: WorkspaceJoinRequest, approve: boolean) {
         <!-- Basic information -->
         <section v-else-if="tab === 'basic'" class="space-y-6">
           <div class="space-y-5">
+            <div v-if="profile?.id" class="flex items-center gap-3">
+              <BaseInput
+                :model-value="profile.id"
+                :aria-label="t('Space ID')"
+                :label="t('Space ID')"
+                readonly
+                class="flex-1 font-mono"
+              />
+              <BaseButton
+                variant="secondary"
+                class="mt-5 shrink-0"
+                :aria-label="t('Copy space ID')"
+                @click="copy(profile.id, 'space-id')"
+                >{{ copied === 'space-id' ? t('Copied') : t('Copy space ID') }}</BaseButton
+              >
+            </div>
             <BaseInput
               v-model="name"
               :aria-label="t('Workspace name')"

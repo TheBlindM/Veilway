@@ -72,16 +72,13 @@ test('another tab updates the language without losing an open dialog or its inpu
   await page.goto('/workspaces')
   await chooseLanguage(page, 'en')
   await page.getByRole('button', { name: 'New shared space' }).click()
-  await page.getByText('Customize space URL', { exact: true }).click()
-  await page.getByRole('textbox', { name: 'Slug', exact: true }).fill('keep-my-input')
+  await page.getByRole('textbox', { name: 'Display name' }).fill('keep-my-input')
   const other = await context.newPage()
   await signIn(other)
   await other.goto('/settings')
   await chooseLanguage(other, 'zh-CN', switcher(other.getByRole('main')))
   await expect(page.getByRole('dialog', { name: '创建共享空间' })).toBeVisible()
-  await expect(page.getByRole('textbox', { name: '标识', exact: true })).toHaveValue(
-    'keep-my-input',
-  )
+  await expect(page.getByRole('textbox', { name: '显示名称' })).toHaveValue('keep-my-input')
   await page.keyboard.press('Escape')
   await expect(page.getByRole('button', { name: '新建共享空间' })).toBeFocused()
   await other.close()

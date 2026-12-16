@@ -24,7 +24,10 @@ afterEach(() => {
   sessionStorage.clear()
 })
 
+const spaceId = '019b2f4a-8c31-7e20-9a1b-4d5e6f708192'
+
 const profile = {
+  id: spaceId,
   slug: 'alpha',
   display_name: 'Alpha',
   description: 'Finance shared space',
@@ -32,7 +35,7 @@ const profile = {
 }
 
 const settings = {
-  workspace_id: 'ws-1',
+  workspace_id: spaceId,
   invite_code: '8f58984c7340512e',
   invite_created_at: 1000,
   invite_expires_at: 4070908800,
@@ -166,6 +169,10 @@ it('organises workspace settings into sections and saves name, description and j
     document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Workspace description"]')
       ?.value,
   ).toBe('Finance shared space')
+  expect(document.querySelector<HTMLInputElement>('input[aria-label="Space ID"]')?.value).toBe(
+    spaceId,
+  )
+  expect(document.querySelector('button[aria-label="Copy space ID"]')).not.toBeNull()
   expect(text()).toContain('8f58984c7340512e')
 
   // Editing the profile saves name and description together.

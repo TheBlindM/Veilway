@@ -2155,3 +2155,128 @@ async fn credential_status_and_usage_are_owner_scoped() {
         1
     );
 }
+
+#[tokio::test]
+async fn shared_spaces_with_duplicate_display_names_receive_distinct_auto_generated_ids() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (app, _) = app_with_auth(None, auth).await;
+    let (_, _, owner_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    let owner_cookie = owner_cookie.unwrap();
+    let (_, owner_session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    let owner_csrf = owner_session["csrf_token"].as_str().unwrap();
+
+    let (status_a, first, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces",
+        json!({"display_name": "公司"}),
+        Some(&owner_cookie),
+        Some(owner_csrf),
+    )
+    .await;
+    assert_eq!(status_a, 201, "{first}");
+
+    let (status_b, second, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces",
+        json!({"display_name": "公司"}),
+        Some(&owner_cookie),
+        Some(owner_csrf),
+    )
+    .await;
+    assert_eq!(status_b, 201, "{second}");
+
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let second_id = second["id"].as_str().unwrap().to_string();
+    assert_ne!(first_id, second_id);
+    assert_eq!(first["slug"], first_id);
+    assert_eq!(second["slug"], second_id);
+
+    let (profile_status, profile, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/workspaces/{first_id}/profile"),
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(profile_status, 200, "{profile}");
+    assert_eq!(profile["id"], first_id);
+
+    for space_id in [&first_id, &second_id] {
+        let (_, settings, _) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/workspaces/{space_id}/join-settings"),
+            Value::Null,
+            Some(&owner_cookie),
+            None,
+        )
+        .await;
+        let (status, _, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/v1/workspaces/{space_id}/join-settings"),
+            json!({
+                "require_approval": false,
+                "discoverable": true,
+                "member_limit": 0,
+                "link_ttl_seconds": 604800,
+                "invite_role": "member",
+                "version": settings["version"],
+            }),
+            Some(&owner_cookie),
+            Some(owner_csrf),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    let (status, by_name, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspace-discovery?q=%E5%85%AC%E5%8F%B8",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let rows = by_name.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&first_id.as_str()));
+    assert!(ids.contains(&second_id.as_str()));
+
+    let (status, by_id, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/workspace-discovery?q={}", &first_id[..8]),
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let matched = by_id.as_array().unwrap();
+    assert!(matched.iter().any(|r| r["id"] == first_id));
+}

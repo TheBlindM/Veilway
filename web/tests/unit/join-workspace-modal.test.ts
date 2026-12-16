@@ -152,6 +152,7 @@ it('searches discoverable workspaces by keyword and joins from the list', async 
       if (url.includes('/workspace-discovery')) {
         return json([
           {
+            id: '019b2f4a-8c31-7e20-9a1b-4d5e6f708192',
             slug: 'shared-alpha',
             display_name: 'Shared Alpha',
             member_count: 3,
@@ -180,12 +181,14 @@ it('searches discoverable workspaces by keyword and joins from the list', async 
   await flushPromises()
   expect(calls.some((call) => call.includes('/workspace-discovery'))).toBe(true)
   expect(text()).toContain('Shared Alpha')
-  expect(text()).toContain('shared-alpha')
+  expect(text()).toContain('019b2f4a…8192')
+  expect(text()).not.toContain('shared-alpha')
 
   const search = document.querySelector<HTMLInputElement>(
     'input[aria-label="Search shared workspaces"]',
   )
   expect(search).not.toBeNull()
+  expect(search!.placeholder).toBe('Search by shared space name or ID')
   search!.value = 'shared'
   search!.dispatchEvent(new Event('input'))
   await new Promise((resolve) => setTimeout(resolve, 300))

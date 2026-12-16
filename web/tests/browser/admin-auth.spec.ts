@@ -94,9 +94,8 @@ test('OIDC session restoration displays identity, authorizes writes with CSRF, a
     page.getByRole('complementary').getByText('Avery Chen', { exact: true }),
   ).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Admin token' })).toHaveCount(0)
-  await page.getByRole('button', { name: 'New workspace', exact: true }).click()
-  await page.getByRole('textbox', { name: 'Slug', exact: true }).fill('team')
-  await page.getByRole('textbox', { name: 'Display name', exact: true }).fill('Team')
+  await page.getByRole('button', { name: 'New shared space', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Display name' }).fill('Team')
   await page.getByRole('button', { name: 'Create', exact: true }).click()
   await expect.poll(() => mutations).toBe(1)
   await page.reload()

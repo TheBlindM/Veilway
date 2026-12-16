@@ -254,9 +254,8 @@ test('real gateway: OIDC authorization, cookie restoration, CSRF mutation, and s
       .getByRole('navigation', { name: 'Main navigation' })
       .getByRole('link', { name: 'Workspaces', exact: true })
       .click()
-    await page.getByRole('button', { name: 'New workspace', exact: true }).click()
-    await page.getByRole('textbox', { name: 'Slug', exact: true }).fill('oidc-team')
-    await page.getByRole('textbox', { name: 'Display name', exact: true }).fill('OIDC team')
+    await page.getByRole('button', { name: 'New shared space', exact: true }).click()
+    await page.getByRole('textbox', { name: 'Display name' }).fill('OIDC team')
     const created = page.waitForResponse(
       (response) =>
         response.url() === `${origin}/api/v1/workspaces` && response.request().method() === 'POST',
