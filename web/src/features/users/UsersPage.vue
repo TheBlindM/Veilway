@@ -322,7 +322,7 @@ onMounted(() => {
                 {{ t('You') }}
               </span>
               <BaseTag :tone="user.platform_admin ? 'warning' : 'neutral'">
-                {{ t(user.platform_admin ? 'Platform administrator' : 'Workspace member') }}
+                {{ t(user.platform_admin ? 'Platform administrator' : 'Standard user') }}
               </BaseTag>
               <StatusTag
                 :status="user.active ? 'healthy' : 'failed'"

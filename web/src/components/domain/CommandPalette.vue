@@ -5,6 +5,7 @@ import {
   currentWorkspace,
   personalWorkspace,
   selectWorkspace,
+  sharedSpaceDescription,
   workspaceState,
 } from '../../app/workspace'
 import { api, type ApplicationSummary } from '../../lib/api'
@@ -33,6 +34,7 @@ interface CommandAction {
   id: string
   label: string
   hint: string
+  keywords?: string
   icon: InstanceType<typeof BaseIcon>['$props']['name']
   run: () => void | Promise<void>
 }
@@ -119,12 +121,15 @@ const allActions = computed<CommandAction[]>(() => {
     })
   }
 
-  for (const ws of workspaceState.workspaces) {
-    if (ws.slug === personalWorkspace.value?.slug) continue
+  const sharedSpaces = workspaceState.workspaces.filter(
+    (ws) => ws.slug !== personalWorkspace.value?.slug,
+  )
+  for (const ws of sharedSpaces) {
     actions.push({
       id: `space:${ws.slug}`,
       label: `${t('Shared spaces')}: ${ws.display_name}`,
-      hint: ws.slug,
+      hint: sharedSpaceDescription(ws, sharedSpaces),
+      keywords: `${ws.id} ${ws.slug}`,
       icon: 'layers',
       run: async () => {
         selectWorkspace(ws.slug)
@@ -156,7 +161,7 @@ const filteredActions = computed(() => {
   const term = query.value.trim().toLowerCase()
   if (!term) return allActions.value
   return allActions.value.filter((item) =>
-    `${item.label} ${item.hint}`.toLowerCase().includes(term),
+    `${item.label} ${item.hint} ${item.keywords ?? ''}`.toLowerCase().includes(term),
   )
 })
 

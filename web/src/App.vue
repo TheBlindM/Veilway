@@ -155,9 +155,7 @@ async function signOut() {
           <div class="min-w-0 flex-1">
             <p class="truncate text-sm font-semibold" :title="identity">{{ identity }}</p>
             <p class="console-account-role mt-0.5 truncate text-xs leading-snug">
-              {{
-                t(authState.user?.role === 'user' ? 'Workspace member' : 'Platform administrator')
-              }}
+              {{ t(authState.user?.role === 'user' ? 'Standard user' : 'Platform administrator') }}
             </p>
           </div>
           <BaseButton

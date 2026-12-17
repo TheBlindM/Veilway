@@ -9,6 +9,7 @@ import {
   type Workspace,
 } from '../../lib/api'
 import { t } from '../../lib/i18n'
+import { formatDuration } from '../../lib/format'
 import { connectionDiagnostic } from '../../lib/connection-diagnostic'
 
 export type ApplicationSaveOutcome = 'connected' | 'draft' | 'check-failed'
@@ -92,7 +93,7 @@ export function useApplications(options: {
       case 'connected': {
         const check = details.value[application.id]?.connection_state
         return check?.state === 'connected' && check.latency_ms !== undefined
-          ? `${check.latency_ms} ms`
+          ? formatDuration(check.latency_ms)
           : t('Latency unavailable')
       }
       case 'failed':

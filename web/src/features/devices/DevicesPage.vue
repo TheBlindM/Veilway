@@ -240,7 +240,7 @@ async function revoke() {
     <EmptyState
       v-else-if="!devices.length && !listError && !workspaceState.error"
       icon="shield"
-      :title="t(deviceWorkspace ? 'No registered devices yet' : 'No workspace yet')"
+      :title="t(deviceWorkspace ? 'No registered devices yet' : 'No shared spaces yet')"
       :hint="
         deviceWorkspace
           ? t('Copy the connection configuration, then approve the device request in your browser.')

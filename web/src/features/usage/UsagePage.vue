@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { t, formatDateTime } from '../../lib/i18n'
+import { formatBytes, formatDuration } from '../../lib/format'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, ApiError, type AuditEvent } from '../../lib/api'
 import {
@@ -245,7 +246,9 @@ function fmtTime(iso: string) {
                 <!-- Compact screens keep status and latency beside the tool name. -->
                 <div class="mt-1 flex items-center gap-2 md:hidden">
                   <StatusTag :status="e.status" />
-                  <span class="text-xs tabular-nums text-muted">{{ e.latency_ms }} ms</span>
+                  <span class="text-xs tabular-nums text-muted">{{
+                    formatDuration(e.latency_ms)
+                  }}</span>
                 </div>
               </td>
               <td class="hidden px-3 py-2.5 md:table-cell">
@@ -262,12 +265,12 @@ function fmtTime(iso: string) {
               <td
                 class="hidden px-3 py-2.5 text-right text-xs tabular-nums text-muted md:table-cell"
               >
-                {{ e.latency_ms }} ms
+                {{ formatDuration(e.latency_ms) }}
               </td>
               <td
                 class="hidden px-3 py-2.5 text-right text-xs tabular-nums text-muted lg:table-cell"
               >
-                {{ e.bytes_in }} / {{ e.bytes_out }}
+                {{ formatBytes(e.bytes_in) }} / {{ formatBytes(e.bytes_out) }}
               </td>
             </tr>
           </tbody>
@@ -369,15 +372,17 @@ function fmtTime(iso: string) {
           </div>
           <div>
             <dt class="text-muted">{{ t('Latency') }}</dt>
-            <dd class="mt-1 tabular-nums text-ink">{{ selectedEvent.latency_ms }} ms</dd>
+            <dd class="mt-1 tabular-nums text-ink">
+              {{ formatDuration(selectedEvent.latency_ms) }}
+            </dd>
           </div>
           <div>
             <dt class="text-muted">{{ t('Data Transferred') }}</dt>
             <dd class="mt-1 tabular-nums text-ink">
               {{
-                t('{sent} B in / {received} B out', {
-                  sent: selectedEvent.bytes_in,
-                  received: selectedEvent.bytes_out,
+                t('{sent} in / {received} out', {
+                  sent: formatBytes(selectedEvent.bytes_in),
+                  received: formatBytes(selectedEvent.bytes_out),
                 })
               }}
             </dd>

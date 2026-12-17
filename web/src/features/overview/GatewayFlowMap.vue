@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { formatCompactBytes, formatDuration } from '../../lib/format'
 import { formatDateTime, t } from '../../lib/i18n'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 import BrandMark from '../../components/base/BrandMark.vue'
 import ApplicationIcon from '../applications/ApplicationIcon.vue'
 import {
-  formatCompactBytes,
   type FlowDeviceNode,
   type FlowPairMetric,
   type FlowServiceNode,
@@ -49,7 +49,7 @@ const rightRowCount = computed(() =>
 const canvasHeight = computed(() => {
   if (isColdStart.value) return 180
   const rows = Math.max(leftRowCount.value, rightRowCount.value)
-  return Math.max(244, PAD_Y * 2 + rows * ROW_HEIGHT + Math.max(0, rows - 1) * ROW_GAP)
+  return Math.max(300, PAD_Y * 2 + rows * ROW_HEIGHT + Math.max(0, rows - 1) * ROW_GAP)
 })
 const centerY = computed(() => canvasHeight.value / 2)
 
@@ -175,7 +175,7 @@ function toggleSelection(next: NonNullable<FlowSelection>) {
 
 function serviceLatencyText(service: FlowServiceNode): string {
   if (typeof service.latencyMs === 'number' && Number.isFinite(service.latencyMs)) {
-    return `${service.latencyMs} ms`
+    return formatDuration(service.latencyMs)
   }
   if (service.latencyMs === null) return t('Unreachable')
   if (service.connectionState === 'failed') return t('Check failed')

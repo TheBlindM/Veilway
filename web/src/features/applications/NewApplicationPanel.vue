@@ -173,9 +173,9 @@ watch(
         }}</BaseButton>
       </template>
     </BaseFeedback>
-    <EmptyState v-else-if="!currentWorkspace" :title="t('No workspace yet')"
+    <EmptyState v-else-if="!currentWorkspace" :title="t('No shared spaces yet')"
       ><RouterLink to="/workspaces" class="text-accent">{{
-        t('Workspaces')
+        t('Shared spaces')
       }}</RouterLink></EmptyState
     >
     <EmptyState v-else-if="!types.length && !error" :title="t('No application types available')" />

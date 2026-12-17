@@ -21,6 +21,8 @@ describe('console language', () => {
   it('switches messages and document metadata while retaining unknown diagnostics', () => {
     setLocale('zh-CN')
     expect(t('Workspaces')).toBe('工作区')
+    expect(t('Standard user')).toBe('普通用户')
+    expect(t('No shared spaces yet')).toBe('还没有共享空间')
     expect(document.documentElement.lang).toBe('zh-CN')
     expect(document.title).toBe('Veilway 控制台')
     expect(localStorage.getItem(LOCALE_KEY)).toBe('zh-CN')

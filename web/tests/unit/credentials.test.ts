@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import CredentialsCard from '../../src/features/workspaces/CredentialsCard.vue'
 import { setToken, clearToken } from '../../src/lib/api'
+import { setLocale } from '../../src/lib/i18n'
 
 enableAutoUnmount(afterEach)
 
@@ -48,6 +49,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  setLocale('en')
   clearToken()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
@@ -558,4 +560,49 @@ it('creates a Vault SSH CA credential using configured backend summaries', async
   })
   expect(wrapper.text()).toContain('vault-ssh-deploy')
   expect(wrapper.text()).toContain('SSH CA (Vault)')
+})
+
+it('omits inner card header in standalone mode, filters by kind/query, opens usage from reference pill, and renders zh-CN active status cleanly', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path === '/api/v1/workspaces/test-space/credentials') {
+        return json(sampleCredentials)
+      }
+      if (path.endsWith(`/credentials/${sampleCredentials[0].id}/usage`)) {
+        return json({
+          applications: [{ id: 'app-1', name: 'tshell-host', type_id: 'ssh' }],
+          other_reference_count: 0,
+          total_references: 2,
+        })
+      }
+      return json([], 404)
+    }),
+  )
+
+  setLocale('zh-CN')
+  const wrapper = mount(CredentialsCard, {
+    props: { slug: 'test-space', heading: false },
+    global: { stubs: { teleport: true } },
+  })
+  await flushPromises()
+
+  expect(wrapper.find('.catalog-table > header').exists()).toBe(false)
+  expect(wrapper.text()).toContain('已启用')
+  expect(wrapper.text()).not.toContain('进行中')
+
+  // Filter by kind
+  const passwordTab = wrapper.findAll('.segmented-option').find((b) => b.text().includes('密码'))
+  expect(passwordTab).toBeDefined()
+  await passwordTab!.trigger('click')
+  expect(wrapper.text()).toContain('db-password')
+  expect(wrapper.text()).not.toContain('prod-ssh-key')
+
+  // Reset to all and open usage modal via reference pill
+  await wrapper.findAll('.segmented-option')[0].trigger('click')
+  const refPill = wrapper.findAll('button').find((b) => b.text().includes('2 个引用'))
+  expect(refPill).toBeDefined()
+  await refPill!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('tshell-host')
 })

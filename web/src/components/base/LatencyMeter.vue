@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { formatDuration } from '../../lib/format'
 
 const props = withDefaults(
   defineProps<{
@@ -54,7 +55,7 @@ const fillColor = computed(() => {
       <span class="latency-fill" :style="{ width: `${barPercent}%`, backgroundColor: fillColor }" />
     </span>
     <span class="font-semibold tabular-nums" :style="{ color: fillColor }">
-      {{ latencyMs }} ms
+      {{ formatDuration(latencyMs) }}
     </span>
   </span>
   <span

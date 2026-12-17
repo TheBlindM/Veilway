@@ -10,15 +10,15 @@ import {
 } from '../../lib/api'
 import { canEditScope, ownsScope, workspaceState } from '../../app/workspace'
 import { authState } from '../../lib/auth-session'
-import { principalLabel } from '../../lib/principal'
+import { principalLabel, shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 import BaseButton from '../../components/base/BaseButton.vue'
-import BaseCard from '../../components/base/BaseCard.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
+import ApplicationIcon from '../applications/ApplicationIcon.vue'
 import CredentialEditorModal from './CredentialEditorModal.vue'
 
 const props = withDefaults(
@@ -37,6 +37,8 @@ const memberNames = ref<Record<string, string>>({})
 const loading = ref(true)
 const loadError = ref('')
 const actionNotice = ref('')
+const searchQuery = ref('')
+const kindFilter = ref<'all' | CredentialKind>('all')
 
 // Create Modal State
 const showCreateModal = ref(false)
@@ -70,6 +72,44 @@ let loadVersion = 0
 let statusVersion = 0
 let deleteVersion = 0
 let usageVersion = 0
+
+const kindOrder: CredentialKind[] = ['password', 'keypair', 'token', 'certificate', 'ssh_ca']
+
+const availableKinds = computed(() => {
+  const present = new Set(credentials.value.map((cred) => cred.kind))
+  return kindOrder.filter((kind) => present.has(kind))
+})
+
+const filteredCredentials = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return credentials.value.filter((cred) => {
+    if (kindFilter.value !== 'all' && cred.kind !== kindFilter.value) return false
+    if (!q) return true
+    return (
+      cred.name.toLowerCase().includes(q) ||
+      `cred_${cred.id}`.toLowerCase().includes(q) ||
+      (cred.description?.toLowerCase().includes(q) ?? false)
+    )
+  })
+})
+
+function clearFilters() {
+  searchQuery.value = ''
+  kindFilter.value = 'all'
+}
+
+function canModifyCredential(cred: CredentialSummary): boolean {
+  return (
+    ownsWorkspace.value ||
+    (canEditWorkspace.value &&
+      cred.material_owner_id === authState.user?.subject &&
+      cred.referenced_count === 0)
+  )
+}
+
+function hasManagementActions(cred: CredentialSummary): boolean {
+  return ownsWorkspace.value || canModifyCredential(cred)
+}
 
 function clearSensitiveState() {
   ++statusVersion
@@ -316,9 +356,24 @@ function kindLabel(kind: CredentialKind): string {
   }
 }
 
+function kindIcon(kind: CredentialKind): 'lock' | 'key' | 'terminal' | 'shield' {
+  switch (kind) {
+    case 'password':
+      return 'lock'
+    case 'keypair':
+      return 'key'
+    case 'token':
+      return 'terminal'
+    case 'certificate':
+    case 'ssh_ca':
+      return 'shield'
+  }
+}
+
 watch(
   () => props.slug,
   () => {
+    clearFilters()
     clearSensitiveState()
     void load()
   },
@@ -330,20 +385,23 @@ watch(
     void load()
   },
 )
+watch(availableKinds, (kinds) => {
+  if (kindFilter.value !== 'all' && !kinds.includes(kindFilter.value)) {
+    kindFilter.value = 'all'
+  }
+})
+
+defineExpose({
+  openCreateModal,
+  reload: load,
+  loading,
+  loadError,
+  credentialCount: computed(() => credentials.value.length),
+})
 </script>
 
 <template>
-  <BaseCard
-    id="credentials"
-    :title="heading ? t('Credentials') : undefined"
-    :aria-label="t('Credentials')"
-  >
-    <template v-if="canEditWorkspace && (credentials.length || loadError)" #actions>
-      <BaseButton @click="openCreateModal">
-        <BaseIcon name="plus" :size="16" />{{ t('New credential') }}
-      </BaseButton>
-    </template>
-
+  <section id="credentials" :aria-label="t('Credentials')" class="min-w-0">
     <BaseFeedback v-if="actionNotice" class="mb-4">{{ actionNotice }}</BaseFeedback>
     <BaseFeedback v-if="loadError" class="mb-4" tone="danger" :diagnostic="loadError">
       <template #actions>
@@ -351,106 +409,240 @@ watch(
       </template>
     </BaseFeedback>
 
-    <BaseSkeleton v-if="loading" class="py-4" :lines="3" :label="t('Loading credentials…')" />
-
-    <EmptyState
-      v-else-if="!credentials.length && !loadError"
-      class="!border-0 !py-6"
-      icon="key"
-      :title="t('No credentials')"
-      :hint="
-        canEditWorkspace
-          ? t('Add credentials to reuse them when connecting an application.')
-          : undefined
-      "
-    >
-      <BaseButton v-if="canEditWorkspace" class="mt-2" @click="openCreateModal">
-        <BaseIcon name="plus" :size="16" />{{ t('New credential') }}
-      </BaseButton>
-    </EmptyState>
-
-    <ul v-else-if="credentials.length" class="divide-y divide-line">
-      <li
-        v-for="cred in credentials"
-        :key="cred.id"
-        class="flex flex-col gap-3 py-3 sm:flex-row sm:items-start sm:justify-between"
+    <!-- Toolbar for standalone page when multiple credentials exist -->
+    <div v-if="!heading && credentials.length > 1" class="catalog-toolbar">
+      <div class="catalog-search relative min-w-0">
+        <BaseIcon
+          name="search"
+          :size="17"
+          class="pointer-events-none absolute left-3 top-3 text-muted"
+        />
+        <input
+          v-model="searchQuery"
+          type="search"
+          :aria-label="t('Search credentials')"
+          :placeholder="t('Search by name, reference, or description…')"
+          class="base-input h-10 w-full rounded-lg border border-line bg-surface-1 pr-3 pl-9 text-sm"
+        />
+      </div>
+      <div
+        v-if="availableKinds.length > 1"
+        class="segmented-group"
+        role="group"
+        :aria-label="t('Credential type')"
       >
-        <div class="min-w-0 space-y-1.5">
-          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <span class="font-mono text-sm font-semibold text-ink">{{ cred.name }}</span>
-            <span class="text-xs font-medium text-muted">{{ kindLabel(cred.kind) }}</span>
-            <BaseTag dot :tone="cred.enabled ? 'success' : 'warning'">
-              {{ t(cred.enabled ? 'Active' : 'Disabled') }}
-            </BaseTag>
+        <button
+          type="button"
+          class="segmented-option"
+          :class="{ 'is-active': kindFilter === 'all' }"
+          :aria-pressed="kindFilter === 'all'"
+          @click="kindFilter = 'all'"
+        >
+          <span>{{ t('All') }}</span>
+          <span class="segmented-count">{{ credentials.length }}</span>
+        </button>
+        <button
+          v-for="kind in availableKinds"
+          :key="kind"
+          type="button"
+          class="segmented-option"
+          :class="{ 'is-active': kindFilter === kind }"
+          :aria-pressed="kindFilter === kind"
+          @click="kindFilter = kind"
+        >
+          <span>{{ kindLabel(kind) }}</span>
+        </button>
+      </div>
+      <span
+        v-if="searchQuery.trim() || kindFilter !== 'all'"
+        class="text-sm tabular-nums text-muted"
+        role="status"
+      >
+        {{
+          t(filteredCredentials.length === 1 ? '1 credential' : '{count} credentials', {
+            count: filteredCredentials.length,
+          })
+        }}
+      </span>
+    </div>
+
+    <div class="catalog-table overflow-hidden">
+      <header
+        v-if="heading"
+        class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4"
+      >
+        <h2 class="section-title">{{ t('Credentials') }}</h2>
+        <BaseButton
+          v-if="canEditWorkspace && (credentials.length || loadError)"
+          size="sm"
+          @click="openCreateModal"
+        >
+          <BaseIcon name="plus" :size="15" />{{ t('New credential') }}
+        </BaseButton>
+      </header>
+
+      <div v-if="loading" class="divide-y divide-line">
+        <BaseSkeleton
+          v-for="i in 2"
+          :key="i"
+          class="px-5 py-4"
+          :lines="2"
+          :label="t('Loading credentials…')"
+        />
+      </div>
+
+      <EmptyState
+        v-else-if="!credentials.length && !loadError"
+        class="!rounded-none !border-0 !py-10"
+        icon="key"
+        :title="t('No credentials')"
+        :hint="
+          canEditWorkspace
+            ? t('Add credentials to reuse them when connecting an application.')
+            : undefined
+        "
+      >
+        <BaseButton v-if="canEditWorkspace" class="mt-2" @click="openCreateModal">
+          <BaseIcon name="plus" :size="16" />{{ t('New credential') }}
+        </BaseButton>
+      </EmptyState>
+
+      <EmptyState
+        v-else-if="credentials.length && !filteredCredentials.length"
+        class="!rounded-none !border-0 !py-10"
+        icon="search"
+        :title="t('No matching credentials')"
+      >
+        <BaseButton variant="secondary" size="sm" class="mt-2" @click="clearFilters">
+          {{ t('Clear filters') }}
+        </BaseButton>
+      </EmptyState>
+
+      <ul v-else-if="filteredCredentials.length" class="divide-y divide-line">
+        <li
+          v-for="cred in filteredCredentials"
+          :key="cred.id"
+          class="credential-row flex flex-col gap-3.5 px-5 py-4 transition-colors duration-150 lg:flex-row lg:items-center lg:justify-between"
+        >
+          <div class="flex min-w-0 items-start gap-3.5">
+            <span
+              class="credential-kind-icon mt-0.5"
+              :data-kind="cred.kind"
+              :class="{ 'is-disabled': !cred.enabled }"
+              aria-hidden="true"
+            >
+              <BaseIcon :name="kindIcon(cred.kind)" :size="18" />
+            </span>
+
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-semibold text-ink">{{ cred.name }}</span>
+                <span
+                  class="inline-flex items-center rounded-md border border-line bg-surface-2 px-2 py-0.5 text-xs font-medium text-subtle-ink"
+                >
+                  {{ kindLabel(cred.kind) }}
+                </span>
+                <BaseTag dot :tone="cred.enabled ? 'success' : 'warning'">
+                  {{ t(cred.enabled ? 'Active' : 'Disabled') }}
+                </BaseTag>
+              </div>
+
+              <p v-if="cred.description" class="text-xs text-subtle-ink">
+                {{ cred.description }}
+              </p>
+
+              <div
+                class="flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 text-xs tabular-nums text-muted"
+              >
+                <button
+                  type="button"
+                  class="group/ref inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border border-line/80 bg-surface-2/70 px-2 py-0.5 font-mono text-xs text-muted transition-colors duration-150 hover:border-line-strong hover:bg-surface-2 hover:text-ink"
+                  :title="t('Copy reference: cred_{id}', { id: cred.id })"
+                  @click="copyText(`cred_${cred.id}`, `ref-${cred.id}`)"
+                >
+                  <span class="sr-only">cred_{{ cred.id }}</span>
+                  <span aria-hidden="true" class="truncate">cred_{{ shortId(cred.id) }}</span>
+                  <BaseIcon
+                    :name="copiedField === `ref-${cred.id}` ? 'check' : 'copy'"
+                    :size="12"
+                    :class="
+                      copiedField === `ref-${cred.id}`
+                        ? 'text-ok'
+                        : 'opacity-60 transition-opacity group-hover/ref:opacity-100'
+                    "
+                  />
+                  <span
+                    v-if="copiedField === `ref-${cred.id}`"
+                    class="font-sans text-xs font-medium text-ok"
+                  >
+                    {{ t('Copied') }}
+                  </span>
+                </button>
+                <span aria-hidden="true" class="text-line-strong">·</span>
+                <span>
+                  {{ t('Created by:') }} {{ principalLabel(cred.created_by, memberNames) }}
+                </span>
+                <span aria-hidden="true" class="text-line-strong">·</span>
+                <span>{{ t('Created:') }} {{ formatDateTime(cred.created_at) }}</span>
+              </div>
+            </div>
           </div>
-          <p v-if="cred.description" class="text-xs text-muted">
-            {{ cred.description }}
-          </p>
+
           <div
-            class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs tabular-nums text-muted"
+            class="flex shrink-0 flex-wrap items-center gap-1.5 pl-12.5 sm:pl-12.5 lg:justify-end lg:pl-0"
           >
             <button
               type="button"
-              class="inline-flex max-w-full min-w-0 items-center gap-1 truncate rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-muted transition-colors duration-150 hover:text-ink"
-              :title="t('Copy reference: cred_{id}', { id: cred.id })"
-              @click="copyText(`cred_${cred.id}`, `ref-${cred.id}`)"
+              class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors duration-150"
+              :class="
+                cred.referenced_count > 0
+                  ? 'border-line bg-surface-2/60 text-ink hover:border-accent/45 hover:bg-accent-dim/55 hover:text-accent'
+                  : 'border-transparent text-muted hover:border-line hover:bg-surface-2 hover:text-ink'
+              "
+              :title="t('View credential usage')"
+              @click="openUsageModal(cred)"
             >
-              <span class="truncate">cred_{{ cred.id }}</span>
-              <span v-if="copiedField === `ref-${cred.id}`" class="font-sans text-xs text-ok">
-                ({{ t('Copied') }})
-              </span>
-            </button>
-            <span aria-hidden="true">·</span>
-            <span>{{ t('Created by:') }} {{ principalLabel(cred.created_by, memberNames) }}</span>
-            <span aria-hidden="true">·</span>
-            <span>{{ t('Created:') }} {{ formatDateTime(cred.created_at) }}</span>
-            <span aria-hidden="true">·</span>
-            <span>
-              {{
+              <BaseIcon name="plug" :size="13" class="opacity-75" />{{
                 t(cred.referenced_count === 1 ? '{count} reference' : '{count} references', {
                   count: cred.referenced_count,
                 })
               }}
-            </span>
-          </div>
-        </div>
+            </button>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-1 sm:mt-0">
-          <BaseButton size="sm" variant="ghost" @click="openUsageModal(cred)">{{
-            t('Usage')
-          }}</BaseButton>
-          <BaseButton
-            size="sm"
-            variant="ghost"
-            v-if="
-              ownsWorkspace ||
-              (canEditWorkspace &&
-                cred.material_owner_id === authState.user?.subject &&
-                cred.referenced_count === 0)
-            "
-            @click="openEditModal(cred)"
-            >{{ t('Edit / rotate') }}</BaseButton
-          >
-          <BaseButton size="sm" variant="ghost" v-if="ownsWorkspace" @click="openStatusModal(cred)">
-            {{ t(cred.enabled ? 'Disable' : 'Enable') }}
-          </BaseButton>
-          <BaseButton
-            size="sm"
-            variant="ghost"
-            class="hover:!bg-danger/10 hover:!text-danger"
-            v-if="
-              ownsWorkspace ||
-              (canEditWorkspace &&
-                cred.material_owner_id === authState.user?.subject &&
-                cred.referenced_count === 0)
-            "
-            @click="openDeleteModal(cred)"
-          >
-            {{ t('Delete') }}
-          </BaseButton>
-        </div>
-      </li>
-    </ul>
+            <span
+              v-if="hasManagementActions(cred)"
+              aria-hidden="true"
+              class="mx-0.5 hidden h-4 w-px bg-line sm:inline-block"
+            />
+
+            <BaseButton
+              v-if="canModifyCredential(cred)"
+              size="sm"
+              variant="secondary"
+              @click="openEditModal(cred)"
+              >{{ t('Edit / rotate') }}</BaseButton
+            >
+            <BaseButton
+              v-if="ownsWorkspace"
+              size="sm"
+              variant="ghost"
+              @click="openStatusModal(cred)"
+            >
+              {{ t(cred.enabled ? 'Disable' : 'Enable') }}
+            </BaseButton>
+            <BaseButton
+              v-if="canModifyCredential(cred)"
+              size="sm"
+              variant="ghost"
+              class="hover:!bg-danger/10 hover:!text-danger"
+              @click="openDeleteModal(cred)"
+            >
+              {{ t('Delete') }}
+            </BaseButton>
+          </div>
+        </li>
+      </ul>
+    </div>
 
     <CredentialEditorModal
       v-model="showCreateModal"
@@ -506,7 +698,14 @@ watch(
     <!-- Credential usage -->
     <BaseModal v-model="showUsageModal" :title="t('Credential usage')" size="lg">
       <div v-if="usageCred" class="space-y-3">
-        <p class="font-mono text-sm font-semibold text-ink">{{ usageCred.name }}</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <p class="text-sm font-semibold text-ink">{{ usageCred.name }}</p>
+          <span
+            class="inline-flex items-center rounded-md border border-line bg-surface-2 px-2 py-0.5 text-xs font-medium text-subtle-ink"
+          >
+            {{ kindLabel(usageCred.kind) }}
+          </span>
+        </div>
         <p v-if="usageLoading" class="text-sm text-muted">{{ t('Loading…') }}</p>
         <p v-else-if="usageError" role="alert" class="text-sm text-danger">{{ t(usageError) }}</p>
         <template v-else-if="usage">
@@ -520,13 +719,16 @@ watch(
             <li
               v-for="dependent in usage.applications"
               :key="dependent.id"
-              class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm"
+              class="flex items-start gap-3 rounded-lg border border-line bg-surface-2/60 px-3.5 py-2.5 text-sm"
             >
-              <p class="text-ink">{{ dependent.name }}</p>
-              <p class="mt-0.5 font-mono text-xs text-muted">{{ dependent.type_id }}</p>
-              <p v-if="dependent.shared_spaces?.length" class="mt-1 text-xs text-muted">
-                {{ t('Shared into') }}: {{ dependent.shared_spaces.join(', ') }}
-              </p>
+              <ApplicationIcon :type-id="dependent.type_id" compact class="mt-0.5" />
+              <div class="min-w-0 flex-1">
+                <p class="font-medium text-ink">{{ dependent.name }}</p>
+                <p class="mt-0.5 font-mono text-xs text-muted">{{ dependent.type_id }}</p>
+                <p v-if="dependent.shared_spaces?.length" class="mt-1 text-xs text-muted">
+                  {{ t('Shared into') }}: {{ dependent.shared_spaces.join(', ') }}
+                </p>
+              </div>
             </li>
           </ul>
           <p v-if="usage.other_reference_count" class="text-xs text-muted">
@@ -609,5 +811,49 @@ watch(
         </div>
       </div>
     </BaseModal>
-  </BaseCard>
+  </section>
 </template>
+
+<style scoped>
+.credential-row:hover {
+  background: color-mix(in srgb, var(--color-accent) 2.5%, var(--color-surface-1));
+}
+.credential-kind-icon {
+  --kind-color: #475569;
+  display: inline-grid;
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--kind-color) 20%, var(--color-line));
+  border-radius: 10px;
+  color: var(--kind-color);
+  background: linear-gradient(
+    155deg,
+    color-mix(in srgb, var(--kind-color) 12%, var(--color-surface-1)),
+    color-mix(in srgb, var(--kind-color) 4%, var(--color-surface-1))
+  );
+}
+.credential-kind-icon[data-kind='password'] {
+  --kind-color: #475569;
+}
+.credential-kind-icon[data-kind='keypair'] {
+  --kind-color: #0d9488;
+}
+.credential-kind-icon[data-kind='token'] {
+  --kind-color: #7c3aed;
+}
+.credential-kind-icon[data-kind='certificate'] {
+  --kind-color: #2563eb;
+}
+.credential-kind-icon[data-kind='ssh_ca'] {
+  --kind-color: #0284c7;
+}
+.credential-kind-icon.is-disabled {
+  --kind-color: var(--color-muted);
+  opacity: 0.65;
+}
+:root[data-theme='dark'] .credential-kind-icon:not(.is-disabled) {
+  color: color-mix(in srgb, var(--kind-color) 62%, white);
+}
+</style>

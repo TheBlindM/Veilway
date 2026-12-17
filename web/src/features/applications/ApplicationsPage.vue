@@ -8,6 +8,7 @@ import {
   personalWorkspace,
   refreshWorkspaces,
   selectWorkspace,
+  sharedSpaceDescription,
   workspaceState,
 } from '../../app/workspace'
 import {
@@ -21,6 +22,7 @@ import {
   type Workspace,
 } from '../../lib/api'
 import { t, formatDateTime } from '../../lib/i18n'
+import { formatDuration } from '../../lib/format'
 import { authState } from '../../lib/auth-session'
 import { formatHttpBaseUrl, parseHttpBaseUrl } from '../../lib/http-base-url'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
@@ -140,28 +142,31 @@ function workspaceCountTag(workspace: Workspace): string | undefined {
   }
   return workspace.application_count !== undefined ? String(workspace.application_count) : undefined
 }
-const scopeOptions = computed(() => [
-  ...(personalWorkspace.value
-    ? [
-        {
-          value: personalWorkspace.value.slug,
-          label: t('Personal'),
-          description: t('Personal applications'),
-          ...(workspaceCountTag(personalWorkspace.value) !== undefined
-            ? { tag: workspaceCountTag(personalWorkspace.value) }
-            : {}),
-        },
-      ]
-    : []),
-  ...workspaceState.workspaces
-    .filter((workspace) => workspace.slug !== personalWorkspace.value?.slug)
-    .map((workspace) => ({
+const scopeOptions = computed(() => {
+  const sharedSpaces = workspaceState.workspaces.filter(
+    (workspace) => workspace.slug !== personalWorkspace.value?.slug,
+  )
+  return [
+    ...(personalWorkspace.value
+      ? [
+          {
+            value: personalWorkspace.value.slug,
+            label: t('Personal'),
+            description: t('Personal applications'),
+            ...(workspaceCountTag(personalWorkspace.value) !== undefined
+              ? { tag: workspaceCountTag(personalWorkspace.value) }
+              : {}),
+          },
+        ]
+      : []),
+    ...sharedSpaces.map((workspace) => ({
       value: workspace.slug,
       label: workspace.display_name,
-      description: t('Shared space'),
+      description: sharedSpaceDescription(workspace, sharedSpaces),
       ...(workspaceCountTag(workspace) !== undefined ? { tag: workspaceCountTag(workspace) } : {}),
     })),
-])
+  ]
+})
 // Application groups organize the same unified directory. Group data never
 // changes an application's access contract; it only drives the top folder bar
 // and inline group badges on the single unified table.
@@ -419,7 +424,7 @@ const visibleRows = computed(() => {
 function liveLatencyLabel(id: string) {
   const sample = latency.value[id]
   if (sample === undefined) return
-  return sample === null ? t('Unreachable') : `${sample} ms`
+  return sample === null ? t('Unreachable') : formatDuration(sample)
 }
 
 const totalApplications = computed(() => rows.value.length)
@@ -854,7 +859,7 @@ function checkLabel(app: SshConsoleApplication) {
   if (busyId.value === app.id) return t('Checking connection…')
   const { check_status, latency_ms } = app.console_state
   if (check_status === 'passed')
-    return latency_ms === undefined ? t('Latency unavailable') : `${latency_ms} ms`
+    return latency_ms === undefined ? t('Latency unavailable') : formatDuration(latency_ms)
   return t(check_status === 'failed' ? 'Check failed' : 'Not checked')
 }
 
@@ -1485,7 +1490,7 @@ function authorize(app: SshConsoleApplication) {
     </div>
     <EmptyState
       v-else-if="!currentWorkspace && !workspaceState.error"
-      :title="t('No workspace yet')"
+      :title="t('No shared spaces yet')"
       ><RouterLink to="/workspaces" class="text-accent">{{
         t('Shared spaces')
       }}</RouterLink></EmptyState
