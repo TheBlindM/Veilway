@@ -2280,3 +2280,153 @@ async fn shared_spaces_with_duplicate_display_names_receive_distinct_auto_genera
     let matched = by_id.as_array().unwrap();
     assert!(matched.iter().any(|r| r["id"] == first_id));
 }
+
+#[tokio::test]
+async fn admin_created_user_receives_personal_scope_and_can_be_deleted_with_personal_resources() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (app, _) = app_with_auth(None, auth).await;
+    let (_, _, admin_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"admin","display_name":"Admin","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    let admin_cookie = admin_cookie.unwrap();
+    let (_, admin_session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    let admin_csrf = admin_session["csrf_token"].as_str().unwrap();
+
+    let (status, created, _) = call(
+        &app,
+        "POST",
+        "/api/v1/users",
+        json!({
+            "username": "zyf",
+            "display_name": "赵一帆",
+            "password": "Public-fixture-password-42",
+            "platform_admin": false
+        }),
+        Some(&admin_cookie),
+        Some(admin_csrf),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let user_id = created["id"].as_str().unwrap();
+    let expected_personal_slug = format!("ws-{user_id}");
+
+    let (status, _, user_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/sign-in",
+        json!({"username": "zyf", "password": "Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let user_cookie = user_cookie.unwrap();
+
+    let (status, scopes, _) = call(
+        &app,
+        "GET",
+        "/api/v1/workspaces",
+        Value::Null,
+        Some(&user_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let scope_list = scopes.as_array().unwrap();
+    assert_eq!(scope_list.len(), 1);
+    assert_eq!(scope_list[0]["slug"], expected_personal_slug);
+    assert_eq!(scope_list[0]["role"], "owner");
+
+    let (_, user_session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&user_cookie),
+        None,
+    )
+    .await;
+    let user_csrf = user_session["csrf_token"].as_str().unwrap();
+
+    // Personal scope does not block account self-deletion diagnostics, and user can create personal credentials.
+    let (status, security, _) = call(
+        &app,
+        "GET",
+        "/api/v1/account/security",
+        Value::Null,
+        Some(&user_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(security["can_delete"], true, "{security}");
+
+    let (status, cred, _) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/workspaces/{expected_personal_slug}/credentials"),
+        json!({
+            "name": "personal-db-pass",
+            "kind": "password",
+            "data": { "password": "secret-fixture-value" }
+        }),
+        Some(&user_cookie),
+        Some(user_csrf),
+    )
+    .await;
+    assert_eq!(status, 201, "{cred}");
+
+    // Admin can delete the user cleanly even after personal resources exist.
+    let (status, deleted, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/users/{user_id}"),
+        Value::Null,
+        Some(&admin_cookie),
+        Some(admin_csrf),
+    )
+    .await;
+    assert_eq!(status, 204, "{deleted}");
+}
+
+#[tokio::test]
+async fn startup_migration_backfills_missing_personal_scopes_for_legacy_admin_created_users() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", dir.path().join("backfill.db").display());
+    let pool = veilway_persistence::connect_and_migrate(&db_url)
+        .await
+        .unwrap();
+    let legacy_user_id = veilway_domain::UserId::new();
+    sqlx::query(
+        "INSERT INTO local_users(id, username, display_name, password_hash, active, platform_admin, created_at) \
+         VALUES($1, 'legacyuser', 'Legacy User', '$argon2id$fixture', 1, 0, 1700000000)",
+    )
+    .bind(legacy_user_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let reopened = veilway_persistence::connect_and_migrate(&db_url)
+        .await
+        .unwrap();
+    let store = veilway_persistence::DatabaseStore::new(reopened);
+    let scopes = store.user_workspaces(legacy_user_id).await.unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].slug, format!("ws-{legacy_user_id}"));
+}

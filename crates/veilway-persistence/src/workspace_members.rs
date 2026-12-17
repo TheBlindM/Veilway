@@ -106,7 +106,7 @@ async fn insert_user(
     Ok(u)
 }
 
-/// All self-service signup paths create the same independent personal scope.
+/// All local account creation paths provision the same independent personal scope.
 async fn create_personal_scope(
     tx: &mut Transaction<'_, Any>,
     user: &User,
@@ -1339,6 +1339,7 @@ impl DatabaseStore {
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let u = insert_user(&mut tx, username, name, password_hash, admin).await?;
+        create_personal_scope(&mut tx, &u).await?;
         tx.commit().await.map_err(db)?;
         Ok(u)
     }
@@ -1409,10 +1410,15 @@ impl DatabaseStore {
     pub async fn delete_user(&self, id: UserId) -> Result<(), DomainError> {
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
+        let personal_slug = format!("ws-{id}");
+        let uid = id.to_string();
         let is_owner: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM workspace_members WHERE user_id=$1 AND role='owner' AND active=1",
+            "SELECT COUNT(*) FROM workspace_members m \
+             JOIN workspaces w ON w.id = m.workspace_id \
+             WHERE m.user_id = $1 AND m.role = 'owner' AND m.active = 1 AND w.slug != $2",
         )
-        .bind(id.to_string())
+        .bind(&uid)
+        .bind(&personal_slug)
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
@@ -1422,7 +1428,7 @@ impl DatabaseStore {
             ));
         }
         sqlx::query("DELETE FROM workspace_members WHERE user_id=$1")
-            .bind(id.to_string())
+            .bind(&uid)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -1432,7 +1438,7 @@ impl DatabaseStore {
         let records: Vec<String> = sqlx::query_scalar(
             "SELECT i.record FROM agent_installations i              JOIN agent_installation_owners o ON o.installation_id = i.id              WHERE o.user_id = $1 ORDER BY i.workspace_id, i.id",
         )
-        .bind(id.to_string())
+        .bind(&uid)
         .fetch_all(&mut *tx)
         .await
         .map_err(db)?;
@@ -1445,23 +1451,68 @@ impl DatabaseStore {
                 .await?;
         }
         sqlx::query("DELETE FROM agent_installation_owners WHERE user_id=$1")
-            .bind(id.to_string())
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        sqlx::query(
+            "DELETE FROM application_shares WHERE shared_by_user_id = $1 \
+             OR application_id IN (SELECT id FROM applications WHERE owner_user_id = $1)",
+        )
+        .bind(&uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query("UPDATE applications SET owner_user_id = NULL WHERE owner_user_id = $1")
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        sqlx::query(
+            "UPDATE credentials SET enabled = 0, owner_user_id = NULL, material_owner_id = NULL \
+             WHERE owner_user_id = $1 OR material_owner_id = $1",
+        )
+        .bind(&uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        for table in [
+            "ssh_targets",
+            "mysql_targets",
+            "redis_targets",
+            "application_groups",
+        ] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET owner_user_id = NULL WHERE owner_user_id = $1"
+            ))
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
+        sqlx::query("DELETE FROM workspace_resource_creators WHERE user_id = $1")
+            .bind(&uid)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         sqlx::query("DELETE FROM workspace_join_requests WHERE user_id=$1")
-            .bind(id.to_string())
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        sqlx::query("UPDATE workspace_join_requests SET decided_by = NULL WHERE decided_by = $1")
+            .bind(&uid)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         sqlx::query("DELETE FROM admin_sessions WHERE issuer='veilway:local' AND subject=$1")
-            .bind(id.to_string())
+            .bind(&uid)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         crate::account_security::delete_security_rows(&mut tx, id).await?;
         sqlx::query("DELETE FROM local_users WHERE id=$1")
-            .bind(id.to_string())
+            .bind(&uid)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -1492,4 +1543,37 @@ impl DatabaseStore {
         .await;
         crate::agent_identity::finish_observed_transaction(guard, outcome).await
     }
+}
+
+/// Repair accounts created by earlier builds of administrator user management
+/// that omitted the internal `ws-<userId>` personal scope.
+pub(crate) async fn backfill_missing_personal_scopes(
+    pool: &sqlx::Pool<Any>,
+) -> Result<(), DomainError> {
+    let rows = sqlx::query(
+        "SELECT u.id, u.username, u.display_name, u.active, u.platform_admin, u.created_at \
+         FROM local_users u \
+         LEFT JOIN workspaces w ON w.slug = ('ws-' || u.id) \
+         WHERE w.id IS NULL \
+         ORDER BY u.created_at, u.id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(db)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await.map_err(db)?;
+    for row in rows {
+        let u = user(&row)?;
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE slug = $1")
+            .bind(format!("ws-{}", u.id))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        if exists == 0 {
+            create_personal_scope(&mut tx, &u).await?;
+        }
+    }
+    tx.commit().await.map_err(db)
 }

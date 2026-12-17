@@ -716,19 +716,22 @@ impl DatabaseStore {
         .map_err(db)
     }
 
-    /// Workspaces where the user is the active owner. Ownership blocks
-    /// self-deletion because a workspace cannot be left without an owner.
+    /// Shared spaces where the user is the active owner. The internal personal
+    /// scope (`ws-<userId>`) is excluded so accounts without shared-space
+    /// ownership can still delete themselves.
     pub async fn owned_workspaces(
         &self,
         user: UserId,
     ) -> Result<Vec<(String, String)>, DomainError> {
+        let personal_slug = format!("ws-{user}");
         let rows = sqlx::query(
             "SELECT w.slug, w.display_name FROM workspace_members m \
              JOIN workspaces w ON w.id = m.workspace_id \
-             WHERE m.user_id = $1 AND m.role = 'owner' AND m.active = 1 \
+             WHERE m.user_id = $1 AND m.role = 'owner' AND m.active = 1 AND w.slug != $2 \
              ORDER BY w.created_at, w.id",
         )
         .bind(user.to_string())
+        .bind(personal_slug)
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;

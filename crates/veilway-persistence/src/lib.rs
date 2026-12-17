@@ -165,6 +165,7 @@ pub async fn connect_and_migrate(url: &str) -> Result<Pool<Any>, DomainError> {
     // Backfill the generic application directory from the legacy target
     // tables. The step is idempotent and runs under the same migration lock.
     applications::backfill_legacy_applications(&pool).await?;
+    workspace_members::backfill_missing_personal_scopes(&pool).await?;
     Ok(pool)
 }
 
