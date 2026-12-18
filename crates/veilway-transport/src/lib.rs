@@ -295,6 +295,10 @@ pub fn build_router_with_shutdown(
             "/workspaces/{slug}/credentials/{id}/disable",
             post(admin::disable_credential),
         )
+        .route(
+            "/workspaces/{slug}/credentials/{id}/promote",
+            post(admin::promote_credential),
+        )
         .route("/sessions/{session_id}/revoke", post(admin::revoke_session))
         .route(
             "/users",

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import Form from '../../src/features/applications/ApplicationForm.vue'
 import { clearWorkspaces, rememberWorkspace } from '../../src/app/workspace'
+import { setLocale } from '../../src/lib/i18n'
 import {
   clearToken,
   setToken,
@@ -109,6 +110,9 @@ async function fill(wrapper: Wrapper) {
   await input(wrapper, 'Application name').setValue('Production SSH')
   await input(wrapper, 'Host').setValue('ssh.example.test')
   await input(wrapper, 'SSH username').setValue('deploy')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-credential-mode="reusable"]')
+    .trigger('click')
   await wrapper.get('[aria-haspopup="listbox"]').trigger('click')
   await wrapper.get('[role="option"]').trigger('click')
 }
@@ -168,6 +172,7 @@ it('keeps established host trust and the expected version when editing', async (
   })
 })
 afterEach(() => {
+  setLocale('en')
   clearWorkspaces()
   clearToken()
   vi.unstubAllGlobals()
@@ -271,7 +276,7 @@ it('previews an existing owned SSH application and copies its route only after a
   await fill(wrapper)
   await openAdvanced(wrapper)
   expect(wrapper.find('[data-reuse-ssh]').exists()).toBe(false)
-  await chooseConnectionMethod(wrapper, 'Outbound proxy')
+  await chooseConnectionMethod(wrapper, 'HTTP / SOCKS proxy')
   expect(wrapper.find('[data-proxy-url]').exists()).toBe(true)
   expect(wrapper.find('[data-reuse-ssh]').exists()).toBe(false)
   expect(fx.fetcher.mock.calls.filter(([path]) => path.endsWith('/applications'))).toHaveLength(0)
@@ -343,6 +348,9 @@ it('creates and binds a credential from empty search results without clearing th
   await input(wrapper, 'Application name').setValue('Production SSH')
   await input(wrapper, 'Host').setValue('ssh.example.test')
   await input(wrapper, 'SSH username').setValue('deploy')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-credential-mode="reusable"]')
+    .trigger('click')
   await wrapper.get('[aria-haspopup="listbox"]').trigger('click')
   await wrapper.get('input[type="search"]').setValue('no matching login')
   await wrapper
@@ -381,11 +389,14 @@ it('discards a late credential creation after switching application scope', asyn
   await flushPromises()
   await input(wrapper, 'Application name').setValue('First scope')
   await wrapper
+    .get('[data-credential-slot="primary"] [data-credential-mode="reusable"]')
+    .trigger('click')
+  await wrapper
     .findAll('button')
     .find((button) => button.text() === 'New credential')!
     .trigger('click')
   await flushPromises()
-  await wrapper.get('input[type="password"]').setValue('abandoned-secret')
+  await wrapper.get('dialog input[type="password"]').setValue('abandoned-secret')
   await wrapper.get('dialog form').trigger('submit')
   await wrapper.setProps({ workspace: { id: 'w2', slug: 'second', display_name: 'Second' } })
   complete(json({ ...credential, name: 'Abandoned credential' }, 201))
@@ -393,7 +404,11 @@ it('discards a late credential creation after switching application scope', asyn
   expect(wrapper.text()).not.toContain('Abandoned credential')
   expect(wrapper.find('dialog').exists()).toBe(false)
   expect((input(wrapper, 'Application name').element as HTMLInputElement).value).toBe('')
-  expect(wrapper.get('[aria-haspopup="listbox"]').text()).toBe('Select an option')
+  expect(
+    wrapper
+      .get('[data-credential-slot="primary"] [data-credential-mode="inline"]')
+      .attributes('aria-pressed'),
+  ).toBe('true')
 })
 
 it('does not save a late host discovery into another application scope', async () => {
@@ -533,6 +548,7 @@ it('discovers missing jump keys through the configured route and keeps the suppl
   const hop = wrapper.get('[data-ssh-jump="1"]')
   await hop.findAll('input')[0]!.setValue('bastion.example.test')
   await hop.findAll('input')[2]!.setValue('jump-user')
+  await hop.get('[data-credential-mode="reusable"]').trigger('click')
   await hop.findAll('[aria-haspopup="listbox"]')[1]!.trigger('click')
   await hop.get('[role="option"]').trigger('click')
   await wrapper.get('form').trigger('submit')
@@ -1048,4 +1064,590 @@ it('explains refused target ports clearly and hides redundant Edit button on the
   expect(
     wrapper.findAll('button').some((button) => button.text() === 'Edit connection settings'),
   ).toBe(true)
+})
+
+it('submits a directly entered SSH password and jump password without creating global credentials', async () => {
+  const fx = fixture()
+  const jumpPin = 'SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+  const routedPasswordType: ApplicationTypeView = {
+    ...routedType,
+    declaration: {
+      ...routedType.declaration,
+      credential_slots: [
+        ...type.declaration.credential_slots,
+        { alias: 'route_jump_0', required: false, accepted_kinds: ['password', 'keypair'] },
+      ],
+    },
+  }
+  fx.fetcher.mockImplementation(async (path, init) => {
+    if (!init?.method || init.method === 'GET') return json([])
+    const body = JSON.parse(String(init.body || '{}'))
+    fx.requests.push({ path, body })
+    if (path.endsWith('/ssh-host-key'))
+      return json({
+        fingerprint,
+        route: {
+          ...body.route,
+          jump_hosts: body.route.jump_hosts.map((hop: object) => ({
+            ...hop,
+            host_key_sha256: jumpPin,
+          })),
+        },
+      })
+    if (path.endsWith('/applications'))
+      return json({
+        id: 'app-inline-1',
+        config_version: 1,
+        credential_bindings: {
+          primary: { credential_ref: 'cred_inline-target', kind: 'password', inline: true },
+          route_jump_0: { credential_ref: 'cred_inline-jump', kind: 'password', inline: true },
+        },
+        connection_state: { state: 'draft' },
+      })
+    return json({ connection_state: { state: 'connected', checked_config_version: 1 } })
+  })
+  const wrapper = form(undefined, routedPasswordType)
+  await flushPromises()
+  await input(wrapper, 'Host').setValue('10.0.0.12')
+  await input(wrapper, 'SSH username').setValue('root')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-inline-password]')
+    .setValue(' target-secret ')
+
+  await openTab(wrapper, 'routing')
+  await chooseConnectionMethod(wrapper, 'SSH jump chain')
+  await action(wrapper, 'Add SSH jump').trigger('click')
+  const hop = wrapper.get('[data-ssh-jump="1"]')
+  await hop.findAll('input')[0]!.setValue('bastion.example.test')
+  await hop.get('[data-jump-user]').setValue('ops')
+  await hop.get('[data-inline-password]').setValue('jump-secret')
+
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+
+  expect(fx.requests[0]).toMatchObject({
+    path: '/api/v1/workspaces/ws/applications/ssh-host-key',
+    body: {
+      host: '10.0.0.12',
+      port: 22,
+      credential_bindings: {},
+      inline_credentials: {
+        route_jump_0: { type: 'password', username: 'ops', password: 'jump-secret' },
+      },
+    },
+  })
+  expect(fx.requests[1]).toMatchObject({
+    path: '/api/v1/workspaces/ws/applications',
+    body: {
+      name: 'root@10.0.0.12',
+      credential_bindings: {},
+      inline_credentials: {
+        primary: { type: 'password', username: 'root', password: ' target-secret ' },
+        route_jump_0: { type: 'password', username: 'ops', password: 'jump-secret' },
+      },
+      config: {
+        host: '10.0.0.12',
+        user: 'root',
+        authentication: 'password',
+        host_key_sha256: fingerprint,
+      },
+    },
+  })
+  expect(wrapper.emitted('saved')).toEqual([['connected', 'app-inline-1']])
+})
+
+it('converts a typed inline private key into a reusable credential and binds it', async () => {
+  const fx = fixture()
+  fx.fetcher.mockImplementation(async (path, init) => {
+    if (!init?.method || init.method === 'GET') return json([])
+    const body = JSON.parse(String(init.body || '{}'))
+    fx.requests.push({ path, body })
+    if (path.endsWith('/credentials'))
+      return json({ id: 'promoted-1', name: body.name, kind: 'keypair', enabled: true }, 201)
+    if (path.endsWith('/ssh-host-key')) return json({ fingerprint })
+    if (path.endsWith('/applications'))
+      return json({ id: 'app-2', config_version: 1, connection_state: { state: 'draft' } })
+    return json({ connection_state: { state: 'connected', checked_config_version: 1 } })
+  })
+  const wrapper = form()
+  await flushPromises()
+  await input(wrapper, 'Host').setValue('prod.example.test')
+  await input(wrapper, 'SSH username').setValue('ubuntu')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-inline-kind="keypair"]')
+    .trigger('click')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-inline-private-key]')
+    .setValue('-----BEGIN OPENSSH PRIVATE KEY-----\nkey-material')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-inline-passphrase]')
+    .setValue('key-pass')
+  await wrapper.get('[data-credential-slot="primary"] [data-promote-inline]').trigger('click')
+  const nameField = wrapper.get('[data-credential-slot="primary"] [data-promote-name]')
+  expect((nameField.element as HTMLInputElement).value).toBe('ubuntu@prod.example.test')
+  await nameField.setValue('Shared prod key')
+  await wrapper.get('[data-credential-slot="primary"] [data-confirm-promote]').trigger('click')
+  await flushPromises()
+
+  expect(fx.requests[0]).toEqual({
+    path: '/api/v1/workspaces/ws/credentials',
+    body: {
+      name: 'Shared prod key',
+      kind: 'keypair',
+      data: {
+        type: 'keypair',
+        private_key: '-----BEGIN OPENSSH PRIVATE KEY-----\nkey-material',
+        passphrase: 'key-pass',
+      },
+    },
+  })
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  const saveReq = fx.requests.find((req) => req.path.endsWith('/applications'))!
+  expect(saveReq.body).toMatchObject({
+    credential_bindings: { primary: 'cred_promoted-1' },
+    config: { authentication: 'private_key' },
+  })
+  expect(saveReq.body).not.toHaveProperty('inline_credentials')
+})
+
+it('promotes an already-saved inline credential in place without re-entering the secret', async () => {
+  const fx = fixture()
+  const editing: ApplicationDetail = {
+    id: 'app-saved',
+    name: 'Payment SSH',
+    type_id: type.type_id,
+    config_schema_version: 1,
+    config: {
+      host: 'pay.example.test',
+      port: 22,
+      user: 'deploy',
+      host_key_sha256: fingerprint,
+      authentication: 'password',
+    },
+    credential_bindings: {
+      primary: { credential_ref: 'cred_inline-99', kind: 'password', inline: true },
+    },
+    network_bindings: {},
+    operations: [],
+    policy: { enabled: true, max_duration_seconds: 30 },
+    config_version: 3,
+    connection_state: {
+      state: 'connected',
+      checked_config_version: 3,
+      checked_at: '2026-12-17T00:00:00Z',
+    },
+    created_at: '',
+    updated_at: '',
+  }
+  fx.fetcher.mockImplementation(async (path, init) => {
+    if (!init?.method || init.method === 'GET') return json([])
+    const body = JSON.parse(String(init.body || '{}'))
+    fx.requests.push({ path, body })
+    if (path.endsWith('/credentials/inline-99/promote')) {
+      return json({ id: 'inline-99', name: body.name, kind: 'password', enabled: true })
+    }
+    throw new Error(`Unexpected request ${path}`)
+  })
+  const wrapper = form(editing)
+  await flushPromises()
+  expect(wrapper.text()).toContain('Inline password saved')
+  await wrapper.get('[data-credential-slot="primary"] [data-promote-inline]').trigger('click')
+  const nameInput = wrapper.get('[data-credential-slot="primary"] [data-promote-name]')
+  expect((nameInput.element as HTMLInputElement).value).toBe('Payment SSH')
+  await nameInput.setValue('Payment cluster password')
+  await wrapper.get('[data-credential-slot="primary"] [data-confirm-promote]').trigger('click')
+  await flushPromises()
+
+  expect(fx.requests).toEqual([
+    {
+      path: '/api/v1/workspaces/ws/credentials/inline-99/promote',
+      body: { name: 'Payment cluster password' },
+    },
+  ])
+  expect(wrapper.get('[aria-haspopup="listbox"]').text()).toContain('Payment cluster password')
+})
+
+it('offers one-click promotion when reusing an SSH application with an inline secret as a jump host', async () => {
+  const fx = fixture()
+  const bastionSummary = {
+    id: 'bastion-inline',
+    name: 'Inline Bastion',
+    type_id: 'ssh-tunnel',
+    policy: { enabled: true },
+    config_version: 1,
+    connection_state: 'connected',
+  }
+  fx.fetcher.mockImplementation(async (path, init) => {
+    if (path.endsWith('/credentials') && (!init?.method || init.method === 'GET')) return json([])
+    if (path.endsWith('/applications') && (!init?.method || init.method === 'GET'))
+      return json([bastionSummary])
+    if (path.endsWith('/applications/bastion-inline'))
+      return json({
+        ...bastionSummary,
+        connection_state: { state: 'connected', checked_config_version: 1 },
+        config: {
+          host: 'bastion.internal',
+          port: 22,
+          user: 'jump',
+          authentication: 'password',
+          host_key_sha256: fingerprint,
+        },
+        credential_bindings: {
+          primary: { credential_ref: 'cred_bastion-secret', kind: 'password', inline: true },
+        },
+      })
+    const body = JSON.parse(String(init?.body || '{}'))
+    fx.requests.push({ path, body })
+    if (path.endsWith('/credentials/bastion-secret/promote'))
+      return json({ id: 'bastion-secret', name: body.name, kind: 'password', enabled: true })
+    throw new Error(`Unexpected request ${path}`)
+  })
+  const wrapper = form(undefined, {
+    ...routedType,
+    declaration: {
+      ...routedType.declaration,
+      credential_slots: [
+        ...type.declaration.credential_slots,
+        { alias: 'route_jump_0', required: false, accepted_kinds: ['password', 'keypair'] },
+      ],
+    },
+  })
+  await flushPromises()
+  await openTab(wrapper, 'routing')
+  await chooseConnectionMethod(wrapper, 'SSH jump chain')
+  await flushPromises()
+  await wrapper.get('[data-reuse-ssh] [aria-haspopup="listbox"]').trigger('click')
+  await wrapper.get('[data-reuse-ssh] [role="option"]').trigger('click')
+  await flushPromises()
+
+  expect(wrapper.find('[data-promote-route-panel]').exists()).toBe(true)
+  await wrapper.get('[data-promote-route-name]').setValue('Shared Bastion Login')
+  await wrapper.get('[data-promote-route-apply]').trigger('click')
+  await flushPromises()
+
+  expect(fx.requests).toEqual([
+    {
+      path: '/api/v1/workspaces/ws/credentials/bastion-secret/promote',
+      body: { name: 'Shared Bastion Login' },
+    },
+  ])
+  expect(wrapper.get('[data-ssh-jump="1"] input').element).toHaveProperty(
+    'value',
+    'bastion.internal',
+  )
+  expect(wrapper.find('[data-ssh-jump="1"] [aria-haspopup="listbox"]').exists()).toBe(true)
+})
+
+it('uses plain HTTP / SOCKS proxy terminology and a separated routing tab summary in zh-CN', async () => {
+  setLocale('zh-CN')
+  fixture()
+  const wrapper = form(undefined, {
+    ...routedType,
+    declaration: {
+      ...routedType.declaration,
+      credential_slots: [
+        ...routedType.declaration.credential_slots,
+        { alias: 'route_proxy', required: false, accepted_kinds: ['password'] },
+      ],
+    },
+  })
+  await flushPromises()
+  await openTab(wrapper, 'routing')
+  expect(wrapper.get('[data-testid="connection-method"]').text()).toContain('HTTP / SOCKS 代理')
+  expect(wrapper.get('[data-testid="connection-method"]').text()).not.toContain('出站代理')
+  await chooseConnectionMethod(wrapper, 'HTTP / SOCKS 代理')
+  expect(wrapper.get('[data-form-tab="routing"]').text()).toBe('路由与代理· 代理')
+})
+
+it('extracts user:pass from a pasted proxy URL into inline proxy fields, submits inline_credentials, and supports quick promotion', async () => {
+  const fx = fixture()
+  const proxyType: ApplicationTypeView = {
+    ...routedType,
+    declaration: {
+      ...routedType.declaration,
+      credential_slots: [
+        ...type.declaration.credential_slots,
+        { alias: 'route_proxy', required: false, accepted_kinds: ['password'] },
+      ],
+    },
+  }
+  fx.fetcher.mockImplementation(async (path, init) => {
+    if (!init?.method || init.method === 'GET') return json([])
+    const body = JSON.parse(String(init.body || '{}'))
+    fx.requests.push({ path, body })
+    if (path.endsWith('/credentials'))
+      return json({ id: 'proxy-cred-1', name: body.name, kind: 'password', enabled: true }, 201)
+    if (path.endsWith('/ssh-host-key')) return json({ fingerprint, route: body.route })
+    if (path.endsWith('/applications'))
+      return json({
+        id: 'app-proxy-1',
+        config_version: 1,
+        credential_bindings: {
+          primary: { credential_ref: 'cred_inline-ssh', kind: 'password', inline: true },
+          route_proxy: { credential_ref: 'cred_inline-proxy', kind: 'password', inline: true },
+        },
+        connection_state: { state: 'draft' },
+      })
+    return json({ connection_state: { state: 'connected', checked_config_version: 1 } })
+  })
+  const wrapper = form(undefined, proxyType)
+  await flushPromises()
+  await input(wrapper, 'Host').setValue('10.0.0.55')
+  await input(wrapper, 'SSH username').setValue('root')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-inline-password]')
+    .setValue('ssh-secret')
+
+  await openTab(wrapper, 'routing')
+  await chooseConnectionMethod(wrapper, 'HTTP / SOCKS proxy')
+  const proxyUrlInput = wrapper.get('[data-proxy-url]')
+  await proxyUrlInput.trigger('paste', {
+    clipboardData: { getData: () => 'http://alice:p%40ssword@proxy.internal:8080' },
+  })
+  await flushPromises()
+
+  expect((proxyUrlInput.element as HTMLInputElement).value).toBe('http://proxy.internal:8080')
+  expect(
+    (
+      wrapper.get('[data-credential-slot="route_proxy"] [data-inline-username]')
+        .element as HTMLInputElement
+    ).value,
+  ).toBe('alice')
+  expect(
+    (
+      wrapper.get('[data-credential-slot="route_proxy"] [data-inline-password]')
+        .element as HTMLInputElement
+    ).value,
+  ).toBe('p@ssword')
+
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+
+  expect(fx.requests[0]).toMatchObject({
+    path: '/api/v1/workspaces/ws/applications/ssh-host-key',
+    body: {
+      host: '10.0.0.55',
+      port: 22,
+      route: { proxy: { url: 'http://proxy.internal:8080' }, jump_hosts: [] },
+      inline_credentials: {
+        route_proxy: { type: 'password', username: 'alice', password: 'p@ssword' },
+      },
+    },
+  })
+  expect(fx.requests[1]).toMatchObject({
+    path: '/api/v1/workspaces/ws/applications',
+    body: {
+      inline_credentials: {
+        primary: { type: 'password', username: 'root', password: 'ssh-secret' },
+        route_proxy: { type: 'password', username: 'alice', password: 'p@ssword' },
+      },
+    },
+  })
+
+  // Also verify one-click promotion on proxy slot while typing in a fresh form.
+  const wrapper2 = form(undefined, proxyType)
+  await flushPromises()
+  await openTab(wrapper2, 'routing')
+  await chooseConnectionMethod(wrapper2, 'HTTP / SOCKS proxy')
+  await wrapper2.get('[data-proxy-url]').setValue('socks5://10.0.0.1:1080')
+  await wrapper2
+    .get('[data-credential-slot="route_proxy"] [data-inline-username]')
+    .setValue('socks-user')
+  await wrapper2
+    .get('[data-credential-slot="route_proxy"] [data-inline-password]')
+    .setValue('socks-pass')
+  await wrapper2.get('[data-credential-slot="route_proxy"] [data-promote-inline]').trigger('click')
+  await wrapper2
+    .get('[data-credential-slot="route_proxy"] [data-promote-name]')
+    .setValue('Corp SOCKS Proxy')
+  await wrapper2.get('[data-credential-slot="route_proxy"] [data-confirm-promote]').trigger('click')
+  await flushPromises()
+  expect(
+    wrapper2.get('[data-credential-slot="route_proxy"] [aria-haspopup="listbox"]').text(),
+  ).toContain('Corp SOCKS Proxy')
+})
+
+it('shows proxy private CA only for TLS proxy schemes, supports inline PEM entry + promotion, and clears CA when switching back to plaintext proxy', async () => {
+  const fx = fixture()
+  const tlsProxyType: ApplicationTypeView = {
+    ...routedType,
+    declaration: {
+      ...routedType.declaration,
+      credential_slots: [
+        ...type.declaration.credential_slots,
+        {
+          alias: 'route_proxy',
+          display_name: 'Proxy credentials',
+          required: false,
+          accepted_kinds: ['password'],
+        },
+        {
+          alias: 'route_proxy_ca',
+          display_name: 'Proxy private CA',
+          required: false,
+          accepted_kinds: ['certificate', 'token'],
+        },
+      ],
+    },
+  }
+  const sampleCaPem = '-----BEGIN CERTIFICATE-----\nMIIB+TCCAWICAQAwCg==\n-----END CERTIFICATE-----'
+  fx.fetcher.mockImplementation(async (path, init) => {
+    if (!init?.method || init.method === 'GET') return json([])
+    const body = JSON.parse(String(init.body || '{}'))
+    fx.requests.push({ path, body })
+    if (path.endsWith('/credentials'))
+      return json({ id: 'proxy-ca-1', name: body.name, kind: 'token', enabled: true }, 201)
+    if (path.endsWith('/ssh-host-key')) return json({ fingerprint, route: body.route })
+    if (path.endsWith('/applications'))
+      return json({
+        id: 'app-tls-proxy',
+        config_version: 1,
+        credential_bindings: {
+          primary: { credential_ref: 'cred_inline-ssh', kind: 'password', inline: true },
+          route_proxy_ca: { credential_ref: 'cred_inline-ca', kind: 'token', inline: true },
+        },
+        connection_state: { state: 'draft' },
+      })
+    if (path.endsWith('/applications/app-tls-proxy'))
+      return json({
+        id: 'app-tls-proxy',
+        config_version: 2,
+        credential_bindings: {
+          primary: { credential_ref: 'cred_inline-ssh', kind: 'password', inline: true },
+        },
+        connection_state: { state: 'connected', checked_config_version: 2 },
+      })
+    return json({ connection_state: { state: 'connected', checked_config_version: 1 } })
+  })
+
+  const wrapper = form(undefined, tlsProxyType)
+  await flushPromises()
+  await input(wrapper, 'Host').setValue('10.0.0.88')
+  await input(wrapper, 'SSH username').setValue('ubuntu')
+  await wrapper
+    .get('[data-credential-slot="primary"] [data-inline-password]')
+    .setValue('ssh-secret')
+
+  await openTab(wrapper, 'routing')
+  await chooseConnectionMethod(wrapper, 'HTTP / SOCKS proxy')
+  expect(wrapper.find('[data-credential-slot="route_proxy_ca"]').exists()).toBe(false)
+
+  await wrapper.get('[data-proxy-url]').setValue('http://proxy.internal:8080')
+  expect(wrapper.find('[data-credential-slot="route_proxy_ca"]').exists()).toBe(false)
+
+  await wrapper.get('[data-proxy-url]').setValue('socks5://proxy.internal:1080')
+  expect(wrapper.find('[data-credential-slot="route_proxy_ca"]').exists()).toBe(false)
+
+  await wrapper.get('[data-proxy-url]').setValue('https://proxy.internal:8443')
+  expect(wrapper.find('[data-credential-slot="route_proxy_ca"]').exists()).toBe(true)
+  const caTextarea = wrapper.get('[data-credential-slot="route_proxy_ca"] [data-inline-proxy-ca]')
+  await caTextarea.setValue(sampleCaPem)
+
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+
+  expect(fx.requests[0]).toMatchObject({
+    path: '/api/v1/workspaces/ws/applications/ssh-host-key',
+    body: {
+      route: { proxy: { url: 'https://proxy.internal:8443' }, jump_hosts: [] },
+      inline_credentials: {
+        route_proxy_ca: { type: 'token', secret: sampleCaPem },
+      },
+    },
+  })
+  expect(fx.requests[1]).toMatchObject({
+    path: '/api/v1/workspaces/ws/applications',
+    body: {
+      inline_credentials: {
+        primary: { type: 'password', username: 'ubuntu', password: 'ssh-secret' },
+        route_proxy_ca: { type: 'token', secret: sampleCaPem },
+      },
+    },
+  })
+
+  // Now edit the saved TLS proxy application and switch URL back to plaintext http://:
+  // Proxy CA UI must hide AND submitting must omit route_proxy_ca / clear tls_ca_ref.
+  const savedEditing: ApplicationDetail = {
+    id: 'app-tls-proxy',
+    name: 'ubuntu@10.0.0.88',
+    type_id: 'ssh-tunnel',
+    config_schema_version: 1,
+    config_version: 1,
+    config: {
+      host: '10.0.0.88',
+      port: 22,
+      user: 'ubuntu',
+      authentication: 'password',
+      host_key_sha256: fingerprint,
+      route: JSON.stringify({
+        proxy: { url: 'https://proxy.internal:8443', tls_ca_ref: 'cred_inline-ca' },
+        jump_hosts: [],
+      }),
+    },
+    credential_bindings: {
+      primary: { credential_ref: 'cred_inline-ssh', kind: 'password', inline: true },
+      route_proxy_ca: { credential_ref: 'cred_inline-ca', kind: 'token', inline: true },
+    },
+    network_bindings: {},
+    operations: [],
+    policy: { enabled: true, max_duration_seconds: 30 },
+    connection_state: { state: 'connected', checked_config_version: 1, checked_at: '' },
+    created_at: '',
+    updated_at: '',
+  }
+  fx.requests.length = 0
+  const editWrapper = form(savedEditing, tlsProxyType)
+  await flushPromises()
+  await openTab(editWrapper, 'routing')
+  expect(editWrapper.find('[data-credential-slot="route_proxy_ca"]').exists()).toBe(true)
+  expect(editWrapper.get('[data-credential-slot="route_proxy_ca"]').text()).toContain(
+    'Inline CA certificate saved',
+  )
+
+  await editWrapper.get('[data-proxy-url]').setValue('http://proxy.internal:8080')
+  expect(editWrapper.find('[data-credential-slot="route_proxy_ca"]').exists()).toBe(false)
+
+  await editWrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(fx.requests[0]).toMatchObject({
+    path: '/api/v1/workspaces/ws/applications/app-tls-proxy',
+    body: {
+      credential_bindings: {
+        primary: 'cred_inline-ssh',
+      },
+    },
+  })
+  expect(fx.requests[0]!.body.credential_bindings).not.toHaveProperty('route_proxy_ca')
+  expect(
+    JSON.parse(String((fx.requests[0]!.body.config as Record<string, unknown>).route)),
+  ).toEqual({
+    proxy: { url: 'http://proxy.internal:8080', credential_ref: null, tls_ca_ref: null },
+    jump_hosts: [],
+  })
+
+  // Also verify one-click promotion on proxy CA while typing.
+  const promoteCaWrapper = form(undefined, tlsProxyType)
+  await flushPromises()
+  await openTab(promoteCaWrapper, 'routing')
+  await chooseConnectionMethod(promoteCaWrapper, 'HTTP / SOCKS proxy')
+  await promoteCaWrapper.get('[data-proxy-url]').setValue('socks5s://10.0.0.2:1080')
+  await promoteCaWrapper
+    .get('[data-credential-slot="route_proxy_ca"] [data-inline-proxy-ca]')
+    .setValue(sampleCaPem)
+  await promoteCaWrapper
+    .get('[data-credential-slot="route_proxy_ca"] [data-promote-inline]')
+    .trigger('click')
+  await promoteCaWrapper
+    .get('[data-credential-slot="route_proxy_ca"] [data-promote-name]')
+    .setValue('Internal Proxy Root CA')
+  await promoteCaWrapper
+    .get('[data-credential-slot="route_proxy_ca"] [data-confirm-promote]')
+    .trigger('click')
+  await flushPromises()
+  expect(
+    promoteCaWrapper
+      .get('[data-credential-slot="route_proxy_ca"] [aria-haspopup="listbox"]')
+      .text(),
+  ).toContain('Internal Proxy Root CA')
 })

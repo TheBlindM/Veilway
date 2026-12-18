@@ -22,7 +22,7 @@ const label = computed(() => {
   const count = route.value.jump_hosts.length
   if (count)
     return t(route.value.proxy ? 'Proxy + {count} SSH jumps' : '{count} SSH jumps', { count })
-  return t(route.value.proxy ? 'Outbound proxy' : 'Direct')
+  return t(route.value.proxy ? 'HTTP / SOCKS proxy' : 'Direct')
 })
 </script>
 

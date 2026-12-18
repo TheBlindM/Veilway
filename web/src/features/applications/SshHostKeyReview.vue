@@ -53,6 +53,7 @@ async function inspect() {
   try {
     const response = await api.discoverApplicationSshHostKey(props.workspaceSlug, {
       ...endpoint,
+      application_id: props.review.application.id,
       route: prefix,
       credential_bindings: bindings,
     })

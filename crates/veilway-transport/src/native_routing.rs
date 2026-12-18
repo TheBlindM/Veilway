@@ -1,16 +1,79 @@
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
 };
 
+use async_trait::async_trait;
 use veilway_connect::{ConnectionAddressPolicy, ConnectionDialer};
-use veilway_domain::{Application, ConnectionRoute, DomainError, WorkspaceId};
+use veilway_credential::{
+    CompositeCredentialProvider, CredentialProvider, CredentialRef, OutboundRequest,
+    OutboundResponse, VaultCredentialResolver,
+};
+use veilway_domain::{
+    Application, ConnectionRoute, CredentialData, CredentialId, DomainError, WorkspaceId,
+};
 
 use crate::AppState;
+
+struct EphemeralVaultResolver {
+    workspace: WorkspaceId,
+    secrets: BTreeMap<CredentialId, CredentialData>,
+}
+
+#[async_trait]
+impl VaultCredentialResolver for EphemeralVaultResolver {
+    async fn resolve_vault_credential(
+        &self,
+        workspace_id: WorkspaceId,
+        id: &str,
+    ) -> Result<Option<CredentialData>, DomainError> {
+        if workspace_id != self.workspace {
+            return Ok(None);
+        }
+        let Ok(cred_id) = id.parse::<CredentialId>() else {
+            return Ok(None);
+        };
+        Ok(self.secrets.get(&cred_id).cloned())
+    }
+}
+
+struct OverlayCredentialProvider {
+    ephemeral_refs: std::collections::BTreeSet<String>,
+    ephemeral: CompositeCredentialProvider,
+    fallback: Arc<dyn CredentialProvider>,
+}
+
+#[async_trait]
+impl CredentialProvider for OverlayCredentialProvider {
+    async fn execute_with_credential(
+        &self,
+        cred_ref: &CredentialRef,
+        request: OutboundRequest,
+    ) -> Result<OutboundResponse, DomainError> {
+        if self.ephemeral_refs.contains(&cred_ref.0) {
+            return self
+                .ephemeral
+                .execute_with_credential(cred_ref, request)
+                .await;
+        }
+        self.fallback
+            .execute_with_credential(cred_ref, request)
+            .await
+    }
+}
 
 pub(crate) async fn dialer(
     state: &AppState,
     workspace: WorkspaceId,
+) -> Result<ConnectionDialer, DomainError> {
+    dialer_with_ephemeral(state, workspace, BTreeMap::new()).await
+}
+
+pub(crate) async fn dialer_with_ephemeral(
+    state: &AppState,
+    workspace: WorkspaceId,
+    ephemeral_secrets: BTreeMap<CredentialId, CredentialData>,
 ) -> Result<ConnectionDialer, DomainError> {
     let mut policy = ConnectionAddressPolicy {
         allow_loopback: matches!(&state.admin_auth, crate::admin_auth::AdminAuth::Local(auth) if auth.loopback_development),
@@ -63,11 +126,30 @@ pub(crate) async fn dialer(
         }
     }
 
-    Ok(
-        ConnectionDialer::with_provider(state.proxy_credential.clone())
-            .for_workspace(workspace)
-            .with_address_policy(policy),
-    )
+    let provider: Arc<dyn CredentialProvider> = if ephemeral_secrets.is_empty() {
+        state.proxy_credential.clone()
+    } else {
+        let ephemeral_refs = ephemeral_secrets
+            .keys()
+            .map(|id| format!("cred_{id}"))
+            .collect();
+        let resolver = Arc::new(EphemeralVaultResolver {
+            workspace,
+            secrets: ephemeral_secrets,
+        });
+        let ephemeral = CompositeCredentialProvider::new()
+            .with_vault_resolver(resolver)
+            .with_secret_backends(state.secret_backends()?);
+        Arc::new(OverlayCredentialProvider {
+            ephemeral_refs,
+            ephemeral,
+            fallback: state.proxy_credential.clone(),
+        })
+    };
+
+    Ok(ConnectionDialer::with_provider(provider)
+        .for_workspace(workspace)
+        .with_address_policy(policy))
 }
 
 #[cfg(unix)]

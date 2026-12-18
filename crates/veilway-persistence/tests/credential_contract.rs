@@ -596,3 +596,251 @@ async fn plugin_bindings_keep_credentials_in_use_and_disabled_material_is_unreso
     );
     store.delete_credential(ws.id, credential.id).await.unwrap();
 }
+
+#[tokio::test]
+async fn inline_application_credentials_stay_hidden_prevent_cross_binding_cleanup_and_promote() {
+    use std::collections::BTreeMap;
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([42u8; 32]));
+    let now = OffsetDateTime::now_utc();
+    let ws = Workspace {
+        id: WorkspaceId::new(),
+        slug: "inline-creds".into(),
+        display_name: "Inline Credentials".into(),
+        created_at: now,
+    };
+    store.create_workspace(&ws).await.unwrap();
+
+    let app_id = ConnectorId::new();
+    let inline_id_1 = CredentialId::new();
+    let inline_ref_1 = format!("cred_{inline_id_1}");
+    let inline_data_1 = CredentialData::Password {
+        username: Some("root".into()),
+        password: "initial-host-password".into(),
+    };
+    let app = Application {
+        id: app_id,
+        workspace_id: ws.id,
+        name: "inline-ssh".into(),
+        type_id: "ssh-tunnel".into(),
+        config_schema_version: 1,
+        config: serde_json::json!({"host": "10.0.0.10", "port": 22, "user": "root"}),
+        credential_bindings: BTreeMap::from([("primary".into(), inline_ref_1.clone())]),
+        network_bindings: BTreeMap::from([(
+            "database".into(),
+            NetworkBinding {
+                transport: NetworkTransport::Tcp,
+                host: "10.0.0.10".into(),
+                port: 22,
+            },
+        )]),
+        operations: vec!["ssh.connect".into()],
+        policy: ApplicationPolicy::default(),
+        config_version: 1,
+        connection_state: ApplicationConnectionState::Draft,
+        legacy_kind: None,
+        owner_user_id: None,
+        created_by: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    store
+        .create_application_with_inline_credentials(
+            &app,
+            &[(inline_id_1, inline_data_1.clone())],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Inline credentials never clutter the reusable workspace credential directory.
+    assert!(store.list_credentials(ws.id).await.unwrap().is_empty());
+    let secrets = store.application_secret_material(&app).await.unwrap();
+    assert_eq!(secrets.get("primary"), Some(&inline_data_1));
+
+    // 2. Another application, legacy target, or duplicate slot cannot hijack an inline credential owned by `app`.
+    let other_app = Application {
+        id: ConnectorId::new(),
+        name: "hijack-attempt".into(),
+        ..app.clone()
+    };
+    assert!(
+        store
+            .create_application(&other_app, None, None)
+            .await
+            .is_err()
+    );
+    let legacy_hijack_app = Application {
+        id: ConnectorId::new(),
+        name: "legacy-hijack-attempt".into(),
+        legacy_kind: Some("ssh_target".into()),
+        ..app.clone()
+    };
+    assert!(
+        store
+            .create_application(&legacy_hijack_app, None, None)
+            .await
+            .is_err()
+    );
+    let hijack_target = SshTarget {
+        id: ConnectorId::new(),
+        workspace_id: ws.id,
+        name: "target-hijack-attempt".into(),
+        description: None,
+        host: "10.0.0.9".into(),
+        port: 22,
+        user: "root".into(),
+        credential_ref: inline_ref_1.clone(),
+        authentication: SshAuthentication::Password,
+        host_key_sha256: "SHA256:test".into(),
+        connection_route: ConnectionRoute::default(),
+        image_repo_allowlist: vec![],
+        created_at: now,
+    };
+    assert!(store.create_ssh_target(&hijack_target).await.is_err());
+
+    let mut duplicate_slot_app = app.clone();
+    duplicate_slot_app
+        .credential_bindings
+        .insert("route_proxy".into(), inline_ref_1.clone());
+    assert!(
+        store
+            .update_application_with_inline_credentials(
+                &duplicate_slot_app,
+                &[],
+                None,
+                Some(1),
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    // 3. Standalone disable / delete endpoints reject unpromoted inline credentials.
+    assert!(
+        store
+            .set_credential_enabled(ws.id, inline_id_1, None, false)
+            .await
+            .is_err()
+    );
+    assert!(store.delete_credential(ws.id, inline_id_1).await.is_err());
+
+    // 4. Replacing the inline secret garbage-collects the superseded inline credential.
+    let inline_id_2 = CredentialId::new();
+    let inline_ref_2 = format!("cred_{inline_id_2}");
+    let inline_data_2 = CredentialData::Password {
+        username: Some("root".into()),
+        password: "rotated-host-password".into(),
+    };
+    let mut updated_app = app.clone();
+    updated_app
+        .credential_bindings
+        .insert("primary".into(), inline_ref_2.clone());
+    let updated_app = store
+        .update_application_with_inline_credentials(
+            &updated_app,
+            &[(inline_id_2, inline_data_2.clone())],
+            None,
+            Some(1),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_app.config_version, 2);
+    assert!(
+        store
+            .resolve_credential_by_id(ws.id, &inline_ref_1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .application_secret_material(&updated_app)
+            .await
+            .unwrap()
+            .get("primary"),
+        Some(&inline_data_2)
+    );
+
+    // 5. Promoting in place exposes it in `list_credentials` without re-entering material.
+    let promoted = store
+        .promote_credential(
+            ws.id,
+            inline_id_2,
+            "shared-ssh-login",
+            Some("Promoted from inline"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(promoted.name, "shared-ssh-login");
+    assert_eq!(promoted.bound_application_id, None);
+    assert_eq!(promoted.referenced_count, 1);
+    assert_eq!(store.list_credentials(ws.id).await.unwrap().len(), 1);
+
+    // A second promotion attempt returns Conflict.
+    assert_eq!(
+        store
+            .promote_credential(ws.id, inline_id_2, "another-name", None, None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // Now another application can legitimately reuse the promoted credential.
+    let mut reusing_app = other_app;
+    reusing_app
+        .credential_bindings
+        .insert("primary".into(), inline_ref_2.clone());
+    store
+        .create_application(&reusing_app, None, None)
+        .await
+        .unwrap();
+
+    // 6. Deleting an application cleans up its remaining inline credentials while keeping promoted ones.
+    let ephemeral_cred = CredentialId::new();
+    let ephemeral_app = Application {
+        id: ConnectorId::new(),
+        name: "ephemeral-ssh".into(),
+        credential_bindings: BTreeMap::from([("primary".into(), format!("cred_{ephemeral_cred}"))]),
+        ..app
+    };
+    store
+        .create_application_with_inline_credentials(
+            &ephemeral_app,
+            &[(
+                ephemeral_cred,
+                CredentialData::Keypair {
+                    private_key: "private-key-canary".into(),
+                    passphrase: None,
+                    public_key: None,
+                },
+            )],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .delete_application(ws.id, ephemeral_app.id, None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_credential_summary(ws.id, ephemeral_cred)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_credential_summary(ws.id, inline_id_2)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

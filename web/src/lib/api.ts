@@ -601,6 +601,11 @@ export type ApplicationConnectionState =
   | { state: 'migrated'; migrated_at: string; message?: string }
   | { state: 'unavailable'; since: string; reason: string }
 
+export type InlineCredentialData =
+  | { type: 'password'; username?: string; password: string }
+  | { type: 'keypair'; private_key: string; passphrase?: string }
+  | { type: 'token'; secret: string }
+
 export interface ApplicationDetail {
   application_type?: ApplicationTypeView | null
   id: string
@@ -608,7 +613,10 @@ export interface ApplicationDetail {
   type_id: string
   config_schema_version: number
   config: Record<string, unknown>
-  credential_bindings: Record<string, { credential_ref: string; kind?: string | null }>
+  credential_bindings: Record<
+    string,
+    { credential_ref: string; kind?: string | null; inline?: boolean }
+  >
   network_bindings: Record<string, { transport: 'tcp'; host: string; port: number }>
   operations: string[]
   policy: ApplicationPolicy
@@ -634,6 +642,7 @@ export interface CreateApplicationInput {
   type_id: string
   config: Record<string, unknown>
   credential_bindings: Record<string, string>
+  inline_credentials?: Record<string, InlineCredentialData>
   policy?: ApplicationPolicy
   save_as_draft?: boolean
 }
@@ -642,6 +651,7 @@ export interface UpdateApplicationInput {
   name?: string
   config?: Record<string, unknown>
   credential_bindings?: Record<string, string>
+  inline_credentials?: Record<string, InlineCredentialData>
   policy?: ApplicationPolicy
   expected_config_version?: number
 }
@@ -1020,8 +1030,10 @@ export const api = {
   discoverApplicationSshHostKey: (
     slug: string,
     endpoint: NetworkEndpoint & {
+      application_id?: string
       route?: ConnectionRoute
       credential_bindings?: Record<string, string>
+      inline_credentials?: Record<string, InlineCredentialData>
       host_key_sha256?: string
     },
   ) =>
@@ -1173,6 +1185,12 @@ export const api = {
     request<CredentialSummary>(
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/${enabled ? 'enable' : 'disable'}`,
+    ),
+  promoteCredential: (slug: string, id: string, input: { name: string; description?: string }) =>
+    request<CredentialSummary>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/promote`,
+      input,
     ),
   listWorkspaceMembers: (slug: string) =>
     request<WorkspaceMember[]>('GET', `/api/v1/workspaces/${encodeURIComponent(slug)}/members`),

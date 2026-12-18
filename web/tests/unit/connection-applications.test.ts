@@ -813,6 +813,9 @@ it('saves the configured outbound proxy and its credential binding', async () =>
   await wrapper
     .find('input[placeholder="http://proxy.internal:8080"]')
     .setValue('http://proxy.internal:3128')
+  await wrapper
+    .get('[data-credential-slot="route_proxy"] [data-credential-mode="reusable"]')
+    .trigger('click')
   wrapper
     .findAllComponents(BaseSelect)
     .find((component) => component.props('label') === 'Proxy credential')!

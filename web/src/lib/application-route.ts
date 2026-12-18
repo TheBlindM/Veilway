@@ -130,6 +130,42 @@ function endpointKey(endpoint: Endpoint): string {
     .toLowerCase()}:${endpoint.port}`
 }
 
+export interface InlineRouteBinding {
+  alias: string
+  credentialId: string
+  suggestedName: string
+}
+
+export function findInlineRouteBindings(app: ApplicationDetail): InlineRouteBinding[] {
+  const route = parseConnectionRoute(app.config.route)
+  if (!route) return []
+  const neededAliases = [
+    ...(route.proxy?.credential_ref ? ['route_proxy'] : []),
+    ...(route.proxy?.tls_ca_ref ? ['route_proxy_ca'] : []),
+    ...route.jump_hosts.map((_, index) => `route_jump_${index}`),
+    'primary',
+  ]
+  const results: InlineRouteBinding[] = []
+  const seen = new Set<string>()
+  for (const alias of neededAliases) {
+    const binding = app.credential_bindings[alias]
+    if (!binding?.inline || !binding.credential_ref) continue
+    const credentialId = binding.credential_ref.replace(/^cred_/, '')
+    if (!credentialId || seen.has(credentialId)) continue
+    seen.add(credentialId)
+    const jumpMatch = alias.match(/^route_jump_(\d+)$/)
+    const suggestedName = jumpMatch
+      ? `${app.name} jump ${Number(jumpMatch[1]) + 1}`
+      : alias === 'route_proxy'
+        ? `${app.name} proxy`
+        : alias === 'route_proxy_ca'
+          ? `${app.name} proxy CA`
+          : app.name
+    results.push({ alias, credentialId, suggestedName })
+  }
+  return results
+}
+
 /** Build an independent snapshot. Only credential bindings accepted by the source are copied. */
 export function copySshApplicationRoute(
   app: ApplicationDetail,

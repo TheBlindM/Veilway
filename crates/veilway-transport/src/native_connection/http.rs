@@ -203,6 +203,92 @@ pub(super) async fn connect(
     Ok(Box::new(stream))
 }
 
+pub(super) enum AllowedMethods {
+    Any,
+    Allowlist(Vec<Method>),
+}
+
+impl AllowedMethods {
+    pub(super) fn parse(raw: Option<&str>) -> Result<Self, DomainError> {
+        let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::Any);
+        };
+        let mut wildcard = false;
+        let mut methods = Vec::new();
+        for entry in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if entry == "*" {
+                wildcard = true;
+                continue;
+            }
+            let parsed = Method::from_bytes(entry.to_ascii_uppercase().as_bytes())
+                .map_err(|_| invalid("Invalid allowed HTTP method"))?;
+            if matches!(parsed, Method::CONNECT | Method::TRACE) {
+                return Err(DomainError::capability_denied(
+                    "HTTP method is not permitted by this application",
+                ));
+            }
+            methods.push(parsed);
+        }
+        if wildcard || methods.is_empty() {
+            Ok(Self::Any)
+        } else {
+            Ok(Self::Allowlist(methods))
+        }
+    }
+
+    pub(super) fn permits(&self, method: &Method) -> bool {
+        if matches!(*method, Method::CONNECT | Method::TRACE) {
+            return false;
+        }
+        match self {
+            Self::Any => true,
+            Self::Allowlist(methods) => methods
+                .iter()
+                .any(|allowed| allowed.as_str().eq_ignore_ascii_case(method.as_str())),
+        }
+    }
+
+    pub(super) fn probe_method(&self) -> Method {
+        match self {
+            Self::Any => Method::GET,
+            Self::Allowlist(methods) => methods.first().cloned().unwrap_or(Method::GET),
+        }
+    }
+}
+
+fn hop_by_hop_headers(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn request_header_allowed(config: Option<&str>, name: &str) -> bool {
+    let Some(raw) = config.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let mut saw_entry = false;
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        saw_entry = true;
+        if entry == "*" || entry.eq_ignore_ascii_case(name) {
+            return true;
+        }
+    }
+    !saw_entry
+}
+
 pub(super) struct RequestPlan {
     uri: Uri,
     headers: HeaderMap,
@@ -218,13 +304,8 @@ impl RequestPlan {
         received: &HeaderMap,
         credential: Option<CredentialData>,
     ) -> Result<Self, DomainError> {
-        if matches!(*method, Method::CONNECT | Method::TRACE)
-            || !app.config["allowed_methods"]
-                .as_str()
-                .unwrap_or("GET")
-                .split(',')
-                .any(|allowed| allowed.trim() == method.as_str())
-        {
+        let allowed_methods = AllowedMethods::parse(app.config["allowed_methods"].as_str())?;
+        if !allowed_methods.permits(method) {
             return Err(DomainError::capability_denied(
                 "HTTP method is not permitted by this application",
             ));
@@ -258,16 +339,8 @@ impl RequestPlan {
             ));
         }
 
-        let allowed = app.config["allowed_headers"]
-            .as_str()
-            .unwrap_or("content-type,accept,range");
-        let hop_headers = received
-            .get_all(header::CONNECTION)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .map(|name| name.trim().to_ascii_lowercase())
-            .collect::<Vec<_>>();
+        let allowed = app.config["allowed_headers"].as_str();
+        let hop_headers = hop_by_hop_headers(received);
         let sensitive = |name: &str| {
             matches!(
                 name,
@@ -293,9 +366,7 @@ impl RequestPlan {
         for (name, value) in received {
             if !sensitive(name.as_str())
                 && !hop_headers.iter().any(|hop| hop == name.as_str())
-                && allowed
-                    .split(',')
-                    .any(|entry| entry.trim().eq_ignore_ascii_case(name.as_str()))
+                && request_header_allowed(allowed, name.as_str())
             {
                 headers.append(name.clone(), value.clone());
             }
@@ -485,6 +556,47 @@ fn contains_secret(data: &[u8], secrets: &[Zeroizing<Vec<u8>>]) -> bool {
         .any(|needle| !needle.is_empty() && memchr::memmem::find(data, needle).is_some())
 }
 
+fn is_blocked_response_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "content-encoding"
+            | "set-cookie"
+            | "authorization"
+            | "dpop"
+            | super::client_auth::VERIFIER_HEADER
+    )
+}
+
+fn filter_response_headers(
+    received: &HeaderMap,
+    secrets: &[Zeroizing<Vec<u8>>],
+) -> Result<HeaderMap, DomainError> {
+    let hop_headers = hop_by_hop_headers(received);
+    let mut allowed = HeaderMap::new();
+    for (name, value) in received {
+        if is_blocked_response_header(name.as_str())
+            || hop_headers.iter().any(|hop| hop == name.as_str())
+        {
+            continue;
+        }
+        if contains_secret(value.as_bytes(), secrets) {
+            return Err(upstream_failure());
+        }
+        allowed.append(name.clone(), value.clone());
+    }
+    Ok(allowed)
+}
+
 pub(super) async fn forward(
     request: Request<Incoming>,
     plan: RequestPlan,
@@ -542,30 +654,10 @@ pub(super) async fn forward(
     if !identity_encoding || known_length_exceeds_budget {
         return Err(upstream_failure());
     }
-    let mut allowed = HeaderMap::new();
-    for (name, value) in &parts.headers {
-        if matches!(
-            name.as_str(),
-            "content-type"
-                | "content-disposition"
-                | "content-range"
-                | "accept-ranges"
-                | "cache-control"
-                | "etag"
-                | "last-modified"
-                | "location"
-                | "retry-after"
-        ) {
-            if contains_secret(value.as_bytes(), &secrets) {
-                return Err(upstream_failure());
-            }
-            allowed.append(name.clone(), value.clone());
-        }
-    }
-    parts.headers = allowed;
     if parts.status == StatusCode::SWITCHING_PROTOCOLS {
         return Err(upstream_failure());
     }
+    parts.headers = filter_response_headers(&parts.headers, &secrets)?;
     if body.is_end_stream() {
         metadata.metadata.outcome = "completed".into();
         return Ok(Response::from_parts(parts, Body::empty()));
@@ -631,6 +723,36 @@ pub(super) async fn forward(
 mod tests {
     use super::*;
 
+    fn test_http_app(config: serde_json::Value) -> Application {
+        let now = time::OffsetDateTime::now_utc();
+        Application {
+            id: veilway_domain::ConnectorId::new(),
+            workspace_id: veilway_domain::WorkspaceId::new(),
+            name: "HTTP fixture".into(),
+            type_id: super::super::HTTP_TYPE.into(),
+            config_schema_version: 1,
+            config,
+            credential_bindings: Default::default(),
+            network_bindings: Default::default(),
+            operations: vec![],
+            policy: Default::default(),
+            config_version: 1,
+            connection_state: Default::default(),
+            legacy_kind: None,
+            owner_user_id: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn test_target() -> NetworkEndpoint {
+        NetworkEndpoint {
+            host: "api.example.test".into(),
+            port: 443,
+        }
+    }
+
     #[test]
     fn redact_request_path_strips_query_values_preserving_keys() {
         let uri: Uri = "/v1/orders?page=2&api_key=secret-token&status=open"
@@ -639,5 +761,410 @@ mod tests {
         assert_eq!(redact_request_path(&uri), "/v1/orders?page&api_key&status");
         let plain: Uri = "/v1/health".parse().unwrap();
         assert_eq!(redact_request_path(&plain), "/v1/health");
+    }
+
+    #[test]
+    fn http_declaration_leaves_methods_and_headers_unrestricted_by_default() {
+        let declaration = super::super::http_declaration();
+        veilway_domain::validate_config_schema(&declaration.config_schema)
+            .expect("valid built-in HTTP config schema");
+        let properties = declaration.config_schema["properties"]
+            .as_object()
+            .expect("schema properties");
+
+        let methods = &properties["allowed_methods"];
+        assert!(
+            methods.get("default").is_none(),
+            "allowed_methods should not default to a restrictive value"
+        );
+        assert!(methods["description"].as_str().is_some());
+        assert!(methods["x-veilway-placeholder"].as_str().is_some());
+
+        let headers = &properties["allowed_headers"];
+        assert!(
+            headers.get("default").is_none(),
+            "allowed_headers should not default to a restrictive allowlist"
+        );
+        assert!(headers["description"].as_str().is_some());
+        assert!(headers["x-veilway-placeholder"].as_str().is_some());
+    }
+
+    #[test]
+    fn request_plan_allows_all_standard_methods_when_allowed_methods_unconfigured_or_wildcard() {
+        let target = test_target();
+        let uri: Uri = "/v1/items".parse().unwrap();
+        let headers = HeaderMap::new();
+
+        for config in [
+            serde_json::json!({"scheme": "https", "allowed_path_prefix": "/"}),
+            serde_json::json!({"scheme": "https", "allowed_path_prefix": "/", "allowed_methods": ""}),
+            serde_json::json!({"scheme": "https", "allowed_path_prefix": "/", "allowed_methods": "   "}),
+            serde_json::json!({"scheme": "https", "allowed_path_prefix": "/", "allowed_methods": "*"}),
+        ] {
+            let app = test_http_app(config);
+            for method in [
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::HEAD,
+                Method::OPTIONS,
+            ] {
+                RequestPlan::build(&app, &target, &method, &uri, &headers, None)
+                    .unwrap_or_else(|err| panic!("expected {method} allowed, got {err:?}"));
+            }
+            for blocked in [Method::CONNECT, Method::TRACE] {
+                let err = RequestPlan::build(&app, &target, &blocked, &uri, &headers, None)
+                    .err()
+                    .unwrap_or_else(|| panic!("expected {blocked} to be denied"));
+                assert_eq!(err.code, ErrorCode::CapabilityDenied);
+            }
+        }
+    }
+
+    #[test]
+    fn request_plan_enforces_explicit_allowed_methods_case_insensitively() {
+        let target = test_target();
+        let uri: Uri = "/v1/items".parse().unwrap();
+        let headers = HeaderMap::new();
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/",
+            "allowed_methods": "get, post"
+        }));
+
+        assert!(RequestPlan::build(&app, &target, &Method::GET, &uri, &headers, None).is_ok());
+        assert!(RequestPlan::build(&app, &target, &Method::POST, &uri, &headers, None).is_ok());
+        let err = RequestPlan::build(&app, &target, &Method::DELETE, &uri, &headers, None)
+            .err()
+            .expect("DELETE should be denied by allowlist");
+        assert_eq!(err.code, ErrorCode::CapabilityDenied);
+
+        let blocked_cfg = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/",
+            "allowed_methods": "GET,TRACE"
+        }));
+        let err = RequestPlan::build(&blocked_cfg, &target, &Method::GET, &uri, &headers, None)
+            .err()
+            .expect("TRACE in allowed_methods should be denied");
+        assert_eq!(err.code, ErrorCode::CapabilityDenied);
+
+        let invalid_cfg = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/",
+            "allowed_methods": "GET, bad method"
+        }));
+        let err = RequestPlan::build(&invalid_cfg, &target, &Method::GET, &uri, &headers, None)
+            .err()
+            .expect("invalid method token should fail validation");
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+
+        assert_eq!(
+            AllowedMethods::parse(None).unwrap().probe_method(),
+            Method::GET
+        );
+        assert_eq!(
+            AllowedMethods::parse(Some("")).unwrap().probe_method(),
+            Method::GET
+        );
+        assert_eq!(
+            AllowedMethods::parse(Some("*")).unwrap().probe_method(),
+            Method::GET
+        );
+        assert_eq!(
+            AllowedMethods::parse(Some("post, put"))
+                .unwrap()
+                .probe_method(),
+            Method::POST
+        );
+    }
+
+    #[test]
+    fn request_plan_forwards_non_sensitive_headers_by_default_and_strips_sensitive_ones() {
+        let target = test_target();
+        let uri: Uri = "/v1/items".parse().unwrap();
+        let mut received = HeaderMap::new();
+        received.insert("content-type", HeaderValue::from_static("application/json"));
+        received.insert("x-request-id", HeaderValue::from_static("req-123"));
+        received.insert("idempotency-key", HeaderValue::from_static("idem-456"));
+        received.insert("user-agent", HeaderValue::from_static("agent-sdk/1.0"));
+        received.insert(
+            "x-service-token",
+            HeaderValue::from_static("caller-spoofed"),
+        );
+        received.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer local"),
+        );
+        received.insert(header::COOKIE, HeaderValue::from_static("session=abc"));
+        received.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, x-hop"),
+        );
+        received.insert("x-hop", HeaderValue::from_static("should-strip"));
+        received.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        received.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
+        received.insert("forwarded", HeaderValue::from_static("for=10.0.0.1"));
+        received.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        received.insert(header::CONTENT_LENGTH, HeaderValue::from_static("999"));
+
+        for config in [
+            serde_json::json!({
+                "scheme": "https",
+                "allowed_path_prefix": "/",
+                "authentication": "header",
+                "injection_name": "x-service-token"
+            }),
+            serde_json::json!({
+                "scheme": "https",
+                "allowed_path_prefix": "/",
+                "allowed_headers": "",
+                "authentication": "header",
+                "injection_name": "x-service-token"
+            }),
+            serde_json::json!({
+                "scheme": "https",
+                "allowed_path_prefix": "/",
+                "allowed_headers": "*",
+                "authentication": "header",
+                "injection_name": "x-service-token"
+            }),
+        ] {
+            let app = test_http_app(config);
+            let plan = RequestPlan::build(
+                &app,
+                &target,
+                &Method::POST,
+                &uri,
+                &received,
+                Some(CredentialData::Token {
+                    secret: "managed-upstream-secret".into(),
+                }),
+            )
+            .expect("request plan should build");
+
+            assert_eq!(plan.headers["content-type"], "application/json");
+            assert_eq!(plan.headers["x-request-id"], "req-123");
+            assert_eq!(plan.headers["idempotency-key"], "idem-456");
+            assert_eq!(plan.headers["user-agent"], "agent-sdk/1.0");
+            assert_eq!(
+                plan.headers
+                    .get_all("x-service-token")
+                    .iter()
+                    .collect::<Vec<_>>(),
+                vec![&HeaderValue::from_static("managed-upstream-secret")]
+            );
+            assert_eq!(plan.headers[header::HOST], "api.example.test:443");
+            assert_eq!(plan.headers[header::ACCEPT_ENCODING], "identity");
+            for stripped in [
+                "authorization",
+                "cookie",
+                "connection",
+                "x-hop",
+                "upgrade",
+                "x-forwarded-for",
+                "forwarded",
+                "content-length",
+            ] {
+                assert!(
+                    !plan.headers.contains_key(stripped),
+                    "header {stripped} must be stripped"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn request_plan_enforces_explicit_allowed_headers_allowlist() {
+        let target = test_target();
+        let uri: Uri = "/v1/items".parse().unwrap();
+        let mut received = HeaderMap::new();
+        received.insert("content-type", HeaderValue::from_static("application/json"));
+        received.insert("x-api-version", HeaderValue::from_static("2026-01"));
+        received.insert("x-request-id", HeaderValue::from_static("req-123"));
+        received.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer local"),
+        );
+
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/",
+            "allowed_headers": "Content-Type, X-API-Version, authorization"
+        }));
+        let plan = RequestPlan::build(&app, &target, &Method::GET, &uri, &received, None)
+            .expect("request plan should build");
+
+        assert_eq!(plan.headers["content-type"], "application/json");
+        assert_eq!(plan.headers["x-api-version"], "2026-01");
+        assert!(!plan.headers.contains_key("x-request-id"));
+        assert!(!plan.headers.contains_key(header::AUTHORIZATION));
+    }
+
+    async fn run_forward_against_raw_upstream(
+        app: &Application,
+        credential: Option<CredentialData>,
+        raw_upstream_response: &'static [u8],
+    ) -> Result<Response<Body>, DomainError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = test_target();
+        let uri: Uri = "/v1/items".parse().unwrap();
+        let plan = RequestPlan::build(
+            app,
+            &target,
+            &Method::GET,
+            &uri,
+            &HeaderMap::new(),
+            credential,
+        )?;
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (mut tx, client_conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .unwrap();
+        let client_driver = tokio::spawn(async move {
+            let _ = client_conn.await;
+        });
+
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<Request<Incoming>>();
+        let req_tx = std::sync::Mutex::new(Some(req_tx));
+        let server_driver = tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                if let Some(sender) = req_tx.lock().unwrap().take() {
+                    let _ = sender.send(req);
+                }
+                async { Ok::<_, std::convert::Infallible>(Response::new(Body::empty())) }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+
+        let _response_future = tokio::spawn(async move {
+            let _ = tx
+                .send_request(
+                    Request::builder()
+                        .uri("/v1/items")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+        });
+        let incoming_req = req_rx.await.unwrap();
+
+        let (proxy_upstream, mut fake_upstream) = tokio::io::duplex(4096);
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let _ = fake_upstream.read(&mut buf).await;
+            fake_upstream
+                .write_all(raw_upstream_response)
+                .await
+                .unwrap();
+            fake_upstream.shutdown().await.unwrap();
+        });
+
+        let mut audit = Some(RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            app,
+            &Method::GET,
+            &uri,
+        ));
+        let result = forward(
+            incoming_req,
+            plan,
+            Box::new(proxy_upstream),
+            1024 * 1024,
+            1024 * 1024,
+            Duration::from_secs(5),
+            &mut audit,
+        )
+        .await;
+
+        let _ = upstream_task.await;
+        client_driver.abort();
+        server_driver.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn forward_preserves_api_response_headers_and_strips_hop_by_hop_and_cookies() {
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/"
+        }));
+        let raw_response = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Link: <https://api.example.test/v1/items?page=2>; rel=\"next\"\r\n",
+            "X-RateLimit-Remaining: 4999\r\n",
+            "X-Request-Id: req-up-1\r\n",
+            "Set-Cookie: session=upstream-cookie; HttpOnly\r\n",
+            "Connection: keep-alive, x-upstream-hop\r\n",
+            "X-Upstream-Hop: drop-me\r\n",
+            "Authorization: Bearer leaked\r\n",
+            "Content-Length: 2\r\n",
+            "\r\n",
+            "ok"
+        )
+        .as_bytes();
+
+        let response = run_forward_against_raw_upstream(&app, None, raw_response)
+            .await
+            .expect("response should forward");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            response.headers()["link"],
+            "<https://api.example.test/v1/items?page=2>; rel=\"next\""
+        );
+        assert_eq!(response.headers()["x-ratelimit-remaining"], "4999");
+        assert_eq!(response.headers()["x-request-id"], "req-up-1");
+        for stripped in [
+            "set-cookie",
+            "connection",
+            "x-upstream-hop",
+            "authorization",
+            "content-length",
+        ] {
+            assert!(
+                !response.headers().contains_key(stripped),
+                "response header {stripped} must be stripped"
+            );
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn forward_blocks_secret_echo_in_custom_response_headers() {
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/",
+            "authentication": "bearer"
+        }));
+        let raw_response = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "X-Debug-Echo: prefix managed-upstream-secret suffix\r\n",
+            "Content-Length: 2\r\n",
+            "\r\n",
+            "ok"
+        )
+        .as_bytes();
+
+        let err = run_forward_against_raw_upstream(
+            &app,
+            Some(CredentialData::Token {
+                secret: "managed-upstream-secret".into(),
+            }),
+            raw_response,
+        )
+        .await
+        .expect_err("secret echo in custom response header must be blocked");
+        assert_eq!(err.code, ErrorCode::UpstreamUnavailable);
     }
 }

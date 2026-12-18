@@ -10,7 +10,7 @@ const steps = computed(() => [
   ...(props.route.proxy
     ? [
         {
-          label: t('Outbound proxy'),
+          label: t('HTTP / SOCKS proxy'),
           address: safeProxyAddress(props.route.proxy.url) || t('Address unavailable'),
         },
       ]

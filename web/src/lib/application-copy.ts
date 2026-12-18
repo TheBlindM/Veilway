@@ -29,7 +29,9 @@ export function copyApplicationTemplate(
   )
   const credential_bindings = Object.fromEntries(
     Object.entries(source.credential_bindings)
-      .filter(([, { credential_ref }]) => owned.has(credential_ref.replace(/^cred_/, '')))
+      .filter(
+        ([, binding]) => !binding.inline && owned.has(binding.credential_ref.replace(/^cred_/, '')),
+      )
       .map(([role, binding]) => [role, { ...binding }]),
   )
   if (source.type_id === 'ssh-tunnel') delete config.host_key_sha256

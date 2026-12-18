@@ -11,8 +11,17 @@ import {
   type ConnectionRoute,
   type CredentialSummary,
   type CredentialKind,
+  type InlineCredentialData,
   type Workspace,
 } from '../../lib/api'
+import {
+  createInlineSlotState,
+  isTlsProxyUrl,
+  resolveInlineSlotSubmission,
+  suggestPromotedCredentialName,
+  type InlineSlotContext,
+  type InlineSlotState,
+} from '../../lib/inline-credential'
 import { t } from '../../lib/i18n'
 import {
   connectionDiagnostic,
@@ -25,11 +34,11 @@ import BaseInput from '../../components/base/BaseInput.vue'
 import BaseSegmented from '../../components/base/BaseSegmented.vue'
 import BaseSelect from '../../components/base/BaseSelect.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
-import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseSwitch from '../../components/base/BaseSwitch.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import ApplicationConfigFields from './ApplicationConfigFields.vue'
+import InlineCredentialField from './InlineCredentialField.vue'
 import type { ApplicationSaveOutcome } from './useApplications'
 import { parseHttpBaseUrl, formatHttpBaseUrl } from '../../lib/http-base-url'
 import ConnectionRouteEditor from '../../components/domain/ConnectionRouteEditor.vue'
@@ -92,12 +101,15 @@ const credentials = ref<CredentialSummary[]>([])
 const credentialsLoading = ref(false)
 const credentialsError = ref('')
 const credentialSlot = ref<ApplicationCredentialSlot | null>(null)
+const credentialJumpIndex = ref<number | null>(null)
 const credentialEditorOpen = ref(false)
 const credentialNotice = ref('')
 const activeTab = ref<FormTab>('general')
 const errorTab = ref<FormTab | null>(null)
 const tablistRef = ref<HTMLElement>()
 const credentialRefs = reactive<Record<string, string>>({})
+const inlineSlots = reactive<Record<string, InlineSlotState>>({})
+const jumpInlineSlots = reactive<Record<number, InlineSlotState>>({})
 const enabled = ref(true)
 const httpUrl = ref('')
 const persisted = ref<ApplicationDetail | null>(null)
@@ -260,6 +272,12 @@ const limitFields = computed(() =>
 function isAdvancedSlot(slot: ApplicationCredentialSlot) {
   return isHttp.value && slot.alias === 'tls_client' && !slot.required
 }
+function isSlotRequired(slot: ApplicationCredentialSlot) {
+  if (isHttp.value && slot.alias === 'primary') {
+    return Boolean(draft.authentication && draft.authentication !== 'none')
+  }
+  return Boolean(slot.required)
+}
 const connectionSlots = computed(() =>
   genericSlots.value.filter(
     (slot) =>
@@ -276,6 +294,16 @@ const hasTrustSection = computed(
 )
 
 const supportsProxy = computed(() => routeSlots.value.some((slot) => slot.alias === 'route_proxy'))
+const proxySlotDef = computed<ApplicationCredentialSlot | null>(() => {
+  const slot = routeSlots.value.find((item) => item.alias === 'route_proxy')
+  if (!slot) return null
+  return { ...slot, display_name: slot.display_name || 'Proxy credential' }
+})
+const proxyCaSlotDef = computed<ApplicationCredentialSlot | null>(() => {
+  const slot = routeSlots.value.find((item) => item.alias === 'route_proxy_ca')
+  if (!slot) return null
+  return { ...slot, display_name: slot.display_name || 'Proxy private CA' }
+})
 const configuredJumpChain = computed(() =>
   routeSlots.value.some((slot) => slot.alias === 'route_jump_0'),
 )
@@ -310,13 +338,19 @@ watch([sshHost, portValue, () => draft.user], ([host, port, user]) => {
 })
 
 const routeSummaryText = computed(() => {
-  if (routeMode.value === 'proxy') return t('Outbound proxy')
+  if (routeMode.value === 'proxy') return t('HTTP / SOCKS proxy')
   if (routeMode.value === 'chain') {
     const count = route.value.jump_hosts.length
     if (!count) return t('SSH jump chain')
     return count === 1 ? t('1 jump') : t('{count} jumps', { count })
   }
   return t('Direct')
+})
+
+const routingTabSummary = computed(() => {
+  if (routeMode.value === 'proxy') return t('Proxy')
+  if (routeMode.value === 'chain') return routeSummaryText.value
+  return undefined
 })
 
 function hasFieldModification(entries: Array<{ name: string; field: ApplicationFieldSchema }>) {
@@ -339,7 +373,7 @@ const formTabs = computed(() => {
     tabs.push({
       id: 'routing',
       label: t('Routing'),
-      summary: routeMode.value !== 'direct' ? routeSummaryText.value : undefined,
+      summary: routingTabSummary.value,
       modified: routeMode.value !== 'direct',
     })
   }
@@ -449,15 +483,26 @@ function importSshEntry() {
     user: entry.target.user ?? '',
     port: entry.target.port ?? 22,
   })
+  const importedHops: ConnectionRoute['jump_hosts'] = entry.jumps.map(({ host, port, user }) => ({
+    endpoint: { host, port: port ?? 22 },
+    user: user ?? '',
+    authentication: 'password',
+    credential_ref: '',
+    host_key_sha256: '',
+  }))
   route.value = {
     proxy: null,
-    jump_hosts: entry.jumps.map(({ host, port, user }) => ({
-      endpoint: { host, port: port ?? 22 },
-      user: user ?? '',
-      authentication: 'private_key',
-      credential_ref: '',
-      host_key_sha256: '',
-    })),
+    jump_hosts: importedHops,
+  }
+  delete inlineSlots.route_proxy
+  delete inlineSlots.route_proxy_ca
+  for (const [index, hop] of importedHops.entries()) {
+    jumpInlineSlots[jumpKey(hop)] = createInlineSlotState(
+      jumpSlotDef(index),
+      jumpContext(hop),
+      null,
+      'password',
+    )
   }
   routeMode.value = entry.jumps.length ? 'chain' : 'direct'
   if (entry.jumps.length && routeSupport.value) activeTab.value = 'routing'
@@ -578,25 +623,129 @@ const submitLabel = computed(() => {
 })
 const routeModeOptions = computed(() => [
   { value: 'direct', label: t('Direct') },
-  ...(supportsProxy.value ? [{ value: 'proxy', label: t('Outbound proxy') }] : []),
+  ...(supportsProxy.value ? [{ value: 'proxy', label: t('HTTP / SOCKS proxy') }] : []),
   ...(configuredJumpChain.value ? [{ value: 'chain', label: t('SSH jump chain') }] : []),
 ])
 function setRouteMode(mode: string) {
   const proxy = route.value.proxy
+  const proxyInline = inlineSlots.route_proxy
+  const proxyCaInline = inlineSlots.route_proxy_ca
+  const hasInlineProxyInput = Boolean(
+    proxyInline?.username.trim() ||
+    proxyInline?.password ||
+    proxyInline?.savedInlineRef ||
+    proxyCaInline?.token.trim() ||
+    proxyCaInline?.savedInlineRef,
+  )
   if (
     routeMode.value === 'proxy' &&
     mode !== 'proxy' &&
     proxy &&
     !proxy.url.trim() &&
     !proxy.credential_ref &&
-    !proxy.tls_ca_ref
+    !proxy.tls_ca_ref &&
+    !hasInlineProxyInput
   ) {
     route.value.proxy = null
   }
   routeMode.value = mode
   if (mode === 'proxy' && !route.value.proxy) route.value.proxy = { url: '' }
 }
-function applyRoute(value: unknown) {
+function slotContext(slot: ApplicationCredentialSlot): InlineSlotContext {
+  return {
+    typeId: props.type.type_id,
+    httpAuthentication: isHttp.value ? String(draft.authentication ?? '') : undefined,
+    externalUsername:
+      isSsh.value && slot.alias === 'primary' ? String(draft.user ?? '') : undefined,
+  }
+}
+
+function slotState(slot: ApplicationCredentialSlot): InlineSlotState {
+  if (!inlineSlots[slot.alias]) {
+    inlineSlots[slot.alias] = createInlineSlotState(slot, slotContext(slot))
+  }
+  return inlineSlots[slot.alias]!
+}
+
+function proxySlotState(
+  slot: ApplicationCredentialSlot,
+  existing?: { credential_ref: string; kind?: string | null; inline?: boolean } | null,
+): InlineSlotState {
+  if (!inlineSlots[slot.alias]) {
+    inlineSlots[slot.alias] = createInlineSlotState(
+      slot,
+      { typeId: slot.alias === 'route_proxy_ca' ? 'proxy_ca' : 'proxy' },
+      existing,
+    )
+  }
+  return inlineSlots[slot.alias]!
+}
+
+function hydrateProxyInlineStates(
+  proxy: ConnectionRoute['proxy'] | undefined,
+  sourceBindings?: ApplicationTemplate['credential_bindings'],
+) {
+  if (proxySlotDef.value) {
+    const bound =
+      sourceBindings?.route_proxy ??
+      (proxy?.credential_ref
+        ? { credential_ref: proxy.credential_ref, kind: 'password', inline: false }
+        : null)
+    inlineSlots.route_proxy = createInlineSlotState(proxySlotDef.value, { typeId: 'proxy' }, bound)
+  }
+  if (proxyCaSlotDef.value) {
+    const bound =
+      sourceBindings?.route_proxy_ca ??
+      (proxy?.tls_ca_ref
+        ? { credential_ref: proxy.tls_ca_ref, kind: 'certificate', inline: false }
+        : null)
+    inlineSlots.route_proxy_ca = createInlineSlotState(
+      proxyCaSlotDef.value,
+      { typeId: 'proxy_ca' },
+      bound,
+    )
+  }
+}
+
+function jumpSlotDef(index: number): ApplicationCredentialSlot {
+  return (
+    routeSlots.value.find((slot) => slot.alias === `route_jump_${index}`) ?? {
+      alias: `route_jump_${index}`,
+      accepted_kinds: ['password', 'keypair', 'certificate', 'ssh_ca'],
+      required: true,
+      display_name: t('SSH jump credential'),
+    }
+  )
+}
+
+function jumpContext(hop: ConnectionRoute['jump_hosts'][number]): InlineSlotContext {
+  return {
+    typeId: 'ssh-tunnel',
+    externalUsername: hop.user,
+  }
+}
+
+function jumpSlotState(hop: ConnectionRoute['jump_hosts'][number], index: number): InlineSlotState {
+  const key = jumpKey(hop)
+  if (!jumpInlineSlots[key]) {
+    const existing = hop.credential_ref
+      ? {
+          credential_ref: hop.credential_ref,
+          kind: hop.authentication === 'private_key' ? 'keypair' : hop.authentication,
+          inline: false,
+        }
+      : null
+    jumpInlineSlots[key] = createInlineSlotState(
+      jumpSlotDef(index),
+      jumpContext(hop),
+      existing,
+      'password',
+    )
+  }
+  return jumpInlineSlots[key]!
+}
+
+function applyRoute(value: unknown, sourceBindings?: ApplicationTemplate['credential_bindings']) {
   if (typeof value !== 'string' || value.trim() === '') return
   try {
     const parsed = JSON.parse(value) as {
@@ -606,14 +755,54 @@ function applyRoute(value: unknown) {
     if (configuredJumpChain.value && parsed.jump_hosts?.length) {
       route.value = { proxy: parsed.proxy ?? null, jump_hosts: parsed.jump_hosts }
       routeMode.value = 'chain'
+      hydrateProxyInlineStates(route.value.proxy, sourceBindings)
+      for (const [index, hop] of route.value.jump_hosts.entries()) {
+        const alias = `route_jump_${index}`
+        const bound =
+          sourceBindings?.[alias] ??
+          (hop.credential_ref
+            ? {
+                credential_ref: hop.credential_ref,
+                kind: hop.authentication === 'private_key' ? 'keypair' : hop.authentication,
+                inline: false,
+              }
+            : null)
+        jumpInlineSlots[jumpKey(hop)] = createInlineSlotState(
+          jumpSlotDef(index),
+          jumpContext(hop),
+          bound,
+          hop.authentication === 'private_key' ? 'keypair' : 'password',
+        )
+      }
     } else if (supportsProxy.value && parsed.proxy) {
       route.value.proxy = parsed.proxy
       routeMode.value = 'proxy'
+      hydrateProxyInlineStates(route.value.proxy, sourceBindings)
     }
   } catch {
     // Leave the default connection mode when saved configuration cannot be read.
   }
 }
+
+function applyReusedSshRoute(reused: ConnectionRoute) {
+  route.value = reused
+  hydrateProxyInlineStates(reused.proxy)
+  for (const [index, hop] of route.value.jump_hosts.entries()) {
+    jumpInlineSlots[jumpKey(hop)] = createInlineSlotState(
+      jumpSlotDef(index),
+      jumpContext(hop),
+      hop.credential_ref
+        ? {
+            credential_ref: hop.credential_ref,
+            kind: hop.authentication === 'private_key' ? 'keypair' : hop.authentication,
+            inline: false,
+          }
+        : null,
+      hop.authentication === 'private_key' ? 'keypair' : 'password',
+    )
+  }
+}
+
 function routeBindings(): Record<string, string> {
   const bindings: Record<string, string> = {}
   if (!['proxy', 'chain'].includes(routeMode.value)) return bindings
@@ -626,20 +815,29 @@ function routeBindings(): Record<string, string> {
   if (proxy?.credential_ref) {
     bindings.route_proxy = proxy.credential_ref
   }
-  if (proxy?.tls_ca_ref && routeSlots.value.some((slot) => slot.alias === 'route_proxy_ca')) {
+  if (
+    proxy?.tls_ca_ref &&
+    isTlsProxyUrl(proxy.url) &&
+    routeSlots.value.some((slot) => slot.alias === 'route_proxy_ca')
+  ) {
     bindings.route_proxy_ca = proxy.tls_ca_ref
   }
   return bindings
 }
 function addJump() {
   if (route.value.jump_hosts.length >= 4) return
-  route.value.jump_hosts.push({
+  const index = route.value.jump_hosts.length
+  const slot = jumpSlotDef(index)
+  const defaultKind = slot.accepted_kinds.includes('password') ? 'password' : 'keypair'
+  const hop: ConnectionRoute['jump_hosts'][number] = {
     endpoint: { host: '', port: 22 },
     user: '',
     credential_ref: '',
-    authentication: 'private_key',
+    authentication: defaultKind === 'keypair' ? 'private_key' : 'password',
     host_key_sha256: '',
-  })
+  }
+  route.value.jump_hosts.push(hop)
+  jumpInlineSlots[jumpKey(hop)] = createInlineSlotState(slot, jumpContext(hop), null, defaultKind)
 }
 
 function routeProblem(): string | null {
@@ -650,8 +848,7 @@ function routeProblem(): string | null {
         (hop) =>
           !hop.endpoint.host.trim() ||
           !hop.user.trim() ||
-          (!isSsh.value && !hop.host_key_sha256.trim()) ||
-          !hop.credential_ref,
+          (!isSsh.value && !hop.host_key_sha256.trim()),
       ))
   )
     return t(
@@ -659,10 +856,58 @@ function routeProblem(): string | null {
         ? 'Fill in the host, username and credential for each SSH jump.'
         : 'Fill in the endpoint, login, credential and host key for each SSH jump.',
     )
+  if (routeMode.value === 'chain') {
+    for (const [index, hop] of route.value.jump_hosts.entries()) {
+      const state = jumpSlotState(hop, index)
+      const resolved = resolveInlineSlotSubmission(
+        state,
+        { ...jumpSlotDef(index), required: true },
+        jumpContext(hop),
+        { allowEmpty: saveAsDraft.value },
+      )
+      if (
+        resolved.kind === 'reusable' &&
+        !hop.credential_ref &&
+        (!saveAsDraft.value || Boolean(state.savedInlineRef))
+      ) {
+        return t(
+          isSsh.value
+            ? 'Fill in the host, username and credential for each SSH jump.'
+            : 'Fill in the endpoint, login, credential and host key for each SSH jump.',
+        )
+      }
+      if (resolved.kind === 'error') {
+        return t(resolved.message)
+      }
+    }
+  }
   if (routeMode.value === 'chain' && route.value.proxy && !route.value.proxy.url.trim())
     return t('Proxy URL is required.')
   if (routeMode.value === 'proxy' && !route.value.proxy?.url.trim()) {
     return t('Proxy URL is required.')
+  }
+  if (['proxy', 'chain'].includes(routeMode.value) && route.value.proxy && proxySlotDef.value) {
+    const resolvedProxy = resolveInlineSlotSubmission(
+      proxySlotState(proxySlotDef.value),
+      proxySlotDef.value,
+      { typeId: 'proxy' },
+      { allowEmpty: saveAsDraft.value },
+    )
+    if (resolvedProxy.kind === 'error') return t(resolvedProxy.message)
+  }
+  if (
+    ['proxy', 'chain'].includes(routeMode.value) &&
+    route.value.proxy &&
+    proxyCaSlotDef.value &&
+    isTlsProxyUrl(route.value.proxy.url)
+  ) {
+    const resolvedProxyCa = resolveInlineSlotSubmission(
+      proxySlotState(proxyCaSlotDef.value),
+      proxyCaSlotDef.value,
+      { typeId: 'proxy_ca' },
+      { allowEmpty: saveAsDraft.value },
+    )
+    if (resolvedProxyCa.kind === 'error') return t(resolvedProxyCa.message)
   }
   return null
 }
@@ -686,29 +931,142 @@ function slotOptions(slot: ApplicationCredentialSlot) {
   }
   return options
 }
-function createCredential(slot: ApplicationCredentialSlot) {
+function createCredential(slot: ApplicationCredentialSlot, jumpIndex?: number) {
   credentialSlot.value = slot
+  credentialJumpIndex.value = jumpIndex ?? null
   credentialEditorOpen.value = true
 }
-function bindCreatedCredential(credential: CredentialSummary) {
-  const slot = credentialSlot.value
-  if (!slot || !slot.accepted_kinds.includes(credential.kind)) return
+function rememberPromotedCredentials(promotedList: CredentialSummary[]) {
+  if (!promotedList.length) return
   generation++
   credentialsLoading.value = false
   credentialsError.value = ''
-  credentials.value = [
-    ...credentials.value.filter((entry) => entry.id !== credential.id),
-    credential,
-  ]
+  const ids = new Set(promotedList.map((item) => item.id))
+  credentials.value = [...credentials.value.filter((entry) => !ids.has(entry.id)), ...promotedList]
+  const last = promotedList[promotedList.length - 1]!
+  credentialNotice.value = t('Credential "{name}" created and selected.', { name: last.name })
+}
+function bindCreatedCredential(credential: CredentialSummary) {
+  const slot = credentialSlot.value
+  const jumpIdx = credentialJumpIndex.value
+  if (!slot || !slot.accepted_kinds.includes(credential.kind)) return
+  rememberPromotedCredentials([credential])
+  if (jumpIdx !== null) {
+    const hop = route.value.jump_hosts[jumpIdx]
+    if (hop) {
+      hop.credential_ref = `cred_${credential.id}`
+      hop.authentication =
+        credential.kind === 'keypair'
+          ? 'private_key'
+          : credential.kind === 'certificate' || credential.kind === 'ssh_ca'
+            ? 'certificate'
+            : 'password'
+      const state = jumpSlotState(hop, jumpIdx)
+      state.mode = 'reusable'
+    }
+    credentialJumpIndex.value = null
+    return
+  }
+  if (slot.alias === 'route_proxy' && route.value.proxy) {
+    route.value.proxy.credential_ref = `cred_${credential.id}`
+    proxySlotState(slot).mode = 'reusable'
+    return
+  }
+  if (slot.alias === 'route_proxy_ca' && route.value.proxy) {
+    route.value.proxy.tls_ca_ref = `cred_${credential.id}`
+    proxySlotState(slot).mode = 'reusable'
+    return
+  }
   credentialRefs[slot.alias] = credential.id
-  credentialNotice.value = t('Credential "{name}" created and selected.', { name: credential.name })
+  if (inlineSlots[slot.alias]) inlineSlots[slot.alias]!.mode = 'reusable'
+}
+function syncSavedInlineBindings(saved: ApplicationDetail) {
+  for (const slot of genericSlots.value) {
+    const bound = saved.credential_bindings[slot.alias]
+    if (bound?.inline && bound.credential_ref) {
+      const state = slotState(slot)
+      state.mode = 'inline'
+      state.savedInlineRef = bound.credential_ref
+      state.savedInlineKind = String(bound.kind || state.inlineKind)
+      state.replacing = false
+      state.username = ''
+      state.password = ''
+      state.privateKey = ''
+      state.passphrase = ''
+      state.token = ''
+      credentialRefs[slot.alias] = ''
+    }
+  }
+  if (routeMode.value === 'chain') {
+    for (const [index, hop] of route.value.jump_hosts.entries()) {
+      const bound = saved.credential_bindings[`route_jump_${index}`]
+      if (bound?.inline && bound.credential_ref) {
+        hop.credential_ref = bound.credential_ref
+        const state = jumpSlotState(hop, index)
+        state.mode = 'inline'
+        state.savedInlineRef = bound.credential_ref
+        state.savedInlineKind = String(bound.kind || state.inlineKind)
+        state.replacing = false
+        state.username = ''
+        state.password = ''
+        state.privateKey = ''
+        state.passphrase = ''
+        state.token = ''
+      }
+    }
+  }
+  if (['proxy', 'chain'].includes(routeMode.value) && route.value.proxy) {
+    if (proxySlotDef.value) {
+      const bound = saved.credential_bindings.route_proxy
+      const state = proxySlotState(proxySlotDef.value)
+      if (bound?.inline && bound.credential_ref) {
+        route.value.proxy.credential_ref = bound.credential_ref
+        state.mode = 'inline'
+        state.savedInlineRef = bound.credential_ref
+        state.savedInlineKind = String(bound.kind || state.inlineKind)
+        state.replacing = false
+        state.username = ''
+        state.password = ''
+        state.privateKey = ''
+        state.passphrase = ''
+        state.token = ''
+      } else if (!bound && state.savedInlineRef) {
+        state.savedInlineRef = ''
+        state.savedInlineKind = ''
+        state.replacing = false
+      }
+    }
+    if (proxyCaSlotDef.value) {
+      const bound = saved.credential_bindings.route_proxy_ca
+      const state = proxySlotState(proxyCaSlotDef.value)
+      if (bound?.inline && bound.credential_ref) {
+        route.value.proxy.tls_ca_ref = bound.credential_ref
+        state.mode = 'inline'
+        state.savedInlineRef = bound.credential_ref
+        state.savedInlineKind = String(bound.kind || state.inlineKind)
+        state.replacing = false
+        state.username = ''
+        state.password = ''
+        state.privateKey = ''
+        state.passphrase = ''
+        state.token = ''
+      } else if (!bound && state.savedInlineRef) {
+        state.savedInlineRef = ''
+        state.savedInlineKind = ''
+        state.replacing = false
+      }
+    }
+  }
 }
 function clearDraftState() {
   for (const key of Object.keys(draft)) delete draft[key]
   for (const key of Object.keys(jsonFields)) delete jsonFields[key]
   for (const key of Object.keys(credentialRefs)) delete credentialRefs[key]
+  for (const key of Object.keys(inlineSlots)) delete inlineSlots[key]
+  for (const key of Object.keys(jumpInlineSlots)) delete jumpInlineSlots[Number(key)]
   credentialEditorOpen.value = false
   credentialSlot.value = null
+  credentialJumpIndex.value = null
   credentialNotice.value = ''
   enabled.value = true
   persisted.value = null
@@ -765,11 +1123,19 @@ function applyEditing(editing: ApplicationTemplate) {
     }
   }
   for (const [alias, binding] of Object.entries(editing.credential_bindings)) {
+    if (binding.inline) continue
     // Stored references are `cred_<uuid>` while the select lists credential
     // ids; normalizing here keeps an already-bound slot visibly selected.
     credentialRefs[alias] = binding.credential_ref.replace(/^cred_/, '')
   }
-  if (routeSupport.value) applyRoute(editing.config.route)
+  for (const slot of genericSlots.value) {
+    inlineSlots[slot.alias] = createInlineSlotState(
+      slot,
+      slotContext(slot),
+      editing.credential_bindings[slot.alias] ?? null,
+    )
+  }
+  if (routeSupport.value) applyRoute(editing.config.route, editing.credential_bindings)
   enabled.value = editing.policy.enabled
   maxDuration.value = editing.policy.max_duration_seconds
   saveAsDraft.value = false
@@ -793,7 +1159,12 @@ function initialize() {
       issueFromSavedCheck.value = true
     }
   } else if (props.prefill) applyEditing(props.prefill)
-  else applyDefaults()
+  else {
+    applyDefaults()
+    for (const slot of genericSlots.value) {
+      inlineSlots[slot.alias] = createInlineSlotState(slot, slotContext(slot), null)
+    }
+  }
   if (isHttp.value) {
     const source = props.editing ?? props.prefill
     httpUrl.value = source ? formatHttpBaseUrl(source.config) : ''
@@ -926,6 +1297,79 @@ async function submit(asDraft = false) {
     await failOnTab('routing', routeError)
     return
   }
+  const routeInlineCredentials: Record<string, InlineCredentialData> = {}
+  if (routeMode.value === 'chain') {
+    for (const [index, hop] of route.value.jump_hosts.entries()) {
+      const jState = jumpSlotState(hop, index)
+      const resolved = resolveInlineSlotSubmission(
+        jState,
+        { ...jumpSlotDef(index), required: true },
+        jumpContext(hop),
+        { allowEmpty: saveAsDraft.value },
+      )
+      if (resolved.kind === 'error') {
+        await failOnTab('routing', t(resolved.message))
+        return
+      }
+      if (resolved.kind === 'inline') {
+        hop.authentication = resolved.credentialKind === 'keypair' ? 'private_key' : 'password'
+        hop.credential_ref = ''
+        routeInlineCredentials[`route_jump_${index}`] = resolved.data
+      } else if (resolved.kind === 'keep-saved') {
+        hop.authentication =
+          resolved.savedKind === 'keypair'
+            ? 'private_key'
+            : resolved.savedKind === 'certificate' || resolved.savedKind === 'ssh_ca'
+              ? 'certificate'
+              : 'password'
+        hop.credential_ref = resolved.credentialRef
+      }
+    }
+  }
+  if (['proxy', 'chain'].includes(routeMode.value) && route.value.proxy) {
+    if (proxySlotDef.value) {
+      const resolvedProxy = resolveInlineSlotSubmission(
+        proxySlotState(proxySlotDef.value),
+        proxySlotDef.value,
+        { typeId: 'proxy' },
+        { allowEmpty: saveAsDraft.value },
+      )
+      if (resolvedProxy.kind === 'error') {
+        await failOnTab('routing', t(resolvedProxy.message))
+        return
+      }
+      if (resolvedProxy.kind === 'inline') {
+        route.value.proxy.credential_ref = null
+        routeInlineCredentials.route_proxy = resolvedProxy.data
+      } else if (resolvedProxy.kind === 'keep-saved') {
+        route.value.proxy.credential_ref = resolvedProxy.credentialRef
+      } else if (resolvedProxy.kind === 'empty') {
+        route.value.proxy.credential_ref = null
+      }
+    }
+    if (!isTlsProxyUrl(route.value.proxy.url)) {
+      route.value.proxy.tls_ca_ref = null
+    } else if (proxyCaSlotDef.value) {
+      const resolvedProxyCa = resolveInlineSlotSubmission(
+        proxySlotState(proxyCaSlotDef.value),
+        proxyCaSlotDef.value,
+        { typeId: 'proxy_ca' },
+        { allowEmpty: saveAsDraft.value },
+      )
+      if (resolvedProxyCa.kind === 'error') {
+        await failOnTab('routing', t(resolvedProxyCa.message))
+        return
+      }
+      if (resolvedProxyCa.kind === 'inline') {
+        route.value.proxy.tls_ca_ref = null
+        routeInlineCredentials.route_proxy_ca = resolvedProxyCa.data
+      } else if (resolvedProxyCa.kind === 'keep-saved') {
+        route.value.proxy.tls_ca_ref = resolvedProxyCa.credentialRef
+      } else if (resolvedProxyCa.kind === 'empty') {
+        route.value.proxy.tls_ca_ref = null
+      }
+    }
+  }
   let config: Record<string, unknown>
   try {
     if (isHttp.value) {
@@ -939,11 +1383,54 @@ async function submit(asDraft = false) {
     return
   }
   const bindings: Record<string, string> = {}
+  const inlineCredentials: Record<string, InlineCredentialData> = { ...routeInlineCredentials }
+  let primaryResolvedKind: string | undefined
   for (const slot of genericSlots.value) {
+    if (
+      isHttp.value &&
+      slot.alias === 'primary' &&
+      (!draft.authentication || draft.authentication === 'none') &&
+      !credentialRefs[slot.alias]
+    ) {
+      continue
+    }
+    const effectiveRequired = isSlotRequired(slot)
+    const sState = slotState(slot)
+    const resolved = resolveInlineSlotSubmission(
+      sState,
+      { ...slot, required: effectiveRequired },
+      slotContext(slot),
+      {
+        allowEmpty: saveAsDraft.value,
+      },
+    )
+    if (resolved.kind === 'error') {
+      await failOnTab(isAdvancedSlot(slot) ? 'advanced' : 'general', t(resolved.message))
+      return
+    }
+    if (resolved.kind === 'inline') {
+      inlineCredentials[slot.alias] = resolved.data
+      if (slot.alias === 'primary') primaryResolvedKind = resolved.credentialKind
+      continue
+    }
+    if (resolved.kind === 'keep-saved') {
+      bindings[slot.alias] = resolved.credentialRef
+      if (slot.alias === 'primary') primaryResolvedKind = resolved.savedKind
+      continue
+    }
+    if (resolved.kind === 'empty') {
+      continue
+    }
     const reference = credentialRefs[slot.alias]
     if (!reference) {
-      if (slot.required && !saveAsDraft.value && !props.editing) {
-        await failOnTab('general', t('Bind every required credential slot or save a draft.'))
+      if (
+        effectiveRequired &&
+        ((!saveAsDraft.value && !props.editing) || Boolean(sState.savedInlineRef))
+      ) {
+        await failOnTab(
+          isAdvancedSlot(slot) ? 'advanced' : 'general',
+          t('Bind every required credential slot or save a draft.'),
+        )
         return
       }
       continue
@@ -972,10 +1459,11 @@ async function submit(asDraft = false) {
       )
       return
     }
-    const credential = credentials.value.find((c) => c.id === credentialRefs.primary)
-    if (credential?.kind === 'password') config.authentication = 'password'
-    if (credential?.kind === 'keypair') config.authentication = 'private_key'
-    if (credential?.kind === 'certificate' || credential?.kind === 'ssh_ca')
+    const effectiveKind =
+      primaryResolvedKind ?? credentials.value.find((c) => c.id === credentialRefs.primary)?.kind
+    if (effectiveKind === 'password') config.authentication = 'password'
+    if (effectiveKind === 'keypair') config.authentication = 'private_key'
+    if (effectiveKind === 'certificate' || effectiveKind === 'ssh_ca')
       config.authentication = 'certificate'
   } else {
     for (const { name: fieldName, field } of connectionFields.value) {
@@ -1011,12 +1499,20 @@ async function submit(asDraft = false) {
     ) {
       phase = 'discovery'
       discoveringHostKey.value = true
+      const existingAppId = (persisted.value || props.editing)?.id
+      const savedRouteBindings = routeBindings()
       const discovered = await api.discoverApplicationSshHostKey(slug, {
         host: String(config.host),
         port: Number(config.port),
         ...(routeMode.value !== 'direct' && {
+          ...(existingAppId && Object.keys(savedRouteBindings).length
+            ? { application_id: existingAppId }
+            : {}),
           route: JSON.parse(String(config.route)),
-          credential_bindings: routeBindings(),
+          credential_bindings: savedRouteBindings,
+          ...(Object.keys(routeInlineCredentials).length
+            ? { inline_credentials: routeInlineCredentials }
+            : {}),
           host_key_sha256: manualHostKey.value || undefined,
         }),
       })
@@ -1029,8 +1525,11 @@ async function submit(asDraft = false) {
       // Pin this result before retrying a failed save. A later connection may
       // only use this identity until the administrator edits the endpoint/pin.
       if (discovered.route && routeMode.value !== 'direct') {
-        route.value = discovered.route
-        config.route = JSON.stringify(discovered.route)
+        for (const [index, discoveredHop] of discovered.route.jump_hosts.entries()) {
+          const hop = route.value.jump_hosts[index]
+          if (hop) hop.host_key_sha256 = discoveredHop.host_key_sha256
+        }
+        config.route = buildConfig().route
       }
       draft.host_key_sha256 = fingerprint
       config.host_key_sha256 = fingerprint
@@ -1038,12 +1537,14 @@ async function submit(asDraft = false) {
     }
     phase = 'save'
     const editing = persisted.value || props.editing
+    const hasInlinePayload = Object.keys(inlineCredentials).length > 0
     let saved: ApplicationDetail
     if (editing) {
       saved = await api.updateApplication(slug, editing.id, {
         name: name.value.trim(),
         config,
         credential_bindings: bindings,
+        ...(hasInlinePayload ? { inline_credentials: inlineCredentials } : {}),
         policy,
         expected_config_version: editing.config_version,
       })
@@ -1053,12 +1554,14 @@ async function submit(asDraft = false) {
         type_id: selected.type_id,
         config,
         credential_bindings: bindings,
+        ...(hasInlinePayload ? { inline_credentials: inlineCredentials } : {}),
         policy,
         save_as_draft: saveAsDraft.value,
       })
     }
     if (version !== formGeneration) return
     persisted.value = saved
+    if (saved.credential_bindings) syncSavedInlineBindings(saved)
     const outcome: ApplicationSaveOutcome = saveAsDraft.value ? 'draft' : 'connected'
     savedOutcome.value = saveAsDraft.value ? 'draft' : 'check-failed'
     if (
@@ -1137,7 +1640,7 @@ async function submit(asDraft = false) {
         @click="activeTab = tab.id"
       >
         <span>{{ tab.label }}</span>
-        <span v-if="tab.summary" class="form-tab-summary">{{ tab.summary }}</span>
+        <span v-if="tab.summary" class="form-tab-summary">· {{ tab.summary }}</span>
         <span
           v-else-if="errorTab === tab.id"
           class="form-tab-dot form-tab-dot--danger"
@@ -1215,48 +1718,30 @@ async function submit(asDraft = false) {
         </BaseFeedback>
 
         <div v-if="connectionSlots.length" class="grid min-w-0 gap-3">
-          <BaseSkeleton v-if="credentialsLoading" :lines="2" :label="t('Loading credentials')" />
-          <BaseSelect
+          <InlineCredentialField
             v-for="slot in connectionSlots"
-            v-else
             :key="slot.alias"
-            :model-value="credentialRefs[slot.alias] ?? ''"
-            :label="t(slot.display_name || slot.alias)"
-            :hint="
-              fieldHint(slot.description) ||
-              (!slotOptions(slot).length && !credentialsError
-                ? t('No matching credentials in this scope.')
-                : undefined)
+            :model-value="slotState(slot)"
+            :workspace-slug="workspace.slug"
+            :slot-def="slot"
+            :context="slotContext(slot)"
+            :credentials="credentials"
+            :credentials-loading="credentialsLoading"
+            :credentials-error="Boolean(credentialsError)"
+            :reusable-id="credentialRefs[slot.alias] ?? ''"
+            :suggested-name="
+              suggestPromotedCredentialName({
+                applicationName: name,
+                host: routeTarget?.host,
+                username: isSsh ? String(draft.user ?? '') : slotState(slot).username,
+              })
             "
-            :options="slotOptions(slot)"
-            searchable
-            :required="slot.required && !saveAsDraft"
-            @update:model-value="credentialRefs[slot.alias] = $event"
-          >
-            <template #empty="{ close }">
-              <BaseButton
-                size="sm"
-                variant="ghost"
-                @click="
-                  () => {
-                    close()
-                    createCredential(slot)
-                  }
-                "
-              >
-                {{ t('New credential') }}
-              </BaseButton>
-            </template>
-            <template #label-action>
-              <button
-                type="button"
-                class="text-xs font-medium text-accent hover:underline"
-                @click="createCredential(slot)"
-              >
-                {{ t('New credential') }}
-              </button>
-            </template>
-          </BaseSelect>
+            :required="isSlotRequired(slot) && !saveAsDraft"
+            @update:model-value="inlineSlots[slot.alias] = $event"
+            @update:reusable-id="credentialRefs[slot.alias] = $event"
+            @new-credential="createCredential(slot)"
+            @promoted="rememberPromotedCredentials([$event])"
+          />
         </div>
 
         <p v-if="credentialNotice" role="status" class="text-xs text-ok">
@@ -1302,8 +1787,20 @@ async function submit(asDraft = false) {
         <ConnectionRouteEditor
           v-if="routeMode === 'proxy'"
           v-model="route"
+          :workspace-slug="workspace.slug"
+          :application-name="name"
           :credentials="credentials"
+          :credentials-loading="credentialsLoading"
+          :credentials-error="Boolean(credentialsError)"
+          :proxy-slot="proxySlotDef"
+          :proxy-ca-slot="proxyCaSlotDef"
+          :proxy-inline-state="proxySlotDef ? proxySlotState(proxySlotDef) : undefined"
+          :proxy-ca-inline-state="proxyCaSlotDef ? proxySlotState(proxyCaSlotDef) : undefined"
           proxy-selected
+          @update:proxy-inline-state="inlineSlots.route_proxy = $event"
+          @update:proxy-ca-inline-state="inlineSlots.route_proxy_ca = $event"
+          @new-credential="createCredential($event)"
+          @promoted="rememberPromotedCredentials([$event])"
         />
 
         <div v-else-if="routeMode === 'chain'" class="grid gap-4">
@@ -1315,12 +1812,25 @@ async function submit(asDraft = false) {
             :credentials="credentials"
             :target="routeTarget"
             :replaces-route="!!route.proxy || route.jump_hosts.length > 0"
-            @apply="route = $event"
+            @apply="applyReusedSshRoute"
+            @promoted="rememberPromotedCredentials"
           />
           <ConnectionRouteEditor
             v-if="route.proxy || route.jump_hosts.length"
             v-model="route"
+            :workspace-slug="workspace.slug"
+            :application-name="name"
             :credentials="credentials"
+            :credentials-loading="credentialsLoading"
+            :credentials-error="Boolean(credentialsError)"
+            :proxy-slot="proxySlotDef"
+            :proxy-ca-slot="proxyCaSlotDef"
+            :proxy-inline-state="proxySlotDef ? proxySlotState(proxySlotDef) : undefined"
+            :proxy-ca-inline-state="proxyCaSlotDef ? proxySlotState(proxyCaSlotDef) : undefined"
+            @update:proxy-inline-state="inlineSlots.route_proxy = $event"
+            @update:proxy-ca-inline-state="inlineSlots.route_proxy_ca = $event"
+            @new-credential="createCredential($event)"
+            @promoted="rememberPromotedCredentials([$event])"
           />
           <div
             v-for="(hop, index) in route.jump_hosts"
@@ -1358,35 +1868,32 @@ async function submit(asDraft = false) {
                 :hint="isSsh ? t('Leave blank to record on first save.') : undefined"
                 placeholder="SHA256:…"
               />
-              <BaseSelect
-                v-model="hop.authentication"
-                :label="t('Authentication')"
-                :options="[
-                  { value: 'password', label: t('Password') },
-                  { value: 'private_key', label: t('Private key') },
-                  { value: 'certificate', label: t('Certificate') },
-                ]"
-              />
-              <BaseSelect
-                v-model="hop.credential_ref"
-                :label="t('Credential')"
-                :options="
-                  credentials
-                    .filter((credential) =>
-                      hop.authentication === 'private_key'
-                        ? credential.kind === 'keypair'
-                        : hop.authentication === 'certificate'
-                          ? credential.kind === 'certificate' || credential.kind === 'ssh_ca'
-                          : credential.kind === hop.authentication,
-                    )
-                    .map((credential) => ({
-                      value: `cred_${credential.id}`,
-                      label: credential.name,
-                      disabled: !credential.enabled,
-                    }))
-                "
-              />
             </div>
+            <InlineCredentialField
+              :model-value="jumpSlotState(hop, index)"
+              :workspace-slug="workspace.slug"
+              :slot-def="jumpSlotDef(index)"
+              :context="jumpContext(hop)"
+              :credentials="credentials"
+              :credentials-loading="credentialsLoading"
+              :credentials-error="Boolean(credentialsError)"
+              :reusable-id="hop.credential_ref.replace(/^cred_/, '')"
+              :reusable-authentication="hop.authentication"
+              :suggested-name="
+                suggestPromotedCredentialName({
+                  applicationName: name,
+                  host: hop.endpoint.host,
+                  username: hop.user,
+                  jumpIndex: index,
+                })
+              "
+              :required="!saveAsDraft"
+              @update:model-value="jumpInlineSlots[jumpKey(hop)] = $event"
+              @update:reusable-id="hop.credential_ref = $event ? `cred_${$event}` : ''"
+              @update:reusable-authentication="hop.authentication = $event"
+              @new-credential="createCredential(jumpSlotDef(index), index)"
+              @promoted="rememberPromotedCredentials([$event])"
+            />
           </div>
           <BaseButton
             type="button"
@@ -1576,7 +2083,11 @@ async function submit(asDraft = false) {
           type="submit"
           :form="formId"
           :loading="busy && !saveAsDraft"
-          :disabled="busy || (credentialsLoading && !!connectionSlots.length)"
+          :disabled="
+            busy ||
+            (credentialsLoading &&
+              connectionSlots.some((slot) => slotState(slot).mode === 'reusable'))
+          "
         >
           {{ t(submitLabel) }}
         </BaseButton>
@@ -1614,8 +2125,23 @@ async function submit(asDraft = false) {
     v-model="credentialEditorOpen"
     :slug="workspace.slug"
     :accepted-kinds="(credentialSlot?.accepted_kinds as CredentialKind[]) ?? []"
-    :initial-name="name.trim() ? t('{name} login', { name: name.trim() }) : ''"
-    :initial-username="String(draft.user ?? draft.username ?? '')"
+    :initial-name="
+      credentialJumpIndex !== null
+        ? suggestPromotedCredentialName({
+            applicationName: name,
+            host: route.jump_hosts[credentialJumpIndex]?.endpoint.host,
+            username: route.jump_hosts[credentialJumpIndex]?.user,
+            jumpIndex: credentialJumpIndex,
+          })
+        : name.trim()
+          ? t('{name} login', { name: name.trim() })
+          : ''
+    "
+    :initial-username="
+      credentialJumpIndex !== null
+        ? String(route.jump_hosts[credentialJumpIndex]?.user ?? '')
+        : String(draft.user ?? draft.username ?? '')
+    "
     submit-label="Create and select"
     @saved="bindCreatedCredential"
   />

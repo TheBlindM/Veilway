@@ -38,6 +38,11 @@ const hint = (name: string, field: ApplicationFieldSchema) => {
   if (name === 'tls') return undefined
   return field.description ? t(field.description) : undefined
 }
+const placeholder = (name: string, field: ApplicationFieldSchema) => {
+  if (field['x-veilway-placeholder']) return t(field['x-veilway-placeholder'])
+  if (name === 'port' && typeof field.default === 'number') return String(field.default)
+  return undefined
+}
 const authLabels: Record<string, string> = {
   none: 'No authentication',
   bearer: 'Bearer',
@@ -101,7 +106,7 @@ function isFullWidth(name: string, field: ApplicationFieldSchema) {
         :min="field.minimum"
         :max="field.maximum"
         :step="field.type === 'number' ? 'any' : undefined"
-        :placeholder="field['x-veilway-placeholder']"
+        :placeholder="placeholder(name, field)"
         :required="requiredFields.has(name)"
         @update:model-value="emit('field', name, String($event ?? ''))"
       />
@@ -114,7 +119,7 @@ function isFullWidth(name: string, field: ApplicationFieldSchema) {
         :model-value="String(draft.host ?? '')"
         :label="label('host', hostPortPair.host.field)"
         :hint="hint('host', hostPortPair.host.field)"
-        :placeholder="hostPortPair.host.field['x-veilway-placeholder']"
+        :placeholder="placeholder('host', hostPortPair.host.field)"
         :required="requiredFields.has('host')"
         @update:model-value="emit('field', 'host', String($event ?? ''))"
       />
@@ -126,12 +131,7 @@ function isFullWidth(name: string, field: ApplicationFieldSchema) {
         type="number"
         :min="hostPortPair.port.field.minimum"
         :max="hostPortPair.port.field.maximum"
-        :placeholder="
-          hostPortPair.port.field['x-veilway-placeholder'] ||
-          (typeof hostPortPair.port.field.default === 'number'
-            ? String(hostPortPair.port.field.default)
-            : undefined)
-        "
+        :placeholder="placeholder('port', hostPortPair.port.field)"
         :required="requiredFields.has('port')"
         @update:model-value="emit('field', 'port', String($event ?? ''))"
       />
@@ -185,12 +185,7 @@ function isFullWidth(name: string, field: ApplicationFieldSchema) {
           :min="field.minimum"
           :max="field.maximum"
           :step="field.type === 'number' ? 'any' : undefined"
-          :placeholder="
-            field['x-veilway-placeholder'] ||
-            (name === 'port' && typeof field.default === 'number'
-              ? String(field.default)
-              : undefined)
-          "
+          :placeholder="placeholder(name, field)"
           :required="requiredFields.has(name)"
           @update:model-value="emit('field', name, String($event ?? ''))"
         />

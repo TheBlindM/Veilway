@@ -2430,3 +2430,246 @@ async fn startup_migration_backfills_missing_personal_scopes_for_legacy_admin_cr
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0].slug, format!("ws-{legacy_user_id}"));
 }
+
+#[tokio::test]
+async fn inline_application_credentials_can_be_created_isolated_promoted_and_cleaned_up_over_http()
+{
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let store = Arc::new(SqliteStore::with_master_key(
+        veilway_persistence::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+        veilway_persistence::MasterKey::from_bytes([77; 32]),
+    ));
+    let agent_auth = veilway_transport::agent_auth::AgentAuth::new(
+        agent_identity::token_service(agent_identity::AUDIENCE),
+        "http://127.0.0.1:8088".into(),
+        30,
+        veilway_domain::DpopReplayPolicy::default(),
+    )
+    .unwrap();
+    let (app, _) = app_with_agent_auth(None, auth, store.clone(), agent_auth).await;
+    let (status, _, cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 201);
+    let cookie = cookie.as_deref();
+    let (_, session, _) = call(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        cookie,
+        None,
+    )
+    .await;
+    let csrf = session["csrf_token"].as_str();
+    let slug = format!("ws-{}", session["user"]["id"].as_str().unwrap());
+    let base = format!("/api/v1/workspaces/{slug}");
+    let pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    // 1. Create an SSH application with inline target password AND inline jump private key.
+    let (status, created, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/applications"),
+        json!({
+            "name": "Prod SSH",
+            "type_id": "ssh-tunnel",
+            "config": {
+                "host": "10.0.0.21",
+                "port": 22,
+                "user": "root",
+                "authentication": "password",
+                "host_key_sha256": pin,
+                "route": serde_json::to_string(&json!({
+                    "proxy": null,
+                    "jump_hosts": [{
+                        "endpoint": { "host": "10.0.0.1", "port": 22 },
+                        "user": "jump",
+                        "authentication": "private_key",
+                        "credential_ref": "",
+                        "host_key_sha256": pin
+                    }]
+                })).unwrap()
+            },
+            "credential_bindings": {},
+            "inline_credentials": {
+                "primary": { "type": "password", "username": "root", "password": "target-inline-password" },
+                "route_jump_0": { "type": "keypair", "private_key": "private-key-canary" }
+            },
+            "policy": { "enabled": true, "max_duration_seconds": 30 }
+        }),
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let app_id = created["id"].as_str().unwrap();
+    let primary_ref = created["credential_bindings"]["primary"]["credential_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let jump_ref = created["credential_bindings"]["route_jump_0"]["credential_ref"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(created["credential_bindings"]["primary"]["inline"], true);
+    assert_eq!(
+        created["credential_bindings"]["route_jump_0"]["inline"],
+        true
+    );
+    let saved_route: Value =
+        serde_json::from_str(created["config"]["route"].as_str().unwrap()).unwrap();
+    assert_eq!(saved_route["jump_hosts"][0]["credential_ref"], jump_ref);
+
+    // 2. Global credential directory remains completely clean; direct GET on inline ID returns 404.
+    let (status, list, _) = call(
+        &app,
+        "GET",
+        &format!("{base}/credentials"),
+        Value::Null,
+        cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(list, json!([]));
+
+    let primary_id = primary_ref.strip_prefix("cred_").unwrap();
+    let jump_id = jump_ref.strip_prefix("cred_").unwrap();
+    let (status, _, _) = call(
+        &app,
+        "GET",
+        &format!("{base}/credentials/{primary_id}"),
+        Value::Null,
+        cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // 3. Another application cannot bind `primary_ref` while it is still inline.
+    let (status, rejected, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/applications"),
+        json!({
+            "name": "Second SSH",
+            "type_id": "ssh-tunnel",
+            "config": {
+                "host": "10.0.0.22",
+                "port": 22,
+                "user": "root",
+                "authentication": "password",
+                "host_key_sha256": pin
+            },
+            "credential_bindings": { "primary": primary_ref },
+            "policy": { "enabled": true, "max_duration_seconds": 30 }
+        }),
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 400, "{rejected}");
+
+    // 4. Promote `primary_id` in place without re-sending secret material.
+    let (status, promoted, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/credentials/{primary_id}/promote"),
+        json!({ "name": "Prod Root Password" }),
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 200, "{promoted}");
+    assert_eq!(promoted["name"], "Prod Root Password");
+    assert_eq!(promoted["referenced_count"], 1);
+
+    let (_, list_after, _) = call(
+        &app,
+        "GET",
+        &format!("{base}/credentials"),
+        Value::Null,
+        cookie,
+        None,
+    )
+    .await;
+    assert_eq!(list_after.as_array().unwrap().len(), 1);
+
+    let (_, detail_after, _) = call(
+        &app,
+        "GET",
+        &format!("{base}/applications/{app_id}"),
+        Value::Null,
+        cookie,
+        None,
+    )
+    .await;
+    assert!(detail_after["credential_bindings"]["primary"]["inline"].is_null());
+    assert_eq!(
+        detail_after["credential_bindings"]["route_jump_0"]["inline"],
+        true
+    );
+
+    // Second SSH application can now reuse the promoted credential.
+    let (status, second_created, _) = call(
+        &app,
+        "POST",
+        &format!("{base}/applications"),
+        json!({
+            "name": "Second SSH",
+            "type_id": "ssh-tunnel",
+            "config": {
+                "host": "10.0.0.22",
+                "port": 22,
+                "user": "root",
+                "authentication": "password",
+                "host_key_sha256": pin
+            },
+            "credential_bindings": { "primary": primary_ref },
+            "policy": { "enabled": true, "max_duration_seconds": 30 }
+        }),
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 201, "{second_created}");
+
+    // 5. Deleting the first application deletes its remaining inline jump credential,
+    //    while keeping the promoted credential alive for Second SSH.
+    let (status, _, _) = call(
+        &app,
+        "DELETE",
+        &format!("{base}/applications/{app_id}"),
+        Value::Null,
+        cookie,
+        csrf,
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    let ws = store.get_workspace_by_slug(&slug).await.unwrap();
+    assert!(
+        store
+            .get_credential_summary(ws.id, jump_id.parse().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_credential_summary(ws.id, primary_id.parse().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

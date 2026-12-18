@@ -241,11 +241,84 @@ pub struct SshHostKeyRequest {
     host: String,
     port: u16,
     #[serde(default)]
+    application_id: Option<ConnectorId>,
+    #[serde(default)]
     route: ConnectionRoute,
     #[serde(default)]
     credential_bindings: BTreeMap<String, String>,
     #[serde(default)]
+    inline_credentials: BTreeMap<String, CredentialData>,
+    #[serde(default)]
     host_key_sha256: Option<String>,
+}
+
+fn valid_ssh_jump_kind(auth: SshAuthentication, kind: CredentialKind) -> bool {
+    match auth {
+        SshAuthentication::Password => kind == CredentialKind::Password,
+        SshAuthentication::PrivateKey => kind == CredentialKind::Keypair,
+        SshAuthentication::Certificate => {
+            matches!(kind, CredentialKind::Certificate | CredentialKind::SshCa)
+        }
+    }
+}
+
+fn sync_route_credential_refs(
+    route: &mut ConnectionRoute,
+    generated_refs: &BTreeMap<String, String>,
+) -> Result<(), DomainError> {
+    for (alias, cred_ref) in generated_refs {
+        if let Some(index_str) = alias.strip_prefix("route_jump_") {
+            let index: usize = index_str
+                .parse()
+                .map_err(|_| DomainError::validation("Invalid route credential slot"))?;
+            let hop = route.jump_hosts.get_mut(index).ok_or_else(|| {
+                DomainError::validation(
+                    "Inline jump credential does not match a configured SSH jump",
+                )
+            })?;
+            hop.credential_ref = cred_ref.clone();
+        } else if alias == "route_proxy" {
+            let proxy = route.proxy.as_mut().ok_or_else(|| {
+                DomainError::validation("Inline proxy credential requires a configured proxy")
+            })?;
+            proxy.credential_ref = Some(cred_ref.clone());
+        } else if alias == "route_proxy_ca" {
+            let proxy = route.proxy.as_mut().ok_or_else(|| {
+                DomainError::validation("Inline proxy CA credential requires a configured proxy")
+            })?;
+            proxy.tls_ca_ref = Some(cred_ref.clone());
+        }
+    }
+    Ok(())
+}
+
+fn sync_config_route_refs(
+    config: &mut serde_json::Value,
+    generated_refs: &BTreeMap<String, String>,
+) -> Result<(), DomainError> {
+    if !generated_refs
+        .keys()
+        .any(|alias| alias.starts_with("route_"))
+    {
+        return Ok(());
+    }
+    let Some(raw_route) = config
+        .get("route")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Err(DomainError::validation(
+            "Inline route credentials require a configured connection route",
+        ));
+    };
+    let mut route: ConnectionRoute = serde_json::from_str(raw_route)
+        .map_err(|_| DomainError::validation("Invalid connection route"))?;
+    sync_route_credential_refs(&mut route, generated_refs)?;
+    let encoded = serde_json::to_string(&route).map_err(|_| DomainError::internal())?;
+    if let Some(obj) = config.as_object_mut() {
+        obj.insert("route".to_string(), serde_json::Value::String(encoded));
+    }
+    Ok(())
 }
 
 /// Administrator-only discovery through the same controlled route as runtime.
@@ -282,9 +355,53 @@ pub async fn discover_ssh_host_key(
         port: body.port,
     };
     endpoint.validate().map_err(fail)?;
-    let route = native_routing::bind_route(body.route, &body.credential_bindings).map_err(fail)?;
-    route.validate_for_discovery().map_err(fail)?;
     let definition = native_connection::declaration_for("ssh-tunnel").expect("built-in SSH");
+    let mut effective_bindings = body.credential_bindings.clone();
+    let mut effective_route = body.route;
+    let mut ephemeral_secrets = BTreeMap::new();
+    let mut ephemeral_refs = BTreeMap::new();
+    let mut ephemeral_kinds = BTreeMap::new();
+    for (alias, data) in body.inline_credentials {
+        if body.credential_bindings.contains_key(&alias) {
+            return Err(fail(DomainError::validation(
+                "Route credential slot cannot specify both a credential binding and inline material",
+            )));
+        }
+        let slot = definition
+            .credential_slots
+            .iter()
+            .find(|slot| slot.alias == alias && alias.starts_with("route_"))
+            .ok_or_else(|| fail(DomainError::validation("Invalid route credential slot")))?;
+        data.validate().map_err(fail)?;
+        let kind = data.kind();
+        if !slot.accepted_kinds.contains(&kind) {
+            return Err(fail(DomainError::validation(
+                "Route credential type does not match its role",
+            )));
+        }
+        let ephemeral_id = CredentialId::new();
+        let ephemeral_ref = format!("cred_{ephemeral_id}");
+        effective_bindings.insert(alias.clone(), ephemeral_ref.clone());
+        ephemeral_refs.insert(alias.clone(), ephemeral_ref);
+        ephemeral_kinds.insert(alias, kind);
+        ephemeral_secrets.insert(ephemeral_id, data);
+    }
+    sync_route_credential_refs(&mut effective_route, &ephemeral_refs).map_err(fail)?;
+    let route = native_routing::bind_route(effective_route, &effective_bindings).map_err(fail)?;
+    route.validate_for_discovery().map_err(fail)?;
+    for (alias, kind) in &ephemeral_kinds {
+        if let Some(hop) = route
+            .jump_hosts
+            .iter()
+            .enumerate()
+            .find_map(|(index, hop)| (alias == &format!("route_jump_{index}")).then_some(hop))
+            && !valid_ssh_jump_kind(hop.authentication, *kind)
+        {
+            return Err(fail(DomainError::validation(
+                "SSH jump credential does not match authentication method",
+            )));
+        }
+    }
     for (alias, reference) in &body.credential_bindings {
         let slot = definition
             .credential_slots
@@ -310,6 +427,13 @@ pub async fn discover_ssh_host_key(
                     "Route credential is unavailable in this scope",
                 ))
             })?;
+        if let Some(bound_app) = credential.bound_application_id
+            && Some(bound_app) != body.application_id
+        {
+            return Err(fail(DomainError::validation(
+                "Route credential belongs to another application",
+            )));
+        }
         if !credential.enabled {
             return Err(fail(DomainError::credential_disabled()));
         }
@@ -323,20 +447,11 @@ pub async fn discover_ssh_host_key(
             .iter()
             .enumerate()
             .find_map(|(index, hop)| (alias == &format!("route_jump_{index}")).then_some(hop))
+            && !valid_ssh_jump_kind(hop.authentication, credential.kind)
         {
-            let valid_kind = match hop.authentication {
-                SshAuthentication::Password => credential.kind == CredentialKind::Password,
-                SshAuthentication::PrivateKey => credential.kind == CredentialKind::Keypair,
-                SshAuthentication::Certificate => matches!(
-                    credential.kind,
-                    CredentialKind::Certificate | CredentialKind::SshCa
-                ),
-            };
-            if !valid_kind {
-                return Err(fail(DomainError::validation(
-                    "SSH jump credential does not match authentication method",
-                )));
-            }
+            return Err(fail(DomainError::validation(
+                "SSH jump credential does not match authentication method",
+            )));
         }
     }
     let credential_versions = state
@@ -344,8 +459,8 @@ pub async fn discover_ssh_host_key(
         .credential_binding_versions(workspace.id, &body.credential_bindings)
         .await
         .map_err(fail)?;
-    let (fingerprint, route) = tokio::time::timeout(Duration::from_secs(30), async {
-        native_routing::dialer(&state, workspace.id)
+    let (fingerprint, mut route) = tokio::time::timeout(Duration::from_secs(30), async {
+        native_routing::dialer_with_ephemeral(&state, workspace.id, ephemeral_secrets)
             .await?
             .discover_ssh_route(&endpoint, &route, body.host_key_sha256.as_deref())
             .await
@@ -361,6 +476,22 @@ pub async fn discover_ssh_host_key(
         )
     })?
     .map_err(fail)?;
+    for alias in ephemeral_refs.keys() {
+        if let Some(index_str) = alias.strip_prefix("route_jump_")
+            && let Ok(index) = index_str.parse::<usize>()
+            && let Some(hop) = route.jump_hosts.get_mut(index)
+        {
+            hop.credential_ref.clear();
+        } else if alias == "route_proxy"
+            && let Some(proxy) = route.proxy.as_mut()
+        {
+            proxy.credential_ref = None;
+        } else if alias == "route_proxy_ca"
+            && let Some(proxy) = route.proxy.as_mut()
+        {
+            proxy.tls_ca_ref = None;
+        }
+    }
     if state
         .store
         .credential_binding_versions(workspace.id, &body.credential_bindings)
@@ -385,6 +516,8 @@ pub struct CreateApplicationRequest {
     #[serde(default)]
     pub credential_bindings: BTreeMap<String, String>,
     #[serde(default)]
+    pub inline_credentials: BTreeMap<String, CredentialData>,
+    #[serde(default)]
     pub network_bindings: BTreeMap<String, veilway_domain::NetworkBinding>,
     #[serde(default)]
     pub policy: Option<ApplicationPolicy>,
@@ -392,6 +525,54 @@ pub struct CreateApplicationRequest {
     /// checked until they are bound.
     #[serde(default)]
     pub save_as_draft: bool,
+}
+
+struct PreparedInlineCredentials {
+    records: Vec<(CredentialId, CredentialData)>,
+    kinds: BTreeMap<String, CredentialKind>,
+}
+
+fn prepare_inline_credentials(
+    definition: &ApplicationType,
+    config: &mut serde_json::Value,
+    bindings: &mut BTreeMap<String, String>,
+    explicit_bindings: Option<&BTreeMap<String, String>>,
+    inline_credentials: BTreeMap<String, CredentialData>,
+) -> Result<PreparedInlineCredentials, DomainError> {
+    let mut records = Vec::with_capacity(inline_credentials.len());
+    let mut generated_refs = BTreeMap::new();
+    let mut generated_kinds = BTreeMap::new();
+    for (alias, data) in inline_credentials {
+        if explicit_bindings
+            .and_then(|map| map.get(&alias))
+            .is_some_and(|reference| !reference.trim().is_empty())
+        {
+            return Err(DomainError::validation(
+                "credential slot cannot specify both a credential binding and inline secret material",
+            ));
+        }
+        let slot = definition.credential_slot(&alias).ok_or_else(|| {
+            DomainError::validation("application supplied an unknown credential slot")
+        })?;
+        data.validate()?;
+        let kind = data.kind();
+        if !slot.accepted_kinds.contains(&kind) {
+            return Err(DomainError::validation(
+                "bound credential kind is not accepted by the application slot",
+            ));
+        }
+        let cred_id = CredentialId::new();
+        let cred_ref = format!("cred_{cred_id}");
+        bindings.insert(alias.clone(), cred_ref.clone());
+        generated_refs.insert(alias.clone(), cred_ref);
+        generated_kinds.insert(alias, kind);
+        records.push((cred_id, data));
+    }
+    sync_config_route_refs(config, &generated_refs)?;
+    Ok(PreparedInlineCredentials {
+        records,
+        kinds: generated_kinds,
+    })
 }
 
 pub async fn create_application(
@@ -420,23 +601,42 @@ pub async fn create_application(
     }
     let definition = native_connection::declaration_for(&body.type_id)
         .ok_or_else(|| fail(DomainError::not_found("Unknown application type")))?;
-    let config = if body.config.is_null() {
+    let mut config = if body.config.is_null() {
         serde_json::json!({})
     } else {
         body.config
     };
-    let kinds = credential_kinds(&state, ws.id, &body.credential_bindings).await?;
+    let application_id = ConnectorId::new();
+    let explicit_bindings = body.credential_bindings.clone();
+    let mut merged_bindings = body.credential_bindings;
+    let PreparedInlineCredentials {
+        records: inline_records,
+        mut kinds,
+    } = prepare_inline_credentials(
+        &definition,
+        &mut config,
+        &mut merged_bindings,
+        Some(&explicit_bindings),
+        body.inline_credentials,
+    )
+    .map_err(fail)?;
+    let existing_bindings: BTreeMap<String, String> = merged_bindings
+        .iter()
+        .filter(|(alias, _)| !kinds.contains_key(*alias))
+        .map(|(alias, reference)| (alias.clone(), reference.clone()))
+        .collect();
+    kinds.extend(credential_kinds(&state, ws.id, application_id, &existing_bindings).await?);
     let network = derived_network(&definition, &config)?;
     let now = time::OffsetDateTime::now_utc();
     let application = Application {
-        id: ConnectorId::new(),
+        id: application_id,
         workspace_id: ws.id,
         name: body.name,
         type_id: body.type_id.clone(),
 
         config_schema_version: definition.config_schema_version,
         config,
-        credential_bindings: body.credential_bindings,
+        credential_bindings: merged_bindings,
         network_bindings: network,
         operations: definition
             .operations
@@ -467,7 +667,12 @@ pub async fn create_application(
     let event = management_event(&context, ws.id, "application.created", application.id, "");
     state
         .store
-        .create_application(&application, application.created_by, Some(&event))
+        .create_application_with_inline_credentials(
+            &application,
+            &inline_records,
+            application.created_by,
+            Some(&event),
+        )
         .await
         .map_err(fail)?;
     Ok((
@@ -513,6 +718,8 @@ pub struct UpdateApplicationRequest {
     #[serde(default)]
     pub credential_bindings: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    pub inline_credentials: BTreeMap<String, CredentialData>,
+    #[serde(default)]
     pub network_bindings: Option<BTreeMap<String, veilway_domain::NetworkBinding>>,
     #[serde(default)]
     pub policy: Option<ApplicationPolicy>,
@@ -542,7 +749,8 @@ pub async fn update_application(
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("application not found"), &request_id)
         })?;
-    if let Ok(actor) = context.subject.parse::<UserId>() {
+    let actor = context.subject.parse::<UserId>().ok();
+    if let Some(actor) = actor {
         state
             .store
             .require_workspace_role(ws.id, actor, WorkspaceRole::Editor)
@@ -558,12 +766,24 @@ pub async fn update_application(
     if let Some(config) = body.config {
         updated.config = config;
     }
-    if let Some(bindings) = body.credential_bindings {
-        updated.credential_bindings = bindings;
+    let explicit_bindings = body.credential_bindings;
+    if let Some(bindings) = &explicit_bindings {
+        updated.credential_bindings = bindings.clone();
     }
     if let Some(policy) = body.policy {
         updated.policy = policy;
     }
+    let PreparedInlineCredentials {
+        records: inline_records,
+        mut kinds,
+    } = prepare_inline_credentials(
+        &definition,
+        &mut updated.config,
+        &mut updated.credential_bindings,
+        explicit_bindings.as_ref(),
+        body.inline_credentials,
+    )
+    .map_err(fail)?;
     updated.network_bindings = derived_network(&definition, &updated.config)?;
     if let Some(supplied) = body.network_bindings {
         for (alias, binding) in &supplied {
@@ -579,15 +799,28 @@ pub async fn update_application(
         .iter()
         .map(|operation| operation.id.clone())
         .collect();
-    let kinds =
-        credential_kinds(&state, current.workspace_id, &updated.credential_bindings).await?;
+    let existing_bindings: BTreeMap<String, String> = updated
+        .credential_bindings
+        .iter()
+        .filter(|(alias, _)| !kinds.contains_key(*alias))
+        .map(|(alias, reference)| (alias.clone(), reference.clone()))
+        .collect();
+    kinds.extend(
+        credential_kinds(&state, current.workspace_id, updated.id, &existing_bindings).await?,
+    );
     updated
         .validate_against_type(&definition, &kinds, false)
         .map_err(fail)?;
     let event = management_event(&context, ws.id, "application.updated", updated.id, "");
     let saved = state
         .store
-        .update_application(&updated, body.expected_config_version, Some(&event))
+        .update_application_with_inline_credentials(
+            &updated,
+            &inline_records,
+            actor,
+            body.expected_config_version,
+            Some(&event),
+        )
         .await
         .map_err(fail)?;
     Ok(Json(detail_response(&state, &saved).await?))
@@ -808,18 +1041,21 @@ pub struct ApplicationDetailResponse {
 pub struct CredentialBindingResponse {
     pub credential_ref: String,
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline: bool,
 }
 
 async fn credential_kinds(
     state: &AppState,
     workspace: veilway_domain::WorkspaceId,
+    application_id: ConnectorId,
     bindings: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, veilway_domain::CredentialKind>, ApiError> {
     let mut kinds = BTreeMap::new();
     for (alias, reference) in bindings {
-        let kind = state
+        let (kind, bound_app) = state
             .store
-            .credential_binding_kind(workspace, reference)
+            .credential_binding_meta(workspace, reference)
             .await
             .map_err(|error| ApiError::new(error, ""))?
             .ok_or_else(|| {
@@ -830,6 +1066,14 @@ async fn credential_kinds(
                     "",
                 )
             })?;
+        if let Some(bound_app) = bound_app
+            && bound_app != application_id
+        {
+            return Err(ApiError::new(
+                DomainError::validation("credential binding belongs to another application"),
+                "",
+            ));
+        }
         kinds.insert(alias.clone(), kind);
     }
     Ok(kinds)
@@ -850,16 +1094,21 @@ async fn detail_response(
 ) -> Result<ApplicationDetailResponse, ApiError> {
     let mut credential_bindings = BTreeMap::new();
     for (alias, reference) in &application.credential_bindings {
-        let kind = state
+        let meta = state
             .store
-            .credential_binding_kind(application.workspace_id, reference)
+            .credential_binding_meta(application.workspace_id, reference)
             .await
             .map_err(|error| ApiError::new(error, ""))?;
+        let kind = meta.map(|(kind, _)| kind);
+        let inline = meta
+            .and_then(|(_, bound_app)| bound_app)
+            .is_some_and(|bound_app| bound_app == application.id);
         credential_bindings.insert(
             alias.clone(),
             CredentialBindingResponse {
                 credential_ref: reference.clone(),
                 kind: kind.map(|kind| kind.to_string()),
+                inline,
             },
         );
     }

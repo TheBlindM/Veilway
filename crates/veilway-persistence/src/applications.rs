@@ -273,24 +273,39 @@ async fn ensure_local_bindings_tx(
     tx: &mut Transaction<'_, Any>,
     application: &Application,
 ) -> Result<(), DomainError> {
-    if application.legacy_kind.is_some() {
-        return Ok(());
-    }
+    let mut seen_inline = std::collections::HashSet::new();
     for reference in application.credential_bindings.values() {
-        let clean = reference.strip_prefix("cred_").unwrap_or(reference);
-        let id: CredentialId = clean
-            .parse()
-            .map_err(|_| DomainError::workspace_mismatch())?;
-        let found: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM credentials WHERE workspace_id = $1 AND id = $2",
+        let id: CredentialId = if let Some(clean) = reference.strip_prefix("cred_") {
+            clean
+                .parse()
+                .map_err(|_| DomainError::workspace_mismatch())?
+        } else if application.legacy_kind.is_some() {
+            continue;
+        } else {
+            reference
+                .parse()
+                .map_err(|_| DomainError::workspace_mismatch())?
+        };
+        let bound_app: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
         )
         .bind(application.workspace_id.to_string())
         .bind(id.to_string())
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(db)?;
-        if found != 1 {
+        let Some(bound_app) = bound_app else {
             return Err(DomainError::workspace_mismatch());
+        };
+        if let Some(owner_app) = bound_app {
+            if owner_app != application.id.to_string() {
+                return Err(DomainError::workspace_mismatch());
+            }
+            if !seen_inline.insert(id) {
+                return Err(DomainError::validation(
+                    "inline application credentials cannot be shared across multiple slots",
+                ));
+            }
         }
     }
     Ok(())
@@ -300,8 +315,16 @@ async fn insert_application_tx(
     tx: &mut Transaction<'_, Any>,
     application: &Application,
 ) -> Result<(), DomainError> {
-    application.validate_shape()?;
+    insert_application_row_tx(tx, application).await?;
     ensure_local_bindings_tx(tx, application).await?;
+    insert_application_bindings_tx(tx, application).await
+}
+
+async fn insert_application_row_tx(
+    tx: &mut Transaction<'_, Any>,
+    application: &Application,
+) -> Result<(), DomainError> {
+    application.validate_shape()?;
     sqlx::query(
         "INSERT INTO applications (id, workspace_id, name, type_id, config_schema_version, config, operations, policy, config_version, connection_state, legacy_kind, created_by, created_at, updated_at, owner_user_id)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
@@ -329,6 +352,13 @@ async fn insert_application_tx(
     .execute(&mut **tx)
     .await
     .map_err(db)?;
+    Ok(())
+}
+
+async fn insert_application_bindings_tx(
+    tx: &mut Transaction<'_, Any>,
+    application: &Application,
+) -> Result<(), DomainError> {
     for (alias, reference) in &application.credential_bindings {
         sqlx::query(
             "INSERT INTO application_credential_bindings (application_id, alias, credential_ref) VALUES ($1, $2, $3)",
@@ -1075,6 +1105,17 @@ impl DatabaseStore {
         created_by: Option<UserId>,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<(), DomainError> {
+        self.create_application_with_inline_credentials(application, &[], created_by, audit)
+            .await
+    }
+
+    pub async fn create_application_with_inline_credentials(
+        &self,
+        application: &Application,
+        inline_credentials: &[(CredentialId, CredentialData)],
+        created_by: Option<UserId>,
+        audit: Option<&crate::AdminAuthEvent>,
+    ) -> Result<(), DomainError> {
         let mut application = application.clone();
         if application.owner_user_id.is_none() {
             application.owner_user_id = created_by.or(application.created_by);
@@ -1094,7 +1135,24 @@ impl DatabaseStore {
                 "an application with this name already exists",
             ));
         }
-        insert_application_tx(&mut tx, &application).await?;
+        insert_application_row_tx(&mut tx, &application).await?;
+        let created_by_label = match created_by.or(application.created_by) {
+            Some(user) => format!("user:{user}"),
+            None => "user:bootstrap".to_string(),
+        };
+        for (cred_id, data) in inline_credentials {
+            self.insert_inline_credential_tx(
+                &mut tx,
+                (application.workspace_id, application.id),
+                *cred_id,
+                data,
+                &created_by_label,
+                application.created_at,
+            )
+            .await?;
+        }
+        ensure_local_bindings_tx(&mut tx, &application).await?;
+        insert_application_bindings_tx(&mut tx, &application).await?;
         if let Some(user) = created_by.or(application.created_by) {
             sqlx::query(
                 "INSERT INTO workspace_resource_creators(workspace_id,resource_id,user_id) VALUES($1,$2,$3)",
@@ -1117,6 +1175,24 @@ impl DatabaseStore {
     pub async fn update_application(
         &self,
         application: &Application,
+        expected_config_version: Option<u64>,
+        audit: Option<&crate::AdminAuthEvent>,
+    ) -> Result<Application, DomainError> {
+        self.update_application_with_inline_credentials(
+            application,
+            &[],
+            None,
+            expected_config_version,
+            audit,
+        )
+        .await
+    }
+
+    pub async fn update_application_with_inline_credentials(
+        &self,
+        application: &Application,
+        inline_credentials: &[(CredentialId, CredentialData)],
+        actor: Option<UserId>,
         expected_config_version: Option<u64>,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<Application, DomainError> {
@@ -1165,7 +1241,35 @@ impl DatabaseStore {
                 "an application with this name already exists",
             ));
         }
+        let created_by_label = match actor.or(current.owner_user_id).or(current.created_by) {
+            Some(user) => format!("user:{user}"),
+            None => "user:bootstrap".to_string(),
+        };
+        for (cred_id, data) in inline_credentials {
+            self.insert_inline_credential_tx(
+                &mut tx,
+                (updated.workspace_id, updated.id),
+                *cred_id,
+                data,
+                &created_by_label,
+                updated.updated_at,
+            )
+            .await?;
+        }
         update_application_tx(&mut tx, &updated).await?;
+        sqlx::query(
+            "DELETE FROM credentials
+             WHERE workspace_id = $1
+               AND bound_application_id = $2
+               AND ('cred_' || id) NOT IN (
+                 SELECT credential_ref FROM application_credential_bindings WHERE application_id = $2
+               )",
+        )
+        .bind(updated.workspace_id.to_string())
+        .bind(updated.id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         if let Some(event) = audit {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
@@ -1303,6 +1407,14 @@ impl DatabaseStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        sqlx::query(
+            "DELETE FROM credentials WHERE workspace_id = $1 AND bound_application_id = $2",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         if let Some(kind) = application.legacy_kind.as_deref() {
             let (targets, policies) = match kind {
                 "ssh" => ("ssh_targets", "ssh_application_policies"),
@@ -1360,24 +1472,46 @@ impl DatabaseStore {
         workspace: WorkspaceId,
         reference: &str,
     ) -> Result<Option<CredentialKind>, DomainError> {
+        Ok(self
+            .credential_binding_meta(workspace, reference)
+            .await?
+            .map(|(kind, _)| kind))
+    }
+
+    pub async fn credential_binding_meta(
+        &self,
+        workspace: WorkspaceId,
+        reference: &str,
+    ) -> Result<Option<(CredentialKind, Option<ConnectorId>)>, DomainError> {
         let clean = reference.strip_prefix("cred_").unwrap_or(reference);
         let Ok(id) = clean.parse::<CredentialId>() else {
             return Ok(None);
         };
-        let kind: Option<String> =
-            sqlx::query_scalar("SELECT kind FROM credentials WHERE workspace_id = $1 AND id = $2")
-                .bind(workspace.to_string())
-                .bind(id.to_string())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db)?;
-        Ok(kind.map(|kind| match kind.as_str() {
+        let row = sqlx::query(
+            "SELECT kind, bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let kind: String = row.try_get(0).map_err(db)?;
+        let bound_app: Option<ConnectorId> = row
+            .try_get::<Option<String>, _>(1)
+            .map_err(db)?
+            .map(|value| value.parse().map_err(|_| DomainError::internal()))
+            .transpose()?;
+        let parsed_kind = match kind.as_str() {
             "password" => CredentialKind::Password,
             "keypair" => CredentialKind::Keypair,
             "token" => CredentialKind::Token,
             "ssh_ca" => CredentialKind::SshCa,
             _ => CredentialKind::Certificate,
-        }))
+        };
+        Ok(Some((parsed_kind, bound_app)))
     }
 
     /// Fingerprint encrypted records, never password bytes. Rotation changes

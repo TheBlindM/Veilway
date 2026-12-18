@@ -18,9 +18,15 @@ const inputId = computed(() => props.id || generatedId)
 </script>
 <template>
   <div class="min-w-0" :class="$attrs.class">
-    <label :for="inputId" class="field-label"
-      >{{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span></label
+    <div
+      v-if="label || $slots['label-action']"
+      class="mb-2 flex flex-wrap items-baseline justify-between gap-2"
     >
+      <label v-if="label" :for="inputId" class="field-label !mb-0"
+        >{{ label }}<span v-if="required" class="text-danger" aria-hidden="true"> *</span></label
+      >
+      <slot name="label-action" />
+    </div>
     <textarea
       v-bind="{ ...$attrs, class: undefined }"
       :id="inputId"

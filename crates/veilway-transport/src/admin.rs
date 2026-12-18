@@ -1346,6 +1346,7 @@ pub async fn create_credential(
         .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?
+        .filter(|summary| summary.bound_application_id.is_none())
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
@@ -1395,6 +1396,51 @@ pub async fn list_credentials(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteCredentialRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+pub async fn promote_credential(
+    State(state): State<AppState>,
+    Path((slug, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Extension(context): Extension<veilway_persistence::AdminMutationContext>,
+    Json(body): Json<PromoteCredentialRequest>,
+) -> Result<Json<CredentialSummaryResponse>, ApiError> {
+    let request_id = request_id_from(&headers);
+    let ws = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
+    let cred_id = id.parse::<CredentialId>().map_err(|_| {
+        ApiError::new(
+            DomainError::validation("invalid credential id"),
+            &request_id,
+        )
+    })?;
+    let actor = (context.issuer == "veilway:local")
+        .then(|| context.subject.parse::<UserId>())
+        .transpose()
+        .map_err(|_| ApiError::new(DomainError::internal(), &request_id))?;
+    let name = body.name.trim();
+    let description = body
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary = state
+        .store
+        .promote_credential(ws.id, cred_id, name, description, actor)
+        .await
+        .map_err(|e| ApiError::new(e, &request_id))?;
+    Ok(Json(CredentialSummaryResponse::from(summary)))
+}
+
 pub async fn get_credential(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, String)>,
@@ -1420,6 +1466,7 @@ pub async fn get_credential(
         .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?
+        .filter(|summary| summary.bound_application_id.is_none())
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
@@ -1465,6 +1512,7 @@ pub async fn credential_usage(
         .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?
+        .filter(|summary| summary.bound_application_id.is_none())
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
@@ -1509,6 +1557,7 @@ async fn set_credential_status(
         .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?
+        .filter(|summary| summary.bound_application_id.is_none())
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
@@ -1630,6 +1679,7 @@ pub async fn update_credential(
         .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?
+        .filter(|summary| summary.bound_application_id.is_none())
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
@@ -1718,7 +1768,8 @@ pub async fn reveal_credential(
         .store
         .get_credential_summary(ws.id, cred_id)
         .await
-        .map_err(|e| ApiError::new(e, &request_id))?;
+        .map_err(|e| ApiError::new(e, &request_id))?
+        .filter(|summary| summary.bound_application_id.is_none());
     exists.ok_or_else(|| {
         ApiError::new(DomainError::not_found("credential not found"), &request_id)
     })?;

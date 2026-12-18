@@ -30,7 +30,7 @@ Veilway 让 Codex、Zcode、Claude Code 等 coding agent 使用 MySQL、Redis、
 
 - MySQL、PostgreSQL、Redis、HTTP 和 SSH 通过配对设备上的回环端口接入，使用各协议的原生客户端。应用配置由网关绑定上游目标和凭据。
 - MCP 提供应用发现和现有隧道的打开、列表、关闭。用户在应用和工作空间中管理配置、绑定和使用范围。
-- 访问记录保存会话来源、时间、字节和结果。原生协议流中的 SQL、命令、认证帧和响应正文均不落盘。
+- 访问记录以一等连接会话保存来源、时间、字节和结果，并按独立会话录制密钥加密保存脱敏后的结构化协议活动记录与仅含下行输出的 SSH 交互终端录像（绝不录制客户端上行击键，见 [ADR-0026](docs/adr/0026-connection-session-audit-and-recording.md)）。
 
 网关保持上游凭据，账号可选择个人来源或某个明确的共享来源。
 
@@ -45,7 +45,7 @@ docker build -t veilway:local .
 docker run --rm --name veilway -p 127.0.0.1:8080:8080 -v veilway-data:/data veilway:local
 ```
 
-打开 `http://127.0.0.1:8080` 初始化账号。数据卷保存 SQLite 数据库、主密钥和 Agent 签名密钥。使用相同的数据卷重建容器可继续使用相同的账号和数据。
+打开 `http://127.0.0.1:8080` 初始化账号（生产容器须显式注入 `VEILWAY_MASTER_KEY`；主密钥不落盘到数据卷，见 [ADR-0025](docs/adr/0025-keyring-rotation-and-vault-ssh-ca.md)）。数据卷保存 SQLite 数据库、加密会话录制流和 Agent 签名配置。使用相同的数据卷与主密钥重建容器可继续使用相同的账号和数据。
 
 Veilway 自身持久化只维护 SQLite，PostgreSQL 控制面存储与迁移已退役。作为上游应用的 PostgreSQL 原生代理继续保留。Agent 使用现有应用发现和隧道管理入口，经原生客户端访问服务；不提供 `ssh-exec` 等远程执行 MCP。边界见 [ADR-0023](docs/adr/0023-sqlite-storage-and-proxy-boundary.md)。
 
@@ -90,16 +90,12 @@ issuer、audience 或 DPoP target。下文所有服务启动示例均继承上�
 仅显式 `VEILWAY_DEV_MODE=true`、literal loopback listener 和 URL 才允许开发 HTTP；
 参考 Agent 客户端始终校验 HTTPS 证书。
 
-工作区凭证库支持 password、keypair、token、certificate；在独立 `/credentials` 页面创建、复用、编辑、
-轮换和显式查看。Agent 只有受 Capability 授权的 `credentials.list` / `credentials.create`，
+工作区凭证库支持 password、keypair、token、certificate 与绑定外部 Vault / OpenBao 的动态 `ssh_ca`（[ADR-0025](docs/adr/0025-keyring-rotation-and-vault-ssh-ca.md)）；既可在独立 `/credentials` 页面创建、复用、编辑和轮换，也可在配置单个应用或跳板时直接输入**应用内联凭据**并按需原地提升为可复用凭证（[ADR-0027](docs/adr/0027-inline-application-credentials.md)）。Agent 只有受 Capability 授权的 `credentials.list` / `credentials.create`，
 不能查看、更新或删除已存凭证。应用绑定使用 `cred_<UUID>`；单点轮换在下一次连接生效，
-被目标、跳板、代理、TLS 或应用绑定引用的凭证无法删除。查看操作必须先持久化管理员审计，
-返回值禁止缓存。凭证功能验收见 [工作区凭证验收](docs/56-workspace-credentials-verification.md)。
+被目标、跳板、代理、TLS 或应用绑定引用的可复用凭证无法删除，应用内联凭据随所属应用或槽位替换自动销毁。
 
-生产必须设置稳定的 `VEILWAY_MASTER_KEY`（32 字节，64 位十六进制或 base64）。
-显式本地开发模式可在 `VEILWAY_DATA_DIR` 指定的目录（默认 `.veilway`）自动创建
-`master.key`，Unix 权限为 0600；已有凭证时丢失或错误的主密钥会拒绝启动。备份数据库时
-须同时安全保存原主密钥；替换环境变量不会重新加密已有数据。`--migrate` 不需要主密钥。
+服务启动必须通过环境变量注入稳定的 `VEILWAY_MASTER_KEY`（32 字节，64 位十六进制或 base64，不自动落盘生成 `master.key`），支持通过 `VEILWAY_MASTER_KEY_OLD` 零停机轮换重加密（[ADR-0025](docs/adr/0025-keyring-rotation-and-vault-ssh-ca.md)）；已有凭证时丢失或错误的主密钥会拒绝启动。备份数据库时
+须同时安全保存主密钥。`--migrate` 不需要主密钥。
 
 
 本地账号在 MCP 页面（`/agents`）选择操作系统后复制通用 MCP JSON。配置含公开网关 URL 和账号标识。

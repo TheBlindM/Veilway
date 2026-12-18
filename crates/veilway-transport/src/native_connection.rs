@@ -75,8 +75,26 @@ pub(crate) fn http_declaration() -> ApplicationType {
         ("scheme".into(), json!({"type":"string","enum":["https","http"],"default":"https","title":"Upstream scheme"})),
         ("authentication".into(), json!({"type":"string","enum":["none","bearer","header","query","basic"],"default":"none","title":"HTTP authentication"})),
         ("injection_name".into(), json!({"type":"string","maxLength":128,"title":"Authentication header or query name"})),
-        ("allowed_methods".into(), json!({"type":"string","maxLength":128,"default":"GET","title":"Allowed methods (comma-separated)"})),
-        ("allowed_headers".into(), json!({"type":"string","maxLength":2048,"default":"content-type,accept,range","title":"Allowed request headers (comma-separated)"})),
+        (
+            "allowed_methods".into(),
+            json!({
+                "type": "string",
+                "maxLength": 128,
+                "title": "Allowed methods (comma-separated)",
+                "description": "Leave blank to allow all HTTP methods except CONNECT and TRACE.",
+                "x-veilway-placeholder": "All methods (e.g. GET,POST)"
+            }),
+        ),
+        (
+            "allowed_headers".into(),
+            json!({
+                "type": "string",
+                "maxLength": 2048,
+                "title": "Allowed request headers (comma-separated)",
+                "description": "Leave blank to forward all non-sensitive request headers.",
+                "x-veilway-placeholder": "All non-sensitive headers (e.g. content-type,accept)"
+            }),
+        ),
         ("allowed_path_prefix".into(), json!({"type":"string","minLength":1,"maxLength":2048,"default":"/","title":"Allowed path prefix"})),
         ("max_request_bytes".into(), json!({"type":"integer","minimum":1,"maximum":67108864,"default":8388608,"title":"Maximum request bytes"})),
         ("max_response_bytes".into(), json!({"type":"integer","minimum":1,"maximum":268435456,"default":33554432,"title":"Maximum response bytes"})),
@@ -273,15 +291,8 @@ pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), Dom
         let dialer = native_routing::dialer(state, app.workspace_id).await?;
         if is_http(app) {
             let mut material = state.resolved_application_secrets(app).await?;
-            let method = app.config["allowed_methods"]
-                .as_str()
-                .unwrap_or("GET")
-                .split(',')
-                .next()
-                .unwrap_or("GET")
-                .trim()
-                .parse()
-                .map_err(|_| DomainError::validation("Invalid allowed HTTP method"))?;
+            let method =
+                http::AllowedMethods::parse(app.config["allowed_methods"].as_str())?.probe_method();
             let uri = app.config["allowed_path_prefix"]
                 .as_str()
                 .unwrap_or("/")

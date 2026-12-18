@@ -318,6 +318,8 @@ pub fn validate_credential_name(name: &str) -> Result<(), DomainError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialSummary {
     pub material_owner_id: Option<crate::UserId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_application_id: Option<crate::ConnectorId>,
     pub id: CredentialId,
     pub workspace_id: WorkspaceId,
     pub name: String,

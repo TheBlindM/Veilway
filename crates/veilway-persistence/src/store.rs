@@ -2110,6 +2110,153 @@ impl DatabaseStore {
         Ok(())
     }
 
+    pub(crate) async fn insert_inline_credential_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Any>,
+        owner: (WorkspaceId, veilway_domain::ConnectorId),
+        cred_id: CredentialId,
+        data: &CredentialData,
+        created_by: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        let (workspace_id, application_id) = owner;
+        data.validate()?;
+        let name = format!("inline:{cred_id}");
+        veilway_domain::validate_credential_name(&name)?;
+        let (payload_b64, nonce_b64) =
+            encrypt_credential_envelope(self.keyring()?, workspace_id, cred_id, data)?;
+        let material_owner = if let Some(id) = created_by
+            .strip_prefix("user:")
+            .and_then(|value| value.parse::<veilway_domain::UserId>().ok())
+        {
+            sqlx::query_scalar::<_, String>("SELECT id FROM local_users WHERE id=$1")
+                .bind(id.to_string())
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?
+        } else {
+            None
+        };
+        let ts = fmt_time(&now);
+        sqlx::query(
+            "INSERT INTO credentials (id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at, material_owner_id, enabled, owner_user_id, bound_application_id)
+             VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, 1, $11, $12)",
+        )
+        .bind(cred_id.to_string())
+        .bind(workspace_id.to_string())
+        .bind(name)
+        .bind(data.kind().to_string())
+        .bind(&payload_b64)
+        .bind(&nonce_b64)
+        .bind(created_by)
+        .bind(&ts)
+        .bind(&ts)
+        .bind(material_owner.clone())
+        .bind(material_owner)
+        .bind(application_id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(credential_db_err)?;
+        Ok(())
+    }
+
+    pub async fn promote_credential(
+        &self,
+        workspace_id: WorkspaceId,
+        id: CredentialId,
+        name: &str,
+        description: Option<&str>,
+        actor: Option<UserId>,
+    ) -> Result<CredentialSummary, DomainError> {
+        veilway_domain::validate_credential_name(name)?;
+        if let Some(desc) = description
+            && desc.len() > 256
+        {
+            return Err(DomainError::validation(
+                "credential description must not exceed 256 characters",
+            ));
+        }
+        let mut tx = self.begin_credential_change(workspace_id).await?;
+        let row = sqlx::query(
+            "SELECT material_owner_id, bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| DomainError::not_found("credential not found"))?;
+        let material_owner: Option<String> = row.try_get(0).map_err(db_err)?;
+        let bound_app: Option<String> = row.try_get(1).map_err(db_err)?;
+        if bound_app.is_none() {
+            return Err(DomainError::conflict("credential is already reusable"));
+        }
+        if let Some(user) = actor {
+            let role =
+                crate::workspace_members::member_role_tx(&mut tx, workspace_id, user).await?;
+            if role == veilway_domain::WorkspaceRole::Member {
+                return Err(DomainError::capability_denied(
+                    "Editing permission is required",
+                ));
+            }
+            if role != veilway_domain::WorkspaceRole::Owner
+                && material_owner != Some(user.to_string())
+            {
+                return Err(DomainError::capability_denied(
+                    "The workspace owner must promote this credential",
+                ));
+            }
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM credentials WHERE workspace_id = $1 AND name = $2 AND id != $3",
+        )
+        .bind(workspace_id.to_string())
+        .bind(name)
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(credential_db_err)?;
+        if existing.is_some() {
+            return Err(DomainError::conflict(
+                "credential with this name already exists in this workspace",
+            ));
+        }
+        let now = OffsetDateTime::now_utc();
+        let res = sqlx::query(
+            "UPDATE credentials
+             SET name = $1, description = $2, bound_application_id = NULL, updated_at = $3
+             WHERE workspace_id = $4 AND id = $5 AND bound_application_id IS NOT NULL",
+        )
+        .bind(name)
+        .bind(description)
+        .bind(fmt_time(&now))
+        .bind(workspace_id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(credential_db_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::not_found("credential not found"));
+        }
+        let (subject, issuer) = match actor {
+            Some(actor) => (actor.to_string(), "veilway:local"),
+            None => ("bootstrap".to_string(), "veilway:bootstrap"),
+        };
+        workspace_security_event_tx(
+            &mut tx,
+            workspace_id,
+            &subject,
+            issuer,
+            "credential.promoted",
+            &format!("/api/v1/workspaces/{{slug}}/credentials/{id}/promote"),
+        )
+        .await?;
+        tx.commit().await.map_err(db_err)?;
+        self.get_credential_summary(workspace_id, id)
+            .await?
+            .ok_or_else(DomainError::internal)
+    }
+
     pub async fn list_credentials(
         &self,
         workspace_id: WorkspaceId,
@@ -2117,7 +2264,7 @@ impl DatabaseStore {
         let rows = sqlx::query(
             "SELECT id, workspace_id, name, kind, description, created_by, created_at, updated_at,material_owner_id,enabled
              FROM credentials
-             WHERE workspace_id = $1
+             WHERE workspace_id = $1 AND bound_application_id IS NULL
              ORDER BY created_at DESC",
         )
         .bind(workspace_id.to_string())
@@ -2141,6 +2288,7 @@ impl DatabaseStore {
                     .map_err(db_err)?
                     .map(|id| id.parse().map_err(|_| DomainError::internal()))
                     .transpose()?,
+                bound_application_id: None,
                 id: cred_id,
                 workspace_id,
                 name: r.try_get(2).map_err(db_err)?,
@@ -2162,7 +2310,7 @@ impl DatabaseStore {
         id: CredentialId,
     ) -> Result<Option<CredentialSummary>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, workspace_id, name, kind, description, created_by, created_at, updated_at,material_owner_id,enabled
+            "SELECT id, workspace_id, name, kind, description, created_by, created_at, updated_at,material_owner_id,enabled,bound_application_id
              FROM credentials
              WHERE workspace_id = $1 AND id = $2",
         )
@@ -2184,6 +2332,11 @@ impl DatabaseStore {
         Ok(Some(CredentialSummary {
             material_owner_id: r
                 .try_get::<Option<String>, _>(8)
+                .map_err(db_err)?
+                .map(|id| id.parse().map_err(|_| DomainError::internal()))
+                .transpose()?,
+            bound_application_id: r
+                .try_get::<Option<String>, _>(10)
                 .map_err(db_err)?
                 .map(|id| id.parse().map_err(|_| DomainError::internal()))
                 .transpose()?,
@@ -2273,6 +2426,19 @@ impl DatabaseStore {
     ) -> Result<(), DomainError> {
         cred.validate()?;
         let mut tx = self.begin_credential_change(cred.workspace_id).await?;
+        let bound_app: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(cred.workspace_id.to_string())
+        .bind(cred.id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if bound_app.flatten().is_some() {
+            return Err(DomainError::validation(
+                "inline application credentials must be updated through their application or promoted first",
+            ));
+        }
         if let Some(user) = material_owner {
             let role =
                 crate::workspace_members::member_role_tx(&mut tx, cred.workspace_id, user).await?;
@@ -2414,6 +2580,19 @@ impl DatabaseStore {
         enabled: bool,
     ) -> Result<(), DomainError> {
         let mut tx = self.begin_credential_change(workspace_id).await?;
+        let bound_app: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if bound_app.flatten().is_some() {
+            return Err(DomainError::validation(
+                "inline application credentials must be managed through their application or promoted first",
+            ));
+        }
         // Credential status changes affect every application bound to it, so
         // they belong to the trusted connection-maintenance authority (owner),
         // not to an editor's own-material rule. The legacy bootstrap identity
@@ -2486,6 +2665,19 @@ impl DatabaseStore {
         user: Option<veilway_domain::UserId>,
     ) -> Result<(), DomainError> {
         let mut tx = self.begin_credential_change(workspace_id).await?;
+        let bound_app: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if bound_app.flatten().is_some() {
+            return Err(DomainError::validation(
+                "inline application credentials must be managed through their application or promoted first",
+            ));
+        }
         if let Some(user) = user {
             let role =
                 crate::workspace_members::member_role_tx(&mut tx, workspace_id, user).await?;
@@ -2815,7 +3007,7 @@ async fn validate_local_references(
             .parse()
             .map_err(|_| DomainError::validation("invalid local credential reference"))?;
         let exists: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM credentials WHERE workspace_id = $1 AND id = $2",
+            "SELECT COUNT(*) FROM credentials WHERE workspace_id = $1 AND id = $2 AND bound_application_id IS NULL",
         )
         .bind(workspace_id.to_string())
         .bind(id.to_string())
