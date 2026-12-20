@@ -20,6 +20,9 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 umask 077
+test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$image")" = "https://github.com/TheBlindM/Veilway"
+test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$image")" = "Apache-2.0"
+VEILWAY_MASTER_KEY="$(openssl rand -hex 32)" docker compose -f "$repository/compose.yaml" config >/dev/null
 printf 'VEILWAY_ADMIN_AUTH_MODE=local\n' > "$scratch/server.env"
 printf 'VEILWAY_DATABASE_URL=sqlite:///data/control.db\n' >> "$scratch/server.env"
 printf 'VEILWAY_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" >> "$scratch/server.env"
@@ -111,6 +114,8 @@ for pass in 1 2; do
     grep -q '"username":"smoke_owner"' "$scratch/owner.json"
     docker exec "$container_id" curl --fail --silent http://127.0.0.1:8080/api/v1/auth/config \
         | grep -q '"needs_setup":false'
+    docker exec "$container_id" curl --fail --silent http://127.0.0.1:8080/api/v1/agent-runtime/settings \
+        | grep -q '"runtime_version":"0.1.0"'
     docker exec "$container_id" sh -c 'test ! -e /data/master.key && sha256sum /data/agent-identity/private.pem' \
         > "$scratch/keys-$pass"
     docker stop --time 10 "$container_id" >/dev/null

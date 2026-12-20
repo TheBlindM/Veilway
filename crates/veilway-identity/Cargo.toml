@@ -4,6 +4,7 @@ description = "Administrator OIDC and offline Agent JWT/DPoP identity verificati
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 veilway-domain.workspace = true

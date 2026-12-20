@@ -15,6 +15,7 @@ pub mod application_groups;
 pub mod application_shares;
 pub mod applications;
 pub mod auth;
+pub mod configuration_events;
 mod connection_audit;
 mod connection_budget;
 mod connection_lifecycle;
@@ -28,7 +29,6 @@ mod native_connection;
 mod native_routing;
 pub mod secret_backends;
 mod shutdown;
-pub mod ssh_console;
 pub mod state;
 pub mod totp;
 pub mod user_management;
@@ -130,7 +130,7 @@ pub fn build_router_with_shutdown(
         )
         .route(
             "/workspaces/{slug}/configuration-events",
-            get(ssh_console::activity),
+            get(configuration_events::activity),
         )
         .route(
             "/application-types",

@@ -48,7 +48,7 @@ new-api 的安全设置页给出了清晰的产品形态：密码管理、Passke
 
 ### 1. 范围与身份模式
 
-- 页面和 API 只对 `AdminAuth::Local` 生效。OIDC 与 bootstrap 会话显示“由身份提供商管理”或“静态启动令牌”，不提供密码、Passkey、两步验证和删除操作。
+- 页面和 API 只对 `AdminAuth::Local` 生效。OIDC 会话显示“由身份提供商管理”，不提供本地密码、Passkey、两步验证和删除操作（历史 `bootstrap` 模式已随 [ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md) 退役）。
 - 所有接口位于 `/api/v1/account/...`，由现有管理员 Guard 保护；Guard 为本地用户注入 `HumanActor(UserId)`，接口不接受调用方传入的用户 ID。
 - 密码登录接口 `/api/v1/auth/sign-in` 增加可选 `totp_code`；Passkey 登录使用独立的匿名端点。
 
@@ -104,7 +104,7 @@ new-api 的安全设置页给出了清晰的产品形态：密码管理、Passke
 
 ### 7. 持久化
 
-迁移 `veilway-persistence/migrations/0037_account_security.sql` 与 `migrations-postgres/0027_account_security.sql`：
+迁移 `veilway-persistence/migrations/0037_account_security.sql`（历史 PostgreSQL 控制面迁移已随 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md) 与 [ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md) 退役）：
 
 | 表 | 内容 |
 | --- | --- |
@@ -123,7 +123,7 @@ new-api 的安全设置页给出了清晰的产品形态：密码管理、Passke
 - 2FA 启用流程：密码 → 扫描二维码/复制设置密钥 → 输入六位码 → 一次性展示恢复代码。二维码由前端 `uqr` 从服务端返回的 `otpauth://` URI 渲染，服务端不生成图片。
 - 恢复代码和设置密钥只展示一次；关闭后无法再次查看，只能重新生成。
 - 删除弹窗要求输入用户名、当前密码，启用 2FA 时再输入验证码；存在阻断原因时主按钮禁用。
-- 所有操作显示可本地化的成功/失败信息；OIDC/bootstrap 显示对应说明。
+- 所有操作显示可本地化的成功/失败信息；OIDC 会话显示对应说明。
 
 ## API Summary
 

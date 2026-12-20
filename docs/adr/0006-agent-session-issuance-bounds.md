@@ -1,8 +1,8 @@
 # ADR-0006：Agent Session 的 audience、入口 scope 与签发上限
 
-> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+> 修订说明：本记录中早期本地 opaque session 令牌、`Client key` 签发上限、`bootstrap` 管理身份与 `/session-policy` 接口已分别由 [ADR-0007](0007-agent-jwt-dpop.md)（RS256 JWT + ES256 DPoP）、[ADR-0021](0021-account-bound-agent-access.md)（账号级设备登记）及 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md)（开源 `v0.1.0` 边界收束）替代；固定 `VEILWAY_AGENT_AUDIENCE` 逐字匹配与 `mcp:access` 入口边界继续有效。PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。
 
-日期：2026-10-09。状态：Accepted（本地 opaque session 合同）。对应 P2-02、P2-04；
+日期：2026-10-09。状态：Partially superseded by ADR-0007, ADR-0021, ADR-0029。对应 P2-02、P2-04；
 这是 D-002 所需权限边界的一部分，不替代其 JWT/OIDC 与发送方 proof/replay 要求。
 
 ## 决策

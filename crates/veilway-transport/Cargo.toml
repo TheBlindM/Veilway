@@ -4,6 +4,7 @@ description = "Axum HTTP transport for Veilway: admin API, MCP endpoint, auth mi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 veilway-domain.workspace = true

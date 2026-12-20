@@ -24,6 +24,7 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     pub fn from_env() -> anyhow::Result<Self> {
+        reject_retired_secret_provider_env()?;
         let listen_addr =
             std::env::var("VEILWAY_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
         let admin_auth = admin_auth(&listen_addr)?;
@@ -38,6 +39,25 @@ impl ServerConfig {
             agent_auth,
         })
     }
+}
+
+fn reject_retired_secret_provider_env() -> anyhow::Result<()> {
+    for (name, _) in std::env::vars_os() {
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("VEILWAY_SECRET__")
+            || name == "VEILWAY_SECRET_CACHE_TTL_SECONDS"
+            || name.starts_with("VEILWAY_INFISICAL_")
+            || name == "VEILWAY_VAULT_MOUNT"
+            || name == "VEILWAY_VAULT_PATH_PREFIX"
+        {
+            anyhow::bail!(
+                "{name} is no longer supported; use encrypted workspace credentials or Vault / OpenBao secret backends"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn agent_session_policy(listen_addr: &str) -> anyhow::Result<veilway_domain::SessionIssuerPolicy> {

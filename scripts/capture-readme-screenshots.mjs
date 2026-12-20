@@ -1203,6 +1203,11 @@ async function main() {
     })
 
     const page = await context.newPage()
+    const browserErrors = []
+    page.on('pageerror', (err) => browserErrors.push(`pageerror: ${err.message}`))
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') browserErrors.push(`console.error: ${msg.text()}`)
+    })
 
     // Sign in via real UI
     await page.goto(`${origin}/login`, { waitUntil: 'networkidle' })
@@ -1294,6 +1299,7 @@ async function main() {
     const shot2Path = join(ASSETS_DIR, 'application-secretless-policy.png')
     await page.screenshot({ path: shot2Path, fullPage: false })
 
+    assert.deepEqual(browserErrors, [], `Unexpected browser runtime errors: ${browserErrors.join('; ')}`)
     for (const shotPath of [shot1Path, shot2Path, shot3Path]) {
       const info = readPngDimensions(shotPath)
       const fileStat = await stat(shotPath)

@@ -4,6 +4,7 @@ description = "Veilway core domain types, errors and tool contracts. No HTTP/DB 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true

@@ -8,7 +8,7 @@ mod local_members;
 #[path = "auth/account_security.rs"]
 mod account_security;
 
-#[path = "auth/bootstrap.rs"]
+#[path = "auth/local_discovery.rs"]
 mod admin_identity;
 #[path = "auth/oidc.rs"]
 mod oidc_identity;

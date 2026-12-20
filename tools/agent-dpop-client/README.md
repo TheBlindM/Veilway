@@ -2,14 +2,14 @@
 
 Veilway keeps upstream SSH keys, passwords and API credentials in the gateway.
 This package is a Node.js 22+ MCP stdio adapter with browser device pairing.
-The public npm prerelease must be published before Registry-based npx examples
-are usable. The console exports a stable, gateway-hosted launcher. It installs
-the Agent package for the configured gateway and verifies the SHA-256 digest
-published in that gateway's release metadata.
+The console exports a stable, gateway-hosted launcher that downloads the
+`@veilway/agent` package directly from the configured gateway and verifies the
+SHA-256 digest published in that gateway's release metadata—no public npm
+registry dependency is required.
 
 Use the console's exported configuration with the gateway origin in
 `VEILWAY_URL` and your public account ID in `VEILWAY_USER_ID`.
-Bootstrap and OIDC administrator deployments export a workspace instead.
+Enterprise OIDC administrator deployments export a workspace configuration instead.
 Connections to a gateway on another machine require HTTPS with certificate
 verification, including on a LAN. Loopback HTTP is allowed for local development.
 For a private CA, trust its root certificate in the browser and set
@@ -172,7 +172,7 @@ HTTP 请求默认上限 8 MiB，响应默认 32 MiB。响应只支持 identity �
 网关拒绝已注入凭据的可识别回显。下载中断时客户端应把文件视为不完整。
 SSH 本机需要 OpenSSH 的 `ssh` 和 `ssh-keygen`。适配器为每个监听器生成临时客户端密钥，
 通过独立的 OpenSSH 配置固定网关主机公钥。网关使用已保存的凭据登录配置好的目标，并校验目标及跳板的主机指纹。
-每条 SSH 连接可承载多个会话通道，通过原生客户端执行命令、打开交互 shell 或使用 SFTP。使用以下方式打开终端，或在末尾附加命令以通过 PTY 执行单条命令。
+每条 SSH 连接可承载多个会话通道，通过原生客户端执行命令、打开交互 shell，或在应用显式启用 `allow_sftp` 时使用 SFTP（未知子系统默认拒绝）。使用以下方式打开终端，或在末尾附加命令以通过 PTY 执行单条命令。
 
 ```sh
 ssh -F <ssh_config_path> -t -p <port> veilway@127.0.0.1
@@ -218,7 +218,7 @@ SDK 的 `password` 从上述客户端配置的 `password` 字段读取。避免�
 
 隧道两端均关闭 MySQL 协议压缩。连接池可以复用已认证的会话。需要重新认证时应丢弃旧物理连接，通过本地端口新建连接。驱动的 `changeUser` / `COM_CHANGE_USER` 不受支持。
 
-每次连接记录应用、设备、开始和结束时间、结果与断开原因。MySQL 隧道不保存 SQL 正文或结果。
+每次连接记录应用、设备、开始和结束时间、字节流量、结果与断开原因；协议操作时间线是否按主密钥加密录制由所在作用域的会话录制策略控制（见 [ADR-0026](../../docs/adr/0026-connection-session-audit-and-recording.md)）。
 
 #### 复跑 MySQL 驱动与握手验证
 

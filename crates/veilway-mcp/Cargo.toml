@@ -4,6 +4,7 @@ description = "Veilway MCP capability gateway: tool catalog, call-time authoriza
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 veilway-domain.workspace = true

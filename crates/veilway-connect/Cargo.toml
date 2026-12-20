@@ -4,6 +4,7 @@ description = "Bounded proxy and SSH jump transport for configured Veilway conne
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 veilway-domain.workspace = true

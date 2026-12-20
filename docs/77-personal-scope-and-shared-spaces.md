@@ -4,7 +4,7 @@
 
 > 2026-11-06：本文保留为历史设计。现行权限与共享模型以 [ADR-0019](adr/0019-simple-shared-space-permissions.md) 为准：成员使用整个应用，编辑者直接维护连接，无逐操作授权、操作子集或 SSH 审批兼容路径。
 
-日期：2026-11-03。状态：**产品方向已确认；SS-02 schema/迁移、共享仓库、share API、控制台共享 UI、角色默认 Agent 访问、共享应用的 MCP gateway/真实设备配对执行、空间 Owner/Editor 编辑共享应用（敏感连接除外，含 HTTP 端点负例），以及 Capability 高级表单迁至 Agent 连接页已落地；最终迁移、完整共享链路与浏览器验收待接线**。
+日期：2026-11-03。状态：**已实现（现行权限与原生连接边界分别以 [ADR-0018](adr/0018-personal-scope-and-shared-spaces.md)、[ADR-0019](adr/0019-simple-shared-space-permissions.md)、[ADR-0021](adr/0021-account-bound-agent-access.md) 与 [ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md) 为准）**。
 
 本记录调整工作区模型：**默认没有“空间”概念；空间只为共享而存在，是共享空间。**
 它取代早期多用户与工作区共享方案中“注册即创建个人

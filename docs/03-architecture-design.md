@@ -1,6 +1,6 @@
 # Agent Gateway 架构设计方案
 
-> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+> 演进说明：本文保留 2026-09 初始架构设计稿。当前开源 `v0.1.0` 已将数据面统一为受控原生协议连接（MySQL、PostgreSQL、Redis、HTTP、SSH），控制面仅维护嵌入式 SQLite（[ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)），并已退役早期命令式业务 MCP 包、`HTTPS_PROXY` 规则、静态 `bootstrap` 令牌及 Infisical 提供方，现行产品边界以 [ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md) 为准。
 
 版本：v0.1（基于 2026-09-20 的开源竞品调研）
 

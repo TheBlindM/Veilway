@@ -146,3 +146,23 @@ async fn production_requires_an_explicit_workspace_master_key() {
     let error = startup_error_with_master_key(&[], false).await;
     assert!(error.contains("VEILWAY_MASTER_KEY is required outside development mode"));
 }
+
+#[tokio::test]
+async fn retired_secret_provider_variables_fail_startup_without_exposing_values() {
+    for (name, secret) in [
+        ("VEILWAY_SECRET__LEGACY_DB", "legacy-env-secret-canary"),
+        ("VEILWAY_SECRET_CACHE_TTL_SECONDS", "60"),
+        ("VEILWAY_INFISICAL_CLIENT_SECRET", "infisical-secret-canary"),
+        ("VEILWAY_VAULT_MOUNT", "secret"),
+        ("VEILWAY_VAULT_PATH_PREFIX", "veilway/prod"),
+    ] {
+        let error = startup_error(&[(name, secret)]).await;
+        assert!(
+            error.contains(name) && error.contains("no longer supported"),
+            "unexpected startup error for {name}: {error}"
+        );
+        if secret.contains("canary") {
+            assert!(!error.contains(secret));
+        }
+    }
+}
