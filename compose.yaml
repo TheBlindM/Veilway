@@ -1,7 +1,6 @@
 services:
   server:
-    image: ${VEILWAY_IMAGE:-veilway:local}
-    build: .
+    image: ${VEILWAY_IMAGE:-ghcr.io/theblindm/veilway:latest}
     environment:
       VEILWAY_PUBLIC_ORIGIN: ${VEILWAY_PUBLIC_ORIGIN:-http://127.0.0.1:8080}
       VEILWAY_AGENT_PUBLIC_BASE_URL: ${VEILWAY_PUBLIC_ORIGIN:-http://127.0.0.1:8080}

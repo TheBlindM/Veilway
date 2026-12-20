@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TheBlindM/Veilway.git",
+    "directory": "tools/agent-dpop-client"
+  },
   "engines": { "node": ">=22" },
   "bin": { "veilway-launcher": "launcher.mjs" },
   "files": ["launcher.mjs", "local-identity.mjs", "runtime-update.mjs"]
