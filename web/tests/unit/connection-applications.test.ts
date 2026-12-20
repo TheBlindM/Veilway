@@ -4,8 +4,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import ApplicationsPage from '../../src/features/applications/ApplicationsPage.vue'
 import {
   api,
-  clearToken,
-  setToken,
+  clearSession,
+  establishOidcSession,
   type ApplicationDetail,
   type ApplicationSummary,
   type ApplicationTypeView,
@@ -24,7 +24,7 @@ type Responder = (path: string, init?: RequestInit) => Response | undefined
 
 beforeEach(() => {
   clearWorkspaces()
-  setToken('test-admin')
+  establishOidcSession('test-admin')
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute('open', '')
@@ -35,7 +35,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   clearWorkspaces()
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   vi.resetModules()

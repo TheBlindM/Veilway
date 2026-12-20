@@ -180,7 +180,7 @@ impl DatabaseStore {
         let mut tx = self.pool.begin().await.map_err(db)?;
         policy_tx(&mut tx, ws).await
     }
-    /// None denotes an independently authenticated bootstrap/OIDC administrator.
+    /// None denotes an independently authenticated OIDC administrator.
     pub async fn update_execution_log_policy(
         &self,
         ws: WorkspaceId,

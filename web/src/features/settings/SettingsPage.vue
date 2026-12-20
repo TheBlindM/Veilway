@@ -23,9 +23,7 @@ const options = [
   { value: 'system', label: 'System', icon: 'monitor' },
 ] as const
 
-const isAdmin = computed(
-  () => authState.user?.role === 'platform_admin' || authState.mode === 'bootstrap',
-)
+const isAdmin = computed(() => authState.user?.role === 'platform_admin')
 const allowRegistration = ref(false)
 const loadingSettings = ref(false)
 const savingSettings = ref(false)

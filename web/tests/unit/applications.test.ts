@@ -4,8 +4,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import ApplicationsPage from '../../src/features/applications/ApplicationsPage.vue'
 import BaseSelect from '../../src/components/base/BaseSelect.vue'
 import {
-  setToken,
-  clearToken,
+  establishOidcSession,
+  clearSession,
   type ApplicationDetail,
   type ApplicationGroupSummary,
   type ApplicationSummary,
@@ -90,7 +90,12 @@ function fixture(
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string, init?: RequestInit) => {
-      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer test-admin')
+      const headers = new Headers(init?.headers)
+      expect(headers.has('authorization')).toBe(false)
+      const method = init?.method ?? 'GET'
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+        expect(headers.get('X-CSRF-Token')).toBe('test-admin')
+      }
       if (path === '/api/v1/workspaces') return json(spaces)
       const slug = path.includes('/second/') ? 'second' : 'first'
       if (path === '/api/v1/application-types') return json(options.pluginTypes ?? [])
@@ -241,7 +246,7 @@ async function openEdit(wrapper: Awaited<ReturnType<typeof overview>>) {
 beforeEach(() => {
   clearWorkspaces()
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
-  setToken('test-admin')
+  establishOidcSession('test-admin')
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute('open', '')
   }
@@ -251,7 +256,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   clearWorkspaces()
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
 })
 it('shows only the current workspace and changes the inventory when the shared workspace scope changes', async () => {

@@ -2244,19 +2244,17 @@ impl DatabaseStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("credential not found"));
         }
-        let (subject, issuer) = match actor {
-            Some(actor) => (actor.to_string(), "veilway:local"),
-            None => ("bootstrap".to_string(), "veilway:bootstrap"),
-        };
-        workspace_security_event_tx(
-            &mut tx,
-            workspace_id,
-            &subject,
-            issuer,
-            "credential.promoted",
-            &format!("/api/v1/workspaces/{{slug}}/credentials/{id}/promote"),
-        )
-        .await?;
+        if let Some(actor) = actor {
+            workspace_security_event_tx(
+                &mut tx,
+                workspace_id,
+                &actor.to_string(),
+                "veilway:local",
+                "credential.promoted",
+                &format!("/api/v1/workspaces/{{slug}}/credentials/{id}/promote"),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)?;
         self.get_credential_summary(workspace_id, id)
             .await?
@@ -2601,8 +2599,8 @@ impl DatabaseStore {
         }
         // Credential status changes affect every application bound to it, so
         // they belong to the trusted connection-maintenance authority (owner),
-        // not to an editor's own-material rule. The legacy bootstrap identity
-        // is the platform administrator and has no membership row.
+        // not to an editor's own-material rule. An OIDC administrator is a
+        // platform administrator and has no local membership row.
         if let Some(actor) = actor {
             let role =
                 crate::workspace_members::member_role_tx(&mut tx, workspace_id, actor).await?;
@@ -2626,23 +2624,21 @@ impl DatabaseStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("credential not found"));
         }
-        let (subject, issuer) = match actor {
-            Some(actor) => (actor.to_string(), "veilway:local"),
-            None => ("bootstrap".to_string(), "veilway:bootstrap"),
-        };
-        workspace_security_event_tx(
-            &mut tx,
-            workspace_id,
-            &subject,
-            issuer,
-            if enabled {
-                "credential.enabled"
-            } else {
-                "credential.disabled"
-            },
-            &format!("/api/v1/workspaces/{{slug}}/credentials/{id}"),
-        )
-        .await?;
+        if let Some(actor) = actor {
+            workspace_security_event_tx(
+                &mut tx,
+                workspace_id,
+                &actor.to_string(),
+                "veilway:local",
+                if enabled {
+                    "credential.enabled"
+                } else {
+                    "credential.disabled"
+                },
+                &format!("/api/v1/workspaces/{{slug}}/credentials/{id}"),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(db_err)
     }
 

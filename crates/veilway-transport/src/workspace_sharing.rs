@@ -109,7 +109,8 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
         || account.platform_admin
             && (path.starts_with("/api/v1/users")
                 || path.starts_with("/api/v1/settings")
-                || path.starts_with("/api/v1/secret-backends"))
+                || path.starts_with("/api/v1/secret-backends")
+                || path.starts_with("/api/v1/sessions/"))
     {
         return Ok(());
     }

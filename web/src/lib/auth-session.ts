@@ -1,7 +1,7 @@
 import { readonly, shallowReactive } from 'vue'
 import { getPasskey, type RequestOptions } from './webauthn'
 
-export type AuthMode = 'bootstrap' | 'oidc' | 'local'
+export type AuthMode = 'oidc' | 'local'
 export interface AdminIdentity {
   issuer: string
   subject: string
@@ -29,10 +29,6 @@ const state = shallowReactive({
   expired: false,
 })
 export const authState = readonly(state)
-const TOKEN_KEY = 'veilway.admin_token'
-// Undefined means this page has not chosen a token yet. Once it has, memory
-// stays authoritative even if storage is readable but writes/removal fail.
-let memoryToken: string | null | undefined
 let csrfToken: string | null = null
 let generation = 0
 let pending: Promise<void> | null = null
@@ -41,63 +37,71 @@ let authExpiredHandler: (() => void) | undefined
 export function setAuthExpiredHandler(handler: (() => void) | undefined) {
   authExpiredHandler = handler
 }
-export function getToken(): string | null {
-  if (memoryToken !== undefined) return memoryToken
-  try {
-    return sessionStorage.getItem(TOKEN_KEY)
-  } catch {
-    return null
-  }
-}
-function removeToken() {
-  memoryToken = null
-  try {
-    sessionStorage.removeItem(TOKEN_KEY)
-  } catch {
-    /* Storage may be unavailable. */
-  }
-}
-export function setToken(token: string) {
-  memoryToken = token
-  try {
-    sessionStorage.setItem(TOKEN_KEY, token)
-  } catch {
-    /* Keep the bootstrap token in memory. */
-  }
+
+export function establishLocalSession(csrf = 'test-csrf', overrides: Partial<AdminIdentity> = {}) {
   generation += 1
-  csrfToken = null
+  csrfToken = csrf
+  const subject = overrides.subject ?? overrides.id ?? 'user-1'
   Object.assign(state, {
-    mode: 'bootstrap',
+    mode: 'local' as const,
+    needsSetup: false,
     authenticated: true,
-    user: null,
-    expiresAt: null,
+    user: {
+      issuer: 'veilway:local',
+      subject,
+      id: overrides.id ?? subject,
+      username: overrides.username ?? 'admin',
+      display_name: overrides.display_name ?? 'Administrator',
+      role: overrides.role ?? 'platform_admin',
+    },
+    expiresAt: '2099-01-01T00:00:00Z',
     expired: false,
-    status: 'ready',
+    status: 'ready' as const,
     error: '',
   })
 }
-export function clearToken() {
+
+export function establishOidcSession(csrf = 'test-csrf', overrides: Partial<AdminIdentity> = {}) {
   generation += 1
-  removeToken()
+  csrfToken = csrf
+  const subject = overrides.subject ?? overrides.id ?? 'user-1'
+  Object.assign(state, {
+    mode: 'oidc' as const,
+    needsSetup: false,
+    authenticated: true,
+    user: {
+      issuer: overrides.issuer ?? 'https://identity.example',
+      subject,
+      ...(overrides.id !== undefined ? { id: overrides.id } : {}),
+      display_name: overrides.display_name ?? 'Administrator',
+      role: overrides.role ?? 'platform_admin',
+    },
+    expiresAt: '2099-01-01T00:00:00Z',
+    expired: false,
+    status: 'ready' as const,
+    error: '',
+  })
+}
+
+export function clearSession() {
+  generation += 1
   csrfToken = null
   Object.assign(state, { authenticated: false, user: null, expiresAt: null })
 }
 
 export function captureAuthentication(method: string) {
-  const token = state.mode === 'bootstrap' ? getToken() : null
   const headers: Record<string, string> = {}
-  if (token) headers.authorization = `Bearer ${token}`
   if (
     (state.mode === 'oidc' || state.mode === 'local') &&
     csrfToken &&
     !['GET', 'HEAD', 'OPTIONS'].includes(method)
   )
     headers['X-CSRF-Token'] = csrfToken
-  return { generation, authenticated: state.authenticated || !!token, headers }
+  return { generation, authenticated: state.authenticated, headers }
 }
 export function expireAuthentication(snapshot: ReturnType<typeof captureAuthentication>) {
   if (snapshot.authenticated && snapshot.generation === generation) {
-    clearToken()
+    clearSession()
     state.expired = true
     authExpiredHandler?.()
   }
@@ -109,7 +113,7 @@ function record(value: unknown): value is Record<string, unknown> {
 function parseSession(value: unknown, mode: AuthMode): Session {
   if (!record(value) || value.mode !== mode || typeof value.authenticated !== 'boolean')
     throw new Error('Invalid authentication response')
-  if (value.authenticated && (mode === 'oidc' || mode === 'local')) {
+  if (value.authenticated) {
     const user = value.user
     if (
       !record(user) ||
@@ -132,19 +136,12 @@ function parseSession(value: unknown, mode: AuthMode): Session {
 }
 function applySession(session: Session) {
   generation += 1
-  csrfToken =
-    (session.mode === 'oidc' || session.mode === 'local') && session.authenticated
-      ? session.csrf_token!
-      : null
-  if (!session.authenticated || session.mode === 'oidc' || session.mode === 'local') removeToken()
+  csrfToken = session.authenticated ? session.csrf_token! : null
   Object.assign(state, {
     status: 'ready',
     mode: session.mode,
     authenticated: session.authenticated,
-    user:
-      session.authenticated && (session.mode === 'oidc' || session.mode === 'local')
-        ? session.user!
-        : null,
+    user: session.authenticated ? session.user! : null,
     expiresAt: session.authenticated ? (session.expires_at ?? null) : null,
     error: '',
   })
@@ -172,7 +169,7 @@ export function discoverAuthentication(force = false): Promise<void> {
       const config: unknown = await (await authFetch('/api/v1/auth/config')).json()
       if (
         !record(config) ||
-        (config.mode !== 'bootstrap' && config.mode !== 'oidc' && config.mode !== 'local') ||
+        (config.mode !== 'oidc' && config.mode !== 'local') ||
         config.login_url !== (config.mode === 'oidc' ? '/api/v1/auth/login' : null) ||
         (config.mode === 'local' && typeof config.needs_setup !== 'boolean')
       )
@@ -182,18 +179,9 @@ export function discoverAuthentication(force = false): Promise<void> {
       state.needsSetup = mode === 'local' ? (config.needs_setup as boolean) : false
       state.allowRegistration =
         typeof config.allow_registration === 'boolean' ? config.allow_registration : false
-      if (mode === 'oidc' || mode === 'local') removeToken()
-      const token = mode === 'bootstrap' ? getToken() : null
-      const session = parseSession(
-        await (
-          await authFetch('/api/v1/auth/session', {
-            headers: token ? { authorization: `Bearer ${token}` } : {},
-          })
-        ).json(),
-        mode,
-      )
+      const session = parseSession(await (await authFetch('/api/v1/auth/session')).json(), mode)
       if (started !== generation) return
-      state.expired = !!token && !session.authenticated
+      state.expired = false
       applySession(session)
     } catch {
       if (started !== generation) return
@@ -211,22 +199,6 @@ export function discoverAuthentication(force = false): Promise<void> {
     }
   })()
   return pending
-}
-
-export async function signInWithToken(token: string): Promise<boolean> {
-  if (state.status !== 'ready' || state.mode !== 'bootstrap')
-    throw new Error('Bootstrap sign-in unavailable')
-  const started = generation
-  const session = parseSession(
-    await (
-      await authFetch('/api/v1/auth/session', { headers: { authorization: `Bearer ${token}` } })
-    ).json(),
-    'bootstrap',
-  )
-  if (started !== generation || !session.authenticated) return false
-  setToken(token)
-  applySession(session)
-  return true
 }
 
 async function refreshLocalSession(): Promise<boolean> {
@@ -400,7 +372,7 @@ export async function signOut(): Promise<void> {
       throw new Error('Sign-out failed. Your session is still active. Try again.')
   }
   if (snapshot.generation === generation) {
-    clearToken()
+    clearSession()
     state.expired = false
   }
 }

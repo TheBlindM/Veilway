@@ -36,11 +36,7 @@ import LatencyMeter from '../../components/base/LatencyMeter.vue'
 import { useApplicationLatencies } from '../applications/useApplicationLatencies'
 import ConnectionSessionDetailModal from '../usage/ConnectionSessionDetailModal.vue'
 import GatewayFlowMap, { type FlowSelection } from './GatewayFlowMap.vue'
-import {
-  buildGatewayFlowModel,
-  formatClientName,
-  type FlowServiceNode,
-} from './flow-model'
+import { buildGatewayFlowModel, formatClientName, type FlowServiceNode } from './flow-model'
 
 const WINDOWS = [
   { id: '1h', seconds: 3600, label: 'Last hour' },
@@ -520,9 +516,7 @@ async function load(silent = false) {
           }
         }),
       ),
-      api
-        .getLiveFeed({ workspaces: slugs, since, limit: MAX_LIVE_FEED_ROWS })
-        .catch(() => null),
+      api.getLiveFeed({ workspaces: slugs, since, limit: MAX_LIVE_FEED_ROWS }).catch(() => null),
     ])
     if (version !== generation) return
     installations.value = perScope.flatMap((entry) => entry.devices)
@@ -919,13 +913,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
               :aria-label="t(isFeedPaused ? 'Paused' : 'Live')"
             >
               <span class="live-pill-dot" aria-hidden="true" />
-              {{
-                hoverPaused
-                  ? t('Hover paused')
-                  : autoRefresh
-                    ? t('LIVE')
-                    : t('Paused')
-              }}
+              {{ hoverPaused ? t('Hover paused') : autoRefresh ? t('LIVE') : t('Paused') }}
             </span>
             <span v-if="selectedDevice || selectedService" class="text-xs text-muted">
               · {{ selectedDevice?.label || selectedService?.label }}
@@ -1045,9 +1033,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
                   <p
                     class="truncate text-ink"
                     :class="
-                      item.isCodeSummary
-                        ? 'font-mono text-xs font-medium'
-                        : 'text-sm font-semibold'
+                      item.isCodeSummary ? 'font-mono text-xs font-medium' : 'text-sm font-semibold'
                     "
                     :title="item.summary"
                   >
@@ -1068,11 +1054,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
                 </span>
               </div>
               <div class="audit-col-status">
-                <span
-                  class="verdict-pill"
-                  :class="`is-${item.tone}`"
-                  :data-feed-tone="item.tone"
-                >
+                <span class="verdict-pill" :class="`is-${item.tone}`" :data-feed-tone="item.tone">
                   <span class="verdict-glyph" aria-hidden="true">{{
                     item.tone === 'ok' ? '●' : item.tone === 'blocked' ? '✕' : '⚠'
                   }}</span>

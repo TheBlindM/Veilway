@@ -21,10 +21,6 @@ async fn startup_error_with_master_key(
                     .filter(|(name, _)| include_master_key || *name != "VEILWAY_MASTER_KEY"),
             )
             .env("VEILWAY_AGENT_AUDIENCE", "https://gateway.test")
-            .env(
-                "VEILWAY_ADMIN_TOKEN",
-                "fixture-admin-credential-32-bytes-or-more",
-            )
             .env("VEILWAY_DATABASE_URL", "sqlite::memory:")
             .env("VEILWAY_LISTEN_ADDR", "invalid-listen-address")
             .envs(config.iter().copied())

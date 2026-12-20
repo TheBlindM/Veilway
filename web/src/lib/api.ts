@@ -1,8 +1,13 @@
-// Authentication is discovered before protected routes load. Bootstrap tokens are
-// tab-scoped; OIDC uses an HttpOnly cookie and an in-memory CSRF token.
+// Authentication is discovered before protected routes load. Human sessions use
+// an HttpOnly cookie and an in-memory CSRF token.
 import { captureAuthentication, expireAuthentication } from './auth-session'
 import type { RegistrationOptions } from './webauthn'
-export { clearToken, getToken, setAuthExpiredHandler, setToken } from './auth-session'
+export {
+  clearSession,
+  establishLocalSession,
+  establishOidcSession,
+  setAuthExpiredHandler,
+} from './auth-session'
 
 export class ApiError extends Error {
   constructor(

@@ -14,7 +14,7 @@ pub struct ServerConfig {
     /// SQLite database URL. Env: `VEILWAY_DATABASE_URL`.
     /// Default: `sqlite://veilway.db`; `sqlite::memory:` for tests.
     pub database_url: String,
-    /// Explicit bootstrap or OIDC control-plane authentication. Configuration
+    /// Local account (default) or OIDC control-plane authentication. Configuration
     /// validates locally; identity-provider discovery happens only on login.
     pub admin_auth: veilway_transport::admin_auth::AdminAuth,
     /// Fixed Agent resource audience and maximum session lifetime. Never
@@ -156,33 +156,26 @@ fn admin_auth(listen_addr: &str) -> anyhow::Result<veilway_transport::admin_auth
         .collect();
     let mode = optional_env("VEILWAY_ADMIN_AUTH_MODE")?.unwrap_or_else(|| "local".into());
     match mode.as_str() {
-        "local" => {
-            if !oidc_fields.is_empty() {
-                anyhow::bail!("OIDC configuration requires oidc mode");
-            }
-            let origin = optional_env("VEILWAY_PUBLIC_ORIGIN")?
-                .or(optional_env("VEILWAY_AGENT_PUBLIC_BASE_URL")?)
-                .unwrap_or_else(|| format!("http://{listen_addr}"));
-            return AdminAuth::local(&origin, dev_mode).map_err(|_| {
-                anyhow::anyhow!(
-                    "Local accounts require a valid HTTPS public origin, or development loopback"
-                )
-            });
+        "local" | "oidc" => {}
+        _ => anyhow::bail!("VEILWAY_ADMIN_AUTH_MODE supports only local and oidc"),
+    }
+    if std::env::var_os("VEILWAY_ADMIN_TOKEN").is_some() {
+        anyhow::bail!(
+            "VEILWAY_ADMIN_TOKEN is no longer supported; VEILWAY_ADMIN_AUTH_MODE supports only local and oidc"
+        );
+    }
+    if mode == "local" {
+        if !oidc_fields.is_empty() {
+            anyhow::bail!("OIDC configuration requires VEILWAY_ADMIN_AUTH_MODE=oidc");
         }
-        "bootstrap" => {
-            if !oidc_fields.is_empty() || std::env::var_os("VEILWAY_PUBLIC_ORIGIN").is_some() {
-                anyhow::bail!(
-                    "OIDC configuration requires VEILWAY_ADMIN_AUTH_MODE=oidc and cannot be mixed with bootstrap"
-                );
-            }
-            return Ok(AdminAuth::bootstrap(admin_token(dev_mode)?));
-        }
-        "oidc" => {
-            if std::env::var_os("VEILWAY_ADMIN_TOKEN").is_some() {
-                anyhow::bail!("OIDC authentication cannot be combined with VEILWAY_ADMIN_TOKEN");
-            }
-        }
-        _ => anyhow::bail!("VEILWAY_ADMIN_AUTH_MODE must be local, bootstrap or oidc"),
+        let origin = optional_env("VEILWAY_PUBLIC_ORIGIN")?
+            .or(optional_env("VEILWAY_AGENT_PUBLIC_BASE_URL")?)
+            .unwrap_or_else(|| format!("http://{listen_addr}"));
+        return AdminAuth::local(&origin, dev_mode).map_err(|_| {
+            anyhow::anyhow!(
+                "Local accounts require a valid HTTPS public origin, or development loopback"
+            )
+        });
     }
     const ALLOWED_FIELDS: &[&str] = &[
         "VEILWAY_OIDC_ISSUER",
@@ -243,28 +236,4 @@ fn admin_auth(listen_addr: &str) -> anyhow::Result<veilway_transport::admin_auth
         },
     )
     .map_err(|_| anyhow::anyhow!("invalid OIDC administrator settings"))
-}
-
-fn admin_token(dev_mode: bool) -> anyhow::Result<String> {
-    const DEV_TOKEN: &str = "dev-admin-token-do-not-use-in-prod";
-    let token = match std::env::var("VEILWAY_ADMIN_TOKEN") {
-        Ok(token) => token,
-        Err(std::env::VarError::NotPresent) if dev_mode => {
-            tracing::warn!(
-                "explicit development mode uses a development admin credential; keep the service on a trusted local machine"
-            );
-            DEV_TOKEN.to_string()
-        }
-        Err(_) => anyhow::bail!("VEILWAY_ADMIN_TOKEN is required and must be valid UTF-8"),
-    };
-    if token.is_empty()
-        || token.len() > 4096
-        || !token.bytes().all(|byte| byte.is_ascii_graphic())
-        || (!dev_mode && (token.len() < 32 || token == DEV_TOKEN))
-    {
-        anyhow::bail!(
-            "VEILWAY_ADMIN_TOKEN must be 32–4096 visible ASCII bytes in production; the development credential is forbidden"
-        );
-    }
-    Ok(token)
 }

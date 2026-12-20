@@ -17,7 +17,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
 }) => {
   const directory = await mkdtemp(join(tmpdir(), 'veilway-live-credentials-'))
   const repository = resolve(import.meta.dirname, '../../..')
-  const token = randomBytes(32).toString('hex')
+  const adminPassword = `Admin-${randomBytes(16).toString('hex')}`
   const password = randomBytes(32).toString('hex')
   const rotated = randomBytes(32).toString('hex')
   const reservation = createServer().listen(0, '127.0.0.1')
@@ -39,8 +39,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
         VEILWAY_DEV_MODE: 'yes', // Supported config alias must also enable the local vault key.
         VEILWAY_LISTEN_ADDR: `127.0.0.1:${address.port}`,
         VEILWAY_DATABASE_URL: `sqlite://${join(directory, 'gateway.db')}`,
-        VEILWAY_ADMIN_AUTH_MODE: 'bootstrap',
-        VEILWAY_ADMIN_TOKEN: token,
+        VEILWAY_ADMIN_AUTH_MODE: 'local',
         VEILWAY_AGENT_AUDIENCE: 'https://gateway.test',
         VEILWAY_WEB_DIST: join(repository, 'web/dist'),
         RUST_LOG: 'error',
@@ -53,35 +52,31 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     failed = true
   })
   const exited = new Promise<void>((done) => server.once('close', () => done()))
-  const headers = { authorization: `Bearer ${token}` }
   try {
     await expect
       .poll(
         async () => {
           if (failed || server.exitCode !== null) throw new Error('Gateway did not start')
           try {
-            return (
-              await request.get(`${origin}/api/v1/workspaces`, { headers, timeout: 1000 })
-            ).status()
+            const res = await request.get(`${origin}/api/v1/auth/config`, { timeout: 1000 })
+            return res.ok() && (await res.json()).needs_setup === true
           } catch {
-            return 0
+            return false
           }
         },
         { timeout: 60000 },
       )
-      .toBe(200)
-    expect(
-      (
-        await request.post(`${origin}/api/v1/workspaces`, {
-          headers,
-          data: { slug: 'credentials-live', display_name: 'Credentials live' },
-        })
-      ).status(),
-    ).toBe(201)
+      .toBe(true)
     await page.goto(`${origin}/login`)
-    await page.getByRole('textbox', { name: 'Admin token', exact: true }).fill(token)
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
-    await expect(page).toHaveURL(`${origin}/applications`)
+    await page.getByRole('textbox', { name: 'Username' }).fill('credentials_admin')
+    await page.getByRole('textbox', { name: 'Display name' }).fill('Credentials Admin')
+    await page.locator('input[type="password"]').fill(adminPassword)
+    await page.getByRole('button', { name: 'Complete setup', exact: true }).click()
+    await expect(page).toHaveURL(`${origin}/overview`)
+    const session = await (await page.request.get(`${origin}/api/v1/auth/session`)).json()
+    const scopes = await (await page.request.get(`${origin}/api/v1/workspaces`)).json()
+    const scope: string = scopes[0].slug
+    const headers = { origin, 'x-csrf-token': session.csrf_token }
     await page.goto(`${origin}/credentials`)
     const card = page.getByRole('region', { name: 'Credentials', exact: true })
     await card.getByRole('button', { name: 'New credential', exact: true }).click()
@@ -95,7 +90,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     await expect(dialog).not.toBeVisible()
     await expect(card.getByText('shared-password', { exact: true })).toBeVisible()
     const summaries = await (
-      await request.get(`${origin}/api/v1/workspaces/credentials-live/credentials`, { headers })
+      await page.request.get(`${origin}/api/v1/workspaces/${scope}/credentials`)
     ).json()
     expect(summaries).toHaveLength(1)
     const id: string = summaries[0].id
@@ -106,7 +101,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     for (const name of ['node-one', 'node-two']) {
       expect(
         (
-          await request.post(`${origin}/api/v1/workspaces/credentials-live/ssh-targets`, {
+          await page.request.post(`${origin}/api/v1/workspaces/${scope}/ssh-targets`, {
             headers,
             data: {
               name,
@@ -132,8 +127,8 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     await expect(dialog).not.toBeVisible()
     // V1 never exposes saved material, and the console has no reveal action.
     await expect(card.getByRole('button', { name: 'Reveal', exact: true })).toHaveCount(0)
-    const reveal = await request.post(
-      `${origin}/api/v1/workspaces/credentials-live/credentials/${id}/reveal`,
+    const reveal = await page.request.post(
+      `${origin}/api/v1/workspaces/${scope}/credentials/${id}/reveal`,
       { headers, data: {} },
     )
     expect(reveal.status()).toBe(403)
@@ -160,7 +155,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     for (const name of ['node-one', 'node-two'])
       expect(
         (
-          await request.delete(`${origin}/api/v1/workspaces/credentials-live/ssh-targets/${name}`, {
+          await page.request.delete(`${origin}/api/v1/workspaces/${scope}/ssh-targets/${name}`, {
             headers,
           })
         ).status(),

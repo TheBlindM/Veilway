@@ -1,14 +1,13 @@
 import { expect, test } from '@playwright/test'
-import { bootstrapAuth } from './auth-fixture'
+import { localAuth, oidcAuth } from './auth-fixture'
 
 test('MCP exports one generic JSON format for both operating-system choices', async ({
   page,
   context,
 }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
-  await page.addInitScript(() => sessionStorage.setItem('veilway.admin_token', 'fixture-admin'))
   await page.route('**/api/v1/**', (route) => route.fulfill({ json: [] }))
-  await bootstrapAuth(page)
+  await oidcAuth(page)
   await page.route('**/api/v1/workspaces', (route) =>
     route.fulfill({ json: [{ id: 'workspace', slug: 'team', display_name: 'Team' }] }),
   )
@@ -126,10 +125,11 @@ test('device management keeps revoked and expired registrations in a collapsed h
   const now = Math.floor(Date.now() / 1000)
   const active = {
     id: 'active-device',
+    owner_user_id: 'user-1',
     device_name: 'Current Mac',
     client_name: 'mcp',
     status: 'active',
-    approved_by: { issuer: 'veilway:bootstrap', subject: 'bootstrap' },
+    approved_by: { issuer: 'veilway:local', subject: 'user-1' },
     created_at: now - 3600,
     last_seen_at: now - 60,
     expires_at: null,
@@ -148,13 +148,14 @@ test('device management keeps revoked and expired registrations in a collapsed h
     device_name: 'Expired Mac',
     expires_at: now - 60,
   }
-  await page.addInitScript(() => sessionStorage.setItem('veilway.admin_token', 'fixture-admin'))
   await page.route('**/api/v1/**', (route) => route.fulfill({ json: [] }))
-  await bootstrapAuth(page)
+  await localAuth(page, { userId: 'user-1' })
   await page.route('**/api/v1/workspaces', (route) =>
-    route.fulfill({ json: [{ id: 'workspace', slug: 'team', display_name: 'Team' }] }),
+    route.fulfill({
+      json: [{ id: 'workspace', slug: 'ws-user-1', display_name: 'Personal', role: 'owner' }],
+    }),
   )
-  await page.route('**/workspaces/team/installations', (route) =>
+  await page.route('**/workspaces/ws-user-1/installations', (route) =>
     route.fulfill({ json: [active, revoked, expired] }),
   )
   await page.route('**/installations/active-device/revoke', (route) =>

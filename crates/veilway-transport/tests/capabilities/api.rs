@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn capability_quota_roundtrips_finite_and_explicit_unlimited_in_admin_responses() {
     let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
     let (status, _) = post(
         &app,
         "/api/v1/workspaces",
@@ -47,7 +47,7 @@ async fn capability_quota_roundtrips_finite_and_explicit_unlimited_in_admin_resp
 #[tokio::test]
 async fn invalid_capability_quotas_are_rejected_without_persisting_a_grant() {
     let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
     let (status, _) = post(
         &app,
         "/api/v1/workspaces",

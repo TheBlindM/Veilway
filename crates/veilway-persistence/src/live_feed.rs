@@ -15,9 +15,7 @@ use veilway_domain::{
 
 use crate::{
     AuditFilter, DatabaseStore,
-    connection_audit::{
-        ConnectionStatus, FinishConnectionSession, StartConnectionSession,
-    },
+    connection_audit::{ConnectionStatus, FinishConnectionSession, StartConnectionSession},
     execution_logs::{policy_tx, role_rank},
     session_recording::decrypt_vwrec_for_live_feed,
     store::fmt_time,
@@ -211,7 +209,11 @@ impl LiveFeedHub {
             .and_then(|map| map.get(&session_id).cloned())
     }
 
-    pub fn session_meta(&self, workspace_id: WorkspaceId, session_id: uuid::Uuid) -> SessionFeedMeta {
+    pub fn session_meta(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: uuid::Uuid,
+    ) -> SessionFeedMeta {
         self.find_session_meta(session_id)
             .unwrap_or_else(|| SessionFeedMeta::minimal(workspace_id, session_id))
     }
@@ -231,7 +233,11 @@ impl LiveFeedHub {
         self.buffers
             .lock()
             .ok()
-            .and_then(|buffers| buffers.get(&workspace_id).map(|q| q.iter().cloned().collect()))
+            .and_then(|buffers| {
+                buffers
+                    .get(&workspace_id)
+                    .map(|q| q.iter().cloned().collect())
+            })
             .unwrap_or_default()
     }
 }
@@ -256,383 +262,387 @@ pub fn project_session_activity(
     meta: &SessionFeedMeta,
     event: &SessionActivityEvent,
 ) -> Option<LiveFeedItem> {
-    let (operation_kind, summary, truncated, tone, badge_label, latency_ms, bytes_total, recording_id) =
-        match &event.payload {
-            // Suppress low-level statement/portal housekeeping noise (Q4)
-            SessionActivityPayload::MysqlStmtClose { .. }
-            | SessionActivityPayload::PostgresParse { .. }
-            | SessionActivityPayload::PostgresClose { .. } => return None,
-            SessionActivityPayload::MysqlStmtPrepare {
-                sql,
-                truncated,
-                status,
-                error_code,
-                latency_ms,
-                ..
-            } => {
-                if status == "ok" {
-                    return None;
-                }
-                let badge = error_code
-                    .map(|c| format!("sql {c}"))
-                    .unwrap_or_else(|| "sql err".into());
-                (
-                    "stmt_prepare",
-                    sql.clone(),
-                    *truncated,
-                    LiveFeedTone::Error,
-                    badge,
-                    *latency_ms,
-                    None,
-                    None,
-                )
+    let (
+        operation_kind,
+        summary,
+        truncated,
+        tone,
+        badge_label,
+        latency_ms,
+        bytes_total,
+        recording_id,
+    ) = match &event.payload {
+        // Suppress low-level statement/portal housekeeping noise (Q4)
+        SessionActivityPayload::MysqlStmtClose { .. }
+        | SessionActivityPayload::PostgresParse { .. }
+        | SessionActivityPayload::PostgresClose { .. } => return None,
+        SessionActivityPayload::MysqlStmtPrepare {
+            sql,
+            truncated,
+            status,
+            error_code,
+            latency_ms,
+            ..
+        } => {
+            if status == "ok" {
+                return None;
             }
-            SessionActivityPayload::MysqlResetConnection { status, latency_ms } => {
-                if status == "ok" {
-                    return None;
-                }
-                (
-                    "reset_connection",
-                    "RESET CONNECTION".into(),
-                    false,
-                    LiveFeedTone::Error,
-                    "sql err".into(),
-                    *latency_ms,
-                    None,
-                    None,
-                )
+            let badge = error_code
+                .map(|c| format!("sql {c}"))
+                .unwrap_or_else(|| "sql err".into());
+            (
+                "stmt_prepare",
+                sql.clone(),
+                *truncated,
+                LiveFeedTone::Error,
+                badge,
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::MysqlResetConnection { status, latency_ms } => {
+            if status == "ok" {
+                return None;
             }
-            SessionActivityPayload::MysqlQuery {
-                sql,
-                truncated,
-                status,
-                error_code,
-                latency_ms,
-                ..
-            } => {
-                let (tone, badge) = if status == "ok" {
-                    (LiveFeedTone::Ok, "ok".into())
-                } else {
-                    (
-                        LiveFeedTone::Error,
-                        error_code
-                            .map(|c| format!("sql {c}"))
-                            .unwrap_or_else(|| "sql err".into()),
-                    )
-                };
-                (
-                    "query",
-                    sql.clone(),
-                    *truncated,
-                    tone,
-                    badge,
-                    *latency_ms,
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::MysqlInitDb {
-                database,
-                status,
-                error_code,
-                latency_ms,
-            } => {
-                let (tone, badge) = if status == "ok" {
-                    (LiveFeedTone::Ok, "ok".into())
-                } else {
-                    (
-                        LiveFeedTone::Error,
-                        error_code
-                            .map(|c| format!("sql {c}"))
-                            .unwrap_or_else(|| "sql err".into()),
-                    )
-                };
-                (
-                    "init_db",
-                    format!("USE {database}"),
-                    false,
-                    tone,
-                    badge,
-                    *latency_ms,
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::MysqlStmtExecute {
-                stmt_id,
-                sql,
-                truncated,
-                status,
-                error_code,
-                latency_ms,
-                ..
-            } => {
-                let (tone, badge) = if status == "ok" {
-                    (LiveFeedTone::Ok, "ok".into())
-                } else {
-                    (
-                        LiveFeedTone::Error,
-                        error_code
-                            .map(|c| format!("sql {c}"))
-                            .unwrap_or_else(|| "sql err".into()),
-                    )
-                };
-                (
-                    "stmt_execute",
-                    sql.clone().unwrap_or_else(|| format!("EXECUTE #{stmt_id}")),
-                    *truncated,
-                    tone,
-                    badge,
-                    *latency_ms,
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::PostgresQuery {
-                sql,
-                truncated,
-                status,
-                error_code,
-                latency_ms,
-                ..
-            } => {
-                let (tone, badge) = if status == "ok" {
-                    (LiveFeedTone::Ok, "ok".into())
-                } else {
-                    (
-                        LiveFeedTone::Error,
-                        error_code
-                            .as_ref()
-                            .map(|c| format!("sql {c}"))
-                            .unwrap_or_else(|| "sql err".into()),
-                    )
-                };
-                (
-                    "query",
-                    sql.clone(),
-                    *truncated,
-                    tone,
-                    badge,
-                    *latency_ms,
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::PostgresExecute {
-                portal_name,
-                statement_name,
-                sql,
-                truncated,
-                status,
-                error_code,
-                latency_ms,
-                ..
-            } => {
-                let (tone, badge) = if status == "ok" {
-                    (LiveFeedTone::Ok, "ok".into())
-                } else {
-                    (
-                        LiveFeedTone::Error,
-                        error_code
-                            .as_ref()
-                            .map(|c| format!("sql {c}"))
-                            .unwrap_or_else(|| "sql err".into()),
-                    )
-                };
-                let label = sql
-                    .clone()
-                    .or_else(|| statement_name.clone().filter(|s| !s.is_empty()))
-                    .unwrap_or_else(|| {
-                        if portal_name.is_empty() {
-                            "EXECUTE".into()
-                        } else {
-                            format!("EXECUTE {portal_name}")
-                        }
-                    });
-                (
-                    "execute",
-                    label,
-                    *truncated,
-                    tone,
-                    badge,
-                    *latency_ms,
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::RedisCommand {
-                preview,
-                truncated,
-                status,
-                latency_ms,
-                ..
-            } => {
-                let (tone, badge) = if status == "ok" {
-                    (LiveFeedTone::Ok, "ok".into())
-                } else {
-                    (LiveFeedTone::Error, "redis err".into())
-                };
-                (
-                    "command",
-                    preview.clone(),
-                    *truncated,
-                    tone,
-                    badge,
-                    *latency_ms,
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::HttpRequest {
-                method,
-                path,
-                status,
-                outcome,
-                bytes_in,
-                bytes_out,
-                latency_ms,
-                ..
-            } => {
-                let (tone, badge) = classify_http_outcome(*status, outcome);
-                (
-                    "http_request",
-                    format!("{method} {path}"),
-                    false,
-                    tone,
-                    badge,
-                    Some(*latency_ms),
-                    Some(bytes_in.saturating_add(*bytes_out)),
-                    None,
-                )
-            }
-            SessionActivityPayload::SshExec {
-                command,
-                truncated,
-                exit_status,
-                exit_signal,
-                bytes_out,
-                latency_ms,
-                ..
-            } => {
-                let (tone, badge) = match (*exit_status, exit_signal.as_deref()) {
-                    (Some(0), _) => (LiveFeedTone::Ok, "exit 0".into()),
-                    (Some(code), _) => (LiveFeedTone::Error, format!("exit {code}")),
-                    (None, Some(sig)) => (LiveFeedTone::Error, format!("SIG{sig}")),
-                    (None, None) => (LiveFeedTone::Ok, "ok".into()),
-                };
-                (
-                    "ssh_exec",
-                    command.clone(),
-                    *truncated,
-                    tone,
-                    badge,
-                    Some(*latency_ms),
-                    Some(*bytes_out),
-                    None,
-                )
-            }
-            SessionActivityPayload::SshShell {
-                recording_id,
-                term,
-                cols,
-                rows,
-                exit_status,
-                exit_signal,
-                duration_ms,
-                ..
-            } => {
-                let (tone, badge) = match (*exit_status, exit_signal.as_deref()) {
-                    (Some(code), _) if code != 0 => (LiveFeedTone::Error, format!("exit {code}")),
-                    (_, Some(sig)) => (LiveFeedTone::Error, format!("SIG{sig}")),
-                    _ => (LiveFeedTone::Ok, "shell".into()),
-                };
-                (
-                    "ssh_shell",
-                    format!("shell ({term}, {cols}×{rows})"),
-                    false,
-                    tone,
-                    badge,
-                    Some(*duration_ms),
-                    None,
-                    *recording_id,
-                )
-            }
-            SessionActivityPayload::SshSubsystem {
-                name,
-                outcome,
-                exit_status,
-                exit_signal,
-                duration_ms,
-                ..
-            } => {
-                let (tone, badge) = match outcome.as_deref() {
-                    Some("sftp_disabled") => {
-                        (LiveFeedTone::Blocked, "blocked · sftp disabled".into())
-                    }
-                    Some("subsystem_disabled") => {
-                        (LiveFeedTone::Blocked, "blocked · subsystem disabled".into())
-                    }
-                    Some(other) => (
-                        LiveFeedTone::Blocked,
-                        format!("blocked · {}", other.replace('_', " ")),
-                    ),
-                    None => match (*exit_status, exit_signal.as_deref()) {
-                        (Some(code), _) if code != 0 => {
-                            (LiveFeedTone::Error, format!("exit {code}"))
-                        }
-                        (_, Some(sig)) => (LiveFeedTone::Error, format!("SIG{sig}")),
-                        _ => (LiveFeedTone::Ok, "ok".into()),
-                    },
-                };
-                (
-                    "ssh_subsystem",
-                    name.clone(),
-                    false,
-                    tone,
-                    badge,
-                    Some(*duration_ms),
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::SshForwarding {
-                direction,
-                destination,
-                outcome,
-            } => {
-                let (tone, badge) = match outcome.as_deref() {
-                    Some("forwarding_disabled") => (
-                        LiveFeedTone::Blocked,
-                        "blocked · forwarding disabled".into(),
-                    ),
-                    Some(other) => (
-                        LiveFeedTone::Blocked,
-                        format!("blocked · {}", other.replace('_', " ")),
-                    ),
-                    None => (LiveFeedTone::Ok, "forwarded".into()),
-                };
-                (
-                    "ssh_forwarding",
-                    format!("forward {direction} -> {destination}"),
-                    false,
-                    tone,
-                    badge,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            SessionActivityPayload::ObserverDegraded { reason } => (
-                "observer_degraded",
-                reason.clone(),
+            (
+                "reset_connection",
+                "RESET CONNECTION".into(),
                 false,
                 LiveFeedTone::Error,
-                "observer degraded".into(),
+                "sql err".into(),
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::MysqlQuery {
+            sql,
+            truncated,
+            status,
+            error_code,
+            latency_ms,
+            ..
+        } => {
+            let (tone, badge) = if status == "ok" {
+                (LiveFeedTone::Ok, "ok".into())
+            } else {
+                (
+                    LiveFeedTone::Error,
+                    error_code
+                        .map(|c| format!("sql {c}"))
+                        .unwrap_or_else(|| "sql err".into()),
+                )
+            };
+            (
+                "query",
+                sql.clone(),
+                *truncated,
+                tone,
+                badge,
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::MysqlInitDb {
+            database,
+            status,
+            error_code,
+            latency_ms,
+        } => {
+            let (tone, badge) = if status == "ok" {
+                (LiveFeedTone::Ok, "ok".into())
+            } else {
+                (
+                    LiveFeedTone::Error,
+                    error_code
+                        .map(|c| format!("sql {c}"))
+                        .unwrap_or_else(|| "sql err".into()),
+                )
+            };
+            (
+                "init_db",
+                format!("USE {database}"),
+                false,
+                tone,
+                badge,
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::MysqlStmtExecute {
+            stmt_id,
+            sql,
+            truncated,
+            status,
+            error_code,
+            latency_ms,
+            ..
+        } => {
+            let (tone, badge) = if status == "ok" {
+                (LiveFeedTone::Ok, "ok".into())
+            } else {
+                (
+                    LiveFeedTone::Error,
+                    error_code
+                        .map(|c| format!("sql {c}"))
+                        .unwrap_or_else(|| "sql err".into()),
+                )
+            };
+            (
+                "stmt_execute",
+                sql.clone().unwrap_or_else(|| format!("EXECUTE #{stmt_id}")),
+                *truncated,
+                tone,
+                badge,
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::PostgresQuery {
+            sql,
+            truncated,
+            status,
+            error_code,
+            latency_ms,
+            ..
+        } => {
+            let (tone, badge) = if status == "ok" {
+                (LiveFeedTone::Ok, "ok".into())
+            } else {
+                (
+                    LiveFeedTone::Error,
+                    error_code
+                        .as_ref()
+                        .map(|c| format!("sql {c}"))
+                        .unwrap_or_else(|| "sql err".into()),
+                )
+            };
+            (
+                "query",
+                sql.clone(),
+                *truncated,
+                tone,
+                badge,
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::PostgresExecute {
+            portal_name,
+            statement_name,
+            sql,
+            truncated,
+            status,
+            error_code,
+            latency_ms,
+            ..
+        } => {
+            let (tone, badge) = if status == "ok" {
+                (LiveFeedTone::Ok, "ok".into())
+            } else {
+                (
+                    LiveFeedTone::Error,
+                    error_code
+                        .as_ref()
+                        .map(|c| format!("sql {c}"))
+                        .unwrap_or_else(|| "sql err".into()),
+                )
+            };
+            let label = sql
+                .clone()
+                .or_else(|| statement_name.clone().filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| {
+                    if portal_name.is_empty() {
+                        "EXECUTE".into()
+                    } else {
+                        format!("EXECUTE {portal_name}")
+                    }
+                });
+            (
+                "execute",
+                label,
+                *truncated,
+                tone,
+                badge,
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::RedisCommand {
+            preview,
+            truncated,
+            status,
+            latency_ms,
+            ..
+        } => {
+            let (tone, badge) = if status == "ok" {
+                (LiveFeedTone::Ok, "ok".into())
+            } else {
+                (LiveFeedTone::Error, "redis err".into())
+            };
+            (
+                "command",
+                preview.clone(),
+                *truncated,
+                tone,
+                badge,
+                *latency_ms,
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::HttpRequest {
+            method,
+            path,
+            status,
+            outcome,
+            bytes_in,
+            bytes_out,
+            latency_ms,
+            ..
+        } => {
+            let (tone, badge) = classify_http_outcome(*status, outcome);
+            (
+                "http_request",
+                format!("{method} {path}"),
+                false,
+                tone,
+                badge,
+                Some(*latency_ms),
+                Some(bytes_in.saturating_add(*bytes_out)),
+                None,
+            )
+        }
+        SessionActivityPayload::SshExec {
+            command,
+            truncated,
+            exit_status,
+            exit_signal,
+            bytes_out,
+            latency_ms,
+            ..
+        } => {
+            let (tone, badge) = match (*exit_status, exit_signal.as_deref()) {
+                (Some(0), _) => (LiveFeedTone::Ok, "exit 0".into()),
+                (Some(code), _) => (LiveFeedTone::Error, format!("exit {code}")),
+                (None, Some(sig)) => (LiveFeedTone::Error, format!("SIG{sig}")),
+                (None, None) => (LiveFeedTone::Ok, "ok".into()),
+            };
+            (
+                "ssh_exec",
+                command.clone(),
+                *truncated,
+                tone,
+                badge,
+                Some(*latency_ms),
+                Some(*bytes_out),
+                None,
+            )
+        }
+        SessionActivityPayload::SshShell {
+            recording_id,
+            term,
+            cols,
+            rows,
+            exit_status,
+            exit_signal,
+            duration_ms,
+            ..
+        } => {
+            let (tone, badge) = match (*exit_status, exit_signal.as_deref()) {
+                (Some(code), _) if code != 0 => (LiveFeedTone::Error, format!("exit {code}")),
+                (_, Some(sig)) => (LiveFeedTone::Error, format!("SIG{sig}")),
+                _ => (LiveFeedTone::Ok, "shell".into()),
+            };
+            (
+                "ssh_shell",
+                format!("shell ({term}, {cols}×{rows})"),
+                false,
+                tone,
+                badge,
+                Some(*duration_ms),
+                None,
+                *recording_id,
+            )
+        }
+        SessionActivityPayload::SshSubsystem {
+            name,
+            outcome,
+            exit_status,
+            exit_signal,
+            duration_ms,
+            ..
+        } => {
+            let (tone, badge) = match outcome.as_deref() {
+                Some("sftp_disabled") => (LiveFeedTone::Blocked, "blocked · sftp disabled".into()),
+                Some("subsystem_disabled") => {
+                    (LiveFeedTone::Blocked, "blocked · subsystem disabled".into())
+                }
+                Some(other) => (
+                    LiveFeedTone::Blocked,
+                    format!("blocked · {}", other.replace('_', " ")),
+                ),
+                None => match (*exit_status, exit_signal.as_deref()) {
+                    (Some(code), _) if code != 0 => (LiveFeedTone::Error, format!("exit {code}")),
+                    (_, Some(sig)) => (LiveFeedTone::Error, format!("SIG{sig}")),
+                    _ => (LiveFeedTone::Ok, "ok".into()),
+                },
+            };
+            (
+                "ssh_subsystem",
+                name.clone(),
+                false,
+                tone,
+                badge,
+                Some(*duration_ms),
+                None,
+                None,
+            )
+        }
+        SessionActivityPayload::SshForwarding {
+            direction,
+            destination,
+            outcome,
+        } => {
+            let (tone, badge) = match outcome.as_deref() {
+                Some("forwarding_disabled") => (
+                    LiveFeedTone::Blocked,
+                    "blocked · forwarding disabled".into(),
+                ),
+                Some(other) => (
+                    LiveFeedTone::Blocked,
+                    format!("blocked · {}", other.replace('_', " ")),
+                ),
+                None => (LiveFeedTone::Ok, "forwarded".into()),
+            };
+            (
+                "ssh_forwarding",
+                format!("forward {direction} -> {destination}"),
+                false,
+                tone,
+                badge,
                 None,
                 None,
                 None,
-            ),
-        };
+            )
+        }
+        SessionActivityPayload::ObserverDegraded { reason } => (
+            "observer_degraded",
+            reason.clone(),
+            false,
+            LiveFeedTone::Error,
+            "observer degraded".into(),
+            None,
+            None,
+            None,
+        ),
+    };
 
     Some(LiveFeedItem {
         id: format!("act:{}:{}", meta.session_id, event.seq),
@@ -813,12 +823,12 @@ pub fn project_finished_connection(
         return None;
     }
 
-    let (tone, badge_label) = match classify_connection_close(input.status, Some(&input.close_reason))
-    {
-        Some(pair) => pair,
-        None if include_normal => (LiveFeedTone::Ok, "connected".into()),
-        None => return None,
-    };
+    let (tone, badge_label) =
+        match classify_connection_close(input.status, Some(&input.close_reason)) {
+            Some(pair) => pair,
+            None if include_normal => (LiveFeedTone::Ok, "connected".into()),
+            None => return None,
+        };
 
     let occurred_at_ms = (input.ended_at.unix_timestamp_nanos() / 1_000_000) as i64;
     let bytes_total = input.bytes_in.saturating_add(input.bytes_out);
@@ -899,12 +909,10 @@ fn project_persisted_connection_row(
     };
 
     let ts_str = ended_at.unwrap_or(started_at);
-    let occurred_at_ms = time::OffsetDateTime::parse(
-        ts_str,
-        &time::format_description::well_known::Rfc3339,
-    )
-    .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
-    .unwrap_or(0);
+    let occurred_at_ms =
+        time::OffsetDateTime::parse(ts_str, &time::format_description::well_known::Rfc3339)
+            .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
+            .unwrap_or(0);
     let bytes_total = bytes_in.saturating_add(bytes_out).max(0) as u64;
     let summary = context
         .operation
@@ -988,8 +996,8 @@ impl DatabaseStore {
     ) -> Result<Vec<LiveFeedItem>, DomainError> {
         let limit = limit.clamp(1, 50);
         let since_ms = since_epoch_sec.map(|s| s.saturating_mul(1000));
-        let since_dt = since_epoch_sec
-            .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok());
+        let since_dt =
+            since_epoch_sec.and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok());
 
         let mut seen = HashSet::new();
         let mut merged = Vec::new();

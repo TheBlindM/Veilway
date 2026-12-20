@@ -379,6 +379,7 @@ pub(crate) async fn describe(
     })))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open(
     State(state): State<AppState>,
     Extension(budget): Extension<ConnectionBudget>,
@@ -1172,39 +1173,6 @@ fn upstream_failure_reason(error: &DomainError, fallback: &'static str) -> &'sta
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_connection_audit_uses_only_stable_stage_codes() {
-        for (stage, reason) in [
-            (ConnectionStage::Resolve, "upstream_resolution_failed"),
-            (ConnectionStage::Connect, "upstream_connect_failed"),
-            (ConnectionStage::Proxy, "upstream_proxy_failed"),
-            (ConnectionStage::HostKey, "upstream_host_key_failed"),
-            (ConnectionStage::Handshake, "upstream_handshake_failed"),
-            (
-                ConnectionStage::Authentication,
-                "upstream_authentication_failed",
-            ),
-            (ConnectionStage::Channel, "upstream_channel_failed"),
-            (ConnectionStage::Timeout, "upstream_timeout"),
-        ] {
-            let error = unavailable().at_connection_stage(stage).at_ssh_jump(2);
-            assert_eq!(
-                upstream_failure_reason(&error, "ssh_upstream_failed"),
-                reason
-            );
-        }
-        let error = DomainError::validation("invalid SSH configuration");
-        assert_eq!(
-            upstream_failure_reason(&error, "ssh_upstream_failed"),
-            "ssh_upstream_failed"
-        );
-    }
-}
-
 // Binary messages carry a one-byte tag: 0 = TCP data, 1 = write-side EOF.
 // Each direction has its own bounded buffer and propagates backpressure.
 async fn bridge(
@@ -1294,5 +1262,38 @@ async fn bridge(
     tokio::select! {
         result = async { tokio::try_join!(from_client, to_client).map(|_| ()) } => result,
         _ = peer.expired(Duration::from_secs(45)) => Err(io::Error::new(io::ErrorKind::TimedOut, "WebSocket heartbeat timed out")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_connection_audit_uses_only_stable_stage_codes() {
+        for (stage, reason) in [
+            (ConnectionStage::Resolve, "upstream_resolution_failed"),
+            (ConnectionStage::Connect, "upstream_connect_failed"),
+            (ConnectionStage::Proxy, "upstream_proxy_failed"),
+            (ConnectionStage::HostKey, "upstream_host_key_failed"),
+            (ConnectionStage::Handshake, "upstream_handshake_failed"),
+            (
+                ConnectionStage::Authentication,
+                "upstream_authentication_failed",
+            ),
+            (ConnectionStage::Channel, "upstream_channel_failed"),
+            (ConnectionStage::Timeout, "upstream_timeout"),
+        ] {
+            let error = unavailable().at_connection_stage(stage).at_ssh_jump(2);
+            assert_eq!(
+                upstream_failure_reason(&error, "ssh_upstream_failed"),
+                reason
+            );
+        }
+        let error = DomainError::validation("invalid SSH configuration");
+        assert_eq!(
+            upstream_failure_reason(&error, "ssh_upstream_failed"),
+            "ssh_upstream_failed"
+        );
     }
 }

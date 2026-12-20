@@ -3,8 +3,8 @@ import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import NewApplicationPage from '../../src/features/applications/NewApplicationPage.vue'
 import {
-  clearToken,
-  setToken,
+  clearSession,
+  establishLocalSession,
   type ApplicationFieldSchema,
   type ApplicationTypeView,
 } from '../../src/lib/api'
@@ -160,12 +160,12 @@ function field(name: string) {
 
 beforeEach(() => {
   clearWorkspaces()
-  setToken('test-admin')
+  establishLocalSession('test-admin')
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
 })
 afterEach(() => {
   clearWorkspaces()
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
 })
 

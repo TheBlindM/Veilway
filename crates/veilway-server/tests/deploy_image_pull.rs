@@ -29,12 +29,11 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::Mutex;
 use time::OffsetDateTime;
-use tower::ServiceExt;
 use veilway_domain::*;
 use veilway_persistence::SqliteStore;
 use veilway_transport::AppState;
 
-const ADMIN_TOKEN: &str = "test-admin";
+const ADMIN_SESSION: &str = agent_identity::ADMIN_SESSION_TOKEN;
 
 /// Captures the arguments the executor would have used — proves the secrets
 /// were resolved through the trust domain and passed to the runner.
@@ -228,6 +227,7 @@ async fn fixture_with_provider(
         executor,
         audit.clone(),
     ));
+    agent_identity::seed_oidc_admin(&store).await;
     let state = AppState {
         agent_auth: agent_identity::agent_auth("https://gateway.test", 30),
         store: store.clone(),
@@ -235,13 +235,13 @@ async fn fixture_with_provider(
         authorizer,
         audit,
         proxy_credential: provider,
-        admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
+        admin_auth: agent_identity::oidc_admin_auth(),
     };
 
     let app = agent_identity::test_router(state);
     let session_token = agent_identity::issue_session(
         &app,
-        ADMIN_TOKEN,
+        ADMIN_SESSION,
         "ops",
         "Kimi",
         None,
@@ -801,7 +801,7 @@ async fn cancellation_is_scoped_to_session_and_exact_active_request_id() {
     .await;
     let other_token = agent_identity::issue_session(
         &fx.app,
-        ADMIN_TOKEN,
+        ADMIN_SESSION,
         "ops",
         "Kimi",
         None,
@@ -1118,13 +1118,15 @@ async fn without_capability_the_call_is_denied() {
     let fx = fixture().await;
 
     // Second workspace with no capability.
-    let ws2 = Workspace {
-        id: WorkspaceId::new(),
-        slug: "nocap2".into(),
-        display_name: "NC".into(),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    fx.store.create_workspace(&ws2).await.unwrap();
+    let (ws2_status, _) = admin_request(
+        &fx.app,
+        "POST",
+        "/api/v1/workspaces",
+        json!({"slug": "nocap2", "display_name": "No Cap 2"}),
+    )
+    .await;
+    assert_eq!(ws2_status, 201);
+    let ws2 = fx.store.get_workspace_by_slug("nocap2").await.unwrap();
     let agent2 = Agent {
         id: AgentId::new(),
         workspace_id: ws2.id,
@@ -1134,7 +1136,7 @@ async fn without_capability_the_call_is_denied() {
     fx.store.create_agent(&agent2).await.unwrap();
     let token2 = agent_identity::issue_session(
         &fx.app,
-        ADMIN_TOKEN,
+        ADMIN_SESSION,
         "nocap2",
         "Kimi",
         None,
@@ -1177,14 +1179,7 @@ async fn without_capability_the_call_is_denied() {
 }
 
 async fn admin_request(app: &axum::Router, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let request = axum::http::Request::builder()
-        .method(method)
-        .uri(path)
-        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(body.to_string()))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
+    let response = agent_identity::request(app, method, path, Some(ADMIN_SESSION), body).await;
     let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await

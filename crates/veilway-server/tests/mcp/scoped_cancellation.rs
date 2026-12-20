@@ -124,7 +124,7 @@ async fn independent_mcp_sessions_can_use_the_same_request_id_and_cancel_only_th
         .jti;
     let other_token = agent_identity::issue_session(
         &fx.app,
-        ADMIN_TOKEN,
+        ADMIN_SESSION,
         "ops",
         "Kimi",
         None,

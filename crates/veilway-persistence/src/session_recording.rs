@@ -424,6 +424,7 @@ pub struct TerminalStreamRecorder {
 }
 
 impl TerminalStreamRecorder {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         store: DatabaseStore,
         workspace_id: WorkspaceId,

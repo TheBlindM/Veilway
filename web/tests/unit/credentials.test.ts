@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import CredentialsCard from '../../src/features/workspaces/CredentialsCard.vue'
-import { setToken, clearToken } from '../../src/lib/api'
+import { clearWorkspaces, rememberWorkspace, workspaceState } from '../../src/app/workspace'
+import { establishLocalSession, clearSession } from '../../src/lib/api'
 import { setLocale } from '../../src/lib/i18n'
 
 enableAutoUnmount(afterEach)
@@ -34,7 +35,20 @@ const sampleCredentials = [
 ]
 
 beforeEach(() => {
-  setToken('test-admin-token')
+  clearWorkspaces()
+  rememberWorkspace({
+    id: 'test-space',
+    slug: 'test-space',
+    display_name: 'Test Space',
+    role: 'owner',
+  })
+  rememberWorkspace({
+    id: 'second-space',
+    slug: 'second-space',
+    display_name: 'Second Space',
+    role: 'owner',
+  })
+  establishLocalSession('test-admin-token')
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute('open', '')
   }
@@ -50,12 +64,16 @@ beforeEach(() => {
 
 afterEach(() => {
   setLocale('en')
-  clearToken()
+  clearWorkspaces()
+  clearSession()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })
 
 function mountCredentials(slug = 'test-space') {
+  if (!workspaceState.workspaces.some((workspace) => workspace.slug === slug)) {
+    rememberWorkspace({ id: slug, slug, display_name: slug, role: 'owner' })
+  }
   return mount(CredentialsCard, {
     props: { slug },
     global: { stubs: { teleport: true } },

@@ -1138,7 +1138,9 @@ impl DatabaseStore {
         insert_application_row_tx(&mut tx, &application).await?;
         let created_by_label = match created_by.or(application.created_by) {
             Some(user) => format!("user:{user}"),
-            None => "user:bootstrap".to_string(),
+            None => audit
+                .and_then(|event| event.subject.as_deref())
+                .map_or_else(|| "system".to_string(), |subject| format!("user:{subject}")),
         };
         for (cred_id, data) in inline_credentials {
             self.insert_inline_credential_tx(
@@ -1243,7 +1245,9 @@ impl DatabaseStore {
         }
         let created_by_label = match actor.or(current.owner_user_id).or(current.created_by) {
             Some(user) => format!("user:{user}"),
-            None => "user:bootstrap".to_string(),
+            None => audit
+                .and_then(|event| event.subject.as_deref())
+                .map_or_else(|| "system".to_string(), |subject| format!("user:{subject}")),
         };
         for (cred_id, data) in inline_credentials {
             self.insert_inline_credential_tx(

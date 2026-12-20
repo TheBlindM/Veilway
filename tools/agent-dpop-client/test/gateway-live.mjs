@@ -153,27 +153,22 @@ try {
     socket.pipe(backend).pipe(socket);
   });
   const tlsPort=await listen(tls),origin=`https://127.0.0.1:${tlsPort}`;
-  const adminToken=randomBytes(32).toString('hex'),databaseUrl=temporaryDatabase();
+  const ownerPassword=`Public-owner-fixture-${randomBytes(16).toString('hex')}`,databaseUrl=temporaryDatabase();
   const signerPath=join(directory,'issuer.pem'),publicPath=join(directory,'issuer-public.pem'),keyringPath=join(directory,'keyring.json');
   await copyFile(join(root,'fixtures/agent-identity/rsa-private.pem'),signerPath);await chmod(signerPath,0o600);
   await copyFile(join(root,'fixtures/agent-identity/rsa-public.pem'),publicPath);
   await writeFile(keyringPath,JSON.stringify({active_kid:'fixture',signing_private_key_file:signerPath,verification_keys:[{kid:'fixture',public_key_pem_file:publicPath}]}),{mode:0o600});
-  const gatewayEnv={PATH:process.env.PATH,VEILWAY_LISTEN_ADDR:`127.0.0.1:${port}`,VEILWAY_DATABASE_URL:databaseUrl,
-    VEILWAY_MASTER_KEY:'2a'.repeat(32),VEILWAY_ADMIN_TOKEN:adminToken,VEILWAY_AGENT_ISSUER:'https://issuer.test',VEILWAY_AGENT_AUDIENCE:'https://gateway.test',VEILWAY_AGENT_PUBLIC_BASE_URL:origin,VEILWAY_AGENT_KEYRING_PATH:keyringPath,VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES:'1',RUST_LOG:'error'};
-  let gateway=child(binary,[],{cwd:directory,env:{...gatewayEnv,VEILWAY_ADMIN_AUTH_MODE:'bootstrap'}});
+  const localGatewayEnv={PATH:process.env.PATH,VEILWAY_LISTEN_ADDR:`127.0.0.1:${port}`,VEILWAY_DATABASE_URL:databaseUrl,
+    VEILWAY_MASTER_KEY:'2a'.repeat(32),VEILWAY_ADMIN_AUTH_MODE:'local',VEILWAY_DEV_MODE:'true',VEILWAY_AGENT_ISSUER:'https://issuer.test',VEILWAY_AGENT_AUDIENCE:'https://gateway.test',VEILWAY_AGENT_PUBLIC_BASE_URL:origin,VEILWAY_AGENT_KEYRING_PATH:keyringPath,VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES:'1',RUST_LOG:'error'};
+  let gateway=child(binary,[],{cwd:directory,env:localGatewayEnv});
   stage='gateway startup';await until(async()=>{if(gateway.proc.exitCode!==null)throw new Error('Gateway exited');try{return (await request(`http://127.0.0.1:${port}/readyz`)).status===200;}catch{return false;}},60000);
-  let cookie, csrf;
-  const admin=async(path,method='GET',data)=>{const response=await request(origin+'/api/v1'+path,{method,headers:cookie?{Cookie:cookie,Origin:origin,'X-CSRF-Token':csrf,'Content-Type':'application/json'}:{Authorization:`Bearer ${adminToken}`,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data),ca:cert});
+  const setup=await request(origin+'/api/v1/auth/setup',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({username:'owner',display_name:'Owner',password:ownerPassword}),ca:cert});
+  assert.equal(setup.status,201);const cookie=setup.headers['set-cookie'][0].split(';')[0];
+  const ownerAccount=JSON.parse(setup.body).user;
+  const ownerSession=JSON.parse((await request(origin+'/api/v1/auth/session',{headers:{Cookie:cookie},ca:cert})).body);const csrf=ownerSession.csrf_token;
+  const admin=async(path,method='GET',data)=>{const response=await request(origin+'/api/v1'+path,{method,headers:{Cookie:cookie,Origin:origin,'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data),ca:cert});
     assert.ok(response.status>=200 && response.status<300,`Admin fixture failed at ${path} (${response.status})`);return response.body.length?JSON.parse(response.body):null;};
   await admin('/workspaces','POST',{slug:'pairing-live',display_name:'Disposable device pairing'});
-  gateway.proc.kill('SIGTERM');await gateway.complete;
-  const localGatewayEnv = { ...gatewayEnv, VEILWAY_ADMIN_AUTH_MODE: 'local', VEILWAY_DEV_MODE: 'true' };
-  gateway=child(binary,[],{cwd:directory,env:localGatewayEnv});
-  await until(async()=>{try{return (await request(`http://127.0.0.1:${port}/readyz`)).status===200;}catch{return false;}},60000);
-  const setup=await request(origin+'/api/v1/auth/setup',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({username:'owner',display_name:'Owner',password:'Public-owner-fixture-123'}),ca:cert});
-  assert.equal(setup.status,201);cookie=setup.headers['set-cookie'][0].split(';')[0];
-  const ownerAccount=JSON.parse(setup.body).user;
-  const ownerSession=JSON.parse((await request(origin+'/api/v1/auth/session',{headers:{Cookie:cookie},ca:cert})).body);csrf=ownerSession.csrf_token;
   const upstreamPort = await listen(http.createServer((req, res) => {
     if (req.url === '/shutdown-fixture' && req.method === 'GET') {
       res.write('active');
@@ -273,7 +268,7 @@ try {
   assert.ok(audit.some(event=>event.context.user_id===member.id && event.context.connection.source.share_id===share.id),'audit must preserve user, application and source');
   stage='clean host exit and no secret output';
   const closed=await Promise.all([first.close(),second.close(),third.close()]);
-  for(const result of closed){assert.ok(!result.stdout.includes('PRIVATE KEY'));for(const token of capturedTokens)assert.ok(!result.stdout.includes(token));assert.ok(!result.stdout.includes(adminToken));}
+  for(const result of closed){assert.ok(!result.stdout.includes('PRIVATE KEY'));for(const token of capturedTokens)assert.ok(!result.stdout.includes(token));assert.ok(!result.stdout.includes(ownerPassword));assert.ok(!result.stdout.includes(cookie));}
   await until(async()=> (await memberAdmin(`/workspaces/ws-${member.id}/installations/${thirdStatus.installation_id}/sessions`)).every(s=>s.ended_at!==null));
   const publicKey=createPublicKey(await readFile(publicPath));
   for(const token of capturedTokens){const [header,payload,signature]=token.split('.');assert.equal(JSON.parse(Buffer.from(header,'base64url')).alg,'RS256');assert.ok(verify('RSA-SHA256',Buffer.from(header+'.'+payload),publicKey,Buffer.from(signature,'base64url')));}

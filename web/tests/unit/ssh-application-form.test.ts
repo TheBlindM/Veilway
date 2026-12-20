@@ -4,8 +4,8 @@ import Form from '../../src/features/applications/ApplicationForm.vue'
 import { clearWorkspaces, rememberWorkspace } from '../../src/app/workspace'
 import { setLocale } from '../../src/lib/i18n'
 import {
-  clearToken,
-  setToken,
+  clearSession,
+  establishLocalSession,
   type ApplicationDetail,
   type ApplicationTypeView,
 } from '../../src/lib/api'
@@ -119,7 +119,7 @@ async function fill(wrapper: Wrapper) {
 beforeEach(() => {
   clearWorkspaces()
   rememberWorkspace({ id: 'w1', slug: 'ws', display_name: 'Personal' })
-  setToken('fixture')
+  establishLocalSession('fixture')
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute('open', '')
   }
@@ -174,7 +174,7 @@ it('keeps established host trust and the expected version when editing', async (
 afterEach(() => {
   setLocale('en')
   clearWorkspaces()
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })

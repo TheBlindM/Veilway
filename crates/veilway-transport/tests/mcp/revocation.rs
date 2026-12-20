@@ -1,8 +1,8 @@
 use super::*;
 
 async fn workspace_session(slug: &str) -> (axum::Router, String) {
-    let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let (app, _) = client_key_app().await;
+    let admin = Some(ADMIN_SESSION);
     let (status, workspace) = post(
         &app,
         "/api/v1/workspaces",
@@ -21,7 +21,7 @@ async fn workspace_session(slug: &str) -> (axum::Router, String) {
     assert_eq!(status, 201, "{agent}");
     let token = agent_identity::issue_session(
         &app,
-        ADMIN_TOKEN,
+        ADMIN_SESSION,
         slug,
         "Revocation Agent",
         None,
@@ -36,7 +36,7 @@ async fn grant(app: &axum::Router, slug: &str, patterns: &[&str]) -> Value {
     let (status, capability) = post(
         app,
         &format!("/api/v1/workspaces/{slug}/capabilities"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"tool_patterns":patterns,"ttl_minutes":60,"rate_limit_per_minute":null}),
     )
     .await;
@@ -51,7 +51,7 @@ async fn revoke(app: &axum::Router, slug: &str, capability: &Value) {
             "/api/v1/workspaces/{slug}/capabilities/{}/revoke",
             capability["id"].as_str().unwrap()
         ),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({}),
     )
     .await;
@@ -103,7 +103,7 @@ async fn revoking_one_grant_preserves_an_independent_overlapping_grant() {
     let (status, audit) = get(
         &app,
         &format!("/api/v1/workspaces/{slug}/audit-events"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
     )
     .await;
     assert_eq!(status, 200);

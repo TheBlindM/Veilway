@@ -43,8 +43,8 @@ async fn add_member(
 
 fn actor() -> AdminMutationContext {
     AdminMutationContext {
-        issuer: "veilway:bootstrap".into(),
-        subject: "bootstrap".into(),
+        issuer: "https://idp.example".into(),
+        subject: "oidc-admin".into(),
         session_id: None,
         request_id: uuid::Uuid::new_v4().to_string(),
         method: "POST".into(),
@@ -690,7 +690,7 @@ async fn first_account_invalidates_devices_without_a_user_and_execution_admissio
             .admit_execution(&principal, &intent, ExecutionContext::Tool(&contract))
             .await
             .is_err(),
-        "unclaimed bootstrap devices close after account setup"
+        "unclaimed workspace devices close after account setup"
     );
     assert_eq!(
         store

@@ -50,7 +50,7 @@ pub(super) async fn request(
 }
 
 #[tokio::test]
-async fn oidc_login_binds_a_browser_and_uses_pkce_without_accepting_bootstrap_bearer() {
+async fn oidc_login_binds_a_browser_and_uses_pkce_without_accepting_static_bearer() {
     let fixture = provider::Fixture::start().await;
     let (app, _) = oidc_app(&fixture).await;
     let response = request(
@@ -80,7 +80,7 @@ async fn oidc_login_binds_a_browser_and_uses_pkce_without_accepting_bootstrap_be
         &app,
         "GET",
         "/api/v1/workspaces",
-        &[("authorization", &format!("Bearer {ADMIN_TOKEN}"))],
+        &[("authorization", "Bearer legacy-static-admin-token")],
         Value::Null,
     )
     .await;

@@ -45,7 +45,7 @@ async fn require_admin(state: &AppState, actor: Option<&HumanActor>) -> Result<(
             ));
         }
     }
-    // If actor is None, it is bootstrap or OIDC administrator which is already platform admin
+    // If actor is None, it is an OIDC administrator which is already platform admin
     Ok(())
 }
 

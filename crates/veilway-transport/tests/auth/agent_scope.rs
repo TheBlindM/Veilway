@@ -5,7 +5,7 @@ async fn scoped_key(app: &axum::Router, scopes: Value, ttl: u32) -> Value {
         post(
             app,
             "/api/v1/workspaces",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"slug":"scoped","display_name":"Scoped"})
         )
         .await
@@ -16,7 +16,7 @@ async fn scoped_key(app: &axum::Router, scopes: Value, ttl: u32) -> Value {
         post(
             app,
             "/api/v1/workspaces/scoped/agents",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"name":"runner"})
         )
         .await
@@ -26,7 +26,7 @@ async fn scoped_key(app: &axum::Router, scopes: Value, ttl: u32) -> Value {
     let (status, key) = post(
         app,
         "/api/v1/workspaces/scoped/client-keys",
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"label":"Scoped key","scopes":scopes,"max_session_ttl_minutes":ttl}),
     )
     .await;
@@ -47,7 +47,7 @@ async fn exchange_scope(app: &axum::Router, key: &Value, scopes: Value) -> (u16,
 
 #[tokio::test]
 async fn client_key_cannot_issue_a_session_with_a_broader_entry_scope() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = scoped_key(&app, json!(["mcp:access"]), 15).await;
     let (status, denied) = exchange_scope(&app, &key, json!(["proxy:access"])).await;
     assert_eq!(status, 403, "{denied}");
@@ -73,7 +73,7 @@ async fn client_key_cannot_issue_a_session_with_a_broader_entry_scope() {
 
 #[tokio::test]
 async fn entry_scope_is_enforced_for_mcp_and_legacy_proxy_path_is_absent() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = scoped_key(&app, json!(["mcp:access", "proxy:access"]), 15).await;
     let (status, mcp) = exchange_scope(&app, &key, json!(["mcp:access"])).await;
     assert_eq!(status, 201);
@@ -119,12 +119,12 @@ async fn entry_scope_is_enforced_for_mcp_and_legacy_proxy_path_is_absent() {
 
 #[tokio::test]
 async fn configured_audience_cannot_be_replaced_by_host_or_forwarded_headers() {
-    let (app, store) = app().await;
+    let (app, store) = client_key_app().await;
     let key = scoped_key(&app, json!(["mcp:access", "proxy:access"]), 15).await;
     let (_, session) = exchange_scope(&app, &key, json!(["mcp:access", "proxy:access"])).await;
     let (other, _) = app_with_existing_store_auth_policy(
         None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
+        agent_identity::oidc_admin_auth(),
         store,
         veilway_domain::SessionIssuerPolicy::new("https://another-gateway.test", 30).unwrap(),
     )
@@ -152,7 +152,7 @@ async fn configured_audience_cannot_be_replaced_by_host_or_forwarded_headers() {
 
 #[tokio::test]
 async fn session_exchange_rejects_invalid_scope_and_ttl_instead_of_clamping() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = scoped_key(&app, json!(["mcp:access"]), 15).await;
     let valid = json!({"workspace_slug":"scoped","agent_name":"runner","audience":"https://gateway.test",
         "scopes":["mcp:access"]});
@@ -218,10 +218,10 @@ async fn session_exchange_rejects_invalid_scope_and_ttl_instead_of_clamping() {
 
 #[tokio::test]
 async fn key_policy_is_explicit_bounded_and_inherited_by_rotation() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = scoped_key(&app, json!(["mcp:access"]), 15).await;
     assert_eq!(get(&app, "/api/v1/session-policy", None).await.0, 401);
-    let (status, policy) = get(&app, "/api/v1/session-policy", Some(ADMIN_TOKEN)).await;
+    let (status, policy) = get(&app, "/api/v1/session-policy", Some(ADMIN_SESSION)).await;
     assert_eq!(status, 200);
     assert_eq!(
         policy,
@@ -234,7 +234,7 @@ async fn key_policy_is_explicit_bounded_and_inherited_by_rotation() {
             post(
                 &app,
                 path,
-                Some(ADMIN_TOKEN),
+                Some(ADMIN_SESSION),
                 json!({"label":"bad limit",
             "scopes":["mcp:access"],"max_session_ttl_minutes":ttl})
             )
@@ -247,7 +247,7 @@ async fn key_policy_is_explicit_bounded_and_inherited_by_rotation() {
         post(
             &app,
             path,
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"label":"missing policy"})
         )
         .await
@@ -257,7 +257,7 @@ async fn key_policy_is_explicit_bounded_and_inherited_by_rotation() {
     let (_, rotated) = post(
         &app,
         &format!("{path}/{}/rotate", key["id"].as_str().unwrap()),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"scopes":["proxy:access"],"max_session_ttl_minutes":60}),
     )
     .await;
@@ -268,7 +268,7 @@ async fn key_policy_is_explicit_bounded_and_inherited_by_rotation() {
             .0,
         403
     );
-    let (_, listed) = get(&app, path, Some(ADMIN_TOKEN)).await;
+    let (_, listed) = get(&app, path, Some(ADMIN_SESSION)).await;
     assert!(
         listed
             .as_array()
@@ -284,12 +284,9 @@ async fn idle_mcp_stream_closes_at_session_expiry_without_waiting_for_periodic_c
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::new(pool.clone()));
-    let (app, _) = app_with_existing_store_auth(
-        None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-        store,
-    )
-    .await;
+    agent_identity::seed_oidc_admin(&store).await;
+    let (app, _) =
+        app_with_existing_store_auth(None, agent_identity::oidc_admin_auth(), store).await;
     let key = scoped_key(&app, json!(["mcp:access"]), 15).await;
     let (status, session) = exchange_scope(&app, &key, json!(["mcp:access"])).await;
     assert_eq!(status, 201);
@@ -399,7 +396,7 @@ async fn idle_mcp_stream_closes_at_session_expiry_without_waiting_for_periodic_c
 
 #[tokio::test]
 async fn duplicate_authorization_headers_never_choose_an_ambiguous_principal() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = scoped_key(&app, json!(["mcp:access"]), 15).await;
     let (_, session) = exchange_scope(&app, &key, json!(["mcp:access"])).await;
     let response = agent_identity::request_with_headers(

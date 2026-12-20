@@ -319,15 +319,7 @@ impl RequestPlan {
         received: &HeaderMap,
         credential: Option<CredentialData>,
     ) -> Result<Self, DomainError> {
-        Self::build_with_audit(
-            app,
-            target,
-            method,
-            requested,
-            received,
-            credential,
-            |_| {},
-        )
+        Self::build_with_audit(app, target, method, requested, received, credential, |_| {})
     }
 
     pub(super) fn build_with_audit(

@@ -1,22 +1,116 @@
 use super::*;
 
 #[tokio::test]
-async fn auth_discovery_distinguishes_bootstrap_from_an_authenticated_administrator() {
-    let (app, _) = app().await;
+async fn default_auth_discovery_uses_local_setup_and_rejects_bearer_tokens() {
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("https://gateway.test", false).unwrap();
+    let (app, store) = app_with_auth(None, auth).await;
     let (status, config) = get(&app, "/api/v1/auth/config", None).await;
     assert_eq!(status, 200);
     assert_eq!(
         config,
-        json!({"mode":"bootstrap","login_url":null,"allow_registration":false})
+        json!({
+            "mode": "local",
+            "login_url": null,
+            "needs_setup": true,
+            "allow_registration": false,
+        })
     );
     let (status, anonymous) = get(&app, "/api/v1/auth/session", None).await;
     assert_eq!(status, 200);
-    assert_eq!(anonymous, json!({"mode":"bootstrap","authenticated":false}));
+    assert_eq!(anonymous, json!({"mode": "local", "authenticated": false}));
     assert_eq!(get(&app, "/api/v1/workspaces", None).await.0, 401);
-    let (status, identity) = get(&app, "/api/v1/auth/session", Some(ADMIN_TOKEN)).await;
-    assert_eq!(status, 200);
+
+    let bearer_resp = agent_identity::request_with_headers(
+        &app,
+        "GET",
+        "/api/v1/workspaces",
+        None,
+        Value::Null,
+        &[("authorization", "Bearer legacy-static-admin-token")],
+    )
+    .await;
+    assert_eq!(bearer_resp.status().as_u16(), 401);
+
+    let setup_resp = agent_identity::request_with_headers(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        None,
+        json!({
+            "username": "owner",
+            "display_name": "Owner",
+            "password": "Public-fixture-password-42",
+        }),
+        &[("origin", "https://gateway.test")],
+    )
+    .await;
+    assert_eq!(setup_resp.status().as_u16(), 201);
+    let cookie = setup_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let session_resp = agent_identity::request_with_headers(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        None,
+        Value::Null,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(session_resp.status().as_u16(), 200);
+    let identity: Value = serde_json::from_slice(
+        &axum::body::to_bytes(session_resp.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(identity["mode"], "local");
     assert_eq!(identity["authenticated"], true);
+    assert_eq!(identity["user"]["issuer"], "veilway:local");
     assert_eq!(identity["user"]["role"], "platform_admin");
-    assert!(!identity.to_string().contains(ADMIN_TOKEN));
-    assert!(identity.get("csrf_token").is_none());
+    let csrf = identity["csrf_token"].as_str().unwrap();
+
+    let create_ws = agent_identity::request_with_headers(
+        &app,
+        "POST",
+        "/api/v1/workspaces",
+        None,
+        json!({"slug": "team-local", "display_name": "Team Local"}),
+        &[
+            ("cookie", &cookie),
+            ("origin", "https://gateway.test"),
+            ("x-csrf-token", csrf),
+        ],
+    )
+    .await;
+    assert_eq!(create_ws.status().as_u16(), 201);
+
+    let events = store.list_admin_auth_events(None, None, 20).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.issuer.as_deref() != Some("veilway:bootstrap")),
+        "no audit event may synthesize veilway:bootstrap"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.issuer.as_deref() == Some("veilway:local")),
+        "authenticated local admin mutations must record veilway:local"
+    );
+
+    // Default `app()` fixture must also use `local` mode rather than `bootstrap`.
+    let (default_app, _) = super::app().await;
+    let (status, default_config) = get(&default_app, "/api/v1/auth/config", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(default_config["mode"], "local");
 }

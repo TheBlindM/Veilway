@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn credential_full_crud_lifecycle_and_masking() {
     let (app, store) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
 
     // 1. Create workspace
     let (status, _) = post(
@@ -45,7 +45,15 @@ async fn credential_full_crud_lifecycle_and_masking() {
     assert_eq!(created["kind"], "password");
     assert_eq!(created["description"], "Main DB password");
     assert_eq!(created["referenced_count"], 0);
-    assert_eq!(created["created_by"], "user:bootstrap");
+    let created_by = created["created_by"]
+        .as_str()
+        .expect("created_by must be string");
+    assert!(
+        created_by
+            .strip_prefix("user:")
+            .is_some_and(|id| id.parse::<veilway_domain::UserId>().is_ok()),
+        "credential created_by must identify the local user: {created_by}"
+    );
     assert!(
         created.get("password").is_none(),
         "secret material must never leak in summary"
@@ -138,7 +146,7 @@ async fn credential_full_crud_lifecycle_and_masking() {
 #[tokio::test]
 async fn duplicate_credential_name_returns_409_conflict() {
     let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
 
     let (status, _) = post(
         &app,
@@ -192,7 +200,7 @@ async fn duplicate_credential_name_returns_409_conflict() {
 #[tokio::test]
 async fn referential_integrity_blocks_deletion_with_409_conflict() {
     let (app, store) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
 
     let (status, _) = post(
         &app,
@@ -304,7 +312,7 @@ async fn referential_integrity_blocks_deletion_with_409_conflict() {
 #[tokio::test]
 async fn all_credential_kinds_are_stored_without_ever_returning_secret_material() {
     let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
 
     let (status, _) = post(
         &app,

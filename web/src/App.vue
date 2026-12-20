@@ -24,16 +24,14 @@ const isLogin = computed(
     !route.matched.length,
 )
 const identity = computed(
-  () => authState.user?.display_name || authState.user?.subject || t('Bootstrap administrator'),
+  () => authState.user?.display_name || authState.user?.username || authState.user?.subject || '',
 )
 const signingOut = ref(false)
 const signOutError = ref('')
 const navigationOpen = ref(false)
 const commandPaletteOpen = ref(false)
 const { resolved, setTheme } = useTheme()
-const isAdmin = computed(
-  () => authState.user?.role === 'platform_admin' || authState.mode === 'bootstrap',
-)
+const isAdmin = computed(() => authState.user?.role === 'platform_admin')
 const navigation = computed(
   () =>
     [

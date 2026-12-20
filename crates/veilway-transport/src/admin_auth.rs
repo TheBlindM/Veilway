@@ -14,14 +14,13 @@ use veilway_domain::DomainError;
 
 use crate::{
     AppState,
-    auth::{bearer_token_from_headers, is_admin_token},
+    auth::constant_time_eq_str,
     error::{ApiError, request_id_from},
 };
 
 #[derive(Clone)]
 pub enum AdminAuth {
     Local(Arc<crate::local_accounts::LocalAuth>),
-    Bootstrap(Arc<str>),
     Oidc(Arc<OidcAdminAuth>),
 }
 
@@ -43,12 +42,8 @@ impl AdminAuth {
     pub fn allows_device_approver(&self, actor: &veilway_domain::DeviceApprover) -> bool {
         match self {
             Self::Local(_) => {
-                (actor.issuer == "veilway:local"
-                    && actor.subject.parse::<veilway_domain::UserId>().is_ok())
-                    || (actor.issuer == "veilway:bootstrap" && actor.subject == "bootstrap")
-            }
-            Self::Bootstrap(_) => {
-                actor.issuer == "veilway:bootstrap" && actor.subject == "bootstrap"
+                actor.issuer == "veilway:local"
+                    && actor.subject.parse::<veilway_domain::UserId>().is_ok()
             }
             Self::Oidc(auth) => {
                 actor.issuer == auth.provider.issuer()
@@ -61,9 +56,6 @@ impl AdminAuth {
         Ok(Self::Local(Arc::new(
             crate::local_accounts::LocalAuth::new(origin, allow_loopback)?,
         )))
-    }
-    pub fn bootstrap(token: impl Into<String>) -> Self {
-        Self::Bootstrap(token.into().into())
     }
 
     pub fn oidc(
@@ -109,40 +101,25 @@ impl AdminAuth {
             secure,
         })))
     }
-
-    fn authenticate_bootstrap(&self, headers: &HeaderMap) -> Result<(), DomainError> {
-        match self {
-            Self::Bootstrap(configured)
-                if is_admin_token(bearer_token_from_headers(headers)?, configured) =>
-            {
-                Ok(())
-            }
-            _ => Err(DomainError::auth_required("invalid admin credential")),
-        }
-    }
 }
 
 pub async fn config(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let allow_registration = state.store.is_registration_allowed().await.unwrap_or(false);
-    if let AdminAuth::Local(_) = &state.admin_auth {
-        let needs_setup = !state
-            .store
-            .local_initialized()
-            .await
-            .map_err(|e| ApiError::new(e, "auth-config"))?;
-        return Ok(Json(
-            json!({"mode":"local","login_url":null,"needs_setup":needs_setup,"allow_registration":allow_registration}),
-        ));
-    }
-    Ok(match state.admin_auth {
-        AdminAuth::Local(_) => unreachable!(),
-        AdminAuth::Bootstrap(_) => Json(
-            json!({"mode":"bootstrap","login_url":null,"allow_registration":allow_registration}),
-        ),
-        AdminAuth::Oidc(_) => {
-            Json(json!({"mode":"oidc","login_url":"/api/v1/auth/login","allow_registration":false}))
+    match &state.admin_auth {
+        AdminAuth::Local(_) => {
+            let allow_registration = state.store.is_registration_allowed().await.unwrap_or(false);
+            let needs_setup = !state
+                .store
+                .local_initialized()
+                .await
+                .map_err(|e| ApiError::new(e, "auth-config"))?;
+            Ok(Json(
+                json!({"mode":"local","login_url":null,"needs_setup":needs_setup,"allow_registration":allow_registration}),
+            ))
         }
-    })
+        AdminAuth::Oidc(_) => Ok(Json(
+            json!({"mode":"oidc","login_url":"/api/v1/auth/login","allow_registration":false}),
+        )),
+    }
 }
 
 pub async fn login(
@@ -434,14 +411,6 @@ pub async fn session(
         AdminAuth::Local(auth) => crate::local_accounts::session(&state, auth, &headers)
             .await
             .map_err(|e| ApiError::new(e, request_id_from(&headers))),
-        AdminAuth::Bootstrap(_) => {
-            if state.admin_auth.authenticate_bootstrap(&headers).is_err() {
-                return Ok(Json(json!({"mode":"bootstrap","authenticated":false})));
-            }
-            Ok(Json(json!({"mode":"bootstrap","authenticated":true,
-                "user":{"issuer":"veilway:bootstrap","subject":"bootstrap","display_name":"Bootstrap administrator","role":"platform_admin"}
-            })))
-        }
         AdminAuth::Oidc(auth) => {
             let request_id = request_id_from(&headers);
             let session = auth
@@ -474,14 +443,6 @@ pub async fn logout(
         AdminAuth::Local(auth) => crate::local_accounts::logout(&state, auth, &headers)
             .await
             .map_err(|e| ApiError::new(e, &request_id)),
-        AdminAuth::Bootstrap(_) => {
-            state
-                .admin_auth
-                .authenticate_bootstrap(&headers)
-                .map_err(|e| ApiError::new(e, &request_id))?;
-            // The holder removes its static bootstrap credential locally.
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
         AdminAuth::Oidc(auth) => {
             let session = auth
                 .authenticate(&state, &headers)
@@ -532,16 +493,12 @@ pub async fn logout(
 pub async fn guard(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let identity = match &state.admin_auth {
         AdminAuth::Local(auth) => match auth.authenticate(&state, request.headers()).await {
-            Ok(Some(s)) => Ok(Some(s)),
+            Ok(Some(s)) => Ok(s),
             Ok(None) => Err(invalid_session()),
             Err(e) => Err(e),
         },
-        AdminAuth::Bootstrap(_) => state
-            .admin_auth
-            .authenticate_bootstrap(request.headers())
-            .map(|()| None),
         AdminAuth::Oidc(auth) => match auth.authenticate(&state, request.headers()).await {
-            Ok(Some(session)) => Ok(Some(session)),
+            Ok(Some(session)) => Ok(session),
             Ok(None) => Err(invalid_session()),
             Err(error) => Err(error),
         },
@@ -557,8 +514,8 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
         .to_string();
     let method = request.method().as_str().to_string();
     let scope = (method.as_str(), route.as_str(), request_id.as_str());
-    let identity = match identity {
-        Ok(identity) => identity,
+    let session = match identity {
+        Ok(session) => session,
         Err(error) => {
             // Unauthenticated probes cannot allocate persistent audit rows.
             // Their status is still available in safe HTTP tracing.
@@ -572,15 +529,9 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
         )
         && let Err(error) = auth.check_csrf(request.headers())
     {
-        if audit(
-            &state,
-            identity.as_ref(),
-            "management.denied",
-            "denied",
-            scope,
-        )
-        .await
-        .is_err()
+        if audit(&state, Some(&session), "management.denied", "denied", scope)
+            .await
+            .is_err()
         {
             tracing::error!(request_id = %request_id, "management denial audit unavailable");
         }
@@ -594,7 +545,6 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
             ) {
                 auth.check_csrf(request.headers())?;
             }
-            let session = identity.as_ref().ok_or_else(invalid_session)?;
             let id = session
                 .subject
                 .parse()
@@ -609,7 +559,7 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
         if let Err(e) = checked {
             let _ = audit_scoped(
                 &state,
-                identity.as_ref(),
+                Some(&session),
                 "management.denied",
                 "denied",
                 scope,
@@ -629,7 +579,7 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
     // Admission is fail-closed before the handler can perform any side effect.
     if let Err(error) = audit_scoped(
         &state,
-        identity.as_ref(),
+        Some(&session),
         "management.authorized",
         "success",
         scope,
@@ -642,20 +592,12 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
     // Pass only verified actor metadata after authentication, CSRF and the
     // required admission audit. Never copy tokens or their hashes into the
     // business mutation context, or accept caller-supplied correlation IDs.
-    let (issuer, subject, session_id) = match identity.as_ref() {
-        Some(session) => (
-            session.issuer.clone(),
-            session.subject.clone(),
-            Some(session.id.clone()),
-        ),
-        None => ("veilway:bootstrap".into(), "bootstrap".into(), None),
-    };
     request
         .extensions_mut()
         .insert(veilway_persistence::AdminMutationContext {
-            issuer,
-            subject,
-            session_id,
+            issuer: session.issuer.clone(),
+            subject: session.subject.clone(),
+            session_id: Some(session.id.clone()),
             request_id: request_id.clone(),
             method: method.clone(),
             route_template: route.clone(),
@@ -672,7 +614,7 @@ pub async fn guard(State(state): State<AppState>, mut request: Request, next: Ne
     // HTTP response. Keep the result and report missing completion evidence.
     if audit_scoped(
         &state,
-        identity.as_ref(),
+        Some(&session),
         "management.completed",
         outcome,
         scope,
@@ -704,15 +646,10 @@ async fn audit_scoped(
     workspace: Option<veilway_domain::WorkspaceId>,
 ) -> Result<(), DomainError> {
     let (method, route, request_id) = scope;
-    let bootstrap = matches!(state.admin_auth, AdminAuth::Bootstrap(_)) && outcome != "denied";
     let event = veilway_persistence::AdminAuthEvent {
         id: uuid::Uuid::now_v7().to_string(),
-        issuer: session
-            .map(|s| s.issuer.clone())
-            .or_else(|| bootstrap.then(|| "veilway:bootstrap".into())),
-        subject: session
-            .map(|s| s.subject.clone())
-            .or_else(|| bootstrap.then(|| "bootstrap".into())),
+        issuer: session.map(|s| s.issuer.clone()),
+        subject: session.map(|s| s.subject.clone()),
         session_id: session.map(|s| s.id.clone()),
         action: action.into(),
         outcome: outcome.into(),
@@ -763,7 +700,7 @@ impl OidcAdminAuth {
         let expected = derive("veilway-admin-csrf-v1", token, "");
         if single_header(headers, "origin") != Some(self.settings.public_origin.as_str())
             || !single_header(headers, "x-csrf-token")
-                .is_some_and(|provided| is_admin_token(provided, &expected))
+                .is_some_and(|provided| constant_time_eq_str(provided, &expected))
         {
             return Err(DomainError::capability_denied(
                 "management request requires same-origin CSRF proof",

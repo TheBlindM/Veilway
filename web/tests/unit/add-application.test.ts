@@ -3,18 +3,18 @@ import { DOMWrapper, enableAutoUnmount, mount, flushPromises } from '@vue/test-u
 import { createMemoryHistory, createRouter } from 'vue-router'
 import ApplicationsPage from '../../src/features/applications/ApplicationsPage.vue'
 import { clearWorkspaces, refreshWorkspaces } from '../../src/app/workspace'
-import { clearToken, setToken } from '../../src/lib/api'
+import { clearSession, establishLocalSession } from '../../src/lib/api'
 
 enableAutoUnmount(afterEach)
 
 afterEach(() => {
   clearWorkspaces()
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
 })
 it('adds multiple personal applications to the selected space from the same dialog', async () => {
   clearWorkspaces()
-  setToken('fixture')
+  establishLocalSession('fixture')
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute('open', '')
   }

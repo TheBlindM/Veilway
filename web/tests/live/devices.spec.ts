@@ -16,7 +16,7 @@ test('real gateway: browser pairing creates only explicit device access and revo
   request,
 }) => {
   const directory = await mkdtemp(join(tmpdir(), 'veilway-live-keys-'))
-  const adminToken = randomBytes(32).toString('hex')
+  const adminPassword = `Admin-${randomBytes(16).toString('hex')}`
   const repository = resolve(import.meta.dirname, '../../..')
   const reservation = createServer()
   reservation.listen(0, '127.0.0.1')
@@ -35,8 +35,8 @@ test('real gateway: browser pairing creates only explicit device access and revo
       ...(await agentServerEnv(directory, origin)),
       VEILWAY_LISTEN_ADDR: `127.0.0.1:${address.port}`,
       VEILWAY_DATABASE_URL: `sqlite://${join(directory, 'gateway.db')}`,
-      VEILWAY_ADMIN_AUTH_MODE: 'bootstrap',
-      VEILWAY_ADMIN_TOKEN: adminToken,
+      VEILWAY_ADMIN_AUTH_MODE: 'local',
+      VEILWAY_MASTER_KEY: '2a'.repeat(32),
       VEILWAY_AGENT_AUDIENCE: 'https://gateway.test',
       VEILWAY_WEB_DIST: join(repository, 'web/dist'),
       RUST_LOG: 'error',
@@ -48,7 +48,6 @@ test('real gateway: browser pairing creates only explicit device access and revo
     spawnFailed = true
   })
   const exited = new Promise<void>((done) => server.once('close', () => done()))
-  const adminHeaders = { authorization: `Bearer ${adminToken}` }
   try {
     await expect
       .poll(
@@ -56,31 +55,31 @@ test('real gateway: browser pairing creates only explicit device access and revo
           if (spawnFailed || server.exitCode !== null)
             throw new Error('Disposable gateway did not start')
           try {
-            // Ownership check as well as readiness: never seed another listener.
-            return (
-              await request.get(`${origin}/api/v1/workspaces`, {
-                headers: adminHeaders,
-                timeout: 1000,
-              })
-            ).status()
+            const res = await request.get(`${origin}/api/v1/auth/config`, { timeout: 1000 })
+            return res.ok() && (await res.json()).needs_setup === true
           } catch {
-            return 0
+            return false
           }
         },
         { timeout: 60_000 },
       )
-      .toBe(200)
-    expect(
-      (
-        await request.post(`${origin}/api/v1/workspaces`, {
-          headers: adminHeaders,
-          data: { slug: 'live-keys', display_name: 'Live keys' },
-        })
-      ).status(),
-    ).toBe(201)
-    const workspace = (
-      await (await request.get(`${origin}/api/v1/workspaces`, { headers: adminHeaders })).json()
-    )[0]
+      .toBe(true)
+    const setup = await request.post(`${origin}/api/v1/auth/setup`, {
+      headers: { origin },
+      data: {
+        username: 'device_owner',
+        display_name: 'Device Owner',
+        password: adminPassword,
+      },
+    })
+    expect(setup.status()).toBe(201)
+    const account = (await setup.json()).user
+    await page.goto(`${origin}/login`)
+    await page.getByRole('textbox', { name: 'Username' }).fill('device_owner')
+    await page.locator('input[type="password"]').fill(adminPassword)
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+    await expect(page).toHaveURL(`${origin}/overview`)
+    const workspace = (await (await page.request.get(`${origin}/api/v1/workspaces`)).json())[0]
     // Directory-only Redis fixture: no upstream connection or credential is
     // used. Real SSH connection/execution is covered by Rust wire contracts.
     const appId = randomUUID(),
@@ -117,7 +116,7 @@ test('real gateway: browser pairing creates only explicit device access and revo
       '/api/v1/device-enrollments',
       {},
       {
-        workspace: 'live-keys',
+        user_id: account.id,
         device_name: 'Owned test device',
         client_name: 'codex',
         registration_id: randomUUID(),
@@ -128,15 +127,9 @@ test('real gateway: browser pairing creates only explicit device access and revo
     const enrollment = await started.json()
     expect(
       await (
-        await request.get(`${origin}/api/v1/workspaces/live-keys/installations`, {
-          headers: adminHeaders,
-        })
+        await page.request.get(`${origin}/api/v1/workspaces/${workspace.slug}/installations`)
       ).json(),
     ).toEqual([])
-    await page.goto(`${origin}/login`)
-    await page.getByRole('textbox', { name: 'Admin token', exact: true }).fill(adminToken)
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
-    await expect(page).toHaveURL(`${origin}/applications`)
     await page.goto(`${origin}/device`)
     await page
       .getByRole('textbox', { name: 'Pairing code', exact: true })
@@ -162,7 +155,7 @@ test('real gateway: browser pairing creates only explicit device access and revo
       origin,
       '/api/v1/auth/token',
       {},
-      { installation_id: installation.id, client_type: 'browser-test' },
+      { installation_id: installation.id, user_id: account.id, client_type: 'browser-test' },
     )
     expect(exchange.status()).toBe(201)
     const session = await exchange.json()
@@ -225,7 +218,7 @@ test('real gateway: browser pairing creates only explicit device access and revo
           origin,
           '/api/v1/auth/token',
           {},
-          { installation_id: installation.id },
+          { installation_id: installation.id, user_id: account.id },
         )
       ).status(),
     ).toBe(401)

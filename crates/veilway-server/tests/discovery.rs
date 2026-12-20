@@ -12,8 +12,6 @@ use veilway_domain::*;
 use veilway_persistence::SqliteStore;
 use veilway_transport::AppState;
 
-const ADMIN_TOKEN: &str = "test-admin";
-
 async fn test_state() -> (AppState, Arc<SqliteStore>) {
     let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
         .await
@@ -86,7 +84,7 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
         authorizer,
         audit,
         proxy_credential: Arc::new(veilway_credential::MockCredentialProvider::new()),
-        admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
+        admin_auth: agent_identity::local_admin_auth(),
     };
     (state, store)
 }

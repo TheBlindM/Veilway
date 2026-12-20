@@ -20,8 +20,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 umask 077
-printf 'VEILWAY_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" > "$scratch/server.env"
-printf 'VEILWAY_ADMIN_AUTH_MODE=bootstrap\n' >> "$scratch/server.env"
+printf 'VEILWAY_ADMIN_AUTH_MODE=local\n' > "$scratch/server.env"
 printf 'VEILWAY_DATABASE_URL=sqlite:///data/control.db\n' >> "$scratch/server.env"
 printf 'VEILWAY_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" >> "$scratch/server.env"
 printf 'VEILWAY_AGENT_AUDIENCE=https://veilway-smoke.test\n' >> "$scratch/server.env"
@@ -67,7 +66,8 @@ docker exec "$container_id" curl --fail --silent --max-time 2 \
     http://127.0.0.1:8080/settings > "$scratch/page.html"
 grep -Eq '<div id="app"|<div id=app' "$scratch/page.html"
 status=$(docker exec "$container_id" curl --silent --output /dev/null \
-    --write-out '%{http_code}' --max-time 2 http://127.0.0.1:8080/api/v1/workspaces)
+    --write-out '%{http_code}' --max-time 2 -H 'Host: veilway-smoke.test' \
+    http://127.0.0.1:8080/api/v1/workspaces)
 test "$status" = 401
 docker stop --time 10 "$container_id" >/dev/null
 test "$(docker inspect --format '{{.State.ExitCode}}' "$container_id")" = 0

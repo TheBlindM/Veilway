@@ -10,10 +10,7 @@ async fn startup(extra: &[(&str, &str)], remove: &[&str]) -> (String, bool) {
     command
         .env_clear()
         .envs(agent_startup::env())
-        .env(
-            "VEILWAY_ADMIN_TOKEN",
-            "fixture-admin-credential-32-bytes-or-more",
-        )
+        .env("VEILWAY_PUBLIC_ORIGIN", "https://gateway.test")
         .env("VEILWAY_AGENT_AUDIENCE", "https://gateway.test")
         .env(
             "VEILWAY_DATABASE_URL",

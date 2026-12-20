@@ -1,10 +1,8 @@
 //! Authentication helpers.
 //!
-//! Two credential classes:
-//! - **Admin token**: static bootstrap secret from config, used by the
-//!   control-plane API. Constant-time compared; never logged.
-//! - **Agent session**: a signed JWT accompanied by a fresh sender-bound DPoP
-//!   proof; admission is checked against the persisted grant and replay state.
+//! Human sessions use HttpOnly session cookies plus same-origin CSRF proof;
+//! Agent sessions use a signed JWT accompanied by a fresh sender-bound DPoP
+//! proof checked against the persisted grant and replay state.
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -13,8 +11,7 @@ use veilway_domain::{AgentJwtClaims, DomainError, Principal, SessionScope};
 
 use crate::state::AppState;
 
-// Matches the maximum configured administrator token and also bounds Agent
-// client-key bootstrap before hashing or querying the repository.
+// Bounds incoming bearer tokens before hashing or querying the repository.
 const MAX_BEARER_TOKEN_BYTES: usize = 4096;
 
 /// Extract a raw bearer token from the Authorization header.
@@ -53,12 +50,12 @@ pub fn bearer_token_from_headers(headers: &axum::http::HeaderMap) -> Result<&str
         .ok_or_else(|| DomainError::auth_required("expected 'Bearer <token>'"))
 }
 
-/// Constant-time check against the configured admin token.
-pub fn is_admin_token(provided: &str, configured: &str) -> bool {
-    if provided.len() != configured.len() {
+/// Constant-time check for same-length secret or CSRF strings.
+pub fn constant_time_eq_str(provided: &str, expected: &str) -> bool {
+    if provided.len() != expected.len() {
         return false;
     }
-    provided.as_bytes().ct_eq(configured.as_bytes()).into()
+    provided.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
 /// An Agent principal authorized to enter the MCP surface.

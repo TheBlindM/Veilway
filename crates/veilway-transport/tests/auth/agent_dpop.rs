@@ -11,7 +11,7 @@ async fn setup(app: &axum::Router) -> Value {
         post(
             app,
             "/api/v1/workspaces",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"slug":"dpop","display_name":"DPoP"})
         )
         .await
@@ -22,7 +22,7 @@ async fn setup(app: &axum::Router) -> Value {
         post(
             app,
             "/api/v1/workspaces/dpop/agents",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"name":"runner"})
         )
         .await
@@ -32,7 +32,7 @@ async fn setup(app: &axum::Router) -> Value {
     let (status, key) = post(
         app,
         "/api/v1/workspaces/dpop/client-keys",
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({
             "label":"Bound", "scopes":["mcp:access"], "max_session_ttl_minutes":15,
         }),
@@ -129,7 +129,7 @@ async fn resource_nonce(
 
 #[tokio::test]
 async fn bootstrap_requires_the_bound_key_and_an_unconsumed_nonce_proof() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = setup(&app).await;
     let authorization = format!("Bearer {}", key["client_key"].as_str().unwrap());
     let body = exchange_body().to_string();
@@ -237,7 +237,7 @@ async fn bootstrap_requires_the_bound_key_and_an_unconsumed_nonce_proof() {
 
 #[tokio::test]
 async fn resources_reject_bearer_and_atomically_consume_one_proof() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = setup(&app).await;
     let session = session(&app, &key).await;
     let token = session["session_token"].as_str().unwrap();
@@ -310,7 +310,7 @@ async fn resources_reject_bearer_and_atomically_consume_one_proof() {
 
 #[tokio::test]
 async fn signed_claims_cannot_change_the_persisted_grant() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = setup(&app).await;
     let session = session(&app, &key).await;
     let claims = agent_identity::token_service(agent_identity::AUDIENCE)
@@ -356,9 +356,15 @@ async fn signed_claims_cannot_change_the_persisted_grant() {
 
 #[tokio::test]
 async fn key_binding_is_required_and_rejects_private_or_duplicate_json_members() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     setup(&app).await;
-    let authorization = format!("Bearer {ADMIN_TOKEN}");
+    let cookie = format!("__Host-veilway_admin={ADMIN_SESSION}");
+    let csrf = agent_identity::admin_csrf_token(ADMIN_SESSION);
+    let admin_headers = [
+        ("cookie", cookie.as_str()),
+        ("origin", agent_identity::PUBLIC_ORIGIN),
+        ("x-csrf-token", csrf.as_str()),
+    ];
     let path = "/api/v1/workspaces/dpop/client-keys";
     let missing = json!({"label":"missing", "scopes":["mcp:access"], "max_session_ttl_minutes":15});
     assert_eq!(
@@ -366,10 +372,10 @@ async fn key_binding_is_required_and_rejects_private_or_duplicate_json_members()
             &app,
             "POST",
             path,
-            Some(&authorization),
+            None,
             None,
             &missing.to_string(),
-            &[]
+            &admin_headers
         )
         .await
         .status(),
@@ -382,10 +388,10 @@ async fn key_binding_is_required_and_rejects_private_or_duplicate_json_members()
             &app,
             "POST",
             path,
-            Some(&authorization),
+            None,
             None,
             &private.to_string(),
-            &[]
+            &admin_headers
         )
         .await
         .status(),
@@ -397,20 +403,12 @@ async fn key_binding_is_required_and_rejects_private_or_duplicate_json_members()
         agent_identity::public_jwk()
     );
     assert_eq!(
-        raw(
-            &app,
-            "POST",
-            path,
-            Some(&authorization),
-            None,
-            &duplicate,
-            &[]
-        )
-        .await
-        .status(),
+        raw(&app, "POST", path, None, None, &duplicate, &admin_headers)
+            .await
+            .status(),
         400
     );
-    let (_, listed) = get(&app, path, Some(ADMIN_TOKEN)).await;
+    let (_, listed) = get(&app, path, Some(ADMIN_SESSION)).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["dpop_jkt"], agent_identity::jkt());
     assert!(listed[0].get("dpop_public_jwk").is_none());
@@ -418,7 +416,7 @@ async fn key_binding_is_required_and_rejects_private_or_duplicate_json_members()
 
 #[tokio::test]
 async fn proof_target_token_hash_and_duplicate_headers_fail_before_admission() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = setup(&app).await;
     let session = session(&app, &key).await;
     let token = session["session_token"].as_str().unwrap();
@@ -500,12 +498,9 @@ async fn revoked_key_and_database_failure_never_fall_back_to_a_valid_jwt_signatu
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::new(pool.clone()));
-    let (app, _) = app_with_existing_store_auth(
-        None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-        store,
-    )
-    .await;
+    agent_identity::seed_oidc_admin(&store).await;
+    let (app, _) =
+        app_with_existing_store_auth(None, agent_identity::oidc_admin_auth(), store).await;
     let key = setup(&app).await;
     let session = session(&app, &key).await;
     let token = session["session_token"].as_str().unwrap();
@@ -516,7 +511,7 @@ async fn revoked_key_and_database_failure_never_fall_back_to_a_valid_jwt_signatu
                 "/api/v1/workspaces/dpop/client-keys/{}/revoke",
                 key["id"].as_str().unwrap()
             ),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             Value::Null
         )
         .await
@@ -552,7 +547,7 @@ async fn revoked_key_and_database_failure_never_fall_back_to_a_valid_jwt_signatu
 async fn one_sender_cannot_reuse_a_proof_identifier_across_sessions() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use sha2::{Digest, Sha256};
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = setup(&app).await;
     let first = session(&app, &key).await;
     let second = session(&app, &key).await;
@@ -606,7 +601,7 @@ async fn a_valid_proof_from_another_sender_cannot_exchange_or_use_the_bound_key(
         "../fixtures/other-agent-private.pem"
     ))
     .unwrap();
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = setup(&app).await;
     let issued = session(&app, &key).await;
     let token = issued["session_token"].as_str().unwrap();
@@ -658,7 +653,7 @@ async fn a_valid_proof_from_another_sender_cannot_exchange_or_use_the_bound_key(
 
 #[tokio::test]
 async fn existing_sse_revalidates_the_grant_without_reconsuming_the_admission_proof() {
-    let (app, store) = app().await;
+    let (app, store) = client_key_app().await;
     let key = setup(&app).await;
     let issued = session(&app, &key).await;
     let token = issued["session_token"].as_str().unwrap();
@@ -700,7 +695,7 @@ async fn existing_sse_revalidates_the_grant_without_reconsuming_the_admission_pr
 
 #[tokio::test]
 async fn host_and_authority_are_validated_before_using_a_fixed_external_target() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let key = setup(&app).await;
     let issued = session(&app, &key).await;
     let token = issued["session_token"].as_str().unwrap();
@@ -774,12 +769,8 @@ async fn bootstrap_rejects_unbounded_or_whitespace_credentials_before_database_a
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::new(pool.clone()));
-    let (app, _) = app_with_existing_store_auth(
-        None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-        store,
-    )
-    .await;
+    let (app, _) =
+        app_with_existing_store_auth(None, agent_identity::local_admin_auth(), store).await;
     pool.close().await;
     let body = exchange_body().to_string();
     let proof = agent_identity::proof(

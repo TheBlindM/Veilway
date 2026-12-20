@@ -36,14 +36,7 @@ const time = (value: number | null) =>
     <dl class="my-5 grid grid-cols-[auto_1fr] gap-x-5 gap-y-2 text-xs">
       <dt class="text-muted">{{ t('Approved by') }}</dt>
       <dd class="truncate" :title="device.approved_by.subject">
-        {{
-          principalLabel(
-            device.approved_by.issuer === 'veilway:bootstrap'
-              ? 'bootstrap'
-              : device.approved_by.subject,
-            memberNames,
-          )
-        }}
+        {{ principalLabel(device.approved_by.subject, memberNames) }}
       </dd>
       <dt class="text-muted">{{ t('Created') }}</dt>
       <dd>{{ time(device.created_at) }}</dd>

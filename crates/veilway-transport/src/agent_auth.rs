@@ -1,4 +1,4 @@
-//! Agent JWT/DPoP admission. Administrator cookies and bootstrap tokens use
+//! Agent JWT/DPoP admission. Administrator session cookies use
 //! their separate control-plane protocol.
 
 use std::sync::Arc;

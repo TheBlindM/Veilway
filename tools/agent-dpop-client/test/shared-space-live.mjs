@@ -314,9 +314,12 @@ try {
   assert.equal(proxyFailure.code, 'CAPABILITY_DENIED');
   assert.match(proxyFailure.request_id, /^[a-f\d-]{36}$/);
   assert.match(proxyFailure.details.connection_id, /^[a-f\d-]{36}$/);
-  await until(async () => (await request(owner, `${team}/audit-events`)).body.events.some(
-    event => event.id === proxyFailure.request_id &&
-      event.context.connection.id === proxyFailure.details.connection_id
+  stage = 'verifying recorded HTTP policy denial';
+  await until(async () => (await request(owner, `${team}/connection-sessions/${proxyFailure.details.connection_id}/activities`)).body.events.some(
+    event => event.kind === 'http_request' &&
+      event.method === 'PUT' &&
+      event.path === '/qa/state' &&
+      event.outcome === 'method_blocked'
   ), 5000);
   const active = net.connect(observed.port, observed.host);
   const activeClosed = once(active, 'close', { signal: AbortSignal.timeout(10000) });
@@ -362,8 +365,9 @@ try {
   denied(await open(memberDevice.client, app.id, firstShare.id));
   assert.deepEqual(await invoke(ownerDevice.client, app.id), { value: expected });
   const audit = (await request(owner, `${team}/audit-events`)).body;
-  assert.ok(!JSON.stringify(audit).includes(upstreamSecret));
-  assert.ok(!JSON.stringify(audit).includes(expected));
+  const activities = (await request(owner, `${team}/connection-sessions/${proxyFailure.details.connection_id}/activities`)).body;
+  assert.ok(!JSON.stringify({ audit, activities }).includes(upstreamSecret));
+  assert.ok(!JSON.stringify({ audit, activities }).includes(expected));
   check('the removed share is denied while owner access and metadata remain available');
   stage = 'restarting the gateway with its existing data';
   const persistedShare = (await request(owner, `${team}/applications/${app.id}/shares`, 'POST', {}, 201)).body;

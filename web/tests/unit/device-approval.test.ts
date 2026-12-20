@@ -4,16 +4,16 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { installAuthGuard } from '../../src/app/auth'
 import LoginPage from '../../src/features/login/LoginPage.vue'
 import DeviceApprovalPage from '../../src/features/devices/DeviceApprovalPage.vue'
-import { setToken, clearToken } from '../../src/lib/api'
+import { establishLocalSession, clearSession } from '../../src/lib/api'
 import { clearWorkspaces } from '../../src/app/workspace'
 const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 })
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} })
-  setToken('test-admin')
+  establishLocalSession('test-admin')
   clearWorkspaces()
 })
 afterEach(() => {
-  clearToken()
+  clearSession()
   clearWorkspaces()
   vi.unstubAllGlobals()
 })
@@ -91,17 +91,46 @@ it('approves the reviewed device scope without selecting applications', async ()
 })
 
 it('signs in before reviewing the code and still requires explicit device approval', async () => {
-  clearToken()
+  clearSession()
   const lookups: string[] = []
+  let signedIn = false
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string, init?: RequestInit) => {
-      if (path.endsWith('/config')) return json({ mode: 'bootstrap' })
-      if (path.endsWith('/session'))
+      if (path.endsWith('/config'))
         return json({
-          mode: 'bootstrap',
-          authenticated: new Headers(init?.headers).get('authorization') === 'Bearer dev-test',
+          mode: 'local',
+          login_url: null,
+          needs_setup: false,
+          allow_registration: false,
         })
+      if (path.endsWith('/sign-in')) {
+        const body = JSON.parse(String(init?.body))
+        expect(body).toEqual({ username: 'admin', password: 'dev-test-password' })
+        signedIn = true
+        return json({
+          user: { id: 'u1', username: 'admin', display_name: 'Admin', role: 'platform_admin' },
+        })
+      }
+      if (path.endsWith('/session'))
+        return json(
+          signedIn
+            ? {
+                mode: 'local',
+                authenticated: true,
+                user: {
+                  issuer: 'veilway:local',
+                  subject: 'u1',
+                  id: 'u1',
+                  username: 'admin',
+                  display_name: 'Admin',
+                  role: 'platform_admin',
+                },
+                csrf_token: 'csrf-1',
+                expires_at: '2099-01-01T00:00:00Z',
+              }
+            : { mode: 'local', authenticated: false },
+        )
       if (path.endsWith('/lookup')) {
         lookups.push(JSON.parse(String(init?.body)).user_code)
         return json({
@@ -132,7 +161,9 @@ it('signs in before reviewing the code and still requires explicit device approv
   await flushPromises()
   expect(router.currentRoute.value.name).toBe('login')
   expect(lookups).toEqual([])
-  await wrapper.find('input').setValue('dev-test')
+  const inputs = wrapper.findAll('input')
+  await inputs[0]!.setValue('admin')
+  await inputs[1]!.setValue('dev-test-password')
   await wrapper.find('form').trigger('submit')
   await flushPromises()
   expect(router.currentRoute.value.fullPath).toBe('/device#code=ABCD-1234')

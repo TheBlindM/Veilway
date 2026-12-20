@@ -1212,6 +1212,7 @@ async fn request_accepted(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_session(
     frontend: &server::Handle,
     id: russh::ChannelId,

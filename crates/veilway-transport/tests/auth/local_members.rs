@@ -677,7 +677,7 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
         .uri("/api/v1/workspaces")
         .header("host", "127.0.0.1:8088")
         .header("origin", "http://127.0.0.1:8088")
-        .header("authorization", format!("Bearer {ADMIN_TOKEN}"));
+        .header("authorization", "Bearer legacy-static-admin-token");
     let res = app
         .clone()
         .oneshot(req.body(Body::empty()).unwrap())

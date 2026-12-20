@@ -770,7 +770,7 @@ pub struct UpdateSshConnectionRequest {
 
 pub async fn update_ssh_connection(
     State(state): State<AppState>,
-    actor: Option<Extension<crate::workspace_sharing::HumanActor>>,
+    Extension(context): Extension<veilway_persistence::AdminMutationContext>,
     Path((slug, name)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<UpdateSshConnectionRequest>,
@@ -805,18 +805,9 @@ pub async fn update_ssh_connection(
     // in addition to the generic management.authorized event.
     let event = veilway_persistence::AdminAuthEvent {
         id: uuid::Uuid::now_v7().to_string(),
-        issuer: Some(
-            actor
-                .as_ref()
-                .map_or("veilway:bootstrap", |_| "veilway:local")
-                .into(),
-        ),
-        subject: Some(
-            actor
-                .as_ref()
-                .map_or_else(|| "bootstrap".to_string(), |value| value.0.0.to_string()),
-        ),
-        session_id: None,
+        issuer: Some(context.issuer),
+        subject: Some(context.subject),
+        session_id: context.session_id,
         action: "application.connection_changed".to_string(),
         outcome: "success".to_string(),
         method: Some("PUT".to_string()),
@@ -1544,7 +1535,7 @@ async fn set_credential_status(
             &request_id,
         )
     })?;
-    // Local sessions always carry a user id; bootstrap/OIDC identities are
+    // Local sessions always carry a user id; OIDC identities are
     // platform administrators without a workspace membership row.
     let actor = context.subject.parse::<UserId>().ok();
     state

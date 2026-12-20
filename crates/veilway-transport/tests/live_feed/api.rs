@@ -63,30 +63,54 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
         .await
         .unwrap();
     let store = Arc::new(
-        SqliteStore::with_master_key(pool.clone(), veilway_persistence::MasterKey::from_bytes([42; 32]))
-            .with_recording_dir(dir.path().join("recordings")),
+        SqliteStore::with_master_key(
+            pool.clone(),
+            veilway_persistence::MasterKey::from_bytes([42; 32]),
+        )
+        .with_recording_dir(dir.path().join("recordings")),
     );
-    let (app, store) = app_with_existing_store_auth(
+    let auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (app, store) = app_with_existing_store_auth(None, auth, store).await;
+
+    let (setup_status, owner_setup, owner_cookie) = call_json(
+        &app,
+        "POST",
+        "/api/v1/auth/setup",
+        json!({"username":"alice","display_name":"Alice","password":"Public-fixture-password-42"}),
         None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-        store,
+        None,
+        None,
     )
     .await;
+    assert_eq!(setup_status, 201);
+    let owner_cookie = owner_cookie.unwrap();
+    let (_, owner_sess, _) = call_json(
+        &app,
+        "GET",
+        "/api/v1/auth/session",
+        Value::Null,
+        Some(&owner_cookie),
+        None,
+        None,
+    )
+    .await;
+    let owner_csrf = owner_sess["csrf_token"].as_str().unwrap().to_string();
 
     let (status, ws_created, _) = call_json(
         &app,
         "POST",
         "/api/v1/workspaces",
         json!({"slug": "ops-live", "display_name": "Ops Live"}),
+        Some(&owner_cookie),
+        Some(&owner_csrf),
         None,
-        None,
-        Some(ADMIN_TOKEN),
     )
     .await;
     assert_eq!(status, 201);
     let ws_id: WorkspaceId = ws_created["id"].as_str().unwrap().parse().unwrap();
 
-    let owner = UserId::new();
+    let owner: UserId = owner_setup["user"]["id"].as_str().unwrap().parse().unwrap();
     let device_id = AgentId::new();
     let app_id = ConnectorId::new();
     let session_id = uuid::Uuid::new_v4();
@@ -260,7 +284,7 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
         .method("GET")
         .uri("/api/v1/live-feed/stream?workspaces=ops-live")
         .header("host", "127.0.0.1:8088")
-        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .header("cookie", &owner_cookie)
         .body(Body::empty())
         .unwrap();
     let sse_res = app.clone().oneshot(sse_req).await.unwrap();
@@ -342,21 +366,19 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
         SqliteStore::with_master_key(pool, veilway_persistence::MasterKey::from_bytes([42; 32]))
             .with_recording_dir(dir.path().join("recordings")),
     );
-    let (restarted_app, _) = app_with_existing_store_auth(
-        None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-        restarted_store,
-    )
-    .await;
+    let restarted_auth =
+        veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
+    let (restarted_app, _) =
+        app_with_existing_store_auth(None, restarted_auth, restarted_store).await;
 
     let (status, snapshot, _) = call_json(
         &restarted_app,
         "GET",
         "/api/v1/live-feed?workspaces=ops-live&limit=50",
         Value::Null,
+        Some(&owner_cookie),
         None,
         None,
-        Some(ADMIN_TOKEN),
     )
     .await;
     assert_eq!(status, 200);
@@ -367,7 +389,12 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
     let find_item = |needle: &str| {
         items
             .iter()
-            .find(|item| item["summary"].as_str().unwrap_or_default().contains(needle))
+            .find(|item| {
+                item["summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle)
+            })
             .unwrap_or_else(|| panic!("missing item containing {needle:?} in {items:#?}"))
     };
 
@@ -393,7 +420,10 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
     let denied_mcp = find_item("deploy.image.pull");
     assert_eq!(denied_mcp["tone"], "blocked");
     assert_eq!(denied_mcp["badge_label"], "blocked · rate limit");
-    assert_eq!(denied_mcp["audit_event_id"], denied_invocation_id.to_string());
+    assert_eq!(
+        denied_mcp["audit_event_id"],
+        denied_invocation_id.to_string()
+    );
 }
 
 #[tokio::test]
@@ -653,7 +683,10 @@ async fn live_feed_enforces_workspace_membership_minimum_role_and_recording_swit
         .unwrap();
 
     // Emit a SQL query in Bob's personal scope
-    let bob_ws = store.get_workspace_by_slug(&bob_personal_slug).await.unwrap();
+    let bob_ws = store
+        .get_workspace_by_slug(&bob_personal_slug)
+        .await
+        .unwrap();
     let bob_sess_id = uuid::Uuid::new_v4();
     store
         .start_connection_session(&StartConnectionSession {
@@ -718,9 +751,10 @@ async fn live_feed_enforces_workspace_membership_minimum_role_and_recording_swit
     assert_eq!(st, 200);
     let bob_items = bob_feed["items"].as_array().unwrap();
     assert!(
-        bob_items
-            .iter()
-            .any(|i| i["summary"].as_str().unwrap_or_default().contains("bob_personal_query")),
+        bob_items.iter().any(|i| i["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bob_personal_query")),
         "Bob should see his own personal protocol activity"
     );
     assert!(
@@ -730,9 +764,10 @@ async fn live_feed_enforces_workspace_membership_minimum_role_and_recording_swit
         "Bob should see connection rejection metadata in shared space: {bob_items:#?}"
     );
     assert!(
-        !bob_items
-            .iter()
-            .any(|i| i["summary"].as_str().unwrap_or_default().contains("payroll_secret")),
+        !bob_items.iter().any(|i| i["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("payroll_secret")),
         "Bob MUST NOT see owner-restricted protocol SQL in shared space: {bob_items:#?}"
     );
 
@@ -748,13 +783,12 @@ async fn live_feed_enforces_workspace_membership_minimum_role_and_recording_swit
     )
     .await;
     assert_eq!(st, 200);
-    assert!(
-        owner_feed["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["summary"].as_str().unwrap_or_default().contains("payroll_secret"))
-    );
+    assert!(owner_feed["items"].as_array().unwrap().iter().any(|i| {
+        i["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("payroll_secret")
+    }));
 
     // Bob requesting Alice's private personal scope gets 403
     let (st, _, _) = call_json(

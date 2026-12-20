@@ -105,9 +105,10 @@ pub(crate) async fn snapshot(
 ) -> Result<Response, ApiError> {
     let fail = |error| ApiError::new(error, request_id_from(&headers));
     let actor_id = actor.map(|Extension(a)| a.0);
-    let workspaces = resolve_authorized_workspaces(&state, query.workspaces.as_deref(), None, actor_id)
-        .await
-        .map_err(fail)?;
+    let workspaces =
+        resolve_authorized_workspaces(&state, query.workspaces.as_deref(), None, actor_id)
+            .await
+            .map_err(fail)?;
     let items = state
         .store
         .hydrate_live_feed(
@@ -162,9 +163,10 @@ pub(crate) async fn stream(
 ) -> Result<Response, ApiError> {
     let fail = |error| ApiError::new(error, request_id_from(&headers));
     let actor_id = actor.map(|Extension(a)| a.0);
-    let workspaces = resolve_authorized_workspaces(&state, query.workspaces.as_deref(), None, actor_id)
-        .await
-        .map_err(fail)?;
+    let workspaces =
+        resolve_authorized_workspaces(&state, query.workspaces.as_deref(), None, actor_id)
+            .await
+            .map_err(fail)?;
     Ok(build_sse_response(state, workspaces, actor_id))
 }
 
@@ -208,58 +210,63 @@ fn build_sse_response(
         }
     });
 
-    let checked = futures_util::StreamExt::filter_map(updates, move |(store, maybe_item, skipped)| {
-        let allowed_for_lag = allowed_for_lag.clone();
-        async move {
-            if let Some(item) = maybe_item {
-                if let Some(user_id) = actor_id {
-                    // Re-verify active membership dynamically so removed members immediately stop receiving events.
-                    if store
-                        .require_workspace_role(item.workspace_id, user_id, WorkspaceRole::Member)
-                        .await
-                        .is_err()
+    let checked =
+        futures_util::StreamExt::filter_map(updates, move |(store, maybe_item, skipped)| {
+            let allowed_for_lag = allowed_for_lag.clone();
+            async move {
+                if let Some(item) = maybe_item {
+                    if let Some(user_id) = actor_id {
+                        // Re-verify active membership dynamically so removed members immediately stop receiving events.
+                        if store
+                            .require_workspace_role(
+                                item.workspace_id,
+                                user_id,
+                                WorkspaceRole::Member,
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return None;
+                        }
+                    }
+                    if item.source_kind == LiveFeedSourceKind::ProtocolActivity
+                        && !store
+                            .can_view_protocol_activity(item.workspace_id, actor_id)
+                            .await
+                            .unwrap_or(false)
                     {
                         return None;
                     }
-                }
-                if item.source_kind == LiveFeedSourceKind::ProtocolActivity
-                    && !store
-                        .can_view_protocol_activity(item.workspace_id, actor_id)
-                        .await
-                        .unwrap_or(false)
-                {
-                    return None;
-                }
-                Event::default()
-                    .event("activity")
-                    .json_data(&item)
-                    .ok()
-                    .map(Ok::<Event, Infallible>)
-            } else {
-                if let Some(user_id) = actor_id {
-                    let mut still_member = false;
-                    for ws_id in &allowed_for_lag {
-                        if store
-                            .require_workspace_role(*ws_id, user_id, WorkspaceRole::Member)
-                            .await
-                            .is_ok()
-                        {
-                            still_member = true;
-                            break;
+                    Event::default()
+                        .event("activity")
+                        .json_data(&item)
+                        .ok()
+                        .map(Ok::<Event, Infallible>)
+                } else {
+                    if let Some(user_id) = actor_id {
+                        let mut still_member = false;
+                        for ws_id in &allowed_for_lag {
+                            if store
+                                .require_workspace_role(*ws_id, user_id, WorkspaceRole::Member)
+                                .await
+                                .is_ok()
+                            {
+                                still_member = true;
+                                break;
+                            }
+                        }
+                        if !still_member {
+                            return None;
                         }
                     }
-                    if !still_member {
-                        return None;
-                    }
+                    Some(Ok::<Event, Infallible>(
+                        Event::default()
+                            .event("lagged")
+                            .data(json!({ "skipped": skipped }).to_string()),
+                    ))
                 }
-                Some(Ok::<Event, Infallible>(
-                    Event::default()
-                        .event("lagged")
-                        .data(json!({ "skipped": skipped }).to_string()),
-                ))
             }
-        }
-    });
+        });
 
     let combined = futures_util::StreamExt::chain(initial, checked);
     Sse::new(combined)

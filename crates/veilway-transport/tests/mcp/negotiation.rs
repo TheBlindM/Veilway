@@ -2,7 +2,7 @@ use super::*;
 use axum::response::Response;
 
 async fn session(app: &axum::Router, slug: &str) -> String {
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
     assert_eq!(
         post(
             app,
@@ -76,7 +76,7 @@ async fn json_body(response: Response) -> Value {
 
 #[tokio::test]
 async fn http_protocol_header_is_validated_and_legacy_clients_get_text_results() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let token = session(&app, "mcp-versions").await;
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
     for method in ["POST", "GET"] {
@@ -133,7 +133,7 @@ fn initialize(version: &str) -> Value {
 
 #[tokio::test]
 async fn negotiated_sessions_bind_versions_and_authorization_and_require_initialized() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let token = session(&app, "mcp-binding").await;
     let other_token = session(&app, "mcp-other").await;
     let mut ids = Vec::new();
@@ -263,7 +263,7 @@ async fn negotiated_sessions_bind_versions_and_authorization_and_require_initial
 
 #[tokio::test]
 async fn malformed_initialize_and_duplicate_headers_never_create_a_protocol_session() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let token = session(&app, "mcp-invalid").await;
     for id in [
         json!(true),

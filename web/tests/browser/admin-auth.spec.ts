@@ -21,7 +21,7 @@ test('authentication discovery fails closed and can be retried into single sign-
   await expect(page.getByRole('textbox', { name: 'Admin token' })).toHaveCount(0)
   expect(protectedRequests).toBe(0)
   available = true
-  await page.getByRole('button', { name: 'Retry sign-in discovery' }).click()
+  await page.getByRole('button', { name: 'Try again' }).click()
   await expect(page.getByRole('button', { name: 'Continue with single sign-on' })).toBeVisible()
   await page.mouse.move(0, 0)
   await page.emulateMedia({ colorScheme: 'light' })
@@ -31,7 +31,7 @@ test('authentication discovery fails closed and can be retried into single sign-
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
   await expect(page.getByRole('button', { name: 'Continue with single sign-on' })).toHaveCSS(
     'background-color',
-    'rgb(155, 182, 255)',
+    'rgb(250, 250, 250)',
   )
   await page.screenshot({ path: 'test-results/oidc-login-dark.png', animations: 'disabled' })
   await page.setViewportSize({ width: 375, height: 812 })
@@ -52,9 +52,6 @@ test('OIDC session restoration displays identity, authorizes writes with CSRF, a
   let authenticated = true
   let mutations = 0
   let logout = 0
-  await page.addInitScript(() =>
-    sessionStorage.setItem('veilway.admin_token', 'discard-this-bootstrap-token'),
-  )
   await page.route('**/api/v1/**', (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname
@@ -104,7 +101,7 @@ test('OIDC session restoration displays identity, authorizes writes with CSRF, a
   ).toBeVisible()
   expect(
     await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage })),
-  ).not.toMatch(/private-csrf-value|discard-this-bootstrap-token/)
+  ).not.toMatch(/private-csrf-value/)
   await page.getByRole('button', { name: 'Sign out', exact: true }).click()
   await expect(page).toHaveURL('/login')
   expect(logout).toBe(1)
@@ -142,14 +139,14 @@ test('OIDC permission denial retains identity, while expiry returns to single si
     })
   })
   await page.goto('/workspaces')
-  await expect(page.getByText('CAPABILITY_DENIED: Access denied')).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('Access denied')
   await expect(
     page.getByRole('complementary').getByText('Avery Chen', { exact: true }),
   ).toBeVisible()
   apiStatus = 401
   await page
     .getByRole('navigation', { name: 'Main navigation' })
-    .getByRole('link', { name: 'Plugins', exact: true })
+    .getByRole('link', { name: 'Users', exact: true })
     .click()
   await expect(page).toHaveURL(/\/login\?reason=expired&redirect=/)
   await expect(page.getByRole('status')).toContainText('Your session has expired')

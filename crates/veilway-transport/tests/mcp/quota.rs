@@ -62,12 +62,10 @@ async fn instrumented_quota_fixture(pool: sqlx::AnyPool, slug: &str, grant: Valu
     .execute(&pool)
     .await
     .unwrap();
-    let (_, store) = app_with_existing_store_auth(
-        None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-        Arc::new(SqliteStore::new(pool)),
-    )
-    .await;
+    let raw_store = Arc::new(SqliteStore::new(pool));
+    agent_identity::seed_oidc_admin(&raw_store).await;
+    let (_, store) =
+        app_with_existing_store_auth(None, agent_identity::oidc_admin_auth(), raw_store).await;
     // Only wrap its normal executor boundary to observe whether execution
     // begins; policy, database admission, transport and DPoP remain real.
     let executor_calls = Arc::new(AtomicUsize::new(0));
@@ -95,9 +93,9 @@ async fn instrumented_quota_fixture(pool: sqlx::AnyPool, slug: &str, grant: Valu
         authorizer,
         audit: store.clone(),
         proxy_credential: Arc::new(veilway_credential::MockCredentialProvider::new()),
-        admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
+        admin_auth: agent_identity::oidc_admin_auth(),
     });
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
     assert_eq!(
         post(
             &app,
@@ -132,7 +130,7 @@ async fn instrumented_quota_fixture(pool: sqlx::AnyPool, slug: &str, grant: Valu
     assert_eq!(status, 201, "{capability}");
     let token = agent_identity::issue_session(
         &app,
-        ADMIN_TOKEN,
+        ADMIN_SESSION,
         slug,
         "Quota Agent",
         None,
@@ -157,7 +155,7 @@ async fn direct_and_discovery_share_quota_while_readonly_discovery_is_free() {
         .unwrap();
     let slug = "mcp-quota";
     let (app, token, capability) = quota_fixture(pool, slug, 2).await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
 
     for request in [
         json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}),
@@ -344,7 +342,7 @@ async fn postgres_cancellation_while_waiting_for_quota_preserves_the_budget() {
     let (_, audit) = get(
         &app,
         &format!("/api/v1/workspaces/{slug}/audit-events"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
     )
     .await;
     let cancelled = audit["events"]
@@ -385,7 +383,7 @@ async fn public_audit_event(fixture: &QuotaFixture, slug: &str, id: &str) -> Val
     let (status, audit) = get(
         &fixture.app,
         &format!("/api/v1/workspaces/{slug}/audit-events"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
     )
     .await;
     assert_eq!(status, 200, "{audit}");

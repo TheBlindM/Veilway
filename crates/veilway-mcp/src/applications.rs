@@ -70,22 +70,6 @@ pub fn application_contracts() -> Vec<ToolContract> {
     vec![list, describe]
 }
 
-#[cfg(test)]
-mod boundary_tests {
-    #[test]
-    fn application_tools_only_discover_connections_and_never_execute_commands() {
-        let contracts = super::application_contracts();
-        let names: Vec<_> = contracts
-            .iter()
-            .map(|contract| contract.name.as_str())
-            .collect();
-        assert_eq!(names, ["applications.list", "applications.describe"]);
-        for contract in contracts {
-            assert!(contract.input_schema["properties"].get("command").is_none());
-        }
-    }
-}
-
 pub struct ApplicationExecutor {
     fallback: Arc<dyn ActionExecutor>,
     store: Arc<dyn ApplicationStore>,
@@ -148,6 +132,22 @@ impl ActionExecutor for ApplicationExecutor {
             "applications.list" => self.list(principal).await,
             "applications.describe" => self.describe(input, principal).await,
             _ => self.fallback.execute(contract, input, principal).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    #[test]
+    fn application_tools_only_discover_connections_and_never_execute_commands() {
+        let contracts = super::application_contracts();
+        let names: Vec<_> = contracts
+            .iter()
+            .map(|contract| contract.name.as_str())
+            .collect();
+        assert_eq!(names, ["applications.list", "applications.describe"]);
+        for contract in contracts {
+            assert!(contract.input_schema["properties"].get("command").is_none());
         }
     }
 }

@@ -21,7 +21,6 @@ pub fn env() -> Vec<(&'static str, String)> {
         directory
     });
     vec![
-        ("VEILWAY_ADMIN_AUTH_MODE", "bootstrap".into()),
         ("VEILWAY_MASTER_KEY", "2a".repeat(32)),
         ("VEILWAY_AGENT_ISSUER", "https://issuer.gateway.test".into()),
         (

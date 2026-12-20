@@ -18,7 +18,7 @@ async fn create_grant(app: &axum::Router, slug: &str) -> Value {
     let (status, workspace) = post(
         app,
         "/api/v1/workspaces",
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"slug":slug,"display_name":"Revocation boundary fixture"}),
     )
     .await;
@@ -26,7 +26,7 @@ async fn create_grant(app: &axum::Router, slug: &str) -> Value {
     let (status, capability) = post(
         app,
         &format!("/api/v1/workspaces/{slug}/capabilities"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"tool_patterns":["customer.summary.read"],"ttl_minutes":60}),
     )
     .await;
@@ -39,7 +39,7 @@ async fn listed_grant(app: &axum::Router, slug: &str, id: &Value) -> Value {
     let (status, listed) = get(
         app,
         &format!("/api/v1/workspaces/{slug}/capabilities"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
     )
     .await;
     assert_eq!(status, 200, "{listed}");
@@ -53,14 +53,14 @@ async fn listed_grant(app: &axum::Router, slug: &str, id: &Value) -> Value {
 }
 
 async fn target_events(app: &axum::Router, path: &str) -> Value {
-    let (status, events) = get(app, &format!("{path}/events"), Some(ADMIN_TOKEN)).await;
+    let (status, events) = get(app, &format!("{path}/events"), Some(ADMIN_SESSION)).await;
     assert_eq!(status, 200, "{events}");
     events
 }
 
 #[tokio::test]
 async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_limits() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let slug = "revoke-admin-boundary";
     let capability = create_grant(&app, slug).await;
     let path = capability_path(slug, &capability);
@@ -72,7 +72,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
     let (status, agent) = post(
         &app,
         &format!("/api/v1/workspaces/{slug}/agents"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"name":"Boundary Agent"}),
     )
     .await;
@@ -81,7 +81,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
     let (status, key) = post(
         &app,
         &format!("/api/v1/workspaces/{slug}/client-keys"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"label":"Boundary Agent","scopes":scopes,"max_session_ttl_minutes":30}),
     )
     .await;
@@ -127,7 +127,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
         let (status, body) = post(
             &app,
             &format!("{target}/revoke"),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({}),
         )
         .await;
@@ -144,7 +144,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
     let (status, body) = post(
         &app,
         &format!("{foreign_path}/revoke"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({}),
     )
     .await;
@@ -168,7 +168,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
     for (method, suffix) in [("POST", "revoke"), ("GET", "events")] {
         let invalid = format!("/api/v1/workspaces/{slug}/capabilities/not-an-id/{suffix}");
         let response =
-            agent_identity::request(&app, method, &invalid, Some(ADMIN_TOKEN), json!({})).await;
+            agent_identity::request(&app, method, &invalid, Some(ADMIN_SESSION), json!({})).await;
         assert_eq!(response.status(), 400);
         assert_eq!(
             json_body(response).await["error"]["code"],
@@ -179,7 +179,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
         let (status, body) = get(
             &app,
             &format!("{path}/events?limit={limit}"),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
         )
         .await;
         assert_eq!(status, 400, "{body}");
@@ -189,7 +189,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
         let (status, body) = post(
             &app,
             &format!("{path}/revoke"),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({}),
         )
         .await;
@@ -199,7 +199,7 @@ async fn revocation_admin_boundary_is_scoped_and_validates_targets_and_event_lim
         let (status, events) = get(
             &app,
             &format!("{path}/events?limit={limit}"),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
         )
         .await;
         assert_eq!(status, 200, "{events}");
@@ -413,12 +413,9 @@ async fn audit_fault_fixture() -> (
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::new(pool.clone()));
-    let (app, store) = app_with_existing_store_auth(
-        None,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-        store,
-    )
-    .await;
+    agent_identity::seed_local_admin(&store).await;
+    let (app, store) =
+        app_with_existing_store_auth(None, agent_identity::local_admin_auth(), store).await;
     (directory, pool, app, store)
 }
 
@@ -449,7 +446,7 @@ async fn failed_target_audit_rolls_back_revocation_and_allows_a_clean_retry() {
     let (status, body) = post(
         &app,
         &format!("{path}/revoke"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({}),
     )
     .await;
@@ -467,7 +464,7 @@ async fn failed_target_audit_rolls_back_revocation_and_allows_a_clean_retry() {
     let (status, body) = post(
         &app,
         &format!("{path}/revoke"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({}),
     )
     .await;
@@ -492,7 +489,7 @@ async fn failed_completion_audit_preserves_committed_revocation_and_the_204_resp
     let (status, body) = post(
         &app,
         &format!("{path}/revoke"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({}),
     )
     .await;

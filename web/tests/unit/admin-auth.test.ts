@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { mount } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
 afterEach(() => {
@@ -10,7 +12,6 @@ afterEach(() => {
 it('discovers and restores an OIDC identity before sending a cookie-authenticated mutation', async () => {
   const session = await import('../../src/lib/auth-session')
   const { api } = await import('../../src/lib/api')
-  sessionStorage.setItem('veilway.admin_token', 'legacy-bootstrap-token')
   const fetch = vi.fn(async (path: string) => {
     if (path.endsWith('/config')) return json({ mode: 'oidc', login_url: '/api/v1/auth/login' })
     if (path.endsWith('/session'))
@@ -42,9 +43,7 @@ it('discovers and restores an OIDC identity before sending a cookie-authenticate
   )
   for (const [, init] of fetch.mock.calls as unknown as [string, RequestInit][])
     expect(new Headers(init.headers).has('authorization')).toBe(false)
-  expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toMatch(
-    /session-csrf-value|legacy-bootstrap-token/,
-  )
+  expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toMatch(/session-csrf-value/)
 })
 
 const oidcSession = (csrf = 'csrf-current') => ({
@@ -112,10 +111,14 @@ it('a delayed 401 cannot expire a restored OIDC session even with the same ident
 
 it.each([
   { config: [], session: oidcSession() },
+  {
+    config: { mode: 'bootstrap', login_url: null },
+    session: { authenticated: false, mode: 'bootstrap' },
+  },
   { config: { mode: 'oidc', login_url: 'https://other.example/login' }, session: oidcSession() },
   {
     config: { mode: 'oidc', login_url: '/api/v1/auth/login' },
-    session: { authenticated: true, mode: 'bootstrap' },
+    session: { authenticated: true, mode: 'local' },
   },
   {
     config: { mode: 'oidc', login_url: '/api/v1/auth/login' },
@@ -125,22 +128,19 @@ it.each([
     config: { mode: 'oidc', login_url: '/api/v1/auth/login' },
     session: { ...oidcSession(), expires_at: '2000-01-01T00:00:00Z' },
   },
-])(
-  'rejects an invalid configuration or session instead of assuming bootstrap access: %#',
-  async (fixture) => {
-    const session = await import('../../src/lib/auth-session')
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (path: string) =>
-        json(path.endsWith('/config') ? fixture.config : fixture.session),
-      ),
-    )
-    await session.discoverAuthentication()
-    expect(session.authState.status).toBe('error')
-    expect(session.authState.authenticated).toBe(false)
-    expect(session.authState.mode).toBeNull()
-  },
-)
+])('rejects invalid or retired authentication configurations and sessions: %#', async (fixture) => {
+  const session = await import('../../src/lib/auth-session')
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) =>
+      json(path.endsWith('/config') ? fixture.config : fixture.session),
+    ),
+  )
+  await session.discoverAuthentication()
+  expect(session.authState.status).toBe('error')
+  expect(session.authState.authenticated).toBe(false)
+  expect(session.authState.mode).toBeNull()
+})
 
 it('retains the session after failed logout, then clears it after a successful server revocation', async () => {
   const session = await import('../../src/lib/auth-session')
@@ -171,40 +171,39 @@ it('retains the session after failed logout, then clears it after a successful s
   )
 })
 
-it.each([null, 'old-stored-token'])(
-  'uses the new bootstrap token when storage writes fail (previous: %s)',
-  async (oldToken) => {
-    const session = await import('../../src/lib/auth-session')
-    const failedWrite = vi.fn(() => {
-      throw new DOMException('Full', 'QuotaExceededError')
-    })
-    vi.stubGlobal('sessionStorage', {
-      getItem: () => oldToken,
-      setItem: failedWrite,
-      removeItem: () => {},
-    })
-    session.setToken('new-memory-token')
-    expect(failedWrite).toHaveBeenCalled()
-    expect(session.getToken()).toBe('new-memory-token')
-    expect(session.captureAuthentication('GET').headers.authorization).toBe(
-      'Bearer new-memory-token',
-    )
-  },
-)
-
-it('keeps logout effective even when storage cannot remove the previous bootstrap token', async () => {
+it('does not expose static token sign-in helpers or render admin-token inputs on LoginPage', async () => {
   const session = await import('../../src/lib/auth-session')
-  const failedRemoval = vi.fn(() => {
-    throw new DOMException('Blocked', 'SecurityError')
+  expect('signInWithToken' in session).toBe(false)
+  expect('setToken' in session).toBe(false)
+  expect('getToken' in session).toBe(false)
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path.endsWith('/config'))
+        return json({
+          mode: 'local',
+          login_url: null,
+          needs_setup: false,
+          allow_registration: false,
+        })
+      return json({ mode: 'local', authenticated: false })
+    }),
+  )
+  await session.discoverAuthentication()
+  const LoginPage = (await import('../../src/features/login/LoginPage.vue')).default
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/login', name: 'login', component: LoginPage },
+      { path: '/join', name: 'join', component: LoginPage },
+    ],
   })
-  vi.stubGlobal('sessionStorage', {
-    getItem: () => 'old-stored-token',
-    setItem: () => {},
-    removeItem: failedRemoval,
-  })
-  session.setToken('old-stored-token')
-  session.clearToken()
-  expect(failedRemoval).toHaveBeenCalled()
-  expect(session.getToken()).toBeNull()
-  expect(session.captureAuthentication('GET').headers.authorization).toBeUndefined()
+  await router.push('/login')
+  const wrapper = mount(LoginPage, { global: { plugins: [router] } })
+  expect(wrapper.html()).not.toContain('VEILWAY_ADMIN_TOKEN')
+  expect(wrapper.text()).not.toContain('Admin token')
+  expect(wrapper.text()).toContain('Username')
+  expect(wrapper.text()).toContain('Password')
+  wrapper.unmount()
 })

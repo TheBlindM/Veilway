@@ -1,12 +1,9 @@
 import { expect, test, type Page } from '@playwright/test'
-import { bootstrapAuth } from './auth-fixture'
+import { localAuth } from './auth-fixture'
 
 async function signInFixture(page: Page) {
-  await page.addInitScript(() =>
-    sessionStorage.setItem('veilway.admin_token', 'browser-fixture-token'),
-  )
   await page.route('**/api/v1/**', (route) => route.fulfill({ json: [] }))
-  await bootstrapAuth(page)
+  await localAuth(page)
 }
 
 test('light, dark and system themes apply, persist, and follow device changes', async ({
@@ -41,9 +38,10 @@ test('light, dark and system themes apply, persist, and follow device changes', 
   await expect(page.getByRole('status')).toContainText('from your device')
   const stored = await page.evaluate(() => ({
     theme: localStorage.getItem('veilway.theme'),
-    secret: localStorage.getItem('veilway.admin_token'),
+    storageDump: JSON.stringify({ ...localStorage, ...sessionStorage }),
   }))
-  expect(stored).toEqual({ theme: 'system', secret: null })
+  expect(stored.theme).toBe('system')
+  expect(stored.storageDump).not.toContain('fixture-csrf-token')
 })
 
 test('theme radio keyboard interaction and semantic text contrast remain usable', async ({
@@ -94,7 +92,7 @@ test('mobile navigation opens accessibly, closes with Escape, and fits the viewp
   await menu.click()
   await page
     .getByRole('navigation', { name: 'Mobile navigation' })
-    .getByRole('link', { name: 'Workspaces' })
+    .getByRole('link', { name: 'Shared spaces' })
     .click()
   await expect(page).toHaveURL('/workspaces')
   await expect(page.getByRole('dialog')).not.toBeVisible()
@@ -111,42 +109,84 @@ test('mobile navigation opens accessibly, closes with Escape, and fits the viewp
 test('expired authentication clears credentials and returns to the requested page after sign-in', async ({
   page,
 }) => {
-  await page.addInitScript(() =>
-    sessionStorage.setItem('veilway.admin_token', 'expired-fixture-token'),
+  let authenticated = true
+  let workspaceAuthorized = false
+  await page.route('**/api/v1/auth/config', (route) =>
+    route.fulfill({
+      json: { mode: 'local', login_url: null, needs_setup: false, allow_registration: false },
+    }),
   )
+  await page.route('**/api/v1/auth/session', (route) =>
+    route.fulfill({
+      json: authenticated
+        ? {
+            mode: 'local',
+            authenticated: true,
+            user: {
+              issuer: 'veilway:local',
+              subject: 'user-1',
+              id: 'user-1',
+              username: 'admin',
+              display_name: 'Administrator',
+              role: 'platform_admin',
+            },
+            csrf_token: 'renewed-csrf-token',
+            expires_at: '2099-01-01T00:00:00Z',
+          }
+        : { mode: 'local', authenticated: false },
+    }),
+  )
+  await page.route('**/api/v1/auth/sign-in', async (route) => {
+    authenticated = true
+    workspaceAuthorized = true
+    await route.fulfill({
+      json: {
+        user: {
+          id: 'user-1',
+          username: 'admin',
+          display_name: 'Administrator',
+          role: 'platform_admin',
+        },
+      },
+    })
+  })
+  await page.route('**/api/v1/auth/logout', async (route) => {
+    authenticated = false
+    await route.fulfill({ status: 204 })
+  })
+  let workspaceCalls = 0
   await page.route('**/api/v1/workspaces', async (route) => {
-    if (route.request().headers().authorization === 'Bearer renewed-fixture-token')
+    workspaceCalls += 1
+    if (workspaceAuthorized || workspaceCalls === 1) {
       await route.fulfill({ json: [] })
-    else
+    } else {
+      authenticated = false
       await route.fulfill({
         status: 401,
         json: {
           error: { code: 'SESSION_EXPIRED', message: 'session expired' },
         },
       })
+    }
   })
-  await bootstrapAuth(page)
   await page.goto('/workspaces')
   await expect(page).toHaveURL(/\/login\?reason=expired&redirect=/)
   await expect(page.getByRole('status')).toContainText('Your session has expired')
-  expect(await page.evaluate(() => sessionStorage.getItem('veilway.admin_token'))).toBeNull()
-  await page
-    .getByRole('textbox', { name: 'Admin token', exact: true })
-    .fill('renewed-fixture-token')
+  await page.getByRole('textbox', { name: 'Username' }).fill('admin')
+  await page.locator('input[type="password"]').fill('ValidPass123!')
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
   await expect(page).toHaveURL('/workspaces')
-  await expect(page.getByRole('heading', { name: 'Workspaces', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Shared spaces', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Sign out', exact: true }).click()
   await expect(page).toHaveURL('/login')
-  expect(await page.evaluate(() => sessionStorage.getItem('veilway.admin_token'))).toBeNull()
+  expect(
+    await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage })),
+  ).not.toContain('renewed-csrf-token')
 })
 
 test('permission errors retain the current login and show the error on the page', async ({
   page,
 }) => {
-  await page.addInitScript(() =>
-    sessionStorage.setItem('veilway.admin_token', 'valid-fixture-token'),
-  )
   await page.route('**/api/v1/workspaces', (route) =>
     route.fulfill({
       status: 403,
@@ -158,13 +198,13 @@ test('permission errors retain the current login and show the error on the page'
       },
     }),
   )
-  await bootstrapAuth(page)
+  await localAuth(page, { displayName: 'Ada Admin' })
   await page.goto('/workspaces')
-  await expect(page.getByText('CAPABILITY_DENIED: workspace access denied')).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('workspace access denied')
   await expect(page).toHaveURL('/workspaces')
-  expect(await page.evaluate(() => sessionStorage.getItem('veilway.admin_token'))).toBe(
-    'valid-fixture-token',
-  )
+  await expect(
+    page.getByRole('complementary').getByText('Ada Admin', { exact: true }),
+  ).toBeVisible()
 })
 
 test('native modal contains keyboard focus and restores its opener after Escape', async ({

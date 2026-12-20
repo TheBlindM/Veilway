@@ -15,10 +15,95 @@ use veilway_transport::agent_auth::AgentAuth;
 pub const ISSUER: &str = "https://issuer.test";
 pub const AUDIENCE: &str = "https://gateway.test";
 pub const PUBLIC_ORIGIN: &str = "https://gateway.test";
+pub const ADMIN_SESSION_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 pub const RSA_PRIVATE: &[u8] =
     include_bytes!("../../../../fixtures/agent-identity/rsa-private.pem");
 pub const RSA_PUBLIC: &[u8] = include_bytes!("../../../../fixtures/agent-identity/rsa-public.pem");
 pub const EC_PRIVATE: &[u8] = include_bytes!("../../../../fixtures/agent-identity/ec-private.pem");
+
+pub fn local_admin_auth() -> veilway_transport::admin_auth::AdminAuth {
+    veilway_transport::admin_auth::AdminAuth::local(PUBLIC_ORIGIN, false)
+        .expect("test local admin auth")
+}
+
+pub fn oidc_admin_auth() -> veilway_transport::admin_auth::AdminAuth {
+    let provider = veilway_identity::OidcProvider::new(veilway_identity::OidcConfig {
+        issuer: "https://idp.gateway.test".into(),
+        client_id: "test-console".into(),
+        client_secret: None,
+        redirect_uri: format!("{PUBLIC_ORIGIN}/api/v1/auth/callback"),
+        allow_insecure_loopback: false,
+    })
+    .expect("test OIDC provider");
+    veilway_transport::admin_auth::AdminAuth::oidc(
+        provider,
+        veilway_transport::admin_auth::OidcAdminSettings {
+            public_origin: PUBLIC_ORIGIN.into(),
+            allowed_subjects: vec!["oidc-admin".into()],
+            session_ttl_seconds: 3600,
+            allow_insecure_loopback: false,
+        },
+    )
+    .expect("test OIDC admin auth")
+}
+
+pub fn admin_csrf_token(session_token: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"veilway-admin-csrf-v1");
+    digest.update([0]);
+    digest.update(session_token.as_bytes());
+    digest.update([0]);
+    URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+pub async fn seed_oidc_admin(store: &veilway_persistence::DatabaseStore) {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    store
+        .create_admin_session(
+            &veilway_persistence::AdminSession {
+                id: uuid::Uuid::now_v7().to_string(),
+                token_hash: veilway_domain::hash_token(ADMIN_SESSION_TOKEN),
+                issuer: "https://idp.gateway.test".into(),
+                subject: "oidc-admin".into(),
+                display_name: Some("OIDC Administrator".into()),
+                created_at: now,
+                expires_at: now + 3600,
+                revoked_at: None,
+            },
+            None,
+        )
+        .await
+        .expect("seed OIDC admin session");
+}
+
+pub async fn seed_local_admin(store: &veilway_persistence::DatabaseStore) -> veilway_domain::User {
+    let user = store
+        .initialize_local_user(
+            "admin",
+            "Administrator",
+            "$argon2id$v=19$m=19456,t=2,p=1$fixture$fixture",
+        )
+        .await
+        .expect("initialize local admin fixture");
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    store
+        .create_admin_session(
+            &veilway_persistence::AdminSession {
+                id: uuid::Uuid::now_v7().to_string(),
+                token_hash: veilway_domain::hash_token(ADMIN_SESSION_TOKEN),
+                issuer: "veilway:local".into(),
+                subject: user.id.to_string(),
+                display_name: Some(user.display_name.clone()),
+                created_at: now,
+                expires_at: now + 3600,
+                revoked_at: None,
+            },
+            None,
+        )
+        .await
+        .expect("seed local admin session");
+    user
+}
 
 pub fn token_service(audience: &str) -> Arc<AgentTokenService> {
     Arc::new(
@@ -146,15 +231,32 @@ pub async fn request_bytes_with_headers(
             .uri(uri)
             .header("host", "gateway.test");
         if let Some(token) = token {
-            request = request.header(
-                "authorization",
-                format!("{} {token}", if resource { "DPoP" } else { "Bearer" }),
-            );
             if bootstrap || resource {
-                request = request.header(
-                    "dpop",
-                    proof(method, &htu, resource.then_some(token), nonce.as_deref()),
-                );
+                request = request
+                    .header(
+                        "authorization",
+                        format!("{} {token}", if resource { "DPoP" } else { "Bearer" }),
+                    )
+                    .header(
+                        "dpop",
+                        proof(method, &htu, resource.then_some(token), nonce.as_deref()),
+                    );
+            } else {
+                request = request.header("cookie", format!("__Host-veilway_admin={token}"));
+                if !matches!(method, "GET" | "HEAD" | "OPTIONS") {
+                    if !headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("origin"))
+                    {
+                        request = request.header("origin", PUBLIC_ORIGIN);
+                    }
+                    if !headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("x-csrf-token"))
+                    {
+                        request = request.header("x-csrf-token", admin_csrf_token(token));
+                    }
+                }
             }
         }
         for (name, value) in headers {
@@ -192,10 +294,10 @@ pub async fn request_bytes_with_headers(
     unreachable!("two attempts always return a response")
 }
 
-/// Issue a bound JWT through the same administrator/bootstrap routes as a client.
+/// Issue a bound JWT through the same administrator session and DPoP exchange routes as a client.
 pub async fn issue_session(
     app: &axum::Router,
-    admin_token: &str,
+    admin_session: &str,
     workspace_slug: &str,
     agent_name: &str,
     run_id: Option<&str>,
@@ -206,7 +308,7 @@ pub async fn issue_session(
         app,
         "POST",
         &format!("/api/v1/workspaces/{workspace_slug}/client-keys"),
-        Some(admin_token),
+        Some(admin_session),
         bound_key_body(json!({
             "label":"Integration Agent", "scopes":scopes, "max_session_ttl_minutes":ttl_minutes,
         })),

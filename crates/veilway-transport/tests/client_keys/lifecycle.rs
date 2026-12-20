@@ -5,7 +5,7 @@ async fn workspace_with_agent(app: &axum::Router, slug: &str) -> String {
         post(
             app,
             "/api/v1/workspaces",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"slug":slug,"display_name":slug})
         )
         .await
@@ -15,7 +15,7 @@ async fn workspace_with_agent(app: &axum::Router, slug: &str) -> String {
     let (status, agent) = post(
         app,
         &format!("/api/v1/workspaces/{slug}/agents"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"name":"runner"}),
     )
     .await;
@@ -32,14 +32,14 @@ async fn key_list_is_workspace_scoped_metadata_and_requires_admin() {
     let (status, key) = post(
         &app,
         path,
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"CI runner","agent_id":agent}),
     )
     .await;
     assert_eq!(status, 201);
     assert_eq!(get(&app, path, None).await.0, 401);
     assert_eq!(get(&app, path, key["client_key"].as_str()).await.0, 401);
-    let (status, listed) = get(&app, path, Some(ADMIN_TOKEN)).await;
+    let (status, listed) = get(&app, path, Some(ADMIN_SESSION)).await;
     assert_eq!(status, 200);
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["id"], key["id"]);
@@ -59,7 +59,7 @@ async fn key_list_is_workspace_scoped_metadata_and_requires_admin() {
         get(
             &app,
             "/api/v1/workspaces/other/client-keys",
-            Some(ADMIN_TOKEN)
+            Some(ADMIN_SESSION)
         )
         .await
         .1,
@@ -90,20 +90,20 @@ async fn session_status(app: &axum::Router, session: &Value) -> u16 {
 
 #[tokio::test]
 async fn rotating_a_key_revokes_its_sessions_and_preserves_other_keys() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     let agent = workspace_with_agent(&app, "rotate").await;
     let path = "/api/v1/workspaces/rotate/client-keys";
     let (_, old) = post(
         &app,
         path,
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"bound key","agent_id":agent}),
     )
     .await;
     let (_, other) = post(
         &app,
         path,
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"independent"}),
     )
     .await;
@@ -112,7 +112,7 @@ async fn rotating_a_key_revokes_its_sessions_and_preserves_other_keys() {
     let (_, other_session) = exchange(&app, &other, "rotate").await;
     assert_eq!(session_status(&app, &old_session).await, 200);
     let url = format!("{path}/{}/rotate", old["id"].as_str().unwrap());
-    let (status, new) = post(&app, &url, Some(ADMIN_TOKEN), json!({})).await;
+    let (status, new) = post(&app, &url, Some(ADMIN_SESSION), json!({})).await;
     assert_eq!(status, 201, "{new}");
     assert_ne!(new["id"], old["id"]);
     assert_ne!(new["client_key"], old["client_key"]);
@@ -121,8 +121,11 @@ async fn rotating_a_key_revokes_its_sessions_and_preserves_other_keys() {
     assert_eq!(session_status(&app, &old_session).await, 401);
     assert_eq!(session_status(&app, &other_session).await, 200);
     assert_eq!(exchange(&app, &new, "rotate").await.0, 201);
-    assert_eq!(post(&app, &url, Some(ADMIN_TOKEN), json!({})).await.0, 400);
-    let (_, listed) = get(&app, path, Some(ADMIN_TOKEN)).await;
+    assert_eq!(
+        post(&app, &url, Some(ADMIN_SESSION), json!({})).await.0,
+        400
+    );
+    let (_, listed) = get(&app, path, Some(ADMIN_SESSION)).await;
     assert_eq!(listed.as_array().unwrap().len(), 3);
     let old_meta = listed
         .as_array()
@@ -144,14 +147,14 @@ async fn rotating_a_key_revokes_its_sessions_and_preserves_other_keys() {
 
 #[tokio::test]
 async fn revoke_is_scoped_idempotent_and_does_not_revoke_a_replacement() {
-    let (app, _) = app().await;
+    let (app, _) = client_key_app().await;
     workspace_with_agent(&app, "revoke").await;
     workspace_with_agent(&app, "outsider").await;
     let path = "/api/v1/workspaces/revoke/client-keys";
     let (_, key) = post(
         &app,
         path,
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"runner"}),
     )
     .await;
@@ -163,7 +166,7 @@ async fn revoke_is_scoped_idempotent_and_does_not_revoke_a_replacement() {
         post(
             &app,
             &format!("/api/v1/workspaces/outsider/client-keys/{id}/revoke"),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({})
         )
         .await
@@ -174,7 +177,7 @@ async fn revoke_is_scoped_idempotent_and_does_not_revoke_a_replacement() {
         post(
             &app,
             &format!("/api/v1/workspaces/outsider/client-keys/{id}/rotate"),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({})
         )
         .await
@@ -185,25 +188,25 @@ async fn revoke_is_scoped_idempotent_and_does_not_revoke_a_replacement() {
     let (_, new) = post(
         &app,
         &format!("{path}/{id}/rotate"),
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({}),
     )
     .await;
     let (_, new_session) = exchange(&app, &new, "revoke").await;
-    let (_, before) = get(&app, path, Some(ADMIN_TOKEN)).await;
+    let (_, before) = get(&app, path, Some(ADMIN_SESSION)).await;
     for _ in 0..2 {
         assert_eq!(
-            post(&app, &revoke, Some(ADMIN_TOKEN), json!({})).await.0,
+            post(&app, &revoke, Some(ADMIN_SESSION), json!({})).await.0,
             204
         );
     }
-    let (_, after) = get(&app, path, Some(ADMIN_TOKEN)).await;
+    let (_, after) = get(&app, path, Some(ADMIN_SESSION)).await;
     assert_eq!(before, after, "idempotent revoke must preserve timestamps");
     assert_eq!(session_status(&app, &session).await, 401);
     assert_eq!(session_status(&app, &new_session).await, 200);
     let revoke_new = format!("{path}/{}/revoke", new["id"].as_str().unwrap());
     assert_eq!(
-        post(&app, &revoke_new, Some(ADMIN_TOKEN), json!({}))
+        post(&app, &revoke_new, Some(ADMIN_SESSION), json!({}))
             .await
             .0,
         204
@@ -221,7 +224,7 @@ async fn key_creation_rejects_foreign_agent_and_invalid_labels_without_side_effe
     let (status, error) = post(
         &app,
         path,
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"cross scope","agent_id":foreign}),
     )
     .await;
@@ -236,7 +239,7 @@ async fn key_creation_rejects_foreign_agent_and_invalid_labels_without_side_effe
             post(
                 &app,
                 path,
-                Some(ADMIN_TOKEN),
+                Some(ADMIN_SESSION),
                 json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":label})
             )
             .await
@@ -244,7 +247,7 @@ async fn key_creation_rejects_foreign_agent_and_invalid_labels_without_side_effe
             400
         );
     }
-    assert_eq!(get(&app, path, Some(ADMIN_TOKEN)).await.1, json!([]));
+    assert_eq!(get(&app, path, Some(ADMIN_SESSION)).await.1, json!([]));
 }
 
 #[tokio::test]
@@ -254,7 +257,7 @@ async fn credential_and_admin_responses_are_not_cacheable() {
     for (path, token, body) in [
         (
             "/api/v1/workspaces/cache/client-keys",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"cache"}),
         ),
         (

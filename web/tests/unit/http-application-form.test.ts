@@ -3,7 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import BaseSelect from '../../src/components/base/BaseSelect.vue'
 import Form from '../../src/features/applications/ApplicationForm.vue'
 import type { ApplicationTypeView } from '../../src/lib/api'
-import { setToken, clearToken } from '../../src/lib/api'
+import { establishLocalSession, clearSession } from '../../src/lib/api'
 import { setLocale } from '../../src/lib/i18n'
 
 const type: ApplicationTypeView = {
@@ -61,11 +61,11 @@ const type: ApplicationTypeView = {
 }
 afterEach(() => {
   setLocale('en')
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
 })
 it.each(['https', 'http'])('saves a %s origin with the applicable credentials', async (scheme) => {
-  setToken('fixture')
+  establishLocalSession('fixture')
   const writes: Array<{ path: string; body: Record<string, unknown> }> = []
   vi.stubGlobal(
     'fetch',
@@ -160,7 +160,7 @@ it.each(['https', 'http'])('saves a %s origin with the applicable credentials', 
 
 it('renders localized unrestricted placeholders and hints for HTTP access limits and lets edits clear restrictions', async () => {
   setLocale('zh-CN')
-  setToken('fixture')
+  establishLocalSession('fixture')
   const writes: Array<{ path: string; method: string; body: Record<string, unknown> }> = []
   vi.stubGlobal(
     'fetch',
@@ -242,7 +242,7 @@ it('renders localized unrestricted placeholders and hints for HTTP access limits
 })
 
 it('accepts a directly entered HTTP API token without creating a global credential', async () => {
-  setToken('fixture')
+  establishLocalSession('fixture')
   const writes: Array<{ path: string; body: Record<string, unknown> }> = []
   vi.stubGlobal(
     'fetch',
@@ -301,7 +301,7 @@ it('accepts a directly entered HTTP API token without creating a global credenti
 })
 
 it('prevents accidental inline credential loss when switching to reusable and replaces incompatible saved inline kinds when switching bearer to basic', async () => {
-  setToken('fixture')
+  establishLocalSession('fixture')
   const writes: Array<{ path: string; body: Record<string, unknown> }> = []
   vi.stubGlobal(
     'fetch',

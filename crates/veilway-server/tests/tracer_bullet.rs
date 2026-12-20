@@ -21,7 +21,7 @@ use veilway_persistence::SqliteStore;
 use veilway_policy::CapabilityAuthorizer;
 use veilway_transport::AppState;
 
-const ADMIN_TOKEN: &str = "test-admin-token";
+const ADMIN_SESSION: &str = agent_identity::ADMIN_SESSION_TOKEN;
 
 async fn test_state() -> (AppState, Arc<SqliteStore>) {
     let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
@@ -53,7 +53,7 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
         authorizer,
         audit,
         proxy_credential: Arc::new(veilway_credential::MockCredentialProvider::new()),
-        admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
+        admin_auth: agent_identity::local_admin_auth(),
     };
     (state, store)
 }
@@ -211,7 +211,7 @@ async fn initialize_returns_capabilities_without_secrets() {
     assert_eq!(result["serverInfo"]["name"], "veilway");
     assert_eq!(result["capabilities"]["tools"]["listChanged"], true);
     let serialized = result.to_string();
-    assert!(!serialized.contains(ADMIN_TOKEN));
+    assert!(!serialized.contains(ADMIN_SESSION));
     assert!(!serialized.contains("sk-"));
 }
 

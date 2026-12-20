@@ -5,7 +5,6 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   authState,
   discoverAuthentication,
-  signInWithToken,
   setupFirstAdmin,
   signInWithPassword,
   registerDirect,
@@ -22,7 +21,6 @@ import LocaleSwitcher from '../../components/base/LocaleSwitcher.vue'
 const router = useRouter()
 const route = useRoute()
 
-const token = ref('')
 const error = ref('')
 const loading = ref(false)
 
@@ -71,30 +69,6 @@ async function handlePasskeySignIn() {
     passkeyError.value = e instanceof Error ? e.message : 'Passkey sign-in failed'
   } finally {
     passkeyBusy.value = false
-  }
-}
-
-async function submit() {
-  if (loading.value) return
-  error.value = ''
-  const value = token.value.trim()
-  if (!value) {
-    error.value = 'Admin token is required'
-    return
-  }
-  loading.value = true
-  try {
-    const ok = await signInWithToken(value)
-    if (!ok) {
-      error.value = 'Token rejected by the gateway'
-      return
-    }
-    token.value = ''
-    router.replace(safeRedirect(route.query.redirect))
-  } catch {
-    error.value = 'Cannot reach the gateway'
-  } finally {
-    loading.value = false
   }
 }
 
@@ -199,6 +173,13 @@ async function handleOpenRegister() {
       </div>
 
       <section class="login-card">
+        <p
+          v-if="route.query.reason === 'expired' || authState.expired"
+          role="status"
+          class="mb-4 rounded-md border border-warn/30 bg-warn/10 p-3 text-sm text-ink"
+        >
+          {{ t('Your session has expired. Sign in again to continue.') }}
+        </p>
         <template v-if="authState.status === 'loading'">
           <p class="py-6 text-center text-sm text-muted">{{ t('Verifying gateway…') }}</p>
         </template>
@@ -365,23 +346,6 @@ async function handleOpenRegister() {
             </div>
           </form>
         </template>
-        <form v-else-if="authState.mode === 'bootstrap'" @submit.prevent="submit">
-          <h2 class="mb-6 text-lg font-semibold tracking-tight text-ink">
-            {{ t('Welcome back') }}
-          </h2>
-          <BaseInput
-            v-model="token"
-            :label="t('Admin token')"
-            type="password"
-            placeholder="VEILWAY_ADMIN_TOKEN"
-            :error="t(error)"
-            :hint="t('Stored tab-scoped only; never persisted beyond this session.')"
-            required
-          />
-          <BaseButton type="submit" class="mt-5 w-full" :loading="loading">{{
-            t('Sign in')
-          }}</BaseButton>
-        </form>
       </section>
     </div>
   </div>

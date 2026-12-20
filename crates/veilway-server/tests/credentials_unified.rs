@@ -14,7 +14,7 @@ use veilway_domain::*;
 use veilway_persistence::DatabaseStore;
 use veilway_transport::AppState;
 
-const ADMIN_TOKEN: &str = "test-admin";
+const ADMIN_SESSION: &str = agent_identity::ADMIN_SESSION_TOKEN;
 
 #[derive(Default)]
 struct CapturingRunner {
@@ -59,12 +59,21 @@ struct Fixture {
     app: axum::Router,
     store: Arc<DatabaseStore>,
     session_token: String,
+    admin_user_id: Option<UserId>,
     ws_id: WorkspaceId,
     runner: Arc<CapturingRunner>,
     pool: sqlx::Pool<sqlx::Any>,
 }
 
 async fn fixture() -> Fixture {
+    build_fixture(false).await
+}
+
+async fn legacy_mcp_fixture() -> Fixture {
+    build_fixture(true).await
+}
+
+async fn build_fixture(legacy_mcp: bool) -> Fixture {
     let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
         .await
         .unwrap();
@@ -201,6 +210,13 @@ async fn fixture() -> Fixture {
         audit.clone(),
     ));
 
+    let (admin_auth, admin_user_id) = if legacy_mcp {
+        agent_identity::seed_oidc_admin(&store).await;
+        (agent_identity::oidc_admin_auth(), None)
+    } else {
+        let user = agent_identity::seed_local_admin(&store).await;
+        (agent_identity::local_admin_auth(), Some(user.id))
+    };
     let state = AppState {
         agent_auth: agent_identity::agent_auth("https://gateway.test", 30),
         store: store.clone(),
@@ -208,25 +224,30 @@ async fn fixture() -> Fixture {
         authorizer,
         audit,
         proxy_credential: provider.clone(),
-        admin_auth: veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
+        admin_auth,
     };
 
     let app = agent_identity::test_router(state);
-    let session_token = agent_identity::issue_session(
-        &app,
-        ADMIN_TOKEN,
-        "ops",
-        "DevAgent",
-        None,
-        &[SessionScope::McpAccess],
-        30,
-    )
-    .await;
+    let session_token = if legacy_mcp {
+        agent_identity::issue_session(
+            &app,
+            ADMIN_SESSION,
+            "ops",
+            "DevAgent",
+            None,
+            &[SessionScope::McpAccess],
+            30,
+        )
+        .await
+    } else {
+        String::new()
+    };
 
     Fixture {
         app,
         store,
         session_token,
+        admin_user_id,
         ws_id: ws.id,
         runner,
         pool,
@@ -273,14 +294,7 @@ async fn list_tools(app: &axum::Router, token: &str) -> Value {
 }
 
 async fn admin_request(app: &axum::Router, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let request = axum::http::Request::builder()
-        .method(method)
-        .uri(path)
-        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(body.to_string()))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
+    let response = agent_identity::request(app, method, path, Some(ADMIN_SESSION), body).await;
     let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -293,7 +307,7 @@ async fn admin_request(app: &axum::Router, method: &str, path: &str, body: Value
 
 #[tokio::test]
 async fn credentials_unified_end_to_end_flow() {
-    let fx = fixture().await;
+    let fx = legacy_mcp_fixture().await;
 
     // 1. Tool listing exposes credentials.list and credentials.create, but NEVER any reveal/get_secret!
     let tools_res = list_tools(&fx.app, &fx.session_token).await;
@@ -545,7 +559,7 @@ async fn admin_crud_rotates_material_and_summaries_never_contain_secrets() {
 
 #[tokio::test]
 async fn credentials_enforce_workspace_capability_and_admin_boundaries() {
-    let fx = fixture().await;
+    let fx = legacy_mcp_fixture().await;
     let (status, created) = admin_request(
         &fx.app,
         "POST",
@@ -934,8 +948,10 @@ async fn device_request(
 #[tokio::test]
 async fn a_new_device_requires_explicit_browser_approval_before_receiving_an_identity() {
     let f = fixture().await;
+    let user_id = f.admin_user_id.unwrap();
+    let personal_slug = format!("ws-{user_id}");
     let (status, request) = device_request(&f.app, "/api/v1/device-enrollments", json!({
-        "workspace":"ops", "device_name":"Test computer", "client_name":"codex",
+        "user_id": user_id, "device_name":"Test computer", "client_name":"codex",
         "registration_id": uuid::Uuid::new_v4().to_string(), "public_key_jwk":agent_identity::public_jwk()
     }), None).await;
     assert_eq!(
@@ -964,7 +980,7 @@ async fn a_new_device_requires_explicit_browser_approval_before_receiving_an_ide
     let (status, devices) = admin_request(
         &f.app,
         "GET",
-        "/api/v1/workspaces/ops/installations",
+        &format!("/api/v1/workspaces/{personal_slug}/installations"),
         Value::Null,
     )
     .await;
@@ -979,29 +995,49 @@ async fn a_new_device_requires_explicit_browser_approval_before_receiving_an_ide
 #[tokio::test]
 async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejects_its_token() {
     let f = fixture().await;
+    let user_id = f.admin_user_id.unwrap();
+    let personal_slug = format!("ws-{user_id}");
     let network = routed_ssh::Network::start().await;
     let (_, credential) = admin_request(
         &f.app,
         "POST",
-        "/api/v1/workspaces/ops/credentials",
+        &format!("/api/v1/workspaces/{personal_slug}/credentials"),
         json!({"name":"device-password","kind":"password","data":{"password":"ssh-password-abc"}}),
     )
     .await;
-    let (status,target)=admin_request(&f.app,"POST","/api/v1/workspaces/ops/ssh-targets",json!({"name":"device-host","host":network.target.host,"port":network.target.port,"user":"deploy","credential_ref":format!("cred_{}",credential["id"].as_str().unwrap()),"authentication":"password","host_key_sha256":network.target_pin})).await;
-    assert_eq!(status, 201);
-    let id = target["id"].as_str().unwrap();
+    let personal_ws = f.store.get_workspace_by_slug(&personal_slug).await.unwrap();
+    let target_id = ConnectorId::new();
+    f.store
+        .create_ssh_target(&SshTarget {
+            id: target_id,
+            workspace_id: personal_ws.id,
+            name: "device-host".into(),
+            description: None,
+            host: network.target.host.clone(),
+            port: network.target.port,
+            user: "deploy".into(),
+            credential_ref: format!("cred_{}", credential["id"].as_str().unwrap()),
+            authentication: SshAuthentication::Password,
+            host_key_sha256: network.target_pin.clone(),
+            connection_route: ConnectionRoute::default(),
+            image_repo_allowlist: vec![],
+            created_at: OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let id = target_id.to_string();
     assert_eq!(
         admin_request(
             &f.app,
             "PUT",
-            &format!("/api/v1/workspaces/ops/applications/{id}/policy"),
+            &format!("/api/v1/workspaces/{personal_slug}/applications/{id}/policy"),
             json!({"enabled":true,"max_duration_seconds":30})
         )
         .await
         .0,
         204
     );
-    let (_,request)=device_request(&f.app,"/api/v1/device-enrollments",json!({"workspace":"ops","device_name":"Independent computer","client_name":"codex","registration_id":uuid::Uuid::new_v4().to_string(),"public_key_jwk":agent_identity::public_jwk()}),None).await;
+    let (_,request)=device_request(&f.app,"/api/v1/device-enrollments",json!({"user_id":user_id,"device_name":"Independent computer","client_name":"codex","registration_id":uuid::Uuid::new_v4().to_string(),"public_key_jwk":agent_identity::public_jwk()}),None).await;
     let (status, preview) = admin_request(
         &f.app,
         "POST",
@@ -1040,7 +1076,7 @@ async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejec
     let (status, session) = device_request(
         &f.app,
         "/api/v1/auth/token",
-        json!({"installation_id":installation_id,"client_type":"codex"}),
+        json!({"installation_id":installation_id,"user_id":user_id,"client_type":"codex"}),
         None,
     )
     .await;
@@ -1065,7 +1101,7 @@ async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejec
     let (_, revoked) = admin_request(
         &f.app,
         "POST",
-        &format!("/api/v1/workspaces/ops/installations/{installation_id}/revoke"),
+        &format!("/api/v1/workspaces/{personal_slug}/installations/{installation_id}/revoke"),
         json!({}),
     )
     .await;
@@ -1080,7 +1116,7 @@ async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejec
         device_request(
             &f.app,
             "/api/v1/auth/token",
-            json!({"installation_id":installation_id,"client_type":"codex"}),
+            json!({"installation_id":installation_id,"user_id":user_id,"client_type":"codex"}),
             None
         )
         .await

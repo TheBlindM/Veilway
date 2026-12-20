@@ -63,18 +63,22 @@ mod mcp_revocation;
 #[path = "live_feed/api.rs"]
 mod live_feed_api;
 
-const ADMIN_TOKEN: &str = "test-admin-token";
+const ADMIN_SESSION: &str = agent_identity::ADMIN_SESSION_TOKEN;
 
 async fn app() -> (axum::Router, Arc<SqliteStore>) {
     app_with_web(None).await
 }
 
 async fn app_with_web(web_dist: Option<std::path::PathBuf>) -> (axum::Router, Arc<SqliteStore>) {
-    app_with_auth(
-        web_dist,
-        veilway_transport::admin_auth::AdminAuth::bootstrap(ADMIN_TOKEN),
-    )
-    .await
+    let (app, store) = app_with_auth(web_dist, agent_identity::local_admin_auth()).await;
+    agent_identity::seed_local_admin(&store).await;
+    (app, store)
+}
+
+async fn client_key_app() -> (axum::Router, Arc<SqliteStore>) {
+    let (app, store) = app_with_auth(None, agent_identity::oidc_admin_auth()).await;
+    agent_identity::seed_oidc_admin(&store).await;
+    (app, store)
 }
 
 async fn app_with_auth(
@@ -320,7 +324,7 @@ async fn healthz_and_readyz() {
 #[tokio::test]
 async fn workspace_list_includes_usage_summary_fields() {
     let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
     let (status, created) = post(
         &app,
         "/api/v1/workspaces",
@@ -329,8 +333,8 @@ async fn workspace_list_includes_usage_summary_fields() {
     )
     .await;
     assert_eq!(status, 201);
-    // A bootstrap-created workspace has no members, applications or activity yet.
-    assert_eq!(created["member_count"], 0);
+    // Creating a shared space through a local user session makes the creator its owner.
+    assert_eq!(created["member_count"], 1);
     assert_eq!(created["application_count"], 0);
     assert!(created["last_activity_at"].is_null());
 
@@ -340,15 +344,15 @@ async fn workspace_list_includes_usage_summary_fields() {
         .as_array()
         .and_then(|rows| rows.iter().find(|row| row["slug"] == "summary"))
         .expect("created workspace is listed");
-    assert_eq!(item["member_count"], 0);
+    assert_eq!(item["member_count"], 1);
     assert_eq!(item["application_count"], 0);
     assert!(item["last_activity_at"].is_null());
 }
 
 #[tokio::test]
-async fn admin_api_requires_admin_token() {
+async fn admin_api_requires_authenticated_session() {
     let (app, _) = app().await;
-    // No token.
+    // No session cookie.
     let (status, body) = post(
         &app,
         "/api/v1/workspaces",
@@ -359,7 +363,7 @@ async fn admin_api_requires_admin_token() {
     assert_eq!(status, 401);
     assert_eq!(body["error"]["code"], "AUTH_REQUIRED");
     assert!(body["error"]["request_id"].is_string());
-    // Wrong token.
+    // Invalid session cookie.
     let (status, _) = post(
         &app,
         "/api/v1/workspaces",
@@ -372,13 +376,13 @@ async fn admin_api_requires_admin_token() {
 
 #[tokio::test]
 async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() {
-    let (app, store) = app().await;
+    let (app, store) = client_key_app().await;
     for slug in ["stream-a", "stream-b"] {
         assert_eq!(
             post(
                 &app,
                 "/api/v1/workspaces",
-                Some(ADMIN_TOKEN),
+                Some(ADMIN_SESSION),
                 json!({"slug":slug, "display_name":slug}),
             )
             .await
@@ -390,7 +394,7 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
         post(
             &app,
             "/api/v1/workspaces/stream-a/agents",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"name":"Stream Agent"}),
         )
         .await
@@ -400,7 +404,7 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
     let (_, key) = post(
         &app,
         "/api/v1/workspaces/stream-a/client-keys",
-        Some(ADMIN_TOKEN),
+        Some(ADMIN_SESSION),
         json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"stream-client"}),
     )
     .await;
@@ -421,7 +425,7 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
         post(
             &app,
             "/api/v1/workspaces/stream-b/capabilities",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"tool_patterns":["customer.summary.read"],"ttl_minutes":60}),
         )
         .await
@@ -438,7 +442,7 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
         post(
             &app,
             "/api/v1/workspaces/stream-a/capabilities",
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({"tool_patterns":["customer.summary.read"],"ttl_minutes":60}),
         )
         .await
@@ -459,7 +463,7 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
                 "/api/v1/sessions/{}/revoke",
                 session["session_id"].as_str().unwrap()
             ),
-            Some(ADMIN_TOKEN),
+            Some(ADMIN_SESSION),
             json!({}),
         )
         .await
@@ -477,8 +481,8 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
 
 #[tokio::test]
 async fn full_http_flow_admin_to_mcp() {
-    let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let (app, _) = client_key_app().await;
+    let admin = Some(ADMIN_SESSION);
 
     // 1. Workspace + agent + client key + capability via admin API.
     let (s, _) = post(
@@ -630,7 +634,7 @@ async fn full_http_flow_admin_to_mcp() {
 #[tokio::test]
 async fn management_activity_is_paged_and_reports_workspace_totals() {
     let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let admin = Some(ADMIN_SESSION);
     let (s, body) = post(
         &app,
         "/api/v1/workspaces",
@@ -704,8 +708,8 @@ async fn mcp_requires_session_token() {
 
 #[tokio::test]
 async fn session_revocation_stops_mcp_access() {
-    let (app, _) = app().await;
-    let admin = Some(ADMIN_TOKEN);
+    let (app, _) = client_key_app().await;
+    let admin = Some(ADMIN_SESSION);
     let _ = post(
         &app,
         "/api/v1/workspaces",

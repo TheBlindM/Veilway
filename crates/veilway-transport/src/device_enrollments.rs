@@ -74,11 +74,7 @@ pub async fn start(
     }
     let workspace_slug = match (&state.admin_auth, input.user_id, input.workspace) {
         (crate::admin_auth::AdminAuth::Local(_), Some(user), None) => format!("ws-{user}"),
-        (
-            crate::admin_auth::AdminAuth::Bootstrap(_) | crate::admin_auth::AdminAuth::Oidc(_),
-            None,
-            Some(workspace),
-        ) => workspace,
+        (crate::admin_auth::AdminAuth::Oidc(_), None, Some(workspace)) => workspace,
         _ => {
             return Err(fail(DomainError::validation(
                 "Copy the Agent configuration from the console",

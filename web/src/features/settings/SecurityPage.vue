@@ -453,22 +453,12 @@ onMounted(() => {
     />
 
     <template v-if="!isLocal">
-      <BaseCard
-        :title="
-          authState.mode === 'bootstrap'
-            ? t('Bootstrap administrator')
-            : t('Managed by your identity provider')
-        "
-      >
+      <BaseCard :title="t('Managed by your identity provider')">
         <p class="text-sm leading-relaxed text-muted">
           {{
-            authState.mode === 'bootstrap'
-              ? t(
-                  'This console uses a static bootstrap token. Account security settings are available only for local accounts.',
-                )
-              : t(
-                  'This console signs you in through an external identity provider, so password, passkey and two-step verification settings are managed there.',
-                )
+            t(
+              'This console signs you in through an external identity provider, so password, passkey and two-step verification settings are managed there.',
+            )
           }}
         </p>
       </BaseCard>

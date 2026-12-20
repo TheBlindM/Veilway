@@ -15,10 +15,6 @@ async fn startup(extra: &[(&str, &str)]) -> (String, bool) {
             .env_clear()
             .envs(agent_startup::env())
             .env(
-                "VEILWAY_ADMIN_TOKEN",
-                "fixture-admin-credential-32-bytes-or-more",
-            )
-            .env(
                 "VEILWAY_DATABASE_URL",
                 format!("sqlite://{}", database.display()),
             )
@@ -166,10 +162,7 @@ async fn configured_audience_is_preserved_exactly_and_ttl_defaults_to_thirty_min
         command
             .env_clear()
             .envs(agent_startup::env())
-            .env(
-                "VEILWAY_ADMIN_TOKEN",
-                "fixture-admin-credential-32-bytes-or-more",
-            )
+            .env("VEILWAY_PUBLIC_ORIGIN", "https://another-audience.test")
             .env("VEILWAY_AGENT_AUDIENCE", CONFIGURED)
             .env("VEILWAY_LISTEN_ADDR", address.to_string())
             .env(
@@ -185,16 +178,49 @@ async fn configured_audience_is_preserved_exactly_and_ttl_defaults_to_thirty_min
         }
         let mut child = command.spawn().unwrap();
         let response = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut connection = loop {
+            let mut setup_conn = loop {
                 assert!(child.try_wait().unwrap().is_none(), "server exited before listening");
                 if let Ok(connection) = tokio::net::TcpStream::connect(address).await {
                     break connection;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
+            let setup_body = br#"{"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}"#;
+            setup_conn
+                .write_all(
+                    format!(
+                        "POST /api/v1/auth/setup HTTP/1.1\r\nHost: another-audience.test\r\nOrigin: https://another-audience.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        setup_body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            setup_conn.write_all(setup_body).await.unwrap();
+            let mut setup_response = String::new();
+            setup_conn.read_to_string(&mut setup_response).await.unwrap();
+            assert!(setup_response.starts_with("HTTP/1.1 201"), "{setup_response}");
+            let cookie = setup_response
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("set-cookie")
+                        .then(|| value.trim().split(';').next().unwrap().to_string())
+                })
+                .expect("setup must set local admin session cookie");
+
+            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
             // Host and Forwarded are untrusted transport metadata, not the
             // fixed resource identifier configured above.
-            connection.write_all(b"GET /api/v1/session-policy HTTP/1.1\r\nHost: another-audience.test\r\nForwarded: host=forwarded-audience.test;proto=http\r\nAuthorization: Bearer fixture-admin-credential-32-bytes-or-more\r\nConnection: close\r\n\r\n").await.unwrap();
+            connection
+                .write_all(
+                    format!(
+                        "GET /api/v1/session-policy HTTP/1.1\r\nHost: another-audience.test\r\nForwarded: host=forwarded-audience.test;proto=http\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
             let mut response = String::new();
             connection.read_to_string(&mut response).await.unwrap();
             response

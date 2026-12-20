@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api, clearToken, getToken, setAuthExpiredHandler, setToken } from '../../src/lib/api'
+import { api, clearSession, establishLocalSession, setAuthExpiredHandler } from '../../src/lib/api'
+import { authState, captureAuthentication } from '../../src/lib/auth-session'
 import { safeRedirect } from '../../src/app/auth'
 
 const failure = (status: number) =>
@@ -14,7 +15,7 @@ const failure = (status: number) =>
   )
 beforeEach(() => {
   sessionStorage.clear()
-  clearToken()
+  clearSession()
 })
 afterEach(() => {
   setAuthExpiredHandler(undefined)
@@ -23,7 +24,7 @@ afterEach(() => {
 
 describe('session expiration', () => {
   it('clears an expired credential and notifies the app once', async () => {
-    setToken('expired')
+    establishLocalSession('expired')
     const expired = vi.fn()
     setAuthExpiredHandler(expired)
     vi.stubGlobal(
@@ -31,11 +32,12 @@ describe('session expiration', () => {
       vi.fn(async () => failure(401)),
     )
     await expect(api.listWorkspaces()).rejects.toMatchObject({ status: 401 })
-    expect(getToken()).toBeNull()
+    expect(authState.authenticated).toBe(false)
+    expect(captureAuthentication('POST').headers['X-CSRF-Token']).toBeUndefined()
     expect(expired).toHaveBeenCalledTimes(1)
   })
   it('keeps permission denial distinct from authentication expiry', async () => {
-    setToken('valid')
+    establishLocalSession('valid')
     const expired = vi.fn()
     setAuthExpiredHandler(expired)
     vi.stubGlobal(
@@ -43,7 +45,8 @@ describe('session expiration', () => {
       vi.fn(async () => failure(403)),
     )
     await expect(api.listWorkspaces()).rejects.toMatchObject({ status: 403 })
-    expect(getToken()).toBe('valid')
+    expect(authState.authenticated).toBe(true)
+    expect(captureAuthentication('POST').headers['X-CSRF-Token']).toBe('valid')
     expect(expired).not.toHaveBeenCalled()
   })
   it('does not let a stale unauthorized request expire a new sign-in', async () => {
@@ -59,12 +62,13 @@ describe('session expiration', () => {
     )
     const expired = vi.fn()
     setAuthExpiredHandler(expired)
-    setToken('old')
+    establishLocalSession('old')
     const request = api.listWorkspaces()
-    setToken('new')
+    establishLocalSession('new')
     resolve(failure(401))
     await expect(request).rejects.toMatchObject({ status: 401 })
-    expect(getToken()).toBe('new')
+    expect(authState.authenticated).toBe(true)
+    expect(captureAuthentication('POST').headers['X-CSRF-Token']).toBe('new')
     expect(expired).not.toHaveBeenCalled()
   })
   it.each([

@@ -87,7 +87,7 @@ impl LocalAuth {
         let token = cookie_token(h, &self.name())
             .ok_or_else(|| DomainError::auth_required("Sign in required"))?;
         if !single_header(h, "x-csrf-token").is_some_and(|v| {
-            crate::auth::is_admin_token(v, &derive("veilway-admin-csrf-v1", token, ""))
+            crate::auth::constant_time_eq_str(v, &derive("veilway-admin-csrf-v1", token, ""))
         }) {
             return Err(DomainError::capability_denied(
                 "Same-origin CSRF proof required",

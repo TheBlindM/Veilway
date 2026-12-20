@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { clearWorkspaces, refreshWorkspaces } from '../../src/app/workspace'
-import { clearToken, setToken, type ApplicationSummary, type Installation } from '../../src/lib/api'
+import {
+  clearSession,
+  establishLocalSession,
+  type ApplicationSummary,
+  type Installation,
+} from '../../src/lib/api'
 import { buildGatewayFlowModel } from '../../src/features/overview/flow-model'
 import OverviewPage from '../../src/features/overview/OverviewPage.vue'
 
@@ -130,13 +135,13 @@ const sampleEvents = [
 
 beforeEach(() => {
   clearWorkspaces()
-  setToken('test-admin')
+  establishLocalSession('test-admin')
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
 })
 
 afterEach(() => {
   clearWorkspaces()
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })

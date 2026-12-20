@@ -792,6 +792,7 @@ impl SecretBackendRegistry {
     }
 
     /// Mint a fresh 5-minute OpenSSH certificate bundle for a `CredentialData::SshCa`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn issue_ssh_ca_bundle(
         &self,
         backend: &str,

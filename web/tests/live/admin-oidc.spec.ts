@@ -271,7 +271,7 @@ test('real gateway: OIDC authorization, cookie restoration, CSRF mutation, and s
     const stored = await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))
     expect(stored).not.toContain(self.csrf_token)
     for (const secret of privateTokens) expect(stored.includes(secret)).toBe(false)
-    expect(stored).not.toContain('veilway.admin_token')
+    expect(stored).not.toContain('veilway_admin')
     const oldCookie = `veilway_admin=${adminCookie!.value}`
     await page.getByRole('button', { name: 'Sign out', exact: true }).click()
     await expect(page).toHaveURL(`${origin}/login`)

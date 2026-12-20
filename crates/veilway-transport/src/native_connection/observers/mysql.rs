@@ -230,23 +230,22 @@ impl MysqlWireObserver {
                     started: Instant::now(),
                 });
             }
+            // COM_STMT_EXECUTE
+            0x17 if body.len() >= 4 => {
+                let stmt_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let (sql, truncated) = match self.prepared.get(&stmt_id) {
+                    Some((s, t)) => (Some(s.clone()), *t),
+                    None => (None, false),
+                };
+                self.pending = Some(PendingCommand::StmtExecute {
+                    stmt_id,
+                    sql,
+                    truncated,
+                    started: Instant::now(),
+                });
+            }
             0x17 => {
-                // COM_STMT_EXECUTE
-                if body.len() >= 4 {
-                    let stmt_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                    let (sql, truncated) = match self.prepared.get(&stmt_id) {
-                        Some((s, t)) => (Some(s.clone()), *t),
-                        None => (None, false),
-                    };
-                    self.pending = Some(PendingCommand::StmtExecute {
-                        stmt_id,
-                        sql,
-                        truncated,
-                        started: Instant::now(),
-                    });
-                } else {
-                    self.pending = Some(PendingCommand::Other);
-                }
+                self.pending = Some(PendingCommand::Other);
             }
             0x18 => {
                 // COM_STMT_SEND_LONG_DATA expects no server response.

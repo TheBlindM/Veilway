@@ -1,14 +1,15 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { bootstrapAuth } from './auth-fixture'
+import { localAuth } from './auth-fixture'
 
 test.use({ locale: 'zh-CN' })
 
 async function signIn(page: Page) {
-  await page.addInitScript(() => sessionStorage.setItem('veilway.admin_token', 'language-fixture'))
   await page.route('**/api/v1/**', (route) => {
     const path = new URL(route.request().url()).pathname
     if (path.endsWith('/workspaces'))
-      return route.fulfill({ json: [{ id: 'team', slug: 'team', display_name: 'Workspaces' }] })
+      return route.fulfill({
+        json: [{ id: 'team', slug: 'team', display_name: 'Workspaces', role: 'owner' }],
+      })
     if (path.endsWith('/session-policy'))
       return route.fulfill({
         json: {
@@ -20,7 +21,7 @@ async function signIn(page: Page) {
     if (path.endsWith('/audit-events')) return route.fulfill({ json: { events: [] } })
     return route.fulfill({ json: [] })
   })
-  await bootstrapAuth(page)
+  await localAuth(page)
 }
 
 const switcher = (scope: Page | Locator) => scope.getByRole('button', { name: 'Language / 语言' })
@@ -150,18 +151,22 @@ test('gateway form labels, errors and configuration events use the console langu
 
 test('login and mobile controls remain usable in both languages', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 })
-  await bootstrapAuth(page)
-  await page.route('**/api/v1/auth/session', (route) =>
-    route.fulfill({ json: { mode: 'bootstrap', authenticated: false } }),
+  await localAuth(page, { authenticated: false })
+  await page.route('**/api/v1/auth/sign-in', (route) =>
+    route.fulfill({
+      status: 401,
+      json: { error: { code: 'AUTH_REQUIRED', message: 'Invalid username or password' } },
+    }),
   )
   await page.goto('/login')
-  const token = page.locator('input[type="password"]')
-  await token.fill('not-a-real-secret')
+  await page.getByRole('textbox', { name: '用户名' }).fill('admin')
+  const password = page.locator('input[type="password"]')
+  await password.fill('not-a-real-secret')
   await page.getByRole('button', { name: '登录', exact: true }).click()
-  await expect(page.getByRole('alert')).toContainText('网关拒绝了此令牌')
+  await expect(page.getByRole('alert')).toContainText('用户名或密码错误')
   await chooseLanguage(page, 'en')
-  await expect(page.getByRole('alert')).toContainText('Token rejected by the gateway')
-  await expect(token).toHaveValue('not-a-real-secret')
+  await expect(page.getByRole('alert')).toContainText('Invalid username or password')
+  await expect(password).toHaveValue('not-a-real-secret')
   await signIn(page)
   await page.goto('/workspaces')
   await chooseLanguage(page, 'zh-CN')
@@ -186,7 +191,7 @@ test('unsupported saved values fall back to the browser and blocked storage stil
       /* Storage can be blocked on reload below. */
     }
   })
-  await bootstrapAuth(page)
+  await localAuth(page, { authenticated: false })
   await page.goto('/login')
   await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
   await page.addInitScript(() =>

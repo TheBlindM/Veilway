@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import SecretBackendsCard from '../../src/features/settings/SecretBackendsCard.vue'
-import { clearToken, setToken } from '../../src/lib/api'
+import { clearSession, establishLocalSession } from '../../src/lib/api'
 
 enableAutoUnmount(afterEach)
 
@@ -21,7 +21,7 @@ const sampleBackend = {
 }
 
 beforeEach(() => {
-  setToken('test-admin-token')
+  establishLocalSession('test-admin-token')
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute('open', '')
   }
@@ -31,7 +31,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  clearToken()
+  clearSession()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
 })

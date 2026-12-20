@@ -7,11 +7,7 @@ import {
   workspaceState,
   type WithScope,
 } from '../../app/workspace'
-import {
-  api,
-  ApiError,
-  type ConnectionAuditRecord,
-} from '../../lib/api'
+import { api, ApiError, type ConnectionAuditRecord } from '../../lib/api'
 import { collectPagesUpTo, mergeScopedRecords } from './scoped-logs'
 import { formatDuration } from '../../lib/format'
 import { formatDateTime, t } from '../../lib/i18n'

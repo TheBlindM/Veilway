@@ -486,14 +486,11 @@ pub fn build_router_with_shutdown(
                      latency: std::time::Duration,
                      _span: &tracing::Span| {
                         match failure {
-                            tower_http::classify::ServerErrorsFailureClass::StatusCode(status)
-                                if matches!(
-                                    status,
-                                    axum::http::StatusCode::BAD_GATEWAY
-                                        | axum::http::StatusCode::SERVICE_UNAVAILABLE
-                                        | axum::http::StatusCode::GATEWAY_TIMEOUT
-                                ) =>
-                            {
+                            tower_http::classify::ServerErrorsFailureClass::StatusCode(
+                                axum::http::StatusCode::BAD_GATEWAY
+                                | axum::http::StatusCode::SERVICE_UNAVAILABLE
+                                | axum::http::StatusCode::GATEWAY_TIMEOUT,
+                            ) => {
                                 tracing::warn!(
                                     classification = %failure,
                                     ?latency,

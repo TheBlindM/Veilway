@@ -20,7 +20,7 @@ export function principalLabel(value: string, names: Record<string, string> = {}
   const match = /^(user|agent):(.*)$/.exec(raw)
   const kind = match?.[1]
   const id = (match?.[2] ?? raw).trim()
-  if (!id || id === 'bootstrap') return t('System account')
+  if (!id) return t('System account')
   const label = names[id] || shortId(id)
   // Keep agent-created resources distinguishable from human ones.
   return kind === 'agent' ? `Agent ${label}` : label

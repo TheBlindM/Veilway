@@ -148,19 +148,16 @@ async function loadDetail() {
     hasHighlightSeq && props.highlightSeq! > 200
       ? Math.floor((props.highlightSeq! - 1) / 200) * 200
       : 0
-  const activityQuery =
-    initialOffset > 0 ? { offset: initialOffset, limit: 200 } : { limit: 200 }
+  const activityQuery = initialOffset > 0 ? { offset: initialOffset, limit: 200 } : { limit: 200 }
   try {
     const [full, actPage] = await Promise.all([
       api.getConnectionSession(sessionScope, sessionId),
-      api
-        .listConnectionSessionActivities(sessionScope, sessionId, activityQuery)
-        .catch((err) => {
-          if (err instanceof ApiError && err.status === 403) {
-            throw err
-          }
-          return null
-        }),
+      api.listConnectionSessionActivities(sessionScope, sessionId, activityQuery).catch((err) => {
+        if (err instanceof ApiError && err.status === 403) {
+          throw err
+        }
+        return null
+      }),
     ])
     if (gen !== detailGen) return
     detailRecord.value = full
@@ -531,7 +528,9 @@ function activityIsError(event: SessionActivityEvent): boolean {
             :key="event.seq"
             :data-highlighted-seq="highlightSeq === event.seq ? String(event.seq) : undefined"
             class="space-y-1.5 p-3 text-xs transition-colors"
-            :class="highlightSeq === event.seq ? 'bg-accent/5 ring-1 ring-inset ring-accent/40' : ''"
+            :class="
+              highlightSeq === event.seq ? 'bg-accent/5 ring-1 ring-inset ring-accent/40' : ''
+            "
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">

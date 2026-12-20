@@ -66,7 +66,7 @@ let copyTimer: ReturnType<typeof setTimeout> | undefined
 
 const currentUserId = computed(() => authState.user?.id || authState.user?.subject || '')
 const isOwner = computed(() => {
-  if (authState.mode === 'bootstrap') return true
+  if (authState.mode === 'oidc') return true
   const me = members.value.find(
     (member) =>
       member.user.id === currentUserId.value || member.user.id === authState.user?.subject,

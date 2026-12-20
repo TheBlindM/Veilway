@@ -155,18 +155,18 @@ impl DatabaseStore {
             .await
             .map_err(database_error)
             .map_err(unselected)?;
-        if initialized > 0 {
-            if !matches!(
+        if initialized > 0
+            && !matches!(
                 intent.tool_name.as_str(),
                 "applications.list" | "applications.describe"
-            ) {
-                return committed_denial(
-                    tx,
-                    DomainError::capability_denied("This device has no grant for this action"),
-                    None,
-                )
-                .await;
-            }
+            )
+        {
+            return committed_denial(
+                tx,
+                DomainError::capability_denied("This device has no grant for this action"),
+                None,
+            )
+            .await;
         }
         let initial = evaluate(principal, intent, context, &candidates, now);
         let Some(capability_id) = initial.capability_id.filter(|_| initial.allow) else {

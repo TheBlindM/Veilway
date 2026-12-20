@@ -1,15 +1,15 @@
 import { expect, test, type Page } from '@playwright/test'
-import { bootstrapAuth } from './auth-fixture'
+import { localAuth } from './auth-fixture'
 
 const workspaces = [
-  { id: 'payments', slug: 'payments-prod', display_name: 'Payments production' },
-  { id: 'engineering', slug: 'engineering', display_name: 'Engineering' },
-  { id: 'research', slug: 'research-lab', display_name: 'Research lab' },
+  { id: 'personal', slug: 'ws-user-1', display_name: 'Personal', role: 'owner' },
+  { id: 'payments', slug: 'payments-prod', display_name: 'Payments production', role: 'owner' },
+  { id: 'engineering', slug: 'engineering', display_name: 'Engineering', role: 'owner' },
+  { id: 'research', slug: 'research-lab', display_name: 'Research lab', role: 'owner' },
 ]
 
 async function workspaceFixture(page: Page) {
-  await page.addInitScript(() => sessionStorage.setItem('veilway.admin_token', 'design-fixture'))
-  await bootstrapAuth(page)
+  await localAuth(page, { userId: 'user-1' })
   await page.route('**/api/v1/workspaces', (route) => route.fulfill({ json: workspaces }))
 }
 
@@ -39,7 +39,7 @@ test('space creation opens its applications directly and Escape restores modal f
       expect(route.request().postDataJSON()).toEqual({ display_name: 'New team' })
       return route.fulfill({
         status: 201,
-        json: { id: 'new', slug: 'new', display_name: 'New team' },
+        json: { id: 'new', slug: 'new', display_name: 'New team', role: 'owner' },
       })
     }
     return route.fulfill({ json: workspaces })
