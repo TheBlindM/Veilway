@@ -452,6 +452,12 @@ describe('OverviewPage', () => {
         if (path.includes('/connection-sessions')) return json(empty ? [] : sampleSessions)
         if (path.includes('/audit-events'))
           return json(empty ? { events: [], total: 0 } : { events: sampleEvents, total: 1 })
+        if (path.startsWith('/api/v1/live-feed/stream'))
+          return new Response(': connected\n\n', {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        if (path.startsWith('/api/v1/live-feed')) return json({ items: [] })
         if (path.endsWith('/applications/latencies')) return json(empty ? {} : { 'app-db': 18 })
         throw new Error(`Unexpected request ${path}`)
       }),
@@ -538,6 +544,12 @@ describe('OverviewPage', () => {
         if (path.endsWith('/applications')) return json([])
         if (path.includes('/connection-sessions')) return json([])
         if (path.includes('/audit-events')) return json({ events: [], total: 0 })
+        if (path.startsWith('/api/v1/live-feed/stream'))
+          return new Response(': connected\n\n', {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        if (path.startsWith('/api/v1/live-feed')) return json({ items: [] })
         if (path.endsWith('/applications/latencies')) return json({})
         throw new Error(`Unexpected request ${path}`)
       }),
@@ -621,6 +633,12 @@ describe('OverviewPage', () => {
           return json({ events: [], total: 0 })
         if (path.startsWith(`/api/v1/workspaces/${corpSlug}/audit-events`))
           return json({ events: [], total: 0 })
+        if (path.startsWith('/api/v1/live-feed/stream'))
+          return new Response(': connected\n\n', {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        if (path.startsWith('/api/v1/live-feed')) return json({ items: [] })
         if (path.endsWith('/applications/latencies')) {
           latencyCalls.push(path)
           return json({ 'app-db': 12 })
@@ -671,5 +689,240 @@ describe('OverviewPage', () => {
       .findAll('a')
       .find((link) => link.text().includes('View all logs'))!
     expect(updatedLogsLink.attributes('href')).toBe(`/activity?scope=${corpSlug}`)
+  })
+
+  it('hydrates Live Activity Feed with three-state badges, buffers live SSE events on hover, and opens session timeline modal in place', async () => {
+    HTMLDialogElement.prototype.showModal = function () {
+      this.setAttribute('open', '')
+    }
+    HTMLDialogElement.prototype.close = function () {
+      this.removeAttribute('open')
+    }
+
+    const encoder = new TextEncoder()
+    let pushSseChunk!: (chunk: string) => void
+    let closeSse!: () => void
+    const sseStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(': connected\n\n'))
+        pushSseChunk = (chunk: string) => controller.enqueue(encoder.encode(chunk))
+        closeSse = () => controller.close()
+      },
+    })
+
+    const initialLiveItems = [
+      {
+        id: 'act:conn-1:3',
+        workspace_id: 'w1',
+        workspace_slug: 'ws',
+        source_kind: 'protocol_activity',
+        occurred_at_ms: 1700003603000,
+        protocol: 'ssh',
+        operation_kind: 'ssh_subsystem',
+        summary: 'sftp',
+        truncated: false,
+        tone: 'blocked',
+        badge_label: 'blocked · sftp disabled',
+        latency_ms: 1,
+        device_id: 'dev-1',
+        device_label: 'MacBook Pro',
+        client_type: 'codex',
+        application_id: 'app-ssh',
+        application_name: 'Prod Bastion',
+        session_id: 'conn-1',
+        activity_seq: 3,
+      },
+      {
+        id: 'act:conn-1:2',
+        workspace_id: 'w1',
+        workspace_slug: 'ws',
+        source_kind: 'protocol_activity',
+        occurred_at_ms: 1700003602000,
+        protocol: 'mysql',
+        operation_kind: 'query',
+        summary: 'SELECT * FROM missing_orders',
+        truncated: false,
+        tone: 'error',
+        badge_label: 'sql 1146',
+        latency_ms: 4,
+        device_id: 'dev-1',
+        device_label: 'MacBook Pro',
+        client_type: 'codex',
+        application_id: 'app-db',
+        application_name: 'Orders MySQL',
+        session_id: 'conn-1',
+        activity_seq: 2,
+      },
+      {
+        id: 'act:conn-1:1',
+        workspace_id: 'w1',
+        workspace_slug: 'ws',
+        source_kind: 'protocol_activity',
+        occurred_at_ms: 1700003601000,
+        protocol: 'mysql',
+        operation_kind: 'query',
+        summary: 'SELECT id, status FROM orders WHERE id = 42',
+        truncated: false,
+        tone: 'ok',
+        badge_label: 'ok',
+        latency_ms: 2,
+        device_id: 'dev-1',
+        device_label: 'MacBook Pro',
+        client_type: 'codex',
+        application_id: 'app-db',
+        application_name: 'Orders MySQL',
+        session_id: 'conn-1',
+        activity_seq: 1,
+      },
+    ]
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/v1/workspaces')
+          return json([{ id: 'w1', slug: 'ws', display_name: 'Personal', role: 'owner' }])
+        if (path.endsWith('/installations')) return json(sampleDevices)
+        if (path.endsWith('/applications')) return json(sampleApps)
+        if (path === '/api/v1/workspaces/ws/connection-sessions/conn-1')
+          return json({
+            ...sampleSessions[0],
+            protocol: 'mysql',
+            activity_count: 2,
+            dropped_events: 0,
+            observer_degraded: false,
+            has_recording: false,
+            recording_bytes: 0,
+            recordings: [],
+          })
+        if (path.startsWith('/api/v1/workspaces/ws/connection-sessions/conn-1/activities'))
+          return json({
+            session_id: 'conn-1',
+            total: 2,
+            offset: 0,
+            limit: 200,
+            expires_at: 1800000000,
+            events: [
+              {
+                seq: 1,
+                occurred_at_ms: 1700003601000,
+                protocol: 'mysql',
+                kind: 'mysql_query',
+                sql: 'SELECT id, status FROM orders WHERE id = 42',
+                truncated: false,
+                status: 'ok',
+                latency_ms: 2,
+              },
+              {
+                seq: 2,
+                occurred_at_ms: 1700003602000,
+                protocol: 'mysql',
+                kind: 'mysql_query',
+                sql: 'SELECT * FROM missing_orders',
+                truncated: false,
+                status: 'error',
+                error_code: 1146,
+                error_message: "Table 'shop.missing_orders' doesn't exist",
+                latency_ms: 4,
+              },
+            ],
+          })
+        if (path.includes('/connection-sessions')) return json(sampleSessions)
+        if (path.includes('/audit-events')) return json({ events: [], total: 0 })
+        if (path.startsWith('/api/v1/live-feed/stream'))
+          return new Response(sseStream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        if (path.startsWith('/api/v1/live-feed')) return json({ items: initialLiveItems })
+        if (path.endsWith('/applications/latencies')) return json({ 'app-db': 18 })
+        throw new Error(`Unexpected request ${path}`)
+      }),
+    )
+
+    await refreshWorkspaces()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/overview', component: OverviewPage },
+        { path: '/activity', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/overview')
+    const wrapper = mount(OverviewPage, {
+      attachTo: document.body,
+      global: { plugins: [router], stubs: { teleport: true } },
+    })
+    await flushPromises()
+
+    // 1. Hydrated 3-state badges (ok / error / blocked)
+    expect(wrapper.text()).toContain('SELECT id, status FROM orders WHERE id = 42')
+    expect(wrapper.get('[data-feed-tone="ok"]').text()).toContain('ok')
+    expect(wrapper.get('[data-feed-tone="error"]').text()).toContain('sql 1146')
+    expect(wrapper.get('[data-feed-tone="blocked"]').text()).toContain('blocked · sftp disabled')
+
+    // Issues only filter keeps blocked + error, hides ok
+    const issuesBtn = wrapper
+      .findAll('.segmented-option')
+      .find((btn) => btn.text().includes('Issues only'))!
+    await issuesBtn.trigger('click')
+    expect(wrapper.findAll('.audit-stream-row')).toHaveLength(2)
+    const allBtn = wrapper.findAll('.segmented-option').find((btn) => btn.text() === 'All')!
+    await allBtn.trigger('click')
+    expect(wrapper.findAll('.audit-stream-row')).toHaveLength(3)
+
+    // 2. Hover-pause buffers incoming SSE events without jumping rows until resumed
+    const streamList = wrapper.get('[data-testid="live-feed-stream"]')
+    await streamList.trigger('mouseenter')
+    pushSseChunk(
+      `event: activity\ndata: ${JSON.stringify({
+        id: 'act:conn-1:4',
+        workspace_id: 'w1',
+        workspace_slug: 'ws',
+        source_kind: 'protocol_activity',
+        occurred_at_ms: 1700003604000,
+        protocol: 'redis',
+        operation_kind: 'command',
+        summary: 'GET session:99',
+        truncated: false,
+        tone: 'ok',
+        badge_label: 'ok',
+        latency_ms: 1,
+        device_id: 'dev-1',
+        device_label: 'MacBook Pro',
+        client_type: 'codex',
+        application_id: 'app-db',
+        application_name: 'Orders MySQL',
+        session_id: 'conn-1',
+        activity_seq: 4,
+      })}\n\n`,
+    )
+    pushSseChunk('event: lagged\ndata: {"skipped":7}\n\n')
+    await flushPromises()
+
+    // While hovered, GET session:99 is buffered, not yet rendered in rows!
+    expect(wrapper.findAll('.audit-stream-row')).toHaveLength(3)
+    expect(wrapper.text()).not.toContain('GET session:99')
+    const resumeBanner = wrapper.get('[data-testid="live-feed-buffered-banner"]')
+    expect(resumeBanner.text()).toContain('1')
+    expect(wrapper.text()).toContain('7')
+
+    await resumeBanner.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.audit-stream-row')).toHaveLength(4)
+    expect(wrapper.findAll('.audit-stream-row')[0].text()).toContain('GET session:99')
+
+    // 3. Click SQL error row -> opens ConnectionSessionDetailModal in-place without leaving /overview
+    const errRow = wrapper
+      .findAll('.audit-stream-row')
+      .find((row) => row.text().includes('missing_orders'))!
+    await errRow.trigger('click')
+    await flushPromises()
+
+    expect(router.currentRoute.value.path).toBe('/overview')
+    expect(wrapper.text()).toContain('Activity timeline')
+    expect(wrapper.text()).toContain("Table 'shop.missing_orders' doesn't exist")
+    expect(wrapper.find('[data-highlighted-seq="2"]').exists()).toBe(true)
+
+    closeSse()
   })
 })

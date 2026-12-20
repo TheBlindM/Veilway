@@ -332,11 +332,12 @@ export type SessionActivityPayload =
       kind: 'ssh_subsystem'
       channel_id: number
       name: string
+      outcome?: string | null
       exit_status?: number | null
       exit_signal?: string | null
       duration_ms: number
     }
-  | { kind: 'ssh_forwarding'; direction: string; destination: string }
+  | { kind: 'ssh_forwarding'; direction: string; destination: string; outcome?: string | null }
   | { kind: 'observer_degraded'; reason: string }
 
 export type SessionActivityEvent = {
@@ -352,6 +353,40 @@ export interface SessionActivitiesPage {
   limit: number
   expires_at: number | null
   events: SessionActivityEvent[]
+}
+
+export type LiveFeedTone = 'ok' | 'blocked' | 'error'
+export type LiveFeedSourceKind = 'protocol_activity' | 'connection' | 'audit_event'
+
+export interface LiveFeedItem {
+  id: string
+  workspace_id: string
+  workspace_slug?: string | null
+  source_kind: LiveFeedSourceKind
+  occurred_at_ms: number
+  protocol: string
+  operation_kind: string
+  summary: string
+  truncated: boolean
+  tone: LiveFeedTone
+  badge_label: string
+  latency_ms?: number | null
+  bytes_total?: number | null
+  device_id?: string | null
+  device_label?: string | null
+  client_type?: string | null
+  user_id?: string | null
+  user_name?: string | null
+  application_id?: string | null
+  application_name?: string | null
+  session_id?: string | null
+  activity_seq?: number | null
+  recording_id?: string | null
+  audit_event_id?: string | null
+}
+
+export interface LiveFeedSnapshotResponse {
+  items: LiveFeedItem[]
 }
 
 export type TerminalFrame =
@@ -938,6 +973,13 @@ export const api = {
     ),
   terminalRecordingCastUrl: (slug: string, sessionId: string, recordingId: string) =>
     `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}/cast`,
+  getLiveFeed: (params: { workspaces: string[]; since?: number; limit?: number }) => {
+    const query = new URLSearchParams()
+    query.set('workspaces', params.workspaces.join(','))
+    if (params.since !== undefined) query.set('since', String(params.since))
+    if (params.limit !== undefined) query.set('limit', String(params.limit))
+    return request<LiveFeedSnapshotResponse>('GET', `/api/v1/live-feed?${query.toString()}`)
+  },
   listFilteredAuditEvents: (slug: string, filter: Record<string, string | number>) =>
     request<{ events: AuditEvent[]; total: number }>(
       'GET',
@@ -1338,4 +1380,86 @@ export const api = {
     ),
   testResolveSecretRef: (reference: string) =>
     request<SecretRefTestResult>('POST', '/api/v1/secret-backends/test-resolve', { reference }),
+}
+
+export interface LiveFeedStreamOptions {
+  workspaces: string[]
+  signal: AbortSignal
+  onActivity: (item: LiveFeedItem) => void
+  onLagged?: (skipped: number) => void
+}
+
+export async function streamLiveFeed(options: LiveFeedStreamOptions): Promise<void> {
+  if (!options.workspaces.length || options.signal.aborted) return
+  const query = new URLSearchParams({ workspaces: options.workspaces.join(',') })
+  const authentication = captureAuthentication('GET')
+  const res = await fetch(`/api/v1/live-feed/stream?${query.toString()}`, {
+    method: 'GET',
+    credentials: 'same-origin',
+    redirect: 'error',
+    signal: options.signal,
+    headers: {
+      accept: 'text/event-stream',
+      ...authentication.headers,
+    },
+  })
+  if (!res.ok) {
+    if (res.status === 401) expireAuthentication(authentication)
+    throw new ApiError('INTERNAL', `live feed stream failed with status ${res.status}`, res.status)
+  }
+  if (!res.body) return
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let currentEvent = 'message'
+  let dataLines: string[] = []
+
+  const dispatchFrame = () => {
+    if (!dataLines.length) {
+      currentEvent = 'message'
+      return
+    }
+    const payload = dataLines.join('\n')
+    const eventName = currentEvent
+    currentEvent = 'message'
+    dataLines = []
+    try {
+      const parsed = JSON.parse(payload)
+      if (eventName === 'activity' && parsed && typeof parsed.id === 'string') {
+        options.onActivity(parsed as LiveFeedItem)
+      } else if (eventName === 'lagged' && typeof parsed?.skipped === 'number') {
+        options.onLagged?.(parsed.skipped)
+      }
+    } catch {
+      // Ignore malformed frames
+    }
+  }
+
+  try {
+    while (!options.signal.aborted) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newlineIdx = buffer.indexOf('\n')
+      while (newlineIdx !== -1) {
+        const rawLine = buffer.slice(0, newlineIdx)
+        buffer = buffer.slice(newlineIdx + 1)
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+        if (line === '') {
+          dispatchFrame()
+        } else if (!line.startsWith(':')) {
+          const colon = line.indexOf(':')
+          const field = colon === -1 ? line : line.slice(0, colon)
+          let val = colon === -1 ? '' : line.slice(colon + 1)
+          if (val.startsWith(' ')) val = val.slice(1)
+          if (field === 'event') currentEvent = val
+          else if (field === 'data') dataLines.push(val)
+        }
+        newlineIdx = buffer.indexOf('\n')
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
 }

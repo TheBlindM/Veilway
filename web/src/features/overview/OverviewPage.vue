@@ -11,32 +11,46 @@ import {
 import {
   api,
   ApiError,
+  streamLiveFeed,
   type ApplicationSummary,
   type AuditEvent,
   type ConnectionAuditRecord,
   type Installation,
+  type LiveFeedItem,
+  type LiveFeedTone,
 } from '../../lib/api'
 import { operationNameLabel } from '../../lib/audit-display'
 import { formatCompactBytes, formatDuration } from '../../lib/format'
 import { formatDateTime, t } from '../../lib/i18n'
+import { shortId } from '../../lib/principal'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
+import BaseModal from '../../components/base/BaseModal.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
 import BaseSelect from '../../components/base/BaseSelect.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
+import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import LatencyMeter from '../../components/base/LatencyMeter.vue'
-import StatusTag from '../../components/base/StatusTag.vue'
 import { useApplicationLatencies } from '../applications/useApplicationLatencies'
+import ConnectionSessionDetailModal from '../usage/ConnectionSessionDetailModal.vue'
 import GatewayFlowMap, { type FlowSelection } from './GatewayFlowMap.vue'
-import { buildGatewayFlowModel, type FlowServiceNode } from './flow-model'
+import {
+  buildGatewayFlowModel,
+  formatClientName,
+  type FlowServiceNode,
+} from './flow-model'
 
 const WINDOWS = [
   { id: '1h', seconds: 3600, label: 'Last hour' },
   { id: '24h', seconds: 86_400, label: 'Last 24 hours' },
   { id: '7d', seconds: 604_800, label: 'Last 7 days' },
 ] as const
+
+const MAX_LIVE_FEED_ROWS = 50
+const MAX_BUFFERED_ROWS = 200
+const BATCH_THROTTLE_MS = 120
 
 type WindowId = (typeof WINDOWS)[number]['id']
 
@@ -54,9 +68,34 @@ const windowId = ref<WindowId>('24h')
 const selection = ref<FlowSelection>(null)
 const trafficFilter = ref<'all' | 'issues'>('all')
 const autoRefresh = ref(true)
+const hoverPaused = ref(false)
 const copiedServiceId = ref('')
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let pollTimer: ReturnType<typeof setInterval> | undefined
+let batchTimer: ReturnType<typeof setTimeout> | undefined
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let streamAbort: AbortController | null = null
+
+const liveFeedItems = ref<LiveFeedItem[]>([])
+const bufferedItems = ref<LiveFeedItem[]>([])
+const laggedSkippedCount = ref(0)
+const streamConnected = ref(false)
+let inFlightBatch: LiveFeedItem[] = []
+
+// In-place drill-down modal state
+const sessionModalOpen = ref(false)
+const inspectScope = ref('')
+const inspectSessionId = ref<string | null>(null)
+const inspectHighlightSeq = ref<number | null>(null)
+const inspectRecordingId = ref<string | null>(null)
+
+const selectedAuditRow = ref<DisplayFeedRow | null>(null)
+const auditModalOpen = computed({
+  get: () => selectedAuditRow.value !== null,
+  set: (value: boolean) => {
+    if (!value) selectedAuditRow.value = null
+  },
+})
 
 const canEditWorkspace = computed(() =>
   targetWorkspaces.value.some((workspace) => canEditScope(workspace)),
@@ -130,18 +169,299 @@ const selectedService = computed(() =>
     : null,
 )
 
+interface DisplayFeedRow {
+  id: string
+  tone: LiveFeedTone
+  badgeLabel: string
+  isIssue: boolean
+  occurredAt: string
+  occurredAtMs: number
+  deviceId: string | null
+  deviceLabel: string
+  clientLabel: string
+  serviceId: string | null
+  serviceLabel: string
+  protocol: string
+  summary: string
+  subLabel: string
+  isCodeSummary: boolean
+  workspaceSlug: string
+  latencyMs: number | null
+  bytesTotal: number
+  sessionId: string | null
+  activitySeq: number | null
+  recordingId: string | null
+  auditEventId: string | null
+  sourceKind: 'protocol_activity' | 'audit_event' | 'connection'
+}
+
+const isFeedPaused = computed(() => !autoRefresh.value || hoverPaused.value)
+
+function resolveScopeLabel(slug?: string | null): string | undefined {
+  if (!isAllScopes.value || !slug) return undefined
+  const ws = workspaceState.workspaces.find((w) => w.slug === slug)
+  if (!ws) return slug
+  return workspaceScopeLabel(ws, workspaceState.workspaces, personalWorkspace.value?.slug)
+}
+
+function mapLiveItemToRow(item: LiveFeedItem): DisplayFeedRow {
+  const scopeText = resolveScopeLabel(item.workspace_slug)
+  const isCode = item.source_kind === 'protocol_activity'
+  const opText = isCode ? item.summary : operationLabel(item.summary)
+  const serviceName = item.application_name || ''
+  const subParts = isCode
+    ? [serviceName || operationLabel(`${item.protocol}.connect`), scopeText]
+    : [serviceName ? operationLabel(item.summary) : '', scopeText]
+  return {
+    id: item.id,
+    tone: item.tone,
+    badgeLabel: item.badge_label,
+    isIssue: item.tone !== 'ok',
+    occurredAt: new Date(item.occurred_at_ms).toISOString(),
+    occurredAtMs: item.occurred_at_ms,
+    deviceId: item.device_id ?? null,
+    deviceLabel: item.device_label || (item.device_id ? shortId(item.device_id) : ''),
+    clientLabel: formatClientName(item.client_type),
+    serviceId: item.application_id ?? null,
+    serviceLabel: serviceName,
+    protocol: (item.protocol || 'mcp').toUpperCase(),
+    summary: isCode ? opText : serviceName || opText,
+    subLabel: subParts.filter(Boolean).join(' · '),
+    isCodeSummary: isCode,
+    workspaceSlug: item.workspace_slug || targetWorkspaces.value[0]?.slug || '',
+    latencyMs: item.latency_ms ?? null,
+    bytesTotal: item.bytes_total ?? 0,
+    sessionId: item.session_id ?? null,
+    activitySeq: item.activity_seq ?? null,
+    recordingId: item.recording_id ?? null,
+    auditEventId: item.audit_event_id ?? null,
+    sourceKind: item.source_kind,
+  }
+}
+
+const allDisplayRows = computed<DisplayFeedRow[]>(() => {
+  const primaryRows = liveFeedItems.value.map(mapLiveItemToRow)
+  const seenIds = new Set(primaryRows.map((r) => r.id))
+  const seenSessionIds = new Set(
+    primaryRows.map((r) => r.sessionId).filter((id): id is string => Boolean(id)),
+  )
+  const seenAuditIds = new Set(
+    primaryRows.map((r) => r.auditEventId).filter((id): id is string => Boolean(id)),
+  )
+
+  // Merge connection/audit metadata rows for scopes or sessions without protocol activity rows
+  const fallbackRows: DisplayFeedRow[] = []
+  for (const item of flowModel.value.recentActivity) {
+    const connId = item.kind === 'connection' ? item.id.replace(/^conn:/, '') : null
+    const auditId = item.kind === 'execution' ? item.id.replace(/^(?:evt|exec):/, '') : null
+    if (seenIds.has(item.id)) continue
+    if (connId && seenSessionIds.has(connId)) continue
+    if (auditId && seenAuditIds.has(auditId)) continue
+
+    const tone: LiveFeedTone = item.isDenied ? 'blocked' : item.isError ? 'error' : 'ok'
+    const normalizedBadge =
+      item.status === 'closed' || item.status === 'active' ? 'ok' : item.status
+    const matchedSession = sessions.value.find(
+      (s) => `conn:${s.context.connection?.id}` === item.id || s.context.connection?.id === item.id,
+    )
+    const matchedSlug =
+      (matchedSession?.context.connection?.source.kind === 'shared'
+        ? matchedSession.context.connection.source.workspace_slug
+        : undefined) ||
+      targetWorkspaces.value[0]?.slug ||
+      ''
+    fallbackRows.push({
+      id: item.id,
+      tone,
+      badgeLabel: normalizedBadge,
+      isIssue: item.isError || item.isDenied,
+      occurredAt: item.occurredAt,
+      occurredAtMs: item.timestamp,
+      deviceId: item.deviceId,
+      deviceLabel: item.deviceLabel,
+      clientLabel: item.clientLabel,
+      serviceId: item.serviceId,
+      serviceLabel: item.serviceLabel,
+      protocol: item.operation.split('.')[0]?.toUpperCase() || 'TCP',
+      summary: item.serviceLabel || operationLabel(item.operation),
+      subLabel: [
+        item.serviceLabel ? operationLabel(item.operation) : '',
+        isAllScopes.value ? item.scopeLabel : undefined,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      isCodeSummary: false,
+      workspaceSlug: matchedSlug,
+      latencyMs: item.latencyMs,
+      bytesTotal: item.bytesTotal,
+      sessionId: connId,
+      activitySeq: null,
+      recordingId: null,
+      auditEventId: auditId,
+      sourceKind: item.kind === 'connection' ? 'connection' : 'audit_event',
+    })
+  }
+
+  if (!fallbackRows.length) {
+    return primaryRows.slice(0, MAX_LIVE_FEED_ROWS)
+  }
+  if (!primaryRows.length) {
+    return fallbackRows.slice(0, MAX_LIVE_FEED_ROWS)
+  }
+  const combined = [...primaryRows, ...fallbackRows]
+  combined.sort((a, b) => b.occurredAtMs - a.occurredAtMs)
+  return combined.slice(0, MAX_LIVE_FEED_ROWS)
+})
+
 const filteredActivity = computed(() => {
   const active = selection.value
   let items = active
-    ? flowModel.value.recentActivity.filter((item) =>
+    ? allDisplayRows.value.filter((item) =>
         active.kind === 'device' ? item.deviceId === active.id : item.serviceId === active.id,
       )
-    : flowModel.value.recentActivity
+    : allDisplayRows.value
   if (trafficFilter.value === 'issues') {
-    items = items.filter((item) => item.isError)
+    items = items.filter((item) => item.isIssue)
   }
-  return items.slice(0, 12)
+  return items.slice(0, MAX_LIVE_FEED_ROWS)
 })
+
+function mergeIncomingItems(incoming: LiveFeedItem[]) {
+  if (!incoming.length) return
+  const existingIds = new Set(liveFeedItems.value.map((i) => i.id))
+  const fresh: LiveFeedItem[] = []
+  for (const item of incoming) {
+    if (!existingIds.has(item.id)) {
+      existingIds.add(item.id)
+      fresh.push(item)
+    }
+  }
+  if (!fresh.length) return
+  const combined = [...fresh, ...liveFeedItems.value]
+  combined.sort((a, b) => b.occurred_at_ms - a.occurred_at_ms)
+  liveFeedItems.value = combined.slice(0, MAX_LIVE_FEED_ROWS)
+}
+
+function handleIncomingLiveItem(item: LiveFeedItem) {
+  if (
+    liveFeedItems.value.some((existing) => existing.id === item.id) ||
+    bufferedItems.value.some((existing) => existing.id === item.id) ||
+    inFlightBatch.some((existing) => existing.id === item.id)
+  ) {
+    return
+  }
+  if (isFeedPaused.value) {
+    if (bufferedItems.value.length < MAX_BUFFERED_ROWS) {
+      bufferedItems.value = [item, ...bufferedItems.value]
+    }
+    return
+  }
+  // Leading + trailing 120ms throttle: single arrivals render immediately, bursts coalesce.
+  if (!batchTimer) {
+    mergeIncomingItems([item])
+    batchTimer = setTimeout(() => {
+      batchTimer = undefined
+      if (inFlightBatch.length > 0) {
+        const batch = inFlightBatch
+        inFlightBatch = []
+        if (isFeedPaused.value) {
+          const room = Math.max(0, MAX_BUFFERED_ROWS - bufferedItems.value.length)
+          if (room > 0) {
+            bufferedItems.value = [...batch.slice(0, room), ...bufferedItems.value]
+          }
+        } else {
+          mergeIncomingItems(batch)
+        }
+      }
+    }, BATCH_THROTTLE_MS)
+  } else {
+    inFlightBatch.push(item)
+  }
+}
+
+function resumeLiveFeed() {
+  hoverPaused.value = false
+  autoRefresh.value = true
+  if (bufferedItems.value.length > 0) {
+    const queued = bufferedItems.value
+    bufferedItems.value = []
+    mergeIncomingItems(queued)
+  }
+  laggedSkippedCount.value = 0
+}
+
+function onStreamMouseLeave() {
+  if (!hoverPaused.value) return
+  hoverPaused.value = false
+  if (autoRefresh.value && bufferedItems.value.length > 0) {
+    const queued = bufferedItems.value
+    bufferedItems.value = []
+    mergeIncomingItems(queued)
+  }
+}
+
+function stopLiveStream() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = undefined
+  }
+  if (batchTimer) {
+    clearTimeout(batchTimer)
+    batchTimer = undefined
+  }
+  inFlightBatch = []
+  if (streamAbort) {
+    streamAbort.abort()
+    streamAbort = null
+  }
+  streamConnected.value = false
+}
+
+function startLiveStream() {
+  stopLiveStream()
+  const slugs = targetWorkspaces.value.map((w) => w.slug)
+  if (!slugs.length) return
+  const controller = new AbortController()
+  streamAbort = controller
+  streamConnected.value = true
+  void streamLiveFeed({
+    workspaces: slugs,
+    signal: controller.signal,
+    onActivity: handleIncomingLiveItem,
+    onLagged: (skipped) => {
+      laggedSkippedCount.value += skipped
+    },
+  })
+    .catch(() => {
+      // Transient stream disconnects fall back to periodic refresh and auto-reconnect.
+    })
+    .finally(() => {
+      if (streamAbort === controller && !controller.signal.aborted) {
+        streamConnected.value = false
+        reconnectTimer = setTimeout(() => {
+          if (streamAbort === controller) startLiveStream()
+        }, 3000)
+      }
+    })
+}
+
+function onFeedRowClick(row: DisplayFeedRow) {
+  if (row.sourceKind === 'audit_event' && row.auditEventId) {
+    selectedAuditRow.value = row
+    return
+  }
+  if (row.sessionId && row.workspaceSlug) {
+    inspectScope.value = row.workspaceSlug
+    inspectSessionId.value = row.sessionId
+    inspectHighlightSeq.value = row.activitySeq
+    inspectRecordingId.value = row.recordingId
+    sessionModalOpen.value = true
+    return
+  }
+  if (row.auditEventId) {
+    selectedAuditRow.value = row
+  }
+}
 
 let generation = 0
 
@@ -166,43 +486,60 @@ async function load(silent = false) {
 
   const since = Math.floor(Date.now() / 1000) - activeWindow.value.seconds
   try {
-    const perScope = await Promise.all(
-      scopes.map(async (workspace) => {
-        const label = allScopes
-          ? workspaceScopeLabel(workspace, allWorkspaces, personalSlug)
-          : undefined
-        const editable = canEditScope(workspace)
-        const [deviceList, appList, sessionList, auditResult] = await Promise.all([
-          api.listInstallations(workspace.slug).catch(() => [] as Installation[]),
-          api.listApplications(workspace.slug),
-          api
-            .listConnectionSessions(workspace.slug, { limit: 60, since })
-            .catch(() => [] as ConnectionAuditRecord[]),
-          api
-            .listFilteredAuditEvents(workspace.slug, { limit: 60, since })
-            .catch(() => ({ events: [] as AuditEvent[], total: 0 })),
-        ])
-        return {
-          devices: deviceList,
-          apps: appList.map((app) => ({
-            ...app,
-            workspaceSlug: workspace.slug,
-            workspaceEditable: editable,
-          })),
-          sessions: label
-            ? sessionList.map((session) => ({ ...session, scopeLabel: label }))
-            : sessionList,
-          events: label
-            ? auditResult.events.map((event) => ({ ...event, scopeLabel: label }))
-            : auditResult.events,
-        }
-      }),
-    )
+    const slugs = scopes.map((w) => w.slug)
+    const [perScope, hydratedFeed] = await Promise.all([
+      Promise.all(
+        scopes.map(async (workspace) => {
+          const label = allScopes
+            ? workspaceScopeLabel(workspace, allWorkspaces, personalSlug)
+            : undefined
+          const editable = canEditScope(workspace)
+          const [deviceList, appList, sessionList, auditResult] = await Promise.all([
+            api.listInstallations(workspace.slug).catch(() => [] as Installation[]),
+            api.listApplications(workspace.slug),
+            api
+              .listConnectionSessions(workspace.slug, { limit: 60, since })
+              .catch(() => [] as ConnectionAuditRecord[]),
+            api
+              .listFilteredAuditEvents(workspace.slug, { limit: 60, since })
+              .catch(() => ({ events: [] as AuditEvent[], total: 0 })),
+          ])
+          return {
+            devices: deviceList,
+            apps: appList.map((app) => ({
+              ...app,
+              workspaceSlug: workspace.slug,
+              workspaceEditable: editable,
+            })),
+            sessions: label
+              ? sessionList.map((session) => ({ ...session, scopeLabel: label }))
+              : sessionList,
+            events: label
+              ? auditResult.events.map((event) => ({ ...event, scopeLabel: label }))
+              : auditResult.events,
+          }
+        }),
+      ),
+      api
+        .getLiveFeed({ workspaces: slugs, since, limit: MAX_LIVE_FEED_ROWS })
+        .catch(() => null),
+    ])
     if (version !== generation) return
     installations.value = perScope.flatMap((entry) => entry.devices)
     applications.value = perScope.flatMap((entry) => entry.apps)
     sessions.value = perScope.flatMap((entry) => entry.sessions)
     events.value = perScope.flatMap((entry) => entry.events)
+    if (hydratedFeed) {
+      if (!silent || liveFeedItems.value.length === 0) {
+        liveFeedItems.value = hydratedFeed.items.slice(0, MAX_LIVE_FEED_ROWS)
+      } else if (isFeedPaused.value) {
+        for (const item of hydratedFeed.items) {
+          handleIncomingLiveItem(item)
+        }
+      } else {
+        mergeIncomingItems(hydratedFeed.items)
+      }
+    }
     loadedOnce.value = true
   } catch (cause) {
     if (version === generation) {
@@ -222,10 +559,22 @@ watch(
     selection.value = null
     trafficFilter.value = 'all'
     loadedOnce.value = false
+    liveFeedItems.value = []
+    bufferedItems.value = []
+    laggedSkippedCount.value = 0
     void load(false)
+    startLiveStream()
   },
   { immediate: true },
 )
+
+watch(autoRefresh, (enabled) => {
+  if (enabled && !hoverPaused.value && bufferedItems.value.length > 0) {
+    const queued = bufferedItems.value
+    bufferedItems.value = []
+    mergeIncomingItems(queued)
+  }
+})
 
 onMounted(() => {
   pollTimer = setInterval(() => {
@@ -239,6 +588,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   generation++
+  stopLiveStream()
   if (pollTimer) clearInterval(pollTimer)
   if (copyTimer) clearTimeout(copyTimer)
 })
@@ -551,13 +901,32 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
         </template>
       </GatewayFlowMap>
 
-      <!-- Full-Width Structured Zero-Trust Audit Stream -->
-      <section class="overflow-hidden rounded-xl border border-line bg-surface-1 shadow-xs">
+      <!-- Full-Width Real-Time Zero-Trust Live Activity Feed -->
+      <section
+        data-testid="live-feed-stream"
+        class="overflow-hidden rounded-xl border border-line bg-surface-1 shadow-xs"
+        @mouseenter="hoverPaused = true"
+        @mouseleave="onStreamMouseLeave"
+      >
         <header
           class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5"
         >
           <div class="flex flex-wrap items-center gap-2.5">
-            <h2 class="section-title">{{ t('Recent traffic') }}</h2>
+            <h2 class="section-title">{{ t('Live activity feed') }}</h2>
+            <span
+              class="live-pill"
+              :class="isFeedPaused ? 'is-paused' : 'is-live'"
+              :aria-label="t(isFeedPaused ? 'Paused' : 'Live')"
+            >
+              <span class="live-pill-dot" aria-hidden="true" />
+              {{
+                hoverPaused
+                  ? t('Hover paused')
+                  : autoRefresh
+                    ? t('LIVE')
+                    : t('Paused')
+              }}
+            </span>
             <span v-if="selectedDevice || selectedService" class="text-xs text-muted">
               · {{ selectedDevice?.label || selectedService?.label }}
             </span>
@@ -593,6 +962,28 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
         </header>
 
         <div
+          v-if="bufferedItems.length > 0 || laggedSkippedCount > 0"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-2 px-5 py-2 text-xs"
+        >
+          <button
+            v-if="bufferedItems.length > 0"
+            type="button"
+            data-testid="live-feed-buffered-banner"
+            class="font-semibold text-accent transition-colors hover:underline"
+            @click="resumeLiveFeed"
+          >
+            {{
+              t('{count} new activities buffered · Click to resume', {
+                count: bufferedItems.length,
+              })
+            }}
+          </button>
+          <span v-if="laggedSkippedCount > 0" class="text-muted">
+            {{ t('Skipped {count} high-rate activities', { count: laggedSkippedCount }) }}
+          </span>
+        </div>
+
+        <div
           v-if="!filteredActivity.length"
           class="grid justify-items-center gap-3 px-5 py-8 text-center"
         >
@@ -612,14 +1003,22 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
             <span>{{ t('Device · Agent') }}</span>
             <span>{{ t('Upstream & operation') }}</span>
             <span>{{ t('Latency · bytes') }}</span>
-            <span class="text-right">{{ t('Decision') }}</span>
+            <span class="text-right">{{ t('Outcome') }}</span>
           </div>
           <ul class="divide-y divide-line">
             <li
               v-for="item in filteredActivity"
               :key="item.id"
               class="audit-stream-row"
-              :class="{ 'is-error': item.isError }"
+              :class="{
+                'is-blocked': item.tone === 'blocked',
+                'is-error': item.tone === 'error',
+                'is-clickable': Boolean(item.sessionId || item.auditEventId),
+              }"
+              :tabindex="item.sessionId || item.auditEventId ? 0 : undefined"
+              :role="item.sessionId || item.auditEventId ? 'button' : undefined"
+              @click="onFeedRowClick(item)"
+              @keydown.enter.prevent="onFeedRowClick(item)"
             >
               <span
                 class="audit-col-time font-mono text-xs tabular-nums text-muted"
@@ -636,13 +1035,27 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
                 </p>
               </div>
               <div class="audit-col-op min-w-0">
-                <p class="truncate text-sm font-semibold text-ink">
-                  {{ item.serviceLabel || operationLabel(item.operation) }}
-                </p>
-                <p class="truncate text-xs text-muted">
-                  {{
-                    [operationLabel(item.operation), item.scopeLabel].filter(Boolean).join(' · ')
-                  }}
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span
+                    v-if="item.isCodeSummary"
+                    class="shrink-0 rounded border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-muted"
+                  >
+                    {{ item.protocol }}
+                  </span>
+                  <p
+                    class="truncate text-ink"
+                    :class="
+                      item.isCodeSummary
+                        ? 'font-mono text-xs font-medium'
+                        : 'text-sm font-semibold'
+                    "
+                    :title="item.summary"
+                  >
+                    {{ item.summary }}
+                  </p>
+                </div>
+                <p v-if="item.subLabel" class="mt-0.5 truncate text-xs text-muted">
+                  {{ item.subLabel }}
                 </p>
               </div>
               <div class="audit-col-metrics text-xs tabular-nums text-muted">
@@ -655,12 +1068,96 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
                 </span>
               </div>
               <div class="audit-col-status">
-                <StatusTag :status="item.status" />
+                <span
+                  class="verdict-pill"
+                  :class="`is-${item.tone}`"
+                  :data-feed-tone="item.tone"
+                >
+                  <span class="verdict-glyph" aria-hidden="true">{{
+                    item.tone === 'ok' ? '●' : item.tone === 'blocked' ? '✕' : '⚠'
+                  }}</span>
+                  <span>{{ t(item.badgeLabel) }}</span>
+                </span>
               </div>
             </li>
           </ul>
         </div>
       </section>
+
+      <ConnectionSessionDetailModal
+        v-if="sessionModalOpen"
+        v-model:open="sessionModalOpen"
+        :scope="inspectScope"
+        :session-id="inspectSessionId"
+        :highlight-seq="inspectHighlightSeq"
+        :initial-recording-id="inspectRecordingId"
+        :logs-link="activityLink"
+      />
+
+      <BaseModal
+        v-if="auditModalOpen"
+        v-model="auditModalOpen"
+        variant="drawer"
+        :title="t('Log details')"
+      >
+        <div v-if="selectedAuditRow" class="space-y-4 text-xs">
+          <div class="flex items-start justify-between gap-3 border-b border-line pb-3">
+            <div class="min-w-0">
+              <h3 class="break-words text-base font-semibold text-ink">
+                {{ selectedAuditRow.summary }}
+              </h3>
+              <p v-if="selectedAuditRow.subLabel" class="mt-1 text-muted">
+                {{ selectedAuditRow.subLabel }}
+              </p>
+            </div>
+            <BaseTag
+              :tone="
+                selectedAuditRow.tone === 'ok'
+                  ? 'success'
+                  : selectedAuditRow.tone === 'blocked'
+                    ? 'danger'
+                    : 'warning'
+              "
+            >
+              {{ t(selectedAuditRow.badgeLabel) }}
+            </BaseTag>
+          </div>
+          <dl class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <dt class="text-muted">{{ t('Time') }}</dt>
+              <dd class="mt-0.5 font-medium tabular-nums text-ink">
+                {{ formatDateTime(selectedAuditRow.occurredAt) }}
+              </dd>
+            </div>
+            <div>
+              <dt class="text-muted">{{ t('Device · Agent') }}</dt>
+              <dd class="mt-0.5 font-medium text-ink">
+                {{
+                  [selectedAuditRow.deviceLabel, selectedAuditRow.clientLabel]
+                    .filter(Boolean)
+                    .join(' · ') || t('Unknown device')
+                }}
+              </dd>
+            </div>
+            <div v-if="selectedAuditRow.auditEventId" class="sm:col-span-2">
+              <dt class="text-muted">{{ t('Invocation ID') }}</dt>
+              <dd class="mt-0.5 font-mono text-[11px] break-all text-ink">
+                {{ selectedAuditRow.auditEventId }}
+              </dd>
+            </div>
+          </dl>
+        </div>
+        <template #footer>
+          <RouterLink
+            :to="activityLink"
+            class="mr-auto text-xs font-semibold text-accent transition-colors hover:underline"
+            @click="auditModalOpen = false"
+          >
+            {{ t('View all logs') }}
+          </RouterLink>
+          <BaseButton variant="ghost" @click="auditModalOpen = false">{{ t('Close') }}</BaseButton>
+        </template>
+      </BaseModal>
     </template>
   </div>
 </template>
@@ -727,8 +1224,79 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
 .audit-stream-row:hover {
   background: color-mix(in srgb, var(--color-accent) 3.5%, var(--color-surface-1));
 }
-.audit-stream-row.is-error {
+.audit-stream-row.is-clickable {
+  cursor: pointer;
+}
+.audit-stream-row.is-blocked {
   background: color-mix(in srgb, var(--color-danger) 4%, var(--color-surface-1));
+}
+.audit-stream-row.is-error {
+  background: color-mix(in srgb, #d97706 4%, var(--color-surface-1));
+}
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--color-line);
+}
+.live-pill.is-live {
+  color: var(--color-ok);
+  border-color: color-mix(in srgb, var(--color-ok) 30%, var(--color-line));
+  background: color-mix(in srgb, var(--color-ok) 8%, var(--color-surface-1));
+}
+.live-pill.is-paused {
+  color: var(--color-muted);
+  background: var(--color-surface-2);
+}
+.live-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.verdict-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 210px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid var(--color-line);
+}
+.verdict-pill.is-ok {
+  color: var(--color-ok);
+  border-color: color-mix(in srgb, var(--color-ok) 32%, var(--color-line));
+  background: color-mix(in srgb, var(--color-ok) 10%, var(--color-surface-1));
+}
+.verdict-pill.is-blocked {
+  color: var(--color-danger);
+  border-color: color-mix(in srgb, var(--color-danger) 35%, var(--color-line));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--color-surface-1));
+}
+.verdict-pill.is-error {
+  color: #b45309;
+  border-color: color-mix(in srgb, #d97706 38%, var(--color-line));
+  background: color-mix(in srgb, #f59e0b 12%, var(--color-surface-1));
+}
+:global([data-theme='dark']) .verdict-pill.is-error {
+  color: #fbbf24;
+}
+.verdict-glyph {
+  font-size: 9px;
+  line-height: 1;
+  flex-shrink: 0;
 }
 .audit-col-time {
   grid-column: 1;
@@ -751,7 +1319,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
 @media (min-width: 768px) {
   .audit-stream-head {
     display: grid;
-    grid-template-columns: 96px minmax(140px, 0.95fr) minmax(220px, 1.45fr) 136px 120px;
+    grid-template-columns: 88px minmax(136px, 0.9fr) minmax(240px, 1.6fr) 128px minmax(136px, auto);
     gap: 12px;
     align-items: center;
     padding: 9px 20px;
@@ -762,7 +1330,7 @@ function serviceStatusTone(service: FlowServiceNode): 'success' | 'danger' | 'ne
     color: var(--color-muted);
   }
   .audit-stream-row {
-    grid-template-columns: 96px minmax(140px, 0.95fr) minmax(220px, 1.45fr) 136px 120px;
+    grid-template-columns: 88px minmax(136px, 0.9fr) minmax(240px, 1.6fr) 128px minmax(136px, auto);
     gap: 12px;
     padding: 11px 20px;
   }
