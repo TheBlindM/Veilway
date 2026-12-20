@@ -388,6 +388,18 @@ async fn downstream_fixture(
     mpsc::Receiver<OpenSession>,
     mpsc::Receiver<ListenerRequest>,
 ) {
+    downstream_fixture_with_emitter(policy, ActivityEmitter::disabled("ssh")).await
+}
+
+async fn downstream_fixture_with_emitter(
+    policy: Policy,
+    emitter: ActivityEmitter,
+) -> (
+    client::Handle<TestClient>,
+    server::RunningSession<Downstream>,
+    mpsc::Receiver<OpenSession>,
+    mpsc::Receiver<ListenerRequest>,
+) {
     let key = || PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
     let identity = key();
     let host_key = key();
@@ -401,6 +413,7 @@ async fn downstream_fixture(
         direct: mpsc::channel(1).0,
         listeners,
         forwarding: policy,
+        emitter,
         channels: HashMap::new(),
     };
     let (server_io, client_io) = duplex(64 * 1024);
@@ -552,7 +565,11 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
         let upstream = connection.open_session().await.unwrap();
         let (reader, writer) = upstream.split();
 
-        let (client, running_server, mut incoming, _requests) = downstream_fixture(Policy::default()).await;
+        let policy = Policy {
+            sftp: matches!(end, End::Subsystem),
+            ..Policy::default()
+        };
+        let (client, running_server, mut incoming, _requests) = downstream_fixture(policy).await;
         let frontend = running_server.handle();
         let server_task = tokio::spawn(running_server);
         let (channel, (downstream, mut requests)) = tokio::join!(client.channel_open_session(), async {
@@ -564,7 +581,8 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
         let id = downstream.id();
         let (mut input, output) = downstream.split();
         let (cleanup, cleaned) = oneshot::channel();
-        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, running: false, forwarding: SessionForwards::default(), cleanup: Arc::new(CleanupSignal(Some(cleanup))) };
+        let forwards = Forwarding::default();
+        let mut command = UpstreamCommand { reader: Some(reader), writer: Some(writer), connection, running: false, forwarding: forwards.session(policy), cleanup: Arc::new(CleanupSignal(Some(cleanup))) };
         let now = time::OffsetDateTime::now_utc();
         let application = Application {
             id: ConnectorId::new(), workspace_id: WorkspaceId::new(), name: "fixture".into(),
@@ -572,6 +590,7 @@ async fn exercise_relay(end: End) -> (&'static str, Vec<ChannelMsg>, bool) {
             config: serde_json::json!({
                 "max_output_bytes": if matches!(end, End::Limit | End::Subsystem | End::StreamExec) { 1 } else { 65536 },
                 "stream_exec_output": matches!(end, End::StreamExec),
+                "allow_sftp": matches!(end, End::Subsystem),
             }),
             credential_bindings: Default::default(), network_bindings: Default::default(),
             operations: vec![],
@@ -984,4 +1003,316 @@ async fn cancelled_shell_relay_flushes_recording_totals_and_shell_activity() {
         totals.terminal_bytes.load(Ordering::Relaxed) > 0,
         "terminal recording byte size must be aggregated into SshRecordingTotals"
     );
+}
+
+#[test]
+fn ssh_declaration_exposes_allow_sftp_defaulting_to_false() {
+    let decl = declaration();
+    veilway_domain::validate_config_schema(&decl.config_schema)
+        .expect("valid built-in SSH config schema");
+    let prop = &decl.config_schema["properties"]["allow_sftp"];
+    assert_eq!(prop["type"], "boolean");
+    assert_eq!(prop["default"], false);
+}
+
+#[tokio::test]
+async fn sftp_and_unknown_subsystems_enforce_allow_sftp_and_emit_blocked_activities() {
+    use tempfile::tempdir;
+    use veilway_persistence::{
+        Keyring, MasterKey, connect_and_migrate, connection_audit::StartConnectionSession,
+        session_recording::SessionActivityRecorder,
+    };
+
+    let dir = tempdir().unwrap();
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store =
+        DatabaseStore::with_keyring(pool, Keyring::from_single(MasterKey::generate_ephemeral()))
+            .with_recording_dir(dir.path().join("recordings"));
+    let ws = WorkspaceId::new();
+    let owner = UserId::new();
+    let app_id = ConnectorId::new();
+    let sid = uuid::Uuid::new_v4();
+    let now = time::OffsetDateTime::now_utc();
+
+    store
+        .start_connection_session(&StartConnectionSession {
+            id: sid,
+            workspace_id: ws,
+            user_id: Some(owner),
+            resource_owner_user_id: owner,
+            device_id: AgentId::new(),
+            application_id: app_id,
+            protocol: "ssh".into(),
+            source_kind: "personal",
+            config_version: 1,
+            context: AuditContext {
+                user_id: Some(owner),
+                user_name: None,
+                device_name: None,
+                runtime_session_id: None,
+                client_type: None,
+                application_id: Some(app_id),
+                application_name: None,
+                application_type: None,
+                operation: None,
+                connection: Some(ConnectionAuditContext {
+                    id: sid,
+                    config_version: 1,
+                    credential_versions: Default::default(),
+                    source: ConnectionSource::Personal { workspace_id: ws },
+                    resource_owner_user_id: owner,
+                    close_reason: None,
+                    budget_scope: None,
+                    established: Some(true),
+                    http_request: None,
+                }),
+            },
+            started_at: now,
+        })
+        .await
+        .unwrap();
+
+    let log_policy = ExecutionLogPolicy::default();
+    let activity_recorder =
+        SessionActivityRecorder::start(store.clone(), ws, sid, "ssh", &log_policy);
+
+    for (seq, config, requested_subsystem, expected_reason) in [
+        (
+            1_u32,
+            serde_json::json!({"max_output_bytes": 65536}),
+            "sftp",
+            "ssh_sftp_disabled",
+        ),
+        (
+            2_u32,
+            serde_json::json!({"max_output_bytes": 65536, "allow_sftp": true}),
+            "netconf",
+            "ssh_subsystem_disabled",
+        ),
+    ] {
+        let application = Application {
+            id: app_id,
+            workspace_id: ws,
+            name: "fixture".into(),
+            type_id: TYPE.into(),
+            config_schema_version: 1,
+            config,
+            credential_bindings: Default::default(),
+            network_bindings: Default::default(),
+            operations: vec![],
+            policy: ApplicationPolicy::default(),
+            config_version: 1,
+            connection_state: Default::default(),
+            legacy_kind: None,
+            owner_user_id: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let forward_policy = Policy::for_application(&application);
+        let forwards = Forwarding::default();
+
+        timeout(Duration::from_secs(5), async {
+            let (connection, upstream_task) = upstream_fixture(End::Subsystem).await;
+            let (reader, writer) = connection.open_session().await.unwrap().split();
+            let (client, server, mut incoming, _listeners) =
+                downstream_fixture(forward_policy).await;
+            let frontend = server.handle();
+            let server_task = tokio::spawn(server);
+            let (channel, (downstream, mut requests)) =
+                tokio::join!(client.channel_open_session(), async {
+                    let OpenSession {
+                        channel,
+                        requests,
+                        reply,
+                    } = incoming.recv().await.unwrap();
+                    reply.accept().await;
+                    (channel, requests)
+                });
+            let mut channel = channel.unwrap();
+            let id = downstream.id();
+            let (mut input, output) = downstream.split();
+            let (cleanup, cleaned) = oneshot::channel();
+            let mut command = UpstreamCommand {
+                reader: Some(reader),
+                writer: Some(writer),
+                connection,
+                running: false,
+                forwarding: forwards.session(forward_policy),
+                cleanup: Arc::new(CleanupSignal(Some(cleanup))),
+            };
+            channel
+                .request_subsystem(true, requested_subsystem)
+                .await
+                .unwrap();
+            let collect = tokio::spawn(async move {
+                let mut messages = vec![];
+                while let Some(msg) = channel.wait().await {
+                    messages.push(msg);
+                }
+                messages
+            });
+            let audit_ctx = ChannelAuditContext {
+                store: Some(store.clone()),
+                workspace_id: ws,
+                session_id: sid,
+                policy: log_policy.clone(),
+                emitter: activity_recorder.emitter(),
+                totals: Arc::new(SshRecordingTotals::default()),
+                channel_seq: seq,
+            };
+            let reason = relay(
+                &application,
+                &frontend,
+                id,
+                &mut input,
+                &output,
+                &mut requests,
+                &mut command,
+                audit_ctx,
+            )
+            .await;
+            assert_eq!(reason, expected_reason);
+            assert!(!command.running, "upstream must not run rejected subsystem");
+            drop(requests);
+            output.close().await.unwrap();
+            drop(command);
+            cleaned.await.unwrap();
+            let messages = collect.await.unwrap();
+            assert!(
+                matches!(messages.first(), Some(ChannelMsg::Failure)),
+                "expected SSH channel failure, got {messages:?}"
+            );
+            upstream_task.abort();
+            server_task.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    let stats = activity_recorder.finish().await;
+    assert_eq!(stats.item_count, 2);
+    let page = store
+        .read_session_activities(ws, sid, None, 0, 10)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &page.events[0].payload,
+        SessionActivityPayload::SshSubsystem {
+            channel_id: 1,
+            name,
+            outcome: Some(outcome),
+            ..
+        } if name == "sftp" && outcome == "sftp_disabled"
+    ));
+    assert!(matches!(
+        &page.events[1].payload,
+        SessionActivityPayload::SshSubsystem {
+            channel_id: 2,
+            name,
+            outcome: Some(outcome),
+            ..
+        } if name == "netconf" && outcome == "subsystem_disabled"
+    ));
+}
+
+#[tokio::test]
+async fn disallowed_forwarding_requests_emit_blocked_activities() {
+    use tempfile::tempdir;
+    use veilway_persistence::{
+        Keyring, MasterKey, connect_and_migrate, connection_audit::StartConnectionSession,
+        session_recording::SessionActivityRecorder,
+    };
+
+    let dir = tempdir().unwrap();
+    let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
+    let store =
+        DatabaseStore::with_keyring(pool, Keyring::from_single(MasterKey::generate_ephemeral()))
+            .with_recording_dir(dir.path().join("recordings"));
+    let ws = WorkspaceId::new();
+    let owner = UserId::new();
+    let app_id = ConnectorId::new();
+    let sid = uuid::Uuid::new_v4();
+    let now = time::OffsetDateTime::now_utc();
+
+    store
+        .start_connection_session(&StartConnectionSession {
+            id: sid,
+            workspace_id: ws,
+            user_id: Some(owner),
+            resource_owner_user_id: owner,
+            device_id: AgentId::new(),
+            application_id: app_id,
+            protocol: "ssh".into(),
+            source_kind: "personal",
+            config_version: 1,
+            context: AuditContext {
+                user_id: Some(owner),
+                user_name: None,
+                device_name: None,
+                runtime_session_id: None,
+                client_type: None,
+                application_id: Some(app_id),
+                application_name: None,
+                application_type: None,
+                operation: None,
+                connection: Some(ConnectionAuditContext {
+                    id: sid,
+                    config_version: 1,
+                    credential_versions: Default::default(),
+                    source: ConnectionSource::Personal { workspace_id: ws },
+                    resource_owner_user_id: owner,
+                    close_reason: None,
+                    budget_scope: None,
+                    established: Some(true),
+                    http_request: None,
+                }),
+            },
+            started_at: now,
+        })
+        .await
+        .unwrap();
+
+    let log_policy = ExecutionLogPolicy::default();
+    let activity_recorder =
+        SessionActivityRecorder::start(store.clone(), ws, sid, "ssh", &log_policy);
+
+    timeout(Duration::from_secs(5), async {
+        let (client, server, _incoming, _listeners) =
+            downstream_fixture_with_emitter(Policy::default(), activity_recorder.emitter()).await;
+        let server_task = tokio::spawn(server);
+        assert!(
+            client
+                .channel_open_direct_tcpip("127.0.0.1", 3306, "127.0.0.1", 50000)
+                .await
+                .is_err()
+        );
+        assert!(client.tcpip_forward("localhost", 8080).await.is_err());
+        server_task.abort();
+    })
+    .await
+    .unwrap();
+
+    let stats = activity_recorder.finish().await;
+    assert_eq!(stats.item_count, 2);
+    let page = store
+        .read_session_activities(ws, sid, None, 0, 10)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &page.events[0].payload,
+        SessionActivityPayload::SshForwarding {
+            direction,
+            destination,
+            outcome: Some(outcome),
+        } if direction == "local" && destination == "127.0.0.1:3306" && outcome == "forwarding_disabled"
+    ));
+    assert!(matches!(
+        &page.events[1].payload,
+        SessionActivityPayload::SshForwarding {
+            direction,
+            destination,
+            outcome: Some(outcome),
+        } if direction == "remote" && destination == "localhost:8080" && outcome == "forwarding_disabled"
+    ));
 }

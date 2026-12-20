@@ -1275,6 +1275,7 @@
   "Allow SSH Unix socket forwarding": "允许 SSH Unix 套接字转发",
   "Allow SSH agent forwarding": "允许 SSH 密钥代理转发",
   "Allow SSH X11 forwarding": "允许 SSH X11 转发",
+  "Allow SFTP file transfer": "允许 SFTP 文件传输",
   "Upstream scheme": "上游协议",
   "Proxy credentials": "代理凭证",
   "Proxy private CA": "代理的私有 CA 证书",

@@ -25,6 +25,7 @@ pub(super) struct Policy {
     pub streamlocal: bool,
     pub agent: bool,
     pub x11: bool,
+    pub sftp: bool,
 }
 
 impl Policy {
@@ -35,6 +36,7 @@ impl Policy {
             streamlocal: app.config["allow_streamlocal_forwarding"] == true,
             agent: app.config["allow_agent_forwarding"] == true,
             x11: app.config["allow_x11_forwarding"] == true,
+            sftp: app.config["allow_sftp"] == true,
         }
     }
 }
@@ -93,6 +95,14 @@ impl SessionForwards {
 
     pub fn x11_available(&self) -> bool {
         self.policy.x11 && !self.x11
+    }
+
+    pub fn x11_policy_enabled(&self) -> bool {
+        self.policy.x11
+    }
+
+    pub fn sftp_available(&self) -> bool {
+        self.policy.sftp
     }
 
     pub fn enable_agent(&self) {

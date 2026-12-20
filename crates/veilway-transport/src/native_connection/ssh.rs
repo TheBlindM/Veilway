@@ -81,6 +81,7 @@ pub(crate) fn declaration() -> ApplicationType {
         ("allow_streamlocal_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SSH Unix socket forwarding"})),
         ("allow_agent_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SSH agent forwarding"})),
         ("allow_x11_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SSH X11 forwarding"})),
+        ("allow_sftp".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SFTP file transfer"})),
     ]);
     selected
         .ui
@@ -352,6 +353,7 @@ struct Downstream {
     direct: mpsc::Sender<DirectOpen>,
     listeners: mpsc::Sender<ListenerRequest>,
     forwarding: Policy,
+    emitter: ActivityEmitter,
     channels: HashMap<russh::ChannelId, ChannelRequests>,
 }
 
@@ -510,6 +512,18 @@ impl server::Handler for Downstream {
                 },
                 reply,
             });
+        } else {
+            let _ = self
+                .emitter
+                .emit_async(SessionActivityPayload::SshForwarding {
+                    direction: "local".into(),
+                    destination: format!("{host}:{port}"),
+                    outcome: Some("forwarding_disabled".into()),
+                })
+                .await;
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
         }
         Ok(())
     }
@@ -527,6 +541,19 @@ impl server::Handler for Downstream {
                 destination: Destination::Streamlocal(path.into()),
                 reply,
             });
+        } else {
+            let (dest, _) = super::observers::truncate_utf8_summary(path.as_bytes(), 256, false);
+            let _ = self
+                .emitter
+                .emit_async(SessionActivityPayload::SshForwarding {
+                    direction: "streamlocal".into(),
+                    destination: dest,
+                    outcome: Some("forwarding_disabled".into()),
+                })
+                .await;
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
         }
         Ok(())
     }
@@ -537,10 +564,21 @@ impl server::Handler for Downstream {
         port: &mut u32,
         _: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        if self.forwarding.remote_tcp
-            && let Some(Listener::Tcp(_, allocated)) = self
-                .listener_request(Listener::Tcp(address.into(), *port), true)
-                .await
+        if !self.forwarding.remote_tcp {
+            let (addr, _) = super::observers::truncate_utf8_summary(address.as_bytes(), 256, false);
+            let _ = self
+                .emitter
+                .emit_async(SessionActivityPayload::SshForwarding {
+                    direction: "remote".into(),
+                    destination: format!("{addr}:{}", *port),
+                    outcome: Some("forwarding_disabled".into()),
+                })
+                .await;
+            return Ok(false);
+        }
+        if let Some(Listener::Tcp(_, allocated)) = self
+            .listener_request(Listener::Tcp(address.into(), *port), true)
+            .await
         {
             *port = allocated;
             return Ok(true);
@@ -566,11 +604,22 @@ impl server::Handler for Downstream {
         path: &str,
         _: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        Ok(self.forwarding.streamlocal
-            && self
-                .listener_request(Listener::Streamlocal(path.into()), true)
-                .await
-                .is_some())
+        if !self.forwarding.streamlocal {
+            let (dest, _) = super::observers::truncate_utf8_summary(path.as_bytes(), 256, false);
+            let _ = self
+                .emitter
+                .emit_async(SessionActivityPayload::SshForwarding {
+                    direction: "remote_streamlocal".into(),
+                    destination: dest,
+                    outcome: Some("forwarding_disabled".into()),
+                })
+                .await;
+            return Ok(false);
+        }
+        Ok(self
+            .listener_request(Listener::Streamlocal(path.into()), true)
+            .await
+            .is_some())
     }
 
     async fn cancel_streamlocal_forward(
@@ -808,6 +857,7 @@ impl ChannelAuditFinalizer {
                     .subsystem_name
                     .take()
                     .unwrap_or_else(|| "unknown".into()),
+                outcome: None,
                 exit_status: self.exit_status,
                 exit_signal: self.exit_signal.take(),
                 duration_ms: elapsed_ms,
@@ -911,6 +961,7 @@ pub(super) async fn serve(
                 direct,
                 listeners,
                 forwarding: policy,
+                emitter: emitter.clone(),
                 channels: HashMap::new(),
             },
         ),
@@ -955,17 +1006,36 @@ pub(super) async fn serve(
     let mut reverse_channels = FuturesUnordered::new();
     let channel_counter = AtomicU32::new(0);
     let mut outcome = "client_closed";
+    let mut rejected_subsystem_reason: Option<&'static str> = None;
+    let mut non_rejected_channels: u32 = 0;
     loop {
         tokio::select! {
             biased;
             Some(reason) = channels.next() => {
                 match reason {
                     "upstream_transport_error" | "audit_write_failed" => return reason,
-                    "client_closed" => {}
+                    "ssh_sftp_disabled" | "ssh_subsystem_disabled" => {
+                        rejected_subsystem_reason = Some(reason);
+                    }
+                    "client_closed" => {
+                        non_rejected_channels = non_rejected_channels.saturating_add(1);
+                    }
+                    "closed" => {
+                        non_rejected_channels = non_rejected_channels.saturating_add(1);
+                        outcome = "closed";
+                    }
                     reason => outcome = reason,
                 }
             }
-            _ = &mut server => return outcome,
+            _ = &mut server => {
+                if non_rejected_channels == 0
+                    && outcome == "client_closed"
+                    && let Some(rejected) = rejected_subsystem_reason
+                {
+                    return rejected;
+                }
+                return outcome;
+            }
             _ = connection.wait_for_disconnect() => return "upstream_transport_error",
             reason = &mut control => return reason,
             Some(()) = direct_channels.next() => {}
@@ -992,6 +1062,7 @@ pub(super) async fn serve(
                     emitter.emit_sync(SessionActivityPayload::SshForwarding {
                         direction: direction.into(),
                         destination,
+                        outcome: None,
                     });
                     direct_channels.push(forwarding::serve_direct(&connection, open, permit));
                 }
@@ -1001,6 +1072,7 @@ pub(super) async fn serve(
                     emitter.emit_sync(SessionActivityPayload::SshForwarding {
                         direction: "remote".into(),
                         destination: "forwarded_channel".into(),
+                        outcome: None,
                     });
                     reverse_channels.push(forwards.serve_reverse(&frontend, open, permit));
                 }
@@ -1147,8 +1219,10 @@ async fn start_session(
     requests: &mut mpsc::Receiver<oneshot::Sender<bool>>,
     upstream: &mut UpstreamCommand,
     exec_timeout: Duration,
-    max_summary_bytes: usize,
+    audit: &ChannelAuditContext,
+    channel_started: Instant,
 ) -> Result<SessionStart, &'static str> {
+    let max_summary_bytes = audit.emitter.max_summary_bytes();
     let reader = upstream.reader.as_mut().ok_or("ssh_channel_open_failed")?;
     let writer = upstream.writer.as_ref().ok_or("ssh_channel_open_failed")?;
     let mut start = SessionStart::default();
@@ -1242,6 +1316,15 @@ async fn start_session(
                     if accepted {
                         upstream.forwarding.enable_agent();
                     }
+                } else {
+                    audit
+                        .emitter
+                        .emit_async(SessionActivityPayload::SshForwarding {
+                            direction: "agent".into(),
+                            destination: "ssh-agent".into(),
+                            outcome: Some("forwarding_disabled".into()),
+                        })
+                        .await?;
                 }
                 let _ = reply.send(accepted);
                 continue;
@@ -1270,6 +1353,15 @@ async fn start_session(
                     if accepted {
                         upstream.forwarding.enable_x11();
                     }
+                } else if !upstream.forwarding.x11_policy_enabled() {
+                    audit
+                        .emitter
+                        .emit_async(SessionActivityPayload::SshForwarding {
+                            direction: "x11".into(),
+                            destination: format!("screen:{x11_screen_number}"),
+                            outcome: Some("forwarding_disabled".into()),
+                        })
+                        .await?;
                 }
                 let _ = reply.send(accepted);
                 continue;
@@ -1278,7 +1370,32 @@ async fn start_session(
                 (Program::Shell, writer.request_shell(true).await)
             }
             Some(ChannelMsg::RequestSubsystem { name, .. }) => {
-                start.subsystem_name = Some(name.clone());
+                let (safe_name, _) =
+                    super::observers::truncate_utf8_summary(name.as_bytes(), 128, false);
+                let blocked = if name != "sftp" {
+                    Some(("subsystem_disabled", "ssh_subsystem_disabled"))
+                } else if !upstream.forwarding.sftp_available() {
+                    Some(("sftp_disabled", "ssh_sftp_disabled"))
+                } else {
+                    None
+                };
+                if let Some((outcome_code, close_reason)) = blocked {
+                    let reply = requests.recv().await.ok_or("client_closed")?;
+                    let _ = reply.send(false);
+                    audit
+                        .emitter
+                        .emit_async(SessionActivityPayload::SshSubsystem {
+                            channel_id: audit.channel_seq,
+                            name: safe_name,
+                            outcome: Some(outcome_code.into()),
+                            exit_status: None,
+                            exit_signal: None,
+                            duration_ms: channel_started.elapsed().as_millis() as u64,
+                        })
+                        .await?;
+                    return Err(close_reason);
+                }
+                start.subsystem_name = Some(safe_name);
                 (
                     Program::Subsystem,
                     writer.request_subsystem(true, name).await,
@@ -1379,7 +1496,8 @@ async fn relay(
         requests,
         upstream,
         Duration::from_secs(application.policy.max_duration_seconds.into()),
-        audit.emitter.max_summary_bytes(),
+        &audit,
+        channel_started,
     )
     .await
     {

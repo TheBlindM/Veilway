@@ -993,6 +993,11 @@ it('separates SSH forwarding switches into the Forwarding & output tab and saves
             default: false,
             title: 'Allow local SSH port forwarding',
           },
+          allow_sftp: {
+            type: 'boolean',
+            default: false,
+            title: 'Allow SFTP file transfer',
+          },
           connect_timeout_seconds: { type: 'integer', default: 10, title: 'Connect timeout' },
         },
       },
@@ -1010,10 +1015,23 @@ it('separates SSH forwarding switches into the Forwarding & output tab and saves
   // General tab stays uncluttered: forwarding switches and timeout inputs live in their own tabs.
   const generalPanel = wrapper.get('[aria-labelledby$="-tab-general"]')
   expect(generalPanel.text()).not.toContain('Allow local SSH port forwarding')
+  expect(generalPanel.text()).not.toContain('Allow SFTP file transfer')
   expect(generalPanel.text()).not.toContain('Connect timeout')
   const capabilitiesPanel = wrapper.get('[aria-labelledby$="-tab-capabilities"]')
   expect(capabilitiesPanel.text()).toContain('Allow local SSH port forwarding')
+  expect(capabilitiesPanel.text()).toContain('Allow SFTP file transfer')
   expect(capabilitiesPanel.text()).toContain('Pass through SSH command output as bytes')
+
+  setLocale('zh-CN')
+  await flushPromises()
+  expect(wrapper.get('[aria-labelledby$="-tab-capabilities"]').text()).toContain(
+    '允许 SFTP 文件传输',
+  )
+  setLocale('en')
+  await flushPromises()
+  await openTab(wrapper, 'capabilities')
+  await input(wrapper, 'Allow SFTP file transfer').trigger('click')
+  await openTab(wrapper, 'general')
 
   // Save draft works directly from the footer without requiring a bound credential.
   await input(wrapper, 'Application name').setValue('Draft SSH')
@@ -1025,6 +1043,7 @@ it('separates SSH forwarding switches into the Forwarding & output tab and saves
     {
       name: 'Draft SSH',
       save_as_draft: true,
+      config: expect.objectContaining({ allow_sftp: true }),
     },
   )
   expect(wrapper.emitted('saved')).toEqual([['draft', 'app-1']])

@@ -107,8 +107,23 @@ impl RequestAudit {
         }
     }
 
-    pub(super) fn rejected(&mut self, _code: ErrorCode) {
-        self.metadata.outcome = "request_failed".into();
+    pub(super) fn set_outcome(&mut self, outcome: &'static str) {
+        self.metadata.outcome = outcome.into();
+    }
+
+    pub(super) fn rejected(&mut self, code: ErrorCode) {
+        if self.metadata.outcome != "request_interrupted" {
+            return;
+        }
+        self.metadata.outcome = match code {
+            ErrorCode::CapabilityDenied => "policy_blocked",
+            ErrorCode::RateLimited => "rate_limited",
+            ErrorCode::AuthRequired => "client_auth_failed",
+            ErrorCode::ValidationFailed => "request_invalid",
+            ErrorCode::UpstreamUnavailable => "upstream_failed",
+            _ => "request_failed",
+        }
+        .into();
     }
 }
 
@@ -304,8 +319,29 @@ impl RequestPlan {
         received: &HeaderMap,
         credential: Option<CredentialData>,
     ) -> Result<Self, DomainError> {
+        Self::build_with_audit(
+            app,
+            target,
+            method,
+            requested,
+            received,
+            credential,
+            |_| {},
+        )
+    }
+
+    pub(super) fn build_with_audit(
+        app: &Application,
+        target: &NetworkEndpoint,
+        method: &Method,
+        requested: &Uri,
+        received: &HeaderMap,
+        credential: Option<CredentialData>,
+        mut on_policy_block: impl FnMut(&'static str),
+    ) -> Result<Self, DomainError> {
         let allowed_methods = AllowedMethods::parse(app.config["allowed_methods"].as_str())?;
         if !allowed_methods.permits(method) {
+            on_policy_block("method_blocked");
             return Err(DomainError::capability_denied(
                 "HTTP method is not permitted by this application",
             ));
@@ -334,6 +370,7 @@ impl RequestPlan {
                     .strip_prefix(prefix)
                     .is_some_and(|suffix| suffix.starts_with('/')))
         {
+            on_policy_block("path_blocked");
             return Err(DomainError::capability_denied(
                 "HTTP path is not permitted by this application",
             ));
@@ -657,7 +694,13 @@ pub(super) async fn forward(
     if parts.status == StatusCode::SWITCHING_PROTOCOLS {
         return Err(upstream_failure());
     }
-    parts.headers = filter_response_headers(&parts.headers, &secrets)?;
+    parts.headers = match filter_response_headers(&parts.headers, &secrets) {
+        Ok(headers) => headers,
+        Err(error) => {
+            metadata.metadata.outcome = "credential_echo_blocked".into();
+            return Err(error);
+        }
+    };
     if body.is_end_stream() {
         metadata.metadata.outcome = "completed".into();
         return Ok(Response::from_parts(parts, Body::empty()));

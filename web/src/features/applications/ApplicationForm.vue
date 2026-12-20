@@ -173,6 +173,7 @@ const CAPABILITY_FIELDS = new Set([
   'allow_streamlocal_forwarding',
   'allow_agent_forwarding',
   'allow_x11_forwarding',
+  'allow_sftp',
   'allowed_methods',
   'allowed_headers',
   'max_request_bytes',

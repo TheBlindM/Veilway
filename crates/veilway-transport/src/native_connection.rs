@@ -757,19 +757,27 @@ async fn run(
                                 let mut request_audit = Some(request_audit);
                                 let result = async {
                                     if access_ref.invalidated().await.is_some() {
+                                        if let Some(audit) = &mut request_audit {
+                                            audit.set_outcome("access_revoked");
+                                        }
                                         return Err(DomainError::capability_denied(
                                             "HTTP application access expired",
                                         ));
                                     }
                                     let mut material =
                                         state_ref.resolved_application_secrets(app_ref).await?;
-                                    let plan = http::RequestPlan::build(
+                                    let plan = http::RequestPlan::build_with_audit(
                                         app_ref,
                                         &target_ref.endpoint,
                                         request.method(),
                                         request.uri(),
                                         request.headers(),
                                         material.remove("primary"),
+                                        |outcome| {
+                                            if let Some(audit) = &mut request_audit {
+                                                audit.set_outcome(outcome);
+                                            }
+                                        },
                                     )?;
                                     let dialer =
                                         native_routing::dialer(state_ref, app_ref.workspace_id)

@@ -251,6 +251,8 @@ pub enum SessionActivityPayload {
         channel_id: u32,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_status: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_signal: Option<String>,
@@ -259,6 +261,8 @@ pub enum SessionActivityPayload {
     SshForwarding {
         direction: String,
         destination: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
     },
     ObserverDegraded {
         reason: String,

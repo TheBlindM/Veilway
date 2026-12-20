@@ -64,14 +64,14 @@
 
 附带命令时启动一次 exec，`-t` 仍可为该命令请求 PTY。应用的命令执行时限可设至 28,800 秒，从向目标发出单次 exec 请求时开始计算。到期时网关结束该通道。同一连接上的 shell 和其他通道可继续使用。网关转发目标的请求结果、终端尺寸、数据和退出状态，日志记录连接会话元数据。显式配置的连接时限、撤权和授权到期适用于整条连接。
 
-一条连接可同时承载多个 shell、exec 或子系统通道，OpenSSH 可通过 `ControlMaster` 复用连接。环境变量由目标机的 `AcceptEnv` 规则决定。SFTP 和默认使用 SFTP 的 OpenSSH SCP 可以使用同一套隧道参数，客户端用 `-P` 指定本地端口。
+一条连接可同时承载多个 shell、exec 或受控子系统通道，OpenSSH 可通过 `ControlMaster` 复用连接。环境变量由目标机的 `AcceptEnv` 规则决定。应用开启「允许 SSH SFTP 文件传输」（`allow_sftp`）后，SFTP 和默认使用 SFTP 的 OpenSSH SCP 可以使用同一套隧道参数（客户端用 `-P` 指定本地端口）；非 `sftp` 的未知 SSH 子系统请求在通道层一律默认拒绝（fail-closed），且不影响同一连接上的其他并发通道。
 
-- 应用开启「按字节透传 SSH 命令输出」后，exec 的 stdout 和 stderr 按原始字节转发，适用于 `scp -O`、rsync 等在 exec 上传输二进制协议的客户端。此模式对命令输出使用流量背压与会话期限，不执行每流输出上限或凭据文本遮蔽。子系统的数据始终按原始字节转发。
+- 应用开启「按字节透传 SSH 命令输出」后，exec 的 stdout 和 stderr 按原始字节转发，适用于 `scp -O`、rsync 等在 exec 上传输二进制协议的客户端。此模式对命令输出使用流量背压与会话期限，不执行每流输出上限或凭据文本遮蔽。已授权的 `sftp` 子系统数据按原始字节转发。
 - 应用开启「允许 SSH 本地端口转发」后，OpenSSH 可使用 `-L`、`-D`、`-W`。转发由已验证的目标 sshd 建立，并受目标的 `AllowTcpForwarding`、`PermitOpen` 和账号权限约束。
 - 「允许 SSH 远程端口转发」支持 `-R`，包括让目标 sshd 分配端口的 `-R 0:客户端可达地址:服务端口`。OpenSSH 收到实际端口后可以用 `ControlMaster` 管理转发。反向监听位于最终目标，绑定范围由其 `GatewayPorts` 和 `PermitListen` 决定。
 - 「允许 SSH Unix 套接字转发」支持 `-L` 连接目标 socket 和 `-R` 在目标创建 socket 监听。目标的 `AllowStreamLocalForwarding`、文件权限和路径规则均有效。
 - 「允许 SSH 密钥代理转发」支持 `-A`。目标会话可通过客户端的 `ssh-agent` 请求签名。「允许 SSH X11 转发」支持 `-X` 和 `-Y`，需要客户端 X 服务及目标 sshd 的 X11 支持。
-- 远程端口、Unix 套接字、密钥代理和 X11 转发默认关闭。开启后使用新 SSH 连接加载配置。
+- SFTP 文件传输、远程端口、Unix 套接字、密钥代理和 X11 转发默认关闭。开启后使用新 SSH 连接加载配置。
 
 ## SSH 主机身份
 
