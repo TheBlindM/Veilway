@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 veilway-domain.workspace = true
 veilway-policy.workspace = true
-veilway-credential.workspace = true
 async-trait = "0.1"
 serde.workspace = true
 serde_json.workspace = true

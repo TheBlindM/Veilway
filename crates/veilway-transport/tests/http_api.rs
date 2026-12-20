@@ -10,21 +10,10 @@ mod account_security;
 
 #[path = "auth/bootstrap.rs"]
 mod admin_identity;
-#[path = "auth/oidc_audit_postgres.rs"]
-mod oidc_audit_postgres;
 #[path = "auth/oidc.rs"]
 mod oidc_identity;
 #[path = "auth/oidc_security.rs"]
 mod oidc_security;
-
-#[path = "client_keys/lifecycle.rs"]
-mod client_key_lifecycle;
-
-#[path = "capabilities/api.rs"]
-mod capability_quota_api;
-
-#[path = "capabilities/revocation.rs"]
-mod capability_revocation_api;
 
 #[path = "credentials/api.rs"]
 mod credentials_api;
@@ -38,6 +27,7 @@ mod agent_dpop;
 #[path = "support/agent_identity.rs"]
 mod agent_identity;
 
+#[allow(unused_imports)]
 use base64::Engine;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -45,20 +35,12 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
-use veilway_domain::{
-    ContractStatus, Idempotency, Risk, SideEffect, ToolContract, ids::ToolContractId,
-};
+use veilway_domain::SessionScope;
 use veilway_persistence::SqliteStore;
 use veilway_transport::AppState;
 
 #[path = "mcp/negotiation.rs"]
 mod mcp_negotiation;
-
-#[path = "mcp/quota.rs"]
-mod mcp_quota;
-
-#[path = "mcp/revocation.rs"]
-mod mcp_revocation;
 
 #[path = "live_feed/api.rs"]
 mod live_feed_api;
@@ -135,39 +117,9 @@ async fn app_with_agent_auth(
     store: Arc<SqliteStore>,
     agent_auth: veilway_transport::agent_auth::AgentAuth,
 ) -> (axum::Router, Arc<SqliteStore>) {
-    let contract = ToolContract {
-        id: ToolContractId::new(),
-        name: "customer.summary.read".into(),
-        pack: "crm-reader".into(),
-        contract_version: 1,
-        title: "Read customer summary".into(),
-        description: "Read the authorized summary for one customer.".into(),
-        input_schema: json!({
-            "type": "object", "required": ["customer_id"], "additionalProperties": false,
-            "properties": { "customer_id": { "type": "string", "pattern": "^cust_[a-z0-9_]+$" } }
-        }),
-        output_schema: json!({
-            "type": "object", "required": ["customer_id", "status"],
-            "properties": {
-                "customer_id": { "type": "string" },
-                "display_name": { "type": "string" },
-                "status": { "type": "string", "enum": ["active", "inactive", "unknown"] },
-                "tier": { "type": "string" }
-            }
-        }),
-        risk: Risk::Read,
-        side_effect: SideEffect::None,
-        idempotency: Idempotency::NaturallyIdempotent,
-        timeout_ms: 3000,
-        max_output_bytes: 8192,
-        resource_binding: Some("customer_id".into()),
-        connector_ref: "mock-customer-api".into(),
-        output_profile: Some("redact-pii".into()),
-        implementation: None,
-        status: ContractStatus::Active,
-        published_at: OffsetDateTime::now_utc(),
-    };
-    store.upsert_tool_contract(&contract).await.unwrap();
+    for contract in veilway_mcp::applications::application_contracts() {
+        store.upsert_tool_contract(&contract).await.unwrap();
+    }
 
     let authorizer: Arc<dyn veilway_policy::Authorize> =
         Arc::new(veilway_policy::CapabilityAuthorizer::new(store.clone()));
@@ -176,9 +128,7 @@ async fn app_with_agent_auth(
         store.clone(),
     ));
     let executor: Arc<dyn veilway_mcp::ActionExecutor> =
-        Arc::new(veilway_mcp::FixedActionExecutor::new(Arc::new(
-            veilway_credential::MockCredentialProvider::new(),
-        )));
+        Arc::new(veilway_mcp::ApplicationExecutor::new(store.clone()));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
     let gateway = Arc::new(veilway_mcp::McpGateway::new(
         catalog,
@@ -258,11 +208,6 @@ async fn spa_files_and_index_cannot_escape_the_static_directory_through_symlinks
 }
 
 async fn post(app: &axum::Router, uri: &str, token: Option<&str>, body: Value) -> (u16, Value) {
-    let body = if uri.ends_with("/client-keys") {
-        agent_identity::bound_key_body(body)
-    } else {
-        body
-    };
     let headers = if uri == "/mcp" {
         vec![("mcp-protocol-version", "2025-06-18")]
     } else {
@@ -390,22 +335,12 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
             201
         );
     }
-    assert_eq!(
-        post(
-            &app,
-            "/api/v1/workspaces/stream-a/agents",
-            Some(ADMIN_SESSION),
-            json!({"name":"Stream Agent"}),
-        )
-        .await
-        .0,
-        201
-    );
-    let (_, key) = post(
-        &app,
-        "/api/v1/workspaces/stream-a/client-keys",
-        Some(ADMIN_SESSION),
-        json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"stream-client"}),
+    let key = agent_identity::provision_bound_key(
+        &store,
+        "stream-a",
+        "Stream Agent",
+        &[SessionScope::McpAccess],
+        30,
     )
     .await;
     let (_, session) = post(
@@ -421,34 +356,16 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
     assert_eq!(response.status(), 200);
     let mut events = response.into_body().into_data_stream();
 
-    assert_eq!(
-        post(
-            &app,
-            "/api/v1/workspaces/stream-b/capabilities",
-            Some(ADMIN_SESSION),
-            json!({"tool_patterns":["customer.summary.read"],"ttl_minutes":60}),
-        )
-        .await
-        .0,
-        201
-    );
+    agent_identity::grant_workspace_tools(&store, "stream-b", &["applications.list"]).await;
+    store.notify_connection_change();
     assert!(
         tokio::time::timeout(Duration::from_millis(150), events.next())
             .await
             .is_err()
     );
 
-    assert_eq!(
-        post(
-            &app,
-            "/api/v1/workspaces/stream-a/capabilities",
-            Some(ADMIN_SESSION),
-            json!({"tool_patterns":["customer.summary.read"],"ttl_minutes":60}),
-        )
-        .await
-        .0,
-        201
-    );
+    agent_identity::grant_workspace_tools(&store, "stream-a", &["applications.list"]).await;
+    store.notify_connection_change();
     let event = tokio::time::timeout(Duration::from_secs(2), events.next())
         .await
         .unwrap()
@@ -456,20 +373,10 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
         .unwrap();
     assert!(String::from_utf8_lossy(&event).contains("notifications/tools/list_changed"));
 
-    assert_eq!(
-        post(
-            &app,
-            &format!(
-                "/api/v1/sessions/{}/revoke",
-                session["session_id"].as_str().unwrap()
-            ),
-            Some(ADMIN_SESSION),
-            json!({}),
-        )
+    store
+        .revoke_session(session["session_id"].as_str().unwrap().parse().unwrap())
         .await
-        .0,
-        204
-    );
+        .unwrap();
     store.notify_connection_change();
     assert!(
         tokio::time::timeout(Duration::from_secs(2), events.next())
@@ -481,10 +388,10 @@ async fn mcp_stream_only_notifies_visible_changes_and_closes_after_revocation() 
 
 #[tokio::test]
 async fn full_http_flow_admin_to_mcp() {
-    let (app, _) = client_key_app().await;
+    let (app, store) = client_key_app().await;
     let admin = Some(ADMIN_SESSION);
 
-    // 1. Workspace + agent + client key + capability via admin API.
+    // 1. Workspace via admin API + fixture key & capability.
     let (s, _) = post(
         &app,
         "/api/v1/workspaces",
@@ -493,32 +400,12 @@ async fn full_http_flow_admin_to_mcp() {
     )
     .await;
     assert_eq!(s, 201);
-    let (s, _) = post(
-        &app,
-        "/api/v1/workspaces/demo/agents",
-        admin,
-        json!({"name":"Kimi"}),
-    )
-    .await;
-    assert_eq!(s, 201);
-    let (s, key_resp) = post(
-        &app,
-        "/api/v1/workspaces/demo/client-keys",
-        admin,
-        json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"dev"}),
-    )
-    .await;
-    assert_eq!(s, 201);
+    let key_resp =
+        agent_identity::provision_bound_key(&store, "demo", "Kimi", &[SessionScope::McpAccess], 30)
+            .await;
     let client_key = key_resp["client_key"].as_str().unwrap().to_string();
     assert!(client_key.starts_with("vwk_"));
-    let (s, _) = post(
-        &app,
-        "/api/v1/workspaces/demo/capabilities",
-        admin,
-        json!({"tool_patterns":["customer.summary.read"], "ttl_minutes": 60}),
-    )
-    .await;
-    assert_eq!(s, 201);
+    agent_identity::grant_workspace_tools(&store, "demo", &["applications.list"]).await;
 
     // 2. Exchange client key for a session token.
     let (s, sess) = post(
@@ -554,25 +441,22 @@ async fn full_http_flow_admin_to_mcp() {
     )
     .await;
     assert_eq!(s, 200);
-    assert_eq!(list["result"]["tools"][0]["name"], "customer.summary.read");
+    assert_eq!(list["result"]["tools"][0]["name"], "applications.list");
 
     let (s, call) = post(
         &app,
         "/mcp",
         Some(&session_token),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
-               "params":{"name":"customer.summary.read","arguments":{"customer_id":"cust_001"}}}),
+               "params":{"name":"applications.list","arguments":{}}}),
     )
     .await;
     assert_eq!(s, 200);
     assert_eq!(call["result"]["isError"], false);
     assert_eq!(
-        call["result"]["structuredContent"]["customer_id"],
-        "cust_001"
+        call["result"]["structuredContent"]["applications"],
+        json!([])
     );
-    // No secret material anywhere in the MCP response.
-    assert!(!call.to_string().contains("internal_note"));
-    assert!(!call.to_string().contains("hunter2"));
 
     // 4. Audit visible via admin API.
     let (s, audit) = get(&app, "/api/v1/workspaces/demo/audit-events", admin).await;
@@ -581,13 +465,13 @@ async fn full_http_flow_admin_to_mcp() {
     assert!(
         events
             .iter()
-            .any(|e| e["tool_name"] == "customer.summary.read" && e["status"] == "success")
+            .any(|e| e["tool_name"] == "applications.list" && e["status"] == "success")
     );
     let core_event = events
         .iter()
-        .find(|e| e["tool_name"] == "customer.summary.read")
+        .find(|e| e["tool_name"] == "applications.list")
         .unwrap();
-    assert_eq!(core_event["connector_ref"], "mock-customer-api");
+    assert_eq!(core_event["connector_ref"], "applications");
     assert!(core_event["implementation"].is_null());
 
     // 5. Paginated and searchable views report a filter-wide total.
@@ -611,7 +495,7 @@ async fn full_http_flow_admin_to_mcp() {
     assert!(empty["events"].as_array().unwrap().is_empty());
     let (s, matching) = get(
         &app,
-        "/api/v1/workspaces/demo/audit-events?q=customer.summary&limit=5",
+        "/api/v1/workspaces/demo/audit-events?q=applications.list&limit=5",
         admin,
     )
     .await;
@@ -635,30 +519,39 @@ async fn full_http_flow_admin_to_mcp() {
 async fn management_activity_is_paged_and_reports_workspace_totals() {
     let (app, _) = app().await;
     let admin = Some(ADMIN_SESSION);
-    let (s, body) = post(
-        &app,
-        "/api/v1/workspaces",
-        admin,
-        json!({"slug":"activity","display_name":"Activity"}),
-    )
-    .await;
-    assert_eq!(s, 201, "{body}");
+    let (s, workspaces) = get(&app, "/api/v1/workspaces", admin).await;
+    assert_eq!(s, 200, "{workspaces}");
+    let personal_slug = workspaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|ws| ws["slug"].as_str().filter(|slug| slug.starts_with("ws-")))
+        .expect("seeded local admin personal workspace")
+        .to_owned();
 
     for index in 0..2 {
-        let (s, capability) = post(
+        let (s, application) = post(
             &app,
-            "/api/v1/workspaces/activity/capabilities",
+            &format!("/api/v1/workspaces/{personal_slug}/applications"),
             admin,
-            json!({"tool_patterns":["customer.summary.read"], "ttl_minutes": 60}),
+            json!({
+                "name": format!("draft-{index}"),
+                "type_id": "redis-tunnel",
+                "config": {
+                    "host": "10.0.0.10",
+                    "port": 6379,
+                    "tls": false
+                },
+                "save_as_draft": true
+            }),
         )
         .await;
-        assert_eq!(s, 201, "{index}: {capability}");
-        let id = capability["id"].as_str().unwrap();
-        let (s, body) = post(
+        assert_eq!(s, 201, "{index}: {application}");
+        let id = application["id"].as_str().unwrap();
+        let (s, body) = delete(
             &app,
-            &format!("/api/v1/workspaces/activity/capabilities/{id}/revoke"),
+            &format!("/api/v1/workspaces/{personal_slug}/applications/{id}"),
             admin,
-            json!({}),
         )
         .await;
         assert_eq!(s, 204, "{index}: {body}");
@@ -666,7 +559,7 @@ async fn management_activity_is_paged_and_reports_workspace_totals() {
 
     let (s, first) = get(
         &app,
-        "/api/v1/workspaces/activity/configuration-events?limit=1&offset=0",
+        &format!("/api/v1/workspaces/{personal_slug}/configuration-events?limit=1&offset=0"),
         admin,
     )
     .await;
@@ -676,7 +569,7 @@ async fn management_activity_is_paged_and_reports_workspace_totals() {
 
     let (s, beyond) = get(
         &app,
-        "/api/v1/workspaces/activity/configuration-events?limit=1&offset=100000",
+        &format!("/api/v1/workspaces/{personal_slug}/configuration-events?limit=1&offset=100000"),
         admin,
     )
     .await;
@@ -685,7 +578,7 @@ async fn management_activity_is_paged_and_reports_workspace_totals() {
 
     let (s, invalid) = get(
         &app,
-        "/api/v1/workspaces/activity/configuration-events?limit=0",
+        &format!("/api/v1/workspaces/{personal_slug}/configuration-events?limit=0"),
         admin,
     )
     .await;
@@ -708,7 +601,7 @@ async fn mcp_requires_session_token() {
 
 #[tokio::test]
 async fn session_revocation_stops_mcp_access() {
-    let (app, _) = client_key_app().await;
+    let (app, store) = client_key_app().await;
     let admin = Some(ADMIN_SESSION);
     let _ = post(
         &app,
@@ -717,28 +610,11 @@ async fn session_revocation_stops_mcp_access() {
         json!({"slug":"rev","display_name":"R"}),
     )
     .await;
-    let _ = post(
-        &app,
-        "/api/v1/workspaces/rev/agents",
-        admin,
-        json!({"name":"Kimi"}),
-    )
-    .await;
-    let (_, key_resp) = post(
-        &app,
-        "/api/v1/workspaces/rev/client-keys",
-        admin,
-        json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"k"}),
-    )
-    .await;
+    let key_resp =
+        agent_identity::provision_bound_key(&store, "rev", "Kimi", &[SessionScope::McpAccess], 30)
+            .await;
     let client_key = key_resp["client_key"].as_str().unwrap().to_string();
-    let _ = post(
-        &app,
-        "/api/v1/workspaces/rev/capabilities",
-        admin,
-        json!({"tool_patterns":["customer.summary.read"],"ttl_minutes":60}),
-    )
-    .await;
+    agent_identity::grant_workspace_tools(&store, "rev", &["applications.list"]).await;
     let (_, sess) = post(
         &app,
         "/test/session-issuer",
@@ -759,14 +635,10 @@ async fn session_revocation_stops_mcp_access() {
     .await;
     assert_eq!(s, 200);
 
-    let (s, _) = post(
-        &app,
-        &format!("/api/v1/sessions/{session_id}/revoke"),
-        admin,
-        json!({}),
-    )
-    .await;
-    assert_eq!(s, 204);
+    store
+        .revoke_session(session_id.parse().unwrap())
+        .await
+        .unwrap();
 
     let (s, body) = post(
         &app,
@@ -777,4 +649,195 @@ async fn session_revocation_stops_mcp_access() {
     .await;
     assert_eq!(s, 401);
     assert_eq!(body["error"]["code"], "SESSION_REVOKED");
+}
+
+#[tokio::test]
+async fn enrolled_installation_mcp_exposes_only_application_discovery_and_retired_routes_are_unmounted()
+ {
+    let (app, _store) = app().await;
+    let admin = Some(ADMIN_SESSION);
+
+    let (status, session_info) = get(&app, "/api/v1/auth/session", admin).await;
+    assert_eq!(status, 200, "{session_info}");
+    let user_id = session_info["user"]["id"].as_str().unwrap().to_owned();
+    let personal_slug = format!("ws-{user_id}");
+
+    // Enroll a real device installation through the public enrollment + browser approval flow.
+    let device_post = |path: &str, body: Value, credential: Option<&str>| {
+        let app = app.clone();
+        let path = path.to_owned();
+        let credential = credential.map(str::to_owned);
+        async move {
+            let mut nonce: Option<String> = None;
+            for _ in 0..2 {
+                let proof = agent_identity::proof(
+                    "POST",
+                    &format!("https://gateway.test{path}"),
+                    credential.as_deref(),
+                    nonce.as_deref(),
+                );
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&path)
+                    .header("host", "gateway.test")
+                    .header("content-type", "application/json")
+                    .header("dpop", proof);
+                if let Some(code) = &credential {
+                    req = req.header("authorization", format!("DPoP {code}"));
+                }
+                let response = app
+                    .clone()
+                    .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status().as_u16();
+                nonce = response
+                    .headers()
+                    .get("dpop-nonce")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if nonce.is_none() {
+                    return (status, parsed);
+                }
+            }
+            panic!("device DPoP request exceeded nonce challenge limit");
+        }
+    };
+
+    let (status, enrollment_req) = device_post(
+        "/api/v1/device-enrollments",
+        json!({
+            "user_id": user_id,
+            "device_name": "Boundary Workstation",
+            "client_name": "codex",
+            "registration_id": uuid::Uuid::new_v4().to_string(),
+            "public_key_jwk": agent_identity::public_jwk()
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "{enrollment_req}");
+
+    let (status, preview) = post(
+        &app,
+        "/api/v1/device-enrollments/lookup",
+        admin,
+        json!({"user_code": enrollment_req["user_code"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+
+    let (status, approved) = post(
+        &app,
+        &format!(
+            "/api/v1/device-enrollments/{}/approve",
+            enrollment_req["enrollment_id"].as_str().unwrap()
+        ),
+        admin,
+        json!({"expected_version": preview["version"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{approved}");
+
+    let (status, enrolled) = device_post(
+        "/api/v1/device-enrollments/token",
+        json!({"enrollment_id": enrollment_req["enrollment_id"]}),
+        enrollment_req["device_code"].as_str(),
+    )
+    .await;
+    assert_eq!(status, 200, "{enrolled}");
+    let installation_id = enrolled["installation"]["id"].as_str().unwrap();
+
+    let (status, token_resp) = device_post(
+        "/api/v1/auth/token",
+        json!({
+            "installation_id": installation_id,
+            "user_id": user_id,
+            "client_type": "codex"
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "{token_resp}");
+    let mcp_token = token_resp["session_token"].as_str().unwrap();
+
+    // POST /mcp tools/list for an enrolled Installation exposes ONLY applications.list and applications.describe.
+    let (status, list) = post(
+        &app,
+        "/mcp",
+        Some(mcp_token),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    let mut tool_names: Vec<String> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    tool_names.sort();
+    assert_eq!(
+        tool_names,
+        vec![
+            "applications.describe".to_owned(),
+            "applications.list".to_owned(),
+        ]
+    );
+
+    // Create a credential to verify /credentials/{id}/reveal is also unmounted.
+    let (status, cred) = post(
+        &app,
+        &format!("/api/v1/workspaces/{personal_slug}/credentials"),
+        admin,
+        json!({
+            "name": "boundary-secret",
+            "kind": "token",
+            "data": {"secret": "unmounted-reveal-secret-canary"}
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{cred}");
+    let cred_id = cred["id"].as_str().unwrap();
+
+    // Active configuration-events endpoint remains mounted.
+    let (status, _) = get(
+        &app,
+        &format!("/api/v1/workspaces/{personal_slug}/configuration-events"),
+        admin,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // All retired management and legacy routes are unmounted (404).
+    for retired_get in [
+        format!("/api/v1/workspaces/{personal_slug}/ssh-targets"),
+        format!("/api/v1/workspaces/{personal_slug}/acr-credentials"),
+        format!("/api/v1/workspaces/{personal_slug}/ssh-console"),
+        format!("/api/v1/workspaces/{personal_slug}/capabilities"),
+        format!("/api/v1/workspaces/{personal_slug}/client-keys"),
+        format!("/api/v1/workspaces/{personal_slug}/agents"),
+        "/api/v1/session-policy".to_owned(),
+    ] {
+        let (status, body) = get(&app, &retired_get, admin).await;
+        assert_eq!(status, 404, "GET {retired_get} must be unmounted: {body}");
+    }
+
+    for retired_post in [
+        format!("/api/v1/workspaces/{personal_slug}/ssh-targets"),
+        format!("/api/v1/workspaces/{personal_slug}/acr-credentials"),
+        format!("/api/v1/workspaces/{personal_slug}/capabilities"),
+        format!("/api/v1/workspaces/{personal_slug}/client-keys"),
+        format!("/api/v1/workspaces/{personal_slug}/agents"),
+        format!("/api/v1/workspaces/{personal_slug}/credentials/{cred_id}/reveal"),
+        "/api/v1/sessions/00000000-0000-0000-0000-000000000000/revoke".to_owned(),
+    ] {
+        let (status, body) = post(&app, &retired_post, admin, json!({})).await;
+        assert_eq!(status, 404, "POST {retired_post} must be unmounted: {body}");
+        assert!(!body.to_string().contains("unmounted-reveal-secret-canary"));
+    }
 }

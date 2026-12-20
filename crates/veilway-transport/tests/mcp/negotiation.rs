@@ -1,7 +1,7 @@
 use super::*;
 use axum::response::Response;
 
-async fn session(app: &axum::Router, slug: &str) -> String {
+async fn session(app: &axum::Router, store: &SqliteStore, slug: &str) -> String {
     let admin = Some(ADMIN_SESSION);
     assert_eq!(
         post(
@@ -14,36 +14,10 @@ async fn session(app: &axum::Router, slug: &str) -> String {
         .0,
         201
     );
-    assert_eq!(
-        post(
-            app,
-            &format!("/api/v1/workspaces/{slug}/agents"),
-            admin,
-            json!({"name":"Agent"})
-        )
-        .await
-        .0,
-        201
-    );
-    assert_eq!(
-        post(
-            app,
-            &format!("/api/v1/workspaces/{slug}/capabilities"),
-            admin,
-            json!({"tool_patterns":["customer.summary.read"],"ttl_minutes":60})
-        )
-        .await
-        .0,
-        201
-    );
-    let (status, key) = post(
-        app,
-        &format!("/api/v1/workspaces/{slug}/client-keys"),
-        admin,
-        json!({"scopes":["mcp:access"],"max_session_ttl_minutes":30,"label":"MCP test"}),
-    )
-    .await;
-    assert_eq!(status, 201);
+    agent_identity::grant_workspace_tools(store, slug, &["applications.list"]).await;
+    let key =
+        agent_identity::provision_bound_key(store, slug, "Agent", &[SessionScope::McpAccess], 30)
+            .await;
     let (status, result) = post(
         app,
         "/test/session-issuer",
@@ -76,8 +50,8 @@ async fn json_body(response: Response) -> Value {
 
 #[tokio::test]
 async fn http_protocol_header_is_validated_and_legacy_clients_get_text_results() {
-    let (app, _) = client_key_app().await;
-    let token = session(&app, "mcp-versions").await;
+    let (app, store) = client_key_app().await;
+    let token = session(&app, &store, "mcp-versions").await;
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
     for method in ["POST", "GET"] {
         for version in ["not-a-version", "2099-01-01", "2024-11-05"] {
@@ -101,17 +75,23 @@ async fn http_protocol_header_is_validated_and_legacy_clients_get_text_results()
         assert_eq!(response.status(), 200);
         let result = json_body(response).await;
         let tool = &result["result"]["tools"][0];
-        assert_eq!(tool["name"], "customer.summary.read");
+        assert_eq!(tool["name"], "applications.list");
         assert!(tool.get("outputSchema").is_none());
         assert!(tool.get("title").is_none());
-        assert_eq!(tool["annotations"]["title"], "Read customer summary");
-        let response = mcp(&app, &token, "POST", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"customer.summary.read","arguments":{"customer_id":"cust_001"}}}), &headers).await;
+        assert_eq!(tool["annotations"]["title"], "List authorized applications");
+        let response = mcp(
+            &app,
+            &token,
+            "POST",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"applications.list","arguments":{}}}),
+            &headers,
+        )
+        .await;
         let result = json_body(response).await;
         assert!(result["result"].get("structuredContent").is_none());
         let content: Value =
             serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(content["customer_id"], "cust_001");
-        assert!(!content.to_string().contains("internal_note"));
+        assert_eq!(content["applications"], json!([]));
     }
     let response = mcp(
         &app,
@@ -133,9 +113,9 @@ fn initialize(version: &str) -> Value {
 
 #[tokio::test]
 async fn negotiated_sessions_bind_versions_and_authorization_and_require_initialized() {
-    let (app, _) = client_key_app().await;
-    let token = session(&app, "mcp-binding").await;
-    let other_token = session(&app, "mcp-other").await;
+    let (app, store) = client_key_app().await;
+    let token = session(&app, &store, "mcp-binding").await;
+    let other_token = session(&app, &store, "mcp-other").await;
     let mut ids = Vec::new();
     for version in ["2025-06-18", "2025-03-26"] {
         let response = mcp(&app, &token, "POST", initialize(version), &[]).await;
@@ -263,8 +243,8 @@ async fn negotiated_sessions_bind_versions_and_authorization_and_require_initial
 
 #[tokio::test]
 async fn malformed_initialize_and_duplicate_headers_never_create_a_protocol_session() {
-    let (app, _) = client_key_app().await;
-    let token = session(&app, "mcp-invalid").await;
+    let (app, store) = client_key_app().await;
+    let token = session(&app, &store, "mcp-invalid").await;
     for id in [
         json!(true),
         json!({"id":1}),

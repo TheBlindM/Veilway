@@ -9,7 +9,6 @@ import {
   type ApplicationDetail,
   type ApplicationSummary,
   type ApplicationTypeView,
-  type SshConsoleApplication,
 } from '../../src/lib/api'
 import ApplicationModal from '../../src/features/applications/ApplicationModal.vue'
 import BaseSegmented from '../../src/components/base/BaseSegmented.vue'
@@ -56,12 +55,7 @@ async function mountPageWithRouter(responder: Responder) {
       if (path === '/api/v1/workspaces' && method === 'GET')
         return json([{ id: 'w1', slug: 'kv', display_name: 'KV' }])
       if (path.endsWith('/application-groups') && method === 'GET') return json([])
-      if (path.endsWith('/ssh-console')) return json([])
-      if ((path.endsWith('/mysql-targets') || path.endsWith('/redis-targets')) && method === 'GET')
-        return json([])
       if (path.endsWith('/credentials') && method === 'GET') return json([])
-      if (path.endsWith('/ssh-connection-proposals') && method === 'GET')
-        return json({ proposals: [] })
       if (path.endsWith('/members') && method === 'GET') return json([])
       throw new Error(`Unexpected API request ${method} ${path}`)
     }),
@@ -159,27 +153,7 @@ function connectionDetail(overrides: Partial<ApplicationDetail> = {}): Applicati
     ...overrides,
   }
 }
-const nativeSsh: SshConsoleApplication = {
-  id: 'ssh-1',
-  name: 'legacy-server',
-  host: 'legacy.example.test',
-  port: 22,
-  user: 'developer',
-  authentication: 'private_key',
-  credential_ref: 'cred_shared',
-  host_key_sha256: '',
-  image_repo_allowlist: [],
-  connection_route: { proxy: null, jump_hosts: [] },
-  console_state: {
-    version: 1,
-    phase: 'ready',
-    check_status: 'passed',
-    fingerprint: '',
-    checked_at: null,
-    error: null,
-  },
-}
-/** The compatibility projection the directory returns for a native SSH target. */
+/** A retired compatibility row returned by the directory. */
 const nativeSummary: ApplicationSummary = {
   id: 'ssh-1',
   name: 'legacy-server',
@@ -434,15 +408,13 @@ it('renders connections and deployment targets in one grid', async () => {
     if (path === '/api/v1/application-types') return json([type])
     if (path.endsWith('/applications') && method === 'GET')
       return json([connectionSummary(), nativeSummary])
-    if (path.endsWith('/ssh-console')) return json([nativeSsh])
     if (path.endsWith('/applications/app-1') && method === 'GET') return json(connectionDetail())
     return undefined
   })
-  // Both connection types and deployment targets share the same directory.
+  // Both active and retired rows share the same directory.
   expect(wrapper.findAll('.application-card')).toHaveLength(2)
   expect(wrapper.text()).toContain('legacy-server')
   expect(wrapper.text()).toContain('kv-app')
-  expect(wrapper.text()).toContain('SSH')
   expect(wrapper.text()).toContain('Example cache')
   expect(wrapper.text()).not.toContain('sha256:')
   expect(wrapper.text()).not.toContain('Native compatibility')
@@ -457,12 +429,6 @@ it('renders connections and deployment targets in one grid', async () => {
   expect(labels).toContain('Connection check')
   expect(labels).toContain('Edit')
   expect(labels).toContain('Delete')
-  // The native card keeps its management entry point.
-  expect(
-    wrapper
-      .findAll('button.application-card')
-      .some((button) => button.text().includes('legacy-server')),
-  ).toBe(true)
   wrapper.unmount()
 })
 
@@ -514,12 +480,12 @@ it('does not turn a catalog denial into a page-wide error', async () => {
 
 it('keeps one create entry point when there are no application types', async () => {
   const wrapper = await mountPage((path, init) => {
+    if (path === '/api/v1/application-types') return json([])
     if (path.endsWith('/applications') && (init?.method ?? 'GET') === 'GET')
       return json([nativeSummary])
-    if (path.endsWith('/ssh-console')) return json([nativeSsh])
     return undefined
   })
-  expect(wrapper.text()).toContain('SSH')
+  expect(wrapper.text()).toContain('legacy-server')
   const labels = wrapper.findAll('button').map((button) => button.text())
   expect(labels.filter((label) => label === 'New application')).toHaveLength(1)
   expect(labels).not.toContain('New plugin application')
@@ -560,7 +526,6 @@ it('offers app creation without a retired migration action', async () => {
     if (path === '/api/v1/application-types') return json([type])
     if (path.endsWith('/applications') && method === 'GET') return json(applications)
     if (path.endsWith('/applications/app-1') && method === 'GET') return json(connectionDetail())
-    if (path.endsWith('/ssh-console')) return json([nativeSsh])
     return undefined
   })
   let labels = wrapper.findAll('button').map((button) => button.text())
@@ -718,15 +683,16 @@ it('manages a retained application type removed from the active catalog', async 
   wrapper.unmount()
 })
 
-it('renders an unavailable compatibility row when its native detail cannot be loaded', async () => {
+it('renders an unavailable compatibility row without calling retired endpoints', async () => {
   const wrapper = await mountPage((path, init) => {
+    if (path === '/api/v1/application-types') return json([])
     if (path.endsWith('/applications') && (init?.method ?? 'GET') === 'GET')
       return json([{ ...nativeSummary, type_id: 'ssh' }])
     return undefined
   })
   expect(wrapper.findAll('.application-card')).toHaveLength(1)
   expect(wrapper.text()).toContain('legacy-server')
-  expect(wrapper.text()).toContain('Connection details are unavailable. Refresh to retry.')
+  expect(wrapper.text()).toContain('Unavailable')
   wrapper.unmount()
 })
 

@@ -74,12 +74,6 @@ pub struct AdminMutationContext {
     pub route_template: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CapabilityRevocation {
-    pub revoked_at: OffsetDateTime,
-    pub newly_revoked: bool,
-}
-
 impl DatabaseStore {
     /// Append metadata only. The transport must supply a matched route
     /// template, never a raw URL, authorization code, token, or request body.
@@ -164,107 +158,6 @@ impl DatabaseStore {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected())
-    }
-
-    /// Target-scoped metadata; unknown and foreign targets reveal no events.
-    pub async fn list_capability_events(
-        &self,
-        workspace_id: WorkspaceId,
-        capability_id: CapabilityId,
-        limit: u32,
-    ) -> Result<Vec<AdminAuthEvent>, DomainError> {
-        if !(1..=200).contains(&limit) {
-            return Err(DomainError::validation("audit list requires limit 1..200"));
-        }
-        let rows = sqlx::query("SELECT id, issuer, subject, session_id, action, outcome, method, route, request_id, occurred_at, workspace_id, capability_id FROM admin_auth_events WHERE workspace_id = $1 AND capability_id = $2 ORDER BY occurred_at DESC, id DESC LIMIT $3")
-            .bind(workspace_id.to_string()).bind(capability_id.to_string()).bind(i64::from(limit))
-            .fetch_all(&self.pool).await.map_err(db_err)?;
-        rows.into_iter().map(admin_event_from_row).collect()
-    }
-
-    /// Atomically revoke one grant and retain attributable management evidence.
-    /// Existing quota state and previously committed executions are untouched.
-    pub async fn revoke_capability(
-        &self,
-        workspace_id: WorkspaceId,
-        capability_id: CapabilityId,
-        context: &AdminMutationContext,
-    ) -> Result<CapabilityRevocation, DomainError> {
-        let mut event = AdminAuthEvent {
-            id: uuid::Uuid::now_v7().to_string(),
-            issuer: Some(context.issuer.clone()),
-            subject: Some(context.subject.clone()),
-            session_id: context.session_id.clone(),
-            action: "capability.revoked".into(),
-            outcome: "success".into(),
-            method: Some(context.method.clone()),
-            route: Some(context.route_template.clone()),
-            request_id: context.request_id.clone(),
-            occurred_at: 0,
-            workspace_id: Some(workspace_id),
-            capability_id: Some(capability_id),
-        };
-        validate_admin_event_fields(&event)?;
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        if !crate::capability_quota::lock_workspace(&mut tx, workspace_id).await? {
-            return Err(DomainError::not_found("capability not found"));
-        }
-        let found =
-            sqlx::query("UPDATE capabilities SET id = id WHERE workspace_id = $1 AND id = $2")
-                .bind(workspace_id.to_string())
-                .bind(capability_id.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?
-                .rows_affected()
-                == 1;
-        let observed = crate::capability_quota::observe_time(&mut tx, workspace_id).await?;
-        if !found {
-            tx.commit().await.map_err(db_err)?;
-            return Err(DomainError::not_found("capability not found"));
-        }
-        // Administrative revocation does not require a grant to remain
-        // executable: expiry, exhausted quota, or invalid unrelated fields
-        // cannot turn revocation into execution admission.
-        let prior: Option<String> = sqlx::query_scalar(
-            "SELECT revoked_at FROM capabilities WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(capability_id.to_string())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let prior = prior
-            .map(|value| {
-                OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
-                    .map_err(|_| DomainError::internal())
-            })
-            .transpose()?;
-        let newly_revoked = prior.is_none();
-        let revoked_at = prior.unwrap_or(observed);
-        if newly_revoked {
-            let timestamp = revoked_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .map_err(|_| DomainError::internal())?;
-            sqlx::query(
-                "UPDATE capabilities SET revoked_at = $1 WHERE workspace_id = $2 AND id = $3",
-            )
-            .bind(timestamp)
-            .bind(workspace_id.to_string())
-            .bind(capability_id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        } else {
-            event.action = "capability.revoke_noop".into();
-        }
-        event.occurred_at = observed.unix_timestamp();
-        insert_admin_event(&mut tx, &event).await?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(CapabilityRevocation {
-            revoked_at,
-            newly_revoked,
-        })
     }
 
     pub async fn create_admin_session(

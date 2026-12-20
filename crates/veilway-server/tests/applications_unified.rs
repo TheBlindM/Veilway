@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use time::OffsetDateTime;
 use veilway_domain::*;
 use veilway_mcp::{
-    ActionExecutor, FixedActionExecutor, McpGateway,
+    McpGateway,
     applications::{ApplicationExecutor, application_contracts},
 };
 use veilway_persistence::{
@@ -47,26 +47,37 @@ async fn retired_apps_cannot_be_discovered_or_invoked() {
     };
     store.create_workspace(&ws).await.unwrap();
 
-    let redis_target = RedisTarget {
+    let retired_redis = Application {
         id: ConnectorId::new(),
         workspace_id: ws.id,
         name: "orders-cache".into(),
-        connection: RedisConnection {
-            endpoint: NetworkEndpoint {
-                host: "redis.internal".into(),
-                port: 6379,
-            },
-            key_prefix: "cache:".into(),
-            database: 0,
-            tls: false,
-            tls_ca_ref: None,
-            tls_client_identity_ref: None,
-            route: ConnectionRoute::default(),
+        type_id: "redis".into(),
+        config_schema_version: 1,
+        config: json!({}),
+        credential_bindings: BTreeMap::new(),
+        network_bindings: BTreeMap::new(),
+        operations: vec!["redis.exec".into()],
+        policy: ApplicationPolicy {
+            enabled: true,
+            max_duration_seconds: 10,
         },
-        credential_ref: "redis-cred".into(),
+        config_version: 1,
+        connection_state: ApplicationConnectionState::Connected {
+            checked_config_version: 1,
+            checked_at: OffsetDateTime::now_utc(),
+            latency_ms: None,
+            message: None,
+        },
+        legacy_kind: Some("redis".into()),
+        owner_user_id: None,
+        created_by: None,
         created_at: OffsetDateTime::now_utc(),
+        updated_at: OffsetDateTime::now_utc(),
     };
-    store.create_redis_target(&redis_target).await.unwrap();
+    store
+        .create_application(&retired_redis, None, None)
+        .await
+        .unwrap();
 
     let retired_mysql = Application {
         id: ConnectorId::new(),
@@ -99,19 +110,6 @@ async fn retired_apps_cannot_be_discovered_or_invoked() {
     };
     store
         .create_application(&retired_mysql, None, None)
-        .await
-        .unwrap();
-
-    store
-        .set_application_policy(
-            ws.id,
-            redis_target.id,
-            &ApplicationPolicy {
-                enabled: true,
-                max_duration_seconds: 10,
-            },
-            None,
-        )
         .await
         .unwrap();
 
@@ -202,10 +200,7 @@ async fn retired_apps_cannot_be_discovered_or_invoked() {
         store.clone(),
         store.clone(),
     ));
-    let provider = Arc::new(veilway_credential::MockCredentialProvider::new());
-    let core_executor: Arc<dyn ActionExecutor> =
-        Arc::new(FixedActionExecutor::new(provider.clone()));
-    let executor = Arc::new(ApplicationExecutor::new(core_executor, store.clone()));
+    let executor = Arc::new(ApplicationExecutor::new(store.clone()));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
     let gateway = Arc::new(McpGateway::new(catalog, authorizer, executor, audit));
 
@@ -239,7 +234,7 @@ async fn retired_apps_cannot_be_discovered_or_invoked() {
                 2,
                 "applications.invoke",
                 json!({
-                    "application_id": redis_target.id.to_string(),
+                    "application_id": retired_redis.id.to_string(),
                     "operation": "redis.exec",
                     "input": {
                         "args": ["GET", "order:456"]

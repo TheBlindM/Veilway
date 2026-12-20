@@ -9,13 +9,12 @@ use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use veilway_domain::validate_dpop_jkt;
 use veilway_domain::{
-    AcrCredential, Agent, AgentSession, AuditEvent, AuditStatus, Capability, ClientKey,
-    ClientKeySessionPolicy, ContractStatus, Credential, CredentialData, CredentialId,
-    CredentialKind, CredentialSummary, CredentialUsage, CredentialUsageApplication, DomainError,
-    ErrorCode, Idempotency, ImplementationProvenance, InjectionMode, MysqlTarget, Principal,
-    ProxyRule, RedisTarget, Risk, SessionIssueRequest, SessionIssuerPolicy, SessionRequirement,
-    SessionScope, SessionStatus, SideEffect, SshTarget, ToolContract, ValidatedSession, Workspace,
-    ids::*, validate_session_audience, validate_session_scopes,
+    Agent, AgentSession, AuditEvent, AuditStatus, Capability, ClientKey, ClientKeySessionPolicy,
+    ContractStatus, Credential, CredentialData, CredentialId, CredentialKind, CredentialSummary,
+    CredentialUsage, CredentialUsageApplication, DomainError, ErrorCode, Idempotency,
+    ImplementationProvenance, Principal, Risk, SessionRequirement, SessionScope, SessionStatus,
+    SideEffect, ToolContract, ValidatedSession, Workspace, ids::*, validate_session_audience,
+    validate_session_scopes,
 };
 use veilway_policy::{CapabilityStore, ExecutionContext, ExecutionDenied, Intent};
 
@@ -419,25 +418,6 @@ impl DatabaseStore {
         Ok(())
     }
 
-    pub async fn list_agents(&self, workspace_id: WorkspaceId) -> Result<Vec<Agent>, DomainError> {
-        let rows = sqlx::query(
-            "SELECT id, workspace_id, name, created_at FROM agents WHERE workspace_id = $1 ORDER BY created_at",
-        )
-        .bind(workspace_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|r| Agent {
-                id: parse_id(&r.get::<String, _>(0)),
-                workspace_id: parse_id(&r.get::<String, _>(1)),
-                name: r.get(2),
-                created_at: parse_time(&r.get::<String, _>(3)),
-            })
-            .collect())
-    }
-
     // ------------------------------------------------------------------
     // Client keys
     // ------------------------------------------------------------------
@@ -476,16 +456,6 @@ impl DatabaseStore {
         .await
         .map_err(db_err)?;
         row.map(client_key_from_row).transpose()
-    }
-
-    pub async fn touch_client_key(&self, id: ClientKeyId) -> Result<(), DomainError> {
-        sqlx::query("UPDATE client_keys SET last_used_at = $1 WHERE id = $2")
-            .bind(fmt_time(&OffsetDateTime::now_utc()))
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
     }
 
     /// Lock before reading so exchange, rotation, and revocation serialize on
@@ -558,97 +528,6 @@ impl DatabaseStore {
         revoke_key_in_transaction(&mut tx, workspace_id, id, OffsetDateTime::now_utc()).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
-    }
-
-    /// Trusted compatibility seam for legacy opaque sessions. Agent HTTP
-    /// exchange uses issue_dpop_session. Rechecks source under revoke/rotate's lock.
-    pub async fn create_session_from_client_key(
-        &self,
-        key_id: ClientKeyId,
-        request: &SessionIssueRequest,
-        issuer: &SessionIssuerPolicy,
-    ) -> Result<AgentSession, DomainError> {
-        let (mut tx, key) = self.lock_client_key(request.workspace_id, key_id).await?;
-        if key.revoked_at.is_some() {
-            return Err(DomainError::auth_required("invalid or revoked client key"));
-        }
-        let ceiling = key
-            .session_policy
-            .as_ref()
-            .ok_or_else(|| DomainError::auth_required("client key requires a session policy"))?;
-        ceiling.validate()?;
-        validate_session_audience(&request.audience)?;
-        validate_session_scopes(&request.scopes)?;
-        if request.audience != issuer.audience() || request.audience != ceiling.audience {
-            return Err(DomainError::capability_denied(
-                "session audience is not allowed",
-            ));
-        }
-        if request
-            .scopes
-            .iter()
-            .any(|scope| !ceiling.scopes.contains(scope))
-        {
-            return Err(DomainError::capability_denied(
-                "session scopes exceed the client key ceiling",
-            ));
-        }
-        let max_ttl = ceiling
-            .max_session_ttl_minutes
-            .min(issuer.max_ttl_minutes());
-        let ttl = request.ttl_minutes.unwrap_or(i64::from(max_ttl.min(30)));
-        if ttl < 1 || ttl > i64::from(max_ttl) {
-            return Err(DomainError::validation(
-                "session TTL exceeds its allowed range",
-            ));
-        }
-        if key.agent_id.is_some_and(|id| id != request.agent_id) {
-            return Err(DomainError::capability_denied(
-                "client key is bound to a different agent",
-            ));
-        }
-        let agent: Option<String> =
-            sqlx::query_scalar("SELECT id FROM agents WHERE id = $1 AND workspace_id = $2")
-                .bind(request.agent_id.to_string())
-                .bind(request.workspace_id.to_string())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        if agent.is_none() {
-            return Err(DomainError::capability_denied(
-                "agent does not belong to this workspace",
-            ));
-        }
-        // Time is assigned only after the database lock and all authorization
-        // checks, so waiting for another process never consumes a caller's TTL.
-        let now = OffsetDateTime::now_utc();
-        let session = AgentSession {
-            id: request.id,
-            agent_id: request.agent_id,
-            workspace_id: request.workspace_id,
-            run_id: request.run_id.clone(),
-            token_hash: request.token_hash.clone(),
-            audience: request.audience.clone(),
-            scopes: request.scopes.clone(),
-            status: SessionStatus::Active,
-            created_at: now,
-            expires_at: now + time::Duration::minutes(ttl),
-            revoked_at: None,
-        };
-        sqlx::query("INSERT INTO agent_sessions (id, agent_id, workspace_id, run_id, token_hash, status, expires_at, created_at, client_key_id, audience, scopes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
-            .bind(session.id.to_string()).bind(session.agent_id.to_string()).bind(session.workspace_id.to_string())
-            .bind(&session.run_id).bind(&session.token_hash).bind(session.status.as_str())
-            .bind(fmt_time(&session.expires_at)).bind(fmt_time(&session.created_at)).bind(key_id.to_string())
-            .bind(&session.audience).bind(serde_json::to_string(&session.scopes).map_err(|_| DomainError::internal())?)
-            .execute(&mut *tx).await.map_err(db_err)?;
-        sqlx::query("UPDATE client_keys SET last_used_at = $1 WHERE id = $2")
-            .bind(fmt_time(&now))
-            .bind(key_id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(session)
     }
 
     // ------------------------------------------------------------------
@@ -806,829 +685,6 @@ impl DatabaseStore {
     }
 
     // ------------------------------------------------------------------
-    // SSH targets & ACR credentials
-    // ------------------------------------------------------------------
-
-    pub async fn create_ssh_target(&self, t: &SshTarget) -> Result<(), DomainError> {
-        self.create_ssh_target_state(t, false, None).await
-    }
-
-    pub async fn create_ssh_draft(&self, t: &SshTarget) -> Result<(), DomainError> {
-        self.create_ssh_target_state(t, true, None).await
-    }
-
-    pub async fn create_owned_ssh_draft(
-        &self,
-        target: &SshTarget,
-        user: veilway_domain::UserId,
-    ) -> Result<(), DomainError> {
-        self.create_ssh_target_state(target, true, Some(user)).await
-    }
-    async fn create_ssh_target_state(
-        &self,
-        t: &SshTarget,
-        managed: bool,
-        creator: Option<veilway_domain::UserId>,
-    ) -> Result<(), DomainError> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        if let Some(user) = creator {
-            crate::agent_identity::lock_guard(&mut tx).await?;
-            let role =
-                crate::workspace_members::member_role_tx(&mut tx, t.workspace_id, user).await?;
-            if !role.can_edit() {
-                return Err(DomainError::capability_denied(
-                    "Editing permission is required",
-                ));
-            }
-        }
-        if !crate::capability_quota::lock_workspace(&mut tx, t.workspace_id).await? {
-            return Err(DomainError::not_found("Workspace is unavailable"));
-        }
-        validate_local_references(
-            &mut tx,
-            t.workspace_id,
-            &serde_json::to_value(t).map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO ssh_targets (id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-        )
-        .bind(t.id.to_string())
-        .bind(t.workspace_id.to_string())
-        .bind(&t.name)
-        .bind(&t.host)
-        .bind(t.port as i64)
-        .bind(&t.user)
-        .bind(&t.credential_ref)
-        .bind(serde_json::to_string(&t.image_repo_allowlist).unwrap_or_default())
-        .bind(fmt_time(&t.created_at))
-        .bind(&t.host_key_sha256)
-        .bind(serde_json::to_string(&t.connection_route).map_err(|_| DomainError::internal())?)
-        .bind(t.authentication.as_str())
-        .bind(&t.description)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if managed || t.host_key_sha256.is_empty() {
-            let mut state = crate::ssh_console::SshConsoleState::initial(t);
-            state.phase = "draft".into();
-            crate::ssh_console::save_state(&mut tx, t, &state).await?;
-        }
-        let console = crate::ssh_console::load_state(&mut tx, t).await?;
-        let connection_state = match console.phase.as_str() {
-            "ready" => veilway_domain::ApplicationConnectionState::Connected {
-                checked_config_version: 1,
-                checked_at: console
-                    .checked_at
-                    .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
-                    .unwrap_or_else(OffsetDateTime::now_utc),
-                latency_ms: console.latency_ms,
-                message: Some("SSH connection check passed".into()),
-            },
-            "draft" => veilway_domain::ApplicationConnectionState::Draft,
-            _ => veilway_domain::ApplicationConnectionState::Migrated {
-                migrated_at: OffsetDateTime::now_utc(),
-                message: Some("migrated legacy SSH application".into()),
-            },
-        };
-        crate::applications::project_legacy_application_tx(
-            &mut tx,
-            "ssh",
-            t.id,
-            t.workspace_id,
-            &t.name,
-            serde_json::json!({
-                "host": t.host,
-                "port": t.port,
-                "user": t.user,
-                "authentication": t.authentication.as_str(),
-                "host_key_sha256": t.host_key_sha256,
-                "connection_route": serde_json::to_value(&t.connection_route).unwrap_or(serde_json::Value::Null),
-                "image_repo_allowlist": t.image_repo_allowlist,
-                "description": t.description,
-            }),
-            &t.credential_ref,
-            &t.host,
-            t.port,
-            connection_state,
-            creator,
-            t.created_at,
-        )
-        .await?;
-        if let Some(user) = creator {
-            sqlx::query("INSERT INTO workspace_resource_creators(workspace_id,resource_id,user_id) VALUES($1,$2,$3)").bind(t.workspace_id.to_string()).bind(t.id.to_string()).bind(user.to_string()).execute(&mut *tx).await.map_err(db_err)?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn delete_ssh_target(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<(), DomainError> {
-        let mut tx = self.begin_credential_change(workspace_id).await?;
-        let target_id: Option<String> =
-            sqlx::query_scalar("SELECT id FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
-                .bind(workspace_id.to_string())
-                .bind(name)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        sqlx::query("DELETE FROM ssh_application_policies WHERE workspace_id = $1 AND target_id IN (SELECT id FROM ssh_targets WHERE workspace_id = $1 AND name = $2)")
-            .bind(workspace_id.to_string()).bind(name).execute(&mut *tx).await.map_err(db_err)?;
-        let res = sqlx::query("DELETE FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
-            .bind(workspace_id.to_string())
-            .bind(name)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-
-        if res.rows_affected() == 0 {
-            return Err(DomainError::not_found("ssh target not found"));
-        }
-        if let Some(id) = target_id {
-            let id = id.parse().map_err(|_| DomainError::internal())?;
-            crate::applications::remove_legacy_application_tx(&mut tx, workspace_id, id).await?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn list_ssh_targets(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<SshTarget>, DomainError> {
-        let rows = sqlx::query(
-            "SELECT id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description
-             FROM ssh_targets WHERE workspace_id = $1 ORDER BY created_at",
-        )
-        .bind(workspace_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        rows.into_iter().map(row_to_ssh_target).collect()
-    }
-
-    pub async fn update_ssh_connection(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-        host_key_sha256: &str,
-        route: &veilway_domain::ConnectionRoute,
-        authentication: Option<veilway_domain::SshAuthentication>,
-        credential_ref: Option<&str>,
-    ) -> Result<(), DomainError> {
-        veilway_domain::validate_host_key_pin(host_key_sha256)?;
-        route.validate()?;
-        if let Some(reference) = credential_ref {
-            veilway_domain::validate_credential_reference(reference)?;
-        }
-        let mut tx = self.begin_credential_change(workspace_id).await?;
-        let row = sqlx::query("SELECT id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
-            .bind(workspace_id.to_string()).bind(name).fetch_optional(&mut *tx).await.map_err(db_err)?.ok_or_else(|| DomainError::not_found("SSH application not found"))?;
-        let old = row_to_ssh_target(row)?;
-        let mut updated = old.clone();
-        updated.host_key_sha256 = host_key_sha256.into();
-        updated.connection_route = route.clone();
-        if let Some(authentication) = authentication {
-            updated.authentication = authentication;
-        }
-        if let Some(reference) = credential_ref {
-            updated.credential_ref = reference.into();
-        }
-        crate::ssh_console::invalidate(&mut tx, &old, &updated).await?;
-        let references = serde_json::json!({"credential_ref": credential_ref, "route": route});
-        validate_local_references(&mut tx, workspace_id, &references).await?;
-        let result = sqlx::query(
-            "UPDATE ssh_targets SET host_key_sha256 = $1, connection_route = $2, authentication = COALESCE($3, authentication), credential_ref = COALESCE($4, credential_ref) WHERE workspace_id = $5 AND name = $6",
-        )
-        .bind(host_key_sha256)
-        .bind(serde_json::to_string(route).map_err(|_| DomainError::internal())?)
-        .bind(authentication.map(veilway_domain::SshAuthentication::as_str))
-        .bind(credential_ref)
-        .bind(workspace_id.to_string()).bind(name)
-        .execute(&mut *tx).await.map_err(db_err)?;
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("ssh target not found"));
-        }
-        let current = sqlx::query("SELECT id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
-            .bind(workspace_id.to_string())
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        if let Some(row) = current {
-            let target = row_to_ssh_target(row)?;
-            let state = crate::ssh_console::load_state(&mut tx, &target).await?;
-            crate::applications::sync_legacy_ssh_application_tx(&mut tx, &target, &state).await?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn update_ssh_target(
-        &self,
-        workspace_id: WorkspaceId,
-        current_name: &str,
-        target: &SshTarget,
-    ) -> Result<(), DomainError> {
-        self.update_ssh_target_checked(workspace_id, current_name, target, None)
-            .await
-    }
-
-    pub async fn update_ssh_target_checked(
-        &self,
-        workspace_id: WorkspaceId,
-        current_name: &str,
-        target: &SshTarget,
-        expected_version: Option<i64>,
-    ) -> Result<(), DomainError> {
-        self.update_ssh_target_state(workspace_id, current_name, target, expected_version, None)
-            .await
-    }
-
-    pub async fn update_user_ssh_target(
-        &self,
-        workspace_id: WorkspaceId,
-        current_name: &str,
-        target: &SshTarget,
-        expected_version: Option<i64>,
-        user: veilway_domain::UserId,
-    ) -> Result<SshTarget, DomainError> {
-        self.update_ssh_target_state(
-            workspace_id,
-            current_name,
-            target,
-            expected_version,
-            Some(user),
-        )
-        .await?;
-        self.get_ssh_target(workspace_id, &target.name)
-            .await?
-            .ok_or_else(|| DomainError::not_found("SSH application not found"))
-    }
-
-    async fn update_ssh_target_state(
-        &self,
-        workspace_id: WorkspaceId,
-        current_name: &str,
-        target: &SshTarget,
-        expected_version: Option<i64>,
-        user: Option<veilway_domain::UserId>,
-    ) -> Result<(), DomainError> {
-        let mut tx = self.begin_credential_change(workspace_id).await?;
-        Self::update_ssh_target_state_tx(
-            &mut tx,
-            workspace_id,
-            current_name,
-            target,
-            expected_version,
-            user,
-        )
-        .await?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    /// Apply a connection or metadata change inside an existing workspace-locked
-    /// transaction. Callers that also write related rows (for example a
-    /// connection-change approval) use this to keep the decision and the
-    /// applied configuration atomic.
-    pub(crate) async fn update_ssh_target_state_tx(
-        tx: &mut sqlx::Transaction<'_, Any>,
-        workspace_id: WorkspaceId,
-        current_name: &str,
-        target: &SshTarget,
-        expected_version: Option<i64>,
-        user: Option<veilway_domain::UserId>,
-    ) -> Result<(), DomainError> {
-        if !target.host_key_sha256.is_empty() {
-            veilway_domain::validate_host_key_pin(&target.host_key_sha256)?;
-        }
-        veilway_domain::NetworkEndpoint {
-            host: target.host.clone(),
-            port: target.port,
-        }
-        .validate()?;
-        target.connection_route.validate()?;
-        veilway_domain::validate_ssh_user(&target.user)?;
-        veilway_domain::validate_credential_reference(&target.credential_ref)?;
-        if target.host.is_empty()
-            || target.host.contains([' ', '/', '\t'])
-            || target.host.len() > 253
-        {
-            return Err(DomainError::validation("host must be a hostname or IP"));
-        }
-        let row = sqlx::query("SELECT id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description FROM ssh_targets WHERE workspace_id = $1 AND name = $2")
-            .bind(workspace_id.to_string()).bind(current_name).fetch_optional(&mut **tx).await.map_err(db_err)?.ok_or_else(|| DomainError::not_found("SSH application not found"))?;
-        let old = row_to_ssh_target(row)?;
-        if old.id != target.id {
-            return Err(DomainError::new(
-                ErrorCode::Conflict,
-                "SSH application changed; refresh before saving",
-            ));
-        }
-        if let Some(version) = expected_version
-            && crate::ssh_console::load_state(&mut *tx, &old)
-                .await?
-                .version
-                != version
-        {
-            return Err(DomainError::new(
-                ErrorCode::Conflict,
-                "SSH configuration changed; refresh before saving",
-            ));
-        }
-        if let Some(user) = user {
-            let role =
-                crate::workspace_members::member_role_tx(&mut *tx, workspace_id, user).await?;
-            if !role.can_edit() {
-                return Err(DomainError::capability_denied(
-                    "Editing permission is required",
-                ));
-            }
-        }
-        crate::ssh_console::invalidate(&mut *tx, &old, target).await?;
-        validate_local_references(
-            &mut *tx,
-            workspace_id,
-            &serde_json::to_value(target).map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        let result = sqlx::query(
-            "UPDATE ssh_targets SET \
-                name = $1, \
-                description = $2, \
-                host = $3, \
-                port = $4, \
-                \"user\" = $5, \
-                credential_ref = $6, \
-                authentication = $7, \
-                host_key_sha256 = $8, \
-                connection_route = $9, \
-                image_repo_allowlist = $10 \
-             WHERE workspace_id = $11 AND name = $12",
-        )
-        .bind(&target.name)
-        .bind(&target.description)
-        .bind(&target.host)
-        .bind(target.port as i64)
-        .bind(&target.user)
-        .bind(&target.credential_ref)
-        .bind(target.authentication.as_str())
-        .bind(&target.host_key_sha256)
-        .bind(serde_json::to_string(&target.connection_route).map_err(|_| DomainError::internal())?)
-        .bind(
-            serde_json::to_string(&target.image_repo_allowlist)
-                .map_err(|_| DomainError::internal())?,
-        )
-        .bind(workspace_id.to_string())
-        .bind(current_name)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
-
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("ssh target not found"));
-        }
-        let state = crate::ssh_console::load_state(tx, target).await?;
-        crate::applications::sync_legacy_ssh_application_tx(tx, target, &state).await?;
-        Ok(())
-    }
-
-    pub async fn get_ssh_target(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<Option<SshTarget>, DomainError> {
-        let row = sqlx::query(
-            "SELECT id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description
-             FROM ssh_targets WHERE workspace_id = $1 AND name = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.map(row_to_ssh_target).transpose()
-    }
-
-    pub async fn get_ssh_target_by_id(
-        &self,
-        workspace_id: WorkspaceId,
-        id: ConnectorId,
-    ) -> Result<Option<SshTarget>, DomainError> {
-        let row = sqlx::query(
-            "SELECT id, workspace_id, name, host, port, \"user\", credential_ref, image_repo_allowlist, created_at, host_key_sha256, connection_route, authentication, description
-             FROM ssh_targets WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(id.to_string())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.map(row_to_ssh_target).transpose()
-    }
-
-    // ------------------------------------------------------------------
-    // Redis targets
-    // ------------------------------------------------------------------
-
-    pub async fn create_redis_target(&self, t: &RedisTarget) -> Result<(), DomainError> {
-        t.validate()?;
-        let mut tx = self.begin_credential_change(t.workspace_id).await?;
-        validate_local_references(
-            &mut tx,
-            t.workspace_id,
-            &serde_json::to_value(t).map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO redis_targets (id, workspace_id, name, connection, credential_ref, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(t.id.to_string())
-        .bind(t.workspace_id.to_string())
-        .bind(&t.name)
-        .bind(serde_json::to_string(&t.connection).map_err(|_| DomainError::internal())?)
-        .bind(&t.credential_ref)
-        .bind(fmt_time(&t.created_at))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        crate::applications::project_legacy_application_tx(
-            &mut tx,
-            "redis",
-            t.id,
-            t.workspace_id,
-            &t.name,
-            serde_json::json!({
-                "host": t.connection.endpoint.host,
-                "port": t.connection.endpoint.port,
-                "key_prefix": t.connection.key_prefix,
-                "database": t.connection.database,
-                "tls": t.connection.tls,
-                "tls_ca_ref": t.connection.tls_ca_ref,
-                "tls_client_identity_ref": t.connection.tls_client_identity_ref,
-                "route": serde_json::to_value(&t.connection.route).unwrap_or(serde_json::Value::Null),
-            }),
-            &t.credential_ref,
-            &t.connection.endpoint.host,
-            t.connection.endpoint.port,
-            veilway_domain::ApplicationConnectionState::Migrated {
-                migrated_at: OffsetDateTime::now_utc(),
-                message: Some("created through the legacy Redis endpoint".into()),
-            },
-            None,
-            t.created_at,
-        )
-        .await?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn list_redis_targets(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<RedisTarget>, DomainError> {
-        let rows = sqlx::query(
-            "SELECT id, workspace_id, name, connection, credential_ref, created_at
-             FROM redis_targets WHERE workspace_id = $1 ORDER BY created_at",
-        )
-        .bind(workspace_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        rows.into_iter().map(row_to_redis_target).collect()
-    }
-
-    pub async fn delete_redis_target(
-        &self,
-        workspace_id: WorkspaceId,
-        id: ConnectorId,
-    ) -> Result<(), DomainError> {
-        let mut tx = self.begin_credential_change(workspace_id).await?;
-        let workspace = workspace_id.to_string();
-        let id = id.to_string();
-        sqlx::query(
-            "DELETE FROM redis_application_policies WHERE workspace_id = $1 AND target_id = $2",
-        )
-        .bind(&workspace)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-        sqlx::query(
-            "DELETE FROM workspace_resource_creators WHERE workspace_id = $1 AND resource_id = $2",
-        )
-        .bind(&workspace)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let res = sqlx::query("DELETE FROM redis_targets WHERE workspace_id = $1 AND id = $2")
-            .bind(&workspace)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        if res.rows_affected() == 0 {
-            return Err(DomainError::not_found("application not found"));
-        }
-        crate::applications::remove_legacy_application_tx(
-            &mut tx,
-            workspace_id,
-            id.parse().map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn get_redis_target(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<Option<RedisTarget>, DomainError> {
-        let row = sqlx::query(
-            "SELECT id, workspace_id, name, connection, credential_ref, created_at
-             FROM redis_targets WHERE workspace_id = $1 AND name = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.map(row_to_redis_target).transpose()
-    }
-
-    // ------------------------------------------------------------------
-    // MySQL targets
-    // ------------------------------------------------------------------
-
-    pub async fn create_mysql_target(&self, t: &MysqlTarget) -> Result<(), DomainError> {
-        t.validate()?;
-        let mut tx = self.begin_credential_change(t.workspace_id).await?;
-        validate_local_references(
-            &mut tx,
-            t.workspace_id,
-            &serde_json::to_value(t).map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO mysql_targets (id, workspace_id, name, connection, credential_ref, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(t.id.to_string())
-        .bind(t.workspace_id.to_string())
-        .bind(&t.name)
-        .bind(serde_json::to_string(&t.connection).map_err(|_| DomainError::internal())?)
-        .bind(&t.credential_ref)
-        .bind(fmt_time(&t.created_at))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        crate::applications::project_legacy_application_tx(
-            &mut tx,
-            "mysql",
-            t.id,
-            t.workspace_id,
-            &t.name,
-            serde_json::json!({
-                "host": t.connection.endpoint.host,
-                "port": t.connection.endpoint.port,
-                "database": t.connection.database,
-                "tls": t.connection.tls,
-                "tls_ca_ref": t.connection.tls_ca_ref,
-                "tls_client_identity_ref": t.connection.tls_client_identity_ref,
-                "route": serde_json::to_value(&t.connection.route).unwrap_or(serde_json::Value::Null),
-            }),
-            &t.credential_ref,
-            &t.connection.endpoint.host,
-            t.connection.endpoint.port,
-            veilway_domain::ApplicationConnectionState::Migrated {
-                migrated_at: OffsetDateTime::now_utc(),
-                message: Some("created through the legacy MySQL endpoint".into()),
-            },
-            None,
-            t.created_at,
-        )
-        .await?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn list_mysql_targets(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<MysqlTarget>, DomainError> {
-        let rows = sqlx::query(
-            "SELECT id, workspace_id, name, connection, credential_ref, created_at
-             FROM mysql_targets WHERE workspace_id = $1 ORDER BY created_at",
-        )
-        .bind(workspace_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        rows.into_iter().map(row_to_mysql_target).collect()
-    }
-
-    pub async fn delete_mysql_target(
-        &self,
-        workspace_id: WorkspaceId,
-        id: ConnectorId,
-    ) -> Result<(), DomainError> {
-        let mut tx = self.begin_credential_change(workspace_id).await?;
-        let workspace = workspace_id.to_string();
-        let id = id.to_string();
-        sqlx::query(
-            "DELETE FROM mysql_application_policies WHERE workspace_id = $1 AND target_id = $2",
-        )
-        .bind(&workspace)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-        sqlx::query(
-            "DELETE FROM workspace_resource_creators WHERE workspace_id = $1 AND resource_id = $2",
-        )
-        .bind(&workspace)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let res = sqlx::query("DELETE FROM mysql_targets WHERE workspace_id = $1 AND id = $2")
-            .bind(&workspace)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        if res.rows_affected() == 0 {
-            return Err(DomainError::not_found("application not found"));
-        }
-        crate::applications::remove_legacy_application_tx(
-            &mut tx,
-            workspace_id,
-            id.parse().map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn get_mysql_target(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<Option<MysqlTarget>, DomainError> {
-        let row = sqlx::query(
-            "SELECT id, workspace_id, name, connection, credential_ref, created_at
-             FROM mysql_targets WHERE workspace_id = $1 AND name = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.map(row_to_mysql_target).transpose()
-    }
-
-    pub async fn create_acr_credential(&self, c: &AcrCredential) -> Result<(), DomainError> {
-        let mut tx = self.begin_credential_change(c.workspace_id).await?;
-        validate_local_references(
-            &mut tx,
-            c.workspace_id,
-            &serde_json::to_value(c).map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO acr_credentials (id, workspace_id, name, registry, credential_ref, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(c.id.to_string())
-        .bind(c.workspace_id.to_string())
-        .bind(&c.name)
-        .bind(&c.registry)
-        .bind(&c.credential_ref)
-        .bind(fmt_time(&c.created_at))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn list_acr_credentials(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<AcrCredential>, DomainError> {
-        let rows = sqlx::query(
-            "SELECT id, workspace_id, name, registry, credential_ref, created_at
-             FROM acr_credentials WHERE workspace_id = $1 ORDER BY created_at",
-        )
-        .bind(workspace_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        rows.into_iter().map(row_to_acr_credential).collect()
-    }
-
-    pub async fn get_acr_credential(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<Option<AcrCredential>, DomainError> {
-        let row = sqlx::query(
-            "SELECT id, workspace_id, name, registry, credential_ref, created_at
-             FROM acr_credentials WHERE workspace_id = $1 AND name = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(name)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.map(row_to_acr_credential).transpose()
-    }
-
-    // ------------------------------------------------------------------
-    // Proxy rules
-    // ------------------------------------------------------------------
-
-    pub async fn create_proxy_rule(&self, rule: &ProxyRule) -> Result<(), DomainError> {
-        let mut tx = self.begin_credential_change(rule.workspace_id).await?;
-        validate_local_references(
-            &mut tx,
-            rule.workspace_id,
-            &serde_json::to_value(rule).map_err(|_| DomainError::internal())?,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO proxy_rules (id, workspace_id, slug, upstream_base_url, allowed_methods,
-                                      allowed_path_prefix, allowed_headers, credential_ref,
-                                      injection_mode, injection_name, timeout_ms, max_response_bytes, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-        )
-        .bind(rule.id.to_string())
-        .bind(rule.workspace_id.to_string())
-        .bind(&rule.slug)
-        .bind(&rule.upstream_base_url)
-        .bind(serde_json::to_string(&rule.allowed_methods).unwrap_or_default())
-        .bind(&rule.allowed_path_prefix)
-        .bind(serde_json::to_string(&rule.allowed_headers).unwrap_or_default())
-        .bind(&rule.credential_ref)
-        .bind(rule.injection_mode.as_str())
-        .bind(&rule.injection_name)
-        .bind(rule.timeout_ms as i64)
-        .bind(rule.max_response_bytes as i64)
-        .bind(fmt_time(&rule.created_at))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-        Ok(())
-    }
-
-    pub async fn list_proxy_rules(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<ProxyRule>, DomainError> {
-        let rows = sqlx::query(
-            "SELECT id, workspace_id, slug, upstream_base_url, allowed_methods, allowed_path_prefix,
-                    allowed_headers, credential_ref, injection_mode, injection_name, timeout_ms,
-                    max_response_bytes, created_at
-             FROM proxy_rules WHERE workspace_id = $1 ORDER BY created_at",
-        )
-        .bind(workspace_id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        rows.into_iter().map(row_to_proxy_rule).collect()
-    }
-
-    pub async fn get_proxy_rule(
-        &self,
-        workspace_id: WorkspaceId,
-        slug: &str,
-    ) -> Result<Option<ProxyRule>, DomainError> {
-        let row = sqlx::query(
-            "SELECT id, workspace_id, slug, upstream_base_url, allowed_methods, allowed_path_prefix,
-                    allowed_headers, credential_ref, injection_mode, injection_name, timeout_ms,
-                    max_response_bytes, created_at
-             FROM proxy_rules WHERE workspace_id = $1 AND slug = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(slug)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.map(row_to_proxy_rule).transpose()
-    }
-
-    // ------------------------------------------------------------------
     // Capabilities
     // ------------------------------------------------------------------
 
@@ -1636,11 +692,6 @@ impl DatabaseStore {
         if cap.revoked_at.is_some() {
             return Err(DomainError::validation(
                 "new capability must not be revoked",
-            ));
-        }
-        if cap.rate_limit_per_minute == Some(0) {
-            return Err(DomainError::validation(
-                "capability quota must be greater than zero",
             ));
         }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -1662,16 +713,14 @@ impl DatabaseStore {
             }
         }
         sqlx::query(
-            "INSERT INTO capabilities (id, workspace_id, agent_id, tool_patterns, resource_constraints, rate_limit_per_minute, approval_required, expires_at, created_at, revoked_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
+            "INSERT INTO capabilities (id, workspace_id, agent_id, tool_patterns, resource_constraints, expires_at, created_at, revoked_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)",
         )
         .bind(cap.id.to_string())
         .bind(cap.workspace_id.to_string())
         .bind(cap.agent_id.map(|a| a.to_string()))
         .bind(serde_json::to_string(&cap.tool_patterns).map_err(|_| DomainError::internal())?)
         .bind(serde_json::to_string(&cap.resource_constraints).map_err(|_| DomainError::internal())?)
-        .bind(cap.rate_limit_per_minute.map(i64::from))
-        .bind(serde_json::to_string(&cap.approval_required).map_err(|_| DomainError::internal())?)
         .bind(fmt_time(&cap.expires_at))
         .bind(fmt_time(&cap.created_at))
         .execute(&mut *tx)
@@ -1686,7 +735,7 @@ impl DatabaseStore {
         workspace_id: WorkspaceId,
     ) -> Result<Vec<Capability>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, workspace_id, agent_id, tool_patterns, resource_constraints, rate_limit_per_minute, approval_required, expires_at, created_at, revoked_at
+            "SELECT id, workspace_id, agent_id, tool_patterns, resource_constraints, expires_at, created_at, revoked_at
              FROM capabilities WHERE workspace_id = $1 ORDER BY created_at, id",
         )
         .bind(workspace_id.to_string())
@@ -2357,55 +1406,6 @@ impl DatabaseStore {
         }))
     }
 
-    pub async fn reveal_credential(
-        &self,
-        workspace_id: WorkspaceId,
-        id: CredentialId,
-    ) -> Result<Option<(Credential, CredentialData)>, DomainError> {
-        let row = sqlx::query(
-            "SELECT id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at, enabled
-             FROM credentials
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(id.to_string())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        let Some(r) = row else {
-            return Ok(None);
-        };
-
-        let kind_str: String = r.try_get(3).map_err(db_err)?;
-        let kind = parse_credential_kind(&kind_str)?;
-        let payload_b64: String = r.try_get(4).map_err(db_err)?;
-        let nonce_b64: String = r.try_get(5).map_err(db_err)?;
-        let created_by: String = r.try_get(7).map_err(db_err)?;
-
-        let (data, _) = decrypt_credential_envelope(
-            self.keyring()?,
-            workspace_id,
-            id,
-            &payload_b64,
-            &nonce_b64,
-        )?;
-
-        let cred = Credential {
-            id,
-            workspace_id,
-            name: r.try_get(2).map_err(db_err)?,
-            kind,
-            enabled: r.try_get::<i64, _>(10).map_err(db_err)? != 0,
-            description: r.try_get(6).map_err(db_err)?,
-            created_by,
-            created_at: parse_time(&r.try_get::<String, _>(8).map_err(db_err)?),
-            updated_at: parse_time(&r.try_get::<String, _>(9).map_err(db_err)?),
-        };
-
-        Ok(Some((cred, data)))
-    }
-
     pub async fn update_credential(
         &self,
         cred: &Credential,
@@ -2777,24 +1777,6 @@ impl DatabaseStore {
 }
 
 #[async_trait]
-impl veilway_policy::CredentialVaultStore for DatabaseStore {
-    async fn list_credentials(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> Result<Vec<CredentialSummary>, DomainError> {
-        self.list_credentials(workspace_id).await
-    }
-
-    async fn create_credential(
-        &self,
-        cred: &Credential,
-        data: &CredentialData,
-    ) -> Result<(), DomainError> {
-        self.create_credential(cred, data).await
-    }
-}
-
-#[async_trait]
 impl veilway_credential::VaultCredentialResolver for DatabaseStore {
     async fn resolve_vault_credential(
         &self,
@@ -2841,34 +1823,6 @@ impl veilway_policy::ToolContractRegistry for DatabaseStore {
 
     async fn get_contract_by_name(&self, name: &str) -> Result<Option<ToolContract>, DomainError> {
         self.get_tool_contract(name).await
-    }
-}
-
-/// Fulfil the deploy-configuration lookup used by the MCP executor.
-#[async_trait]
-impl veilway_policy::DeployStore for DatabaseStore {
-    async fn ssh_target(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<Option<SshTarget>, DomainError> {
-        let target = self.get_ssh_target(workspace_id, name).await?;
-        if let Some(target) = &target
-            && self.ssh_console_state(target).await?.blocks_access()
-        {
-            return Err(DomainError::capability_denied(
-                "SSH application requires a connection check",
-            ));
-        }
-        Ok(target)
-    }
-
-    async fn acr_credential(
-        &self,
-        workspace_id: WorkspaceId,
-        name: &str,
-    ) -> Result<Option<AcrCredential>, DomainError> {
-        self.get_acr_credential(workspace_id, name).await
     }
 }
 
@@ -2959,79 +1913,7 @@ fn credential_db_err(error: sqlx::Error) -> DomainError {
     }
 }
 
-// Only the reference fields of server-side configuration participate, never arbitrary
-// names/descriptions. Nested proxy/jump/TLS references are equally protected.
-fn local_references(value: &serde_json::Value, output: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(object) => {
-            for (key, value) in object {
-                if matches!(
-                    key.as_str(),
-                    "credential_ref" | "tls_ca_ref" | "tls_client_identity_ref"
-                ) {
-                    if let Some(reference) = value.as_str().filter(|r| r.starts_with("cred_")) {
-                        output.push(reference.to_owned());
-                    }
-                } else if key == "credential_refs" {
-                    if let Some(refs) = value.as_object() {
-                        output.extend(
-                            refs.values()
-                                .filter_map(|v| v.as_str())
-                                .filter(|r| r.starts_with("cred_"))
-                                .map(str::to_owned),
-                        );
-                    }
-                } else {
-                    local_references(value, output);
-                }
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                local_references(value, output);
-            }
-        }
-        _ => {}
-    }
-}
-
-async fn validate_local_references(
-    tx: &mut sqlx::Transaction<'_, Any>,
-    workspace_id: WorkspaceId,
-    value: &serde_json::Value,
-) -> Result<(), DomainError> {
-    let mut references = Vec::new();
-    local_references(value, &mut references);
-    for reference in references {
-        let id: CredentialId = reference
-            .strip_prefix("cred_")
-            .unwrap_or_default()
-            .parse()
-            .map_err(|_| DomainError::validation("invalid local credential reference"))?;
-        let exists: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM credentials WHERE workspace_id = $1 AND id = $2 AND bound_application_id IS NULL",
-        )
-        .bind(workspace_id.to_string())
-        .bind(id.to_string())
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(credential_db_err)?;
-        if exists != 1 {
-            return Err(DomainError::not_found(
-                "credential not found in this workspace",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Every server-side reference to one credential, grouped by the application
-/// that depends on it. Application bindings and legacy compatibility rows are
-/// merged by application id, so one application is counted once even while its
-/// native target projection and its generic binding both still exist.
-///
-/// Non-application references (deployment credentials and proxy rules) are counted separately: they keep the credential in use even
-/// though they cannot be presented as application names.
+/// Every application binding that references one credential in this workspace.
 pub(crate) async fn credential_usage_tx(
     tx: &mut sqlx::Transaction<'_, Any>,
     workspace_id: WorkspaceId,
@@ -3039,11 +1921,8 @@ pub(crate) async fn credential_usage_tx(
 ) -> Result<CredentialUsage, DomainError> {
     let wanted = format!("cred_{id}");
     let raw = id.to_string();
-    let matches = |refs: &[String]| refs.iter().any(|r| r == &wanted || r == &raw);
     let mut applications: BTreeMap<String, CredentialUsageApplication> = BTreeMap::new();
 
-    // Application bindings are authoritative for configured
-    // applications and are also the projection of legacy applications.
     for row in sqlx::query(
         "SELECT DISTINCT a.id, a.name, a.type_id
          FROM application_credential_bindings b
@@ -3069,87 +1948,6 @@ pub(crate) async fn credential_usage_tx(
         );
     }
 
-    // Legacy targets still drive the native entry points. They may reference
-    // nested TLS/jump credentials that the generic projection does not carry,
-    // so every reference field is inspected, not only the primary one.
-    for (table, kind, name_column, json_column) in [
-        ("ssh_targets", "ssh", "name", Some("connection_route")),
-        ("redis_targets", "redis", "name", Some("connection")),
-        ("mysql_targets", "mysql", "name", Some("connection")),
-        ("acr_credentials", "deploy", "name", None),
-        ("proxy_rules", "proxy", "slug", None),
-    ] {
-        let query = format!(
-            "SELECT id, {name_column}, credential_ref{} FROM {table} WHERE workspace_id = $1",
-            json_column.map(|c| format!(", {c}")).unwrap_or_default()
-        );
-        for row in sqlx::query(&query)
-            .bind(workspace_id.to_string())
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(credential_db_err)?
-        {
-            let row_id: String = row.try_get(0).map_err(db_err)?;
-            let name: String = row.try_get(1).map_err(db_err)?;
-            let mut refs = vec![row.try_get::<String, _>(2).map_err(db_err)?];
-            if json_column.is_some() {
-                let value: serde_json::Value =
-                    serde_json::from_str(&row.try_get::<String, _>(3).map_err(db_err)?)
-                        .map_err(|_| DomainError::internal())?;
-                local_references(&value, &mut refs);
-            }
-            if !matches(&refs) {
-                continue;
-            }
-            if applications.contains_key(&row_id) {
-                continue;
-            }
-            // Deploy credentials and proxy rules are not applications; they are
-            // counted as opaque references below.
-            if json_column.is_none() {
-                continue;
-            }
-            let projected = sqlx::query(
-                "SELECT name, type_id FROM applications WHERE workspace_id = $1 AND id = $2",
-            )
-            .bind(workspace_id.to_string())
-            .bind(&row_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(credential_db_err)?;
-            let (name, type_id) = match projected {
-                Some(app) => (
-                    app.try_get::<String, _>(0).map_err(db_err)?,
-                    app.try_get::<String, _>(1).map_err(db_err)?,
-                ),
-                None => (name, kind.to_string()),
-            };
-            applications.insert(
-                row_id.clone(),
-                CredentialUsageApplication {
-                    id: row_id.parse().map_err(|_| DomainError::internal())?,
-                    name,
-                    type_id,
-                    shared_spaces: Vec::new(),
-                },
-            );
-        }
-    }
-
-    let mut other_reference_count = 0usize;
-    for table in ["acr_credentials", "proxy_rules"] {
-        let query = format!(
-            "SELECT COUNT(*) FROM {table} WHERE workspace_id = $1 AND credential_ref IN ($2, $3)"
-        );
-        let count: i64 = sqlx::query_scalar(&query)
-            .bind(workspace_id.to_string())
-            .bind(&wanted)
-            .bind(&raw)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(credential_db_err)?;
-        other_reference_count += count.max(0) as usize;
-    }
     let mut applications: Vec<_> = applications.into_values().collect();
     applications.sort_by(|a, b| {
         a.name
@@ -3168,10 +1966,10 @@ pub(crate) async fn credential_usage_tx(
         .await
         .map_err(credential_db_err)?;
     }
-    let total_references = applications.len() + other_reference_count;
+    let total_references = applications.len();
     Ok(CredentialUsage {
         applications,
-        other_reference_count,
+        other_reference_count: 0,
         total_references,
     })
 }
@@ -3230,17 +2028,6 @@ pub(crate) fn row_to_capability(r: sqlx::any::AnyRow) -> Result<Capability, Doma
     let tool_patterns: Vec<String> = serde_json::from_str(&text(3)?).map_err(|_| invalid())?;
     let resource_constraints: BTreeMap<String, Vec<String>> =
         serde_json::from_str(&text(4)?).map_err(|_| invalid())?;
-    let approval_required: Vec<String> = serde_json::from_str(&text(6)?).map_err(|_| invalid())?;
-    let rate_limit_per_minute = r
-        .try_get::<Option<i64>, _>(5)
-        .map_err(|_| invalid())?
-        .map(|value| {
-            u32::try_from(value)
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(invalid)
-        })
-        .transpose()?;
     Ok(Capability {
         id: text(0)?.parse().map_err(|_| invalid())?,
         workspace_id: text(1)?.parse().map_err(|_| invalid())?,
@@ -3251,88 +2038,13 @@ pub(crate) fn row_to_capability(r: sqlx::any::AnyRow) -> Result<Capability, Doma
             .transpose()?,
         tool_patterns,
         resource_constraints,
-        rate_limit_per_minute,
-        approval_required,
-        expires_at: timestamp(&text(7)?)?,
-        created_at: timestamp(&text(8)?)?,
+        expires_at: timestamp(&text(5)?)?,
+        created_at: timestamp(&text(6)?)?,
         revoked_at: r
-            .try_get::<Option<String>, _>(9)
+            .try_get::<Option<String>, _>(7)
             .map_err(|_| invalid())?
             .map(|value| timestamp(&value))
             .transpose()?,
-    })
-}
-
-pub(crate) fn row_to_ssh_target(r: sqlx::any::AnyRow) -> Result<SshTarget, DomainError> {
-    Ok(SshTarget {
-        id: parse_id(&r.get::<String, _>(0)),
-        workspace_id: parse_id(&r.get::<String, _>(1)),
-        name: r.get(2),
-        host: r.get(3),
-        port: r.get::<i64, _>(4) as u16,
-        user: r.get(5),
-        credential_ref: r.get(6),
-        image_repo_allowlist: serde_json::from_str(&r.get::<String, _>(7)).unwrap_or_default(),
-        created_at: parse_time(&r.get::<String, _>(8)),
-        host_key_sha256: r.get(9),
-        connection_route: serde_json::from_str(&r.get::<String, _>(10))
-            .map_err(|_| DomainError::validation("stored SSH connection route is invalid"))?,
-        authentication: r.get::<String, _>(11).parse()?,
-        description: r.try_get::<Option<String>, _>(12).unwrap_or_default(),
-    })
-}
-
-fn row_to_acr_credential(r: sqlx::any::AnyRow) -> Result<AcrCredential, DomainError> {
-    Ok(AcrCredential {
-        id: parse_id(&r.get::<String, _>(0)),
-        workspace_id: parse_id(&r.get::<String, _>(1)),
-        name: r.get(2),
-        registry: r.get(3),
-        credential_ref: r.get(4),
-        created_at: parse_time(&r.get::<String, _>(5)),
-    })
-}
-
-fn row_to_redis_target(r: sqlx::any::AnyRow) -> Result<RedisTarget, DomainError> {
-    Ok(RedisTarget {
-        id: parse_id(&r.get::<String, _>(0)),
-        workspace_id: parse_id(&r.get::<String, _>(1)),
-        name: r.get(2),
-        connection: serde_json::from_str(&r.get::<String, _>(3))
-            .map_err(|_| DomainError::validation("stored Redis connection is invalid"))?,
-        credential_ref: r.get(4),
-        created_at: parse_time(&r.get::<String, _>(5)),
-    })
-}
-
-fn row_to_mysql_target(r: sqlx::any::AnyRow) -> Result<MysqlTarget, DomainError> {
-    Ok(MysqlTarget {
-        id: parse_id(&r.get::<String, _>(0)),
-        workspace_id: parse_id(&r.get::<String, _>(1)),
-        name: r.get(2),
-        connection: serde_json::from_str(&r.get::<String, _>(3))
-            .map_err(|_| DomainError::validation("stored MySQL connection is invalid"))?,
-        credential_ref: r.get(4),
-        created_at: parse_time(&r.get::<String, _>(5)),
-    })
-}
-
-fn row_to_proxy_rule(r: sqlx::any::AnyRow) -> Result<ProxyRule, DomainError> {
-    Ok(ProxyRule {
-        id: parse_id(&r.get::<String, _>(0)),
-        workspace_id: parse_id(&r.get::<String, _>(1)),
-        slug: r.get(2),
-        upstream_base_url: r.get(3),
-        allowed_methods: serde_json::from_str(&r.get::<String, _>(4)).unwrap_or_default(),
-        allowed_path_prefix: r.get(5),
-        allowed_headers: serde_json::from_str(&r.get::<String, _>(6)).unwrap_or_default(),
-        credential_ref: r.get(7),
-        injection_mode: InjectionMode::parse(&r.get::<String, _>(8))
-            .unwrap_or(InjectionMode::Bearer),
-        injection_name: r.get(9),
-        timeout_ms: r.get::<i64, _>(10) as u32,
-        max_response_bytes: r.get::<i64, _>(11) as u32,
-        created_at: parse_time(&r.get::<String, _>(12)),
     })
 }
 
@@ -3528,10 +2240,8 @@ mod tests {
             id: CapabilityId::new(),
             workspace_id: ws.id,
             agent_id: None,
-            tool_patterns: vec!["customer.summary.read".into()],
+            tool_patterns: vec!["applications.describe".into()],
             resource_constraints: constraints,
-            rate_limit_per_minute: Some(60),
-            approval_required: vec![],
             expires_at: OffsetDateTime::now_utc() + time::Duration::hours(1),
             created_at: OffsetDateTime::now_utc(),
         };

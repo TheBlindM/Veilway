@@ -1,7 +1,10 @@
 //! Fixed Agent audience and issuance limits are validated before persistence.
+#[path = "../../veilway-transport/tests/support/agent_identity.rs"]
+mod agent_identity;
 #[path = "support/agent_startup.rs"]
 mod agent_startup;
-use std::{process::Stdio, time::Duration};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const AUDIENCE: &str = "https://gateway.test";
@@ -150,10 +153,87 @@ async fn agent_session_ttl_configuration_is_a_strict_bounded_integer() {
     }
 }
 
+async fn raw_http(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, String) {
+    let mut conn = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: another-audience.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    conn.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        conn.write_all(body).await.unwrap();
+    }
+    let mut resp = String::new();
+    conn.read_to_string(&mut resp).await.unwrap();
+    let (head, resp_body) = resp.split_once("\r\n\r\n").expect("HTTP response split");
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let parsed_headers = lines
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        })
+        .collect();
+    (status, parsed_headers, resp_body.to_owned())
+}
+
+async fn dpop_post(
+    address: SocketAddr,
+    path: &str,
+    body: &Value,
+    credential: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Value) {
+    let payload = body.to_string();
+    let mut nonce: Option<String> = None;
+    for _ in 0..2 {
+        let proof = agent_identity::proof(
+            "POST",
+            &format!("https://another-audience.test{path}"),
+            credential,
+            nonce.as_deref(),
+        );
+        let auth_header = credential.map(|c| format!("DPoP {c}"));
+        let mut headers: Vec<(&str, &str)> = vec![("DPoP", proof.as_str())];
+        if let Some(auth) = &auth_header {
+            headers.push(("Authorization", auth.as_str()));
+        }
+        headers.extend_from_slice(extra_headers);
+        let (status, resp_headers, resp_body) =
+            raw_http(address, "POST", path, &headers, payload.as_bytes()).await;
+        nonce = resp_headers
+            .iter()
+            .find_map(|(k, v)| (k == "dpop-nonce").then(|| v.clone()));
+        if nonce.is_none() {
+            return (
+                status,
+                serde_json::from_str(&resp_body).unwrap_or(Value::Null),
+            );
+        }
+    }
+    panic!("DPoP request exceeded nonce challenge limit");
+}
+
 #[tokio::test]
 async fn configured_audience_is_preserved_exactly_and_ttl_defaults_to_thirty_minutes() {
     const CONFIGURED: &str = "https://Gateway.TEST:443/agent/";
-    for (ttl, expected_ttl) in [(None, 30), (Some("1"), 1), (Some("60"), 60)] {
+    for (ttl, expected_ttl) in [(None, 30u32), (Some("1"), 1u32), (Some("60"), 60u32)] {
         let directory = tempfile::tempdir().unwrap();
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
@@ -163,6 +243,10 @@ async fn configured_audience_is_preserved_exactly_and_ttl_defaults_to_thirty_min
             .env_clear()
             .envs(agent_startup::env())
             .env("VEILWAY_PUBLIC_ORIGIN", "https://another-audience.test")
+            .env(
+                "VEILWAY_AGENT_PUBLIC_BASE_URL",
+                "https://another-audience.test",
+            )
             .env("VEILWAY_AGENT_AUDIENCE", CONFIGURED)
             .env("VEILWAY_LISTEN_ADDR", address.to_string())
             .env(
@@ -177,65 +261,143 @@ async fn configured_audience_is_preserved_exactly_and_ttl_defaults_to_thirty_min
             command.env("VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES", ttl);
         }
         let mut child = command.spawn().unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut setup_conn = loop {
-                assert!(child.try_wait().unwrap().is_none(), "server exited before listening");
-                if let Ok(connection) = tokio::net::TcpStream::connect(address).await {
-                    break connection;
+        let token_grant = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "server exited before listening"
+                );
+                if tokio::net::TcpStream::connect(address).await.is_ok() {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
-            };
+            }
             let setup_body = br#"{"username":"owner","display_name":"Owner","password":"Public-fixture-password-42"}"#;
-            setup_conn
-                .write_all(
-                    format!(
-                        "POST /api/v1/auth/setup HTTP/1.1\r\nHost: another-audience.test\r\nOrigin: https://another-audience.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        setup_body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            setup_conn.write_all(setup_body).await.unwrap();
-            let mut setup_response = String::new();
-            setup_conn.read_to_string(&mut setup_response).await.unwrap();
-            assert!(setup_response.starts_with("HTTP/1.1 201"), "{setup_response}");
-            let cookie = setup_response
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("set-cookie")
-                        .then(|| value.trim().split(';').next().unwrap().to_string())
+            let (status, setup_headers, setup_json) = raw_http(
+                address,
+                "POST",
+                "/api/v1/auth/setup",
+                &[("Origin", "https://another-audience.test")],
+                setup_body,
+            )
+            .await;
+            assert_eq!(status, 201, "{setup_json}");
+            let setup_val: Value = serde_json::from_str(&setup_json).unwrap();
+            let user_id = setup_val["user"]["id"].as_str().unwrap().to_owned();
+            let cookie = setup_headers
+                .iter()
+                .find_map(|(name, value)| {
+                    (name == "set-cookie")
+                        .then(|| value.split(';').next().unwrap().to_string())
                 })
                 .expect("setup must set local admin session cookie");
+            let (_, _, sess_json) = raw_http(
+                address,
+                "GET",
+                "/api/v1/auth/session",
+                &[("Cookie", &cookie)],
+                b"",
+            )
+            .await;
+            let sess_val: Value = serde_json::from_str(&sess_json).unwrap();
+            let csrf = sess_val["csrf_token"].as_str().unwrap().to_owned();
 
-            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
-            // Host and Forwarded are untrusted transport metadata, not the
-            // fixed resource identifier configured above.
-            connection
-                .write_all(
-                    format!(
-                        "GET /api/v1/session-policy HTTP/1.1\r\nHost: another-audience.test\r\nForwarded: host=forwarded-audience.test;proto=http\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
-                    )
+            // Retired /api/v1/session-policy route is unmounted.
+            let (retired_status, _, _) = raw_http(
+                address,
+                "GET",
+                "/api/v1/session-policy",
+                &[("Cookie", &cookie)],
+                b"",
+            )
+            .await;
+            assert_eq!(retired_status, 404);
+
+            // Enroll a device installation and verify token issuance preserves CONFIGURED audience and bounded TTL.
+            let (status, enroll_req) = dpop_post(
+                address,
+                "/api/v1/device-enrollments",
+                &json!({
+                    "user_id": user_id,
+                    "device_name": "Startup Policy Device",
+                    "client_name": "codex",
+                    "registration_id": uuid::Uuid::new_v4().to_string(),
+                    "public_key_jwk": agent_identity::public_jwk()
+                }),
+                None,
+                &[],
+            )
+            .await;
+            assert_eq!(status, 201, "{enroll_req}");
+
+            let admin_headers = [
+                ("Cookie", cookie.as_str()),
+                ("Origin", "https://another-audience.test"),
+                ("X-CSRF-Token", csrf.as_str()),
+            ];
+            let (status, _, lookup_body) = raw_http(
+                address,
+                "POST",
+                "/api/v1/device-enrollments/lookup",
+                &admin_headers,
+                json!({"user_code": enroll_req["user_code"]})
+                    .to_string()
                     .as_bytes(),
-                )
-                .await
-                .unwrap();
-            let mut response = String::new();
-            connection.read_to_string(&mut response).await.unwrap();
-            response
-        }).await;
+            )
+            .await;
+            assert_eq!(status, 200, "{lookup_body}");
+            let preview: Value = serde_json::from_str(&lookup_body).unwrap();
+
+            let (status, _, approve_body) = raw_http(
+                address,
+                "POST",
+                &format!(
+                    "/api/v1/device-enrollments/{}/approve",
+                    enroll_req["enrollment_id"].as_str().unwrap()
+                ),
+                &admin_headers,
+                json!({"expected_version": preview["version"]})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await;
+            assert_eq!(status, 200, "{approve_body}");
+
+            let (status, enrolled) = dpop_post(
+                address,
+                "/api/v1/device-enrollments/token",
+                &json!({"enrollment_id": enroll_req["enrollment_id"]}),
+                enroll_req["device_code"].as_str(),
+                &[],
+            )
+            .await;
+            assert_eq!(status, 200, "{enrolled}");
+
+            // Host and Forwarded are untrusted transport metadata, not the fixed resource identifier configured above.
+            let (status, issued) = dpop_post(
+                address,
+                "/api/v1/auth/token",
+                &json!({
+                    "installation_id": enrolled["installation"]["id"],
+                    "user_id": user_id,
+                    "client_type": "codex"
+                }),
+                None,
+                &[("Forwarded", "host=forwarded-audience.test;proto=http")],
+            )
+            .await;
+            assert_eq!(status, 201, "{issued}");
+            issued
+        })
+        .await
+        .expect("device token issuance must succeed promptly");
         child.kill().await.unwrap();
         child.wait().await.unwrap();
-        let response = response.expect("the policy endpoint must be reachable promptly");
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        let (_, body) = response.split_once("\r\n\r\n").unwrap();
-        let policy: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(policy["audience"], CONFIGURED);
-        assert_eq!(policy["max_session_ttl_minutes"], expected_ttl);
+        assert_eq!(token_grant["audience"], CONFIGURED);
         assert_eq!(
-            policy["scopes"],
-            serde_json::json!(["mcp:access", "proxy:access"])
+            token_grant["expires_in"],
+            i64::from(5.min(expected_ttl)) * 60
         );
+        assert_eq!(token_grant["scopes"], json!(["mcp:access"]));
     }
 }

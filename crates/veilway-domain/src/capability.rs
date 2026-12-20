@@ -18,20 +18,14 @@ pub struct Capability {
     /// Glob-ish patterns matched against tool names, e.g.
     /// `customer.summary.read` or `orders.*`.
     pub tool_patterns: Vec<String>,
-    /// Resource constraint name → allowed values (e.g. `customer_id` →
+    /// Resource constraint name → allowed values (e.g. `application_id` →
     /// specific ids). Empty means "no resource constraint beyond tools".
     #[serde(default)]
     pub resource_constraints: BTreeMap<String, Vec<String>>,
-    /// Max admitted executions per database UTC minute for this capability,
-    /// shared by all matching actions and sessions. `None` means unlimited.
-    pub rate_limit_per_minute: Option<u32>,
-    /// Names of actions requiring an approval before execution.
-    #[serde(default)]
-    pub approval_required: Vec<String>,
     pub expires_at: OffsetDateTime,
     pub created_at: OffsetDateTime,
     /// A one-way administrative revocation. Every valid timestamp excludes
-    /// this grant, independently of its expiry or remaining quota.
+    /// this grant, independently of its expiry.
     #[serde(default)]
     pub revoked_at: Option<OffsetDateTime>,
 }
@@ -54,31 +48,24 @@ impl ExecutionDenied {
 }
 
 /// An authorization decision. Read-only decisions do not authorize execution;
-/// an allowed execution admission is returned only after quota commit.
+/// an allowed execution admission is returned only after policy revalidation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Decision {
     pub allow: bool,
     pub capability_id: Option<CapabilityId>,
     /// Tool the decision applies to (echo of the intent).
     pub tool_name: String,
-    /// Whether an explicit approval is required before execution.
-    pub approval_required: bool,
     /// Safe deny reason; `None` when allowed.
     pub deny_reason: Option<String>,
     pub decided_at: OffsetDateTime,
 }
 
 impl Decision {
-    pub fn allow(
-        capability_id: CapabilityId,
-        tool_name: impl Into<String>,
-        approval_required: bool,
-    ) -> Self {
+    pub fn allow(capability_id: CapabilityId, tool_name: impl Into<String>) -> Self {
         Self {
             allow: true,
             capability_id: Some(capability_id),
             tool_name: tool_name.into(),
-            approval_required,
             deny_reason: None,
             decided_at: OffsetDateTime::now_utc(),
         }
@@ -89,7 +76,6 @@ impl Decision {
             allow: false,
             capability_id: None,
             tool_name: tool_name.into(),
-            approval_required: false,
             deny_reason: Some(reason.into()),
             decided_at: OffsetDateTime::now_utc(),
         }

@@ -128,7 +128,6 @@ pub fn build_router_with_shutdown(
             "/workspaces/{slug}/installations",
             get(device_enrollments::list),
         )
-        .route("/workspaces/{slug}/ssh-console", get(ssh_console::list))
         .route(
             "/workspaces/{slug}/configuration-events",
             get(ssh_console::activity),
@@ -187,38 +186,9 @@ pub fn build_router_with_shutdown(
             "/workspaces/{slug}/applications/{id}/policy",
             put(applications::set_policy),
         )
-        .route("/session-policy", get(admin::session_policy))
         .route(
             "/workspaces",
             post(admin::create_workspace).get(admin::list_workspaces),
-        )
-        .route(
-            "/workspaces/{slug}/agents",
-            post(admin::create_agent).get(admin::list_agents),
-        )
-        .route(
-            "/workspaces/{slug}/client-keys",
-            post(admin::create_client_key).get(admin::list_client_keys),
-        )
-        .route(
-            "/workspaces/{slug}/client-keys/{id}/rotate",
-            post(admin::rotate_client_key),
-        )
-        .route(
-            "/workspaces/{slug}/client-keys/{id}/revoke",
-            post(admin::revoke_client_key),
-        )
-        .route(
-            "/workspaces/{slug}/capabilities",
-            post(admin::create_capability).get(admin::list_capabilities),
-        )
-        .route(
-            "/workspaces/{slug}/capabilities/{id}/revoke",
-            post(admin::revoke_capability),
-        )
-        .route(
-            "/workspaces/{slug}/capabilities/{id}/events",
-            get(admin::list_capability_events),
         )
         .route(
             "/workspaces/{slug}/connection-sessions",
@@ -263,24 +233,6 @@ pub fn build_router_with_shutdown(
             get(execution_logs::detail),
         )
         .route(
-            "/workspaces/{slug}/ssh-targets",
-            post(admin::create_ssh_target).get(admin::list_ssh_targets),
-        )
-        .route(
-            "/workspaces/{slug}/ssh-targets/{name}",
-            get(admin::get_ssh_target)
-                .put(admin::update_ssh_target)
-                .delete(admin::delete_ssh_target),
-        )
-        .route(
-            "/workspaces/{slug}/ssh-targets/{name}/connection",
-            put(admin::update_ssh_connection),
-        )
-        .route(
-            "/workspaces/{slug}/acr-credentials",
-            post(admin::create_acr_credential).get(admin::list_acr_credentials),
-        )
-        .route(
             "/workspaces/{slug}/credentials",
             post(admin::create_credential).get(admin::list_credentials),
         )
@@ -289,10 +241,6 @@ pub fn build_router_with_shutdown(
             get(admin::get_credential)
                 .put(admin::update_credential)
                 .delete(admin::delete_credential),
-        )
-        .route(
-            "/workspaces/{slug}/credentials/{id}/reveal",
-            post(admin::reveal_credential),
         )
         .route(
             "/workspaces/{slug}/credentials/{id}/usage",
@@ -310,7 +258,6 @@ pub fn build_router_with_shutdown(
             "/workspaces/{slug}/credentials/{id}/promote",
             post(admin::promote_credential),
         )
-        .route("/sessions/{session_id}/revoke", post(admin::revoke_session))
         .route(
             "/users",
             get(user_management::list_users).post(user_management::create_user),

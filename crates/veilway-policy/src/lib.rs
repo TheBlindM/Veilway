@@ -34,16 +34,14 @@ pub struct Intent {
 #[derive(Debug, Clone, Copy)]
 pub enum ExecutionContext<'a> {
     Tool(&'a ToolContract),
-    Proxy,
 }
 
 /// The authorization port used by gateways and adapters, so they can depend
 /// on a trait object rather than the concrete store generic.
 #[async_trait]
 pub trait Authorize: Send + Sync {
-    /// Revalidate current policy and consume one execution budget atomically.
-    /// Ok requires allow=true, approval_required=false, and a committed quota
-    /// admission. Implementations must not substitute read-only authorization.
+    /// Revalidate current policy under database locks and time.
+    /// Implementations must not substitute read-only authorization.
     async fn admit_execution(
         &self,
         principal: &Principal,
@@ -57,14 +55,6 @@ pub trait Authorize: Send + Sync {
         intent: &Intent,
         contract: &ToolContract,
     ) -> Result<Decision, DomainError>;
-
-    /// Authorize a non-tool action (e.g. a proxy rule `proxy.<slug>`) that
-    /// has no ToolContract. Deny-by-default over capability tool patterns.
-    async fn authorize_proxy(
-        &self,
-        principal: &Principal,
-        intent: &Intent,
-    ) -> Result<Decision, DomainError>;
 }
 
 /// Read-only source of tool contracts. Implemented by the persistence layer
@@ -76,23 +66,6 @@ pub trait ToolContractRegistry: Send + Sync {
     async fn get_contract_by_name(&self, name: &str) -> Result<Option<ToolContract>, DomainError>;
 }
 
-/// Read-only deploy configuration lookup (SSH targets, registry
-/// credentials). Implemented by the persistence layer; consumed by the MCP
-/// fixed-action executor for `deploy.*` tools.
-#[async_trait]
-pub trait DeployStore: Send + Sync {
-    async fn ssh_target(
-        &self,
-        workspace_id: veilway_domain::WorkspaceId,
-        name: &str,
-    ) -> Result<Option<veilway_domain::SshTarget>, DomainError>;
-    async fn acr_credential(
-        &self,
-        workspace_id: veilway_domain::WorkspaceId,
-        name: &str,
-    ) -> Result<Option<veilway_domain::AcrCredential>, DomainError>;
-}
-
 /// Connection discovery for the enrolled device.
 #[async_trait]
 pub trait ApplicationStore: Send + Sync {
@@ -100,21 +73,6 @@ pub trait ApplicationStore: Send + Sync {
         &self,
         principal: &Principal,
     ) -> Result<Vec<veilway_domain::ApplicationSummary>, DomainError>;
-}
-
-/// Storage interface for workspace credential discovery and agent blind enrollment.
-#[async_trait]
-pub trait CredentialVaultStore: Send + Sync {
-    async fn list_credentials(
-        &self,
-        workspace_id: veilway_domain::WorkspaceId,
-    ) -> Result<Vec<veilway_domain::CredentialSummary>, DomainError>;
-
-    async fn create_credential(
-        &self,
-        cred: &veilway_domain::Credential,
-        data: &veilway_domain::CredentialData,
-    ) -> Result<(), DomainError>;
 }
 
 /// Capability lookup and atomic execution admission, backed by persistence.
@@ -194,7 +152,6 @@ pub fn evaluate(
         allow: false,
         capability_id: None,
         tool_name: intent.tool_name.clone(),
-        approval_required: false,
         deny_reason: Some(reason.to_owned()),
         decided_at: now,
     };
@@ -204,13 +161,12 @@ pub fn evaluate(
     if principal.session_expires_at.unix_timestamp() <= epoch {
         return deny("session has expired");
     }
-    if let ExecutionContext::Tool(contract) = context {
-        if contract.status != veilway_domain::ContractStatus::Active {
-            return deny("tool contract is not active");
-        }
-        if contract.name != intent.tool_name {
-            return deny("tool contract does not match the requested action");
-        }
+    let ExecutionContext::Tool(contract) = context;
+    if contract.status != veilway_domain::ContractStatus::Active {
+        return deny("tool contract is not active");
+    }
+    if contract.name != intent.tool_name {
+        return deny("tool contract does not match the requested action");
     }
     let mut ordered: Vec<_> = candidates.iter().collect();
     ordered.sort_by_key(|cap| (cap.created_at, cap.id));
@@ -223,25 +179,13 @@ pub fn evaluate(
                 .tool_patterns
                 .iter()
                 .any(|pattern| tool_pattern_matches(pattern, &intent.tool_name))
-            && match context {
-                ExecutionContext::Tool(contract) => {
-                    resource_constraints_satisfied(cap, contract, intent)
-                }
-                // Proxy rules validate methods and paths before admission;
-                // capabilities do not introduce a separate proxy constraint
-                // language.
-                ExecutionContext::Proxy => true,
-            }
+            && resource_constraints_satisfied(cap, contract, intent)
     });
     match selected {
         Some(cap) => Decision {
             allow: true,
             capability_id: Some(cap.id),
             tool_name: intent.tool_name.clone(),
-            approval_required: cap
-                .approval_required
-                .iter()
-                .any(|action| action == &intent.tool_name),
             deny_reason: None,
             decided_at: now,
         },
@@ -315,25 +259,6 @@ impl<S: CapabilityStore> Authorize for CapabilityAuthorizer<S> {
         contract: &ToolContract,
     ) -> Result<Decision, DomainError> {
         CapabilityAuthorizer::authorize(self, principal, intent, contract).await
-    }
-
-    async fn authorize_proxy(
-        &self,
-        principal: &Principal,
-        intent: &Intent,
-    ) -> Result<Decision, DomainError> {
-        let candidates = self
-            .store
-            .capabilities_for_principal(principal)
-            .await
-            .map_err(|_| DomainError::internal())?;
-        Ok(evaluate(
-            principal,
-            intent,
-            ExecutionContext::Proxy,
-            &candidates,
-            OffsetDateTime::now_utc(),
-        ))
     }
 }
 
@@ -431,8 +356,6 @@ mod tests {
             agent_id: None,
             tool_patterns: patterns.into_iter().map(String::from).collect(),
             resource_constraints: BTreeMap::new(),
-            rate_limit_per_minute: None,
-            approval_required: vec![],
             expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(ttl_min),
             created_at: OffsetDateTime::now_utc(),
         }

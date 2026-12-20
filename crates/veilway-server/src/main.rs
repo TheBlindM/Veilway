@@ -3,11 +3,10 @@
 
 mod config;
 mod seed;
-mod ssh_adapter;
 
 use std::{sync::Arc, time::Duration};
 
-use veilway_mcp::{ActionExecutor, FixedActionExecutor, McpGateway, StoreToolCatalog, ToolCatalog};
+use veilway_mcp::{ActionExecutor, ApplicationExecutor, McpGateway, StoreToolCatalog, ToolCatalog};
 use veilway_persistence::{DatabaseStore, connect_and_migrate};
 use veilway_policy::CapabilityAuthorizer;
 use veilway_transport::{AppState, GatewayShutdown};
@@ -119,22 +118,7 @@ async fn run() -> anyhow::Result<()> {
             .with_vault_resolver(store.clone())
             .with_secret_backends(secret_backends),
     );
-    let ssh_runner = Arc::new(ssh_adapter::RusshRunnerAdapter::new(Arc::new(
-        veilway_ssh::RusshExecutor::new().with_credential_provider(provider.clone()),
-    )));
-    let core_executor: Arc<dyn ActionExecutor> = Arc::new(
-        FixedActionExecutor::new(provider.clone())
-            .with_deploy(store.clone())
-            .with_ssh_runner(ssh_runner),
-    );
-    let core_executor = Arc::new(veilway_mcp::applications::ApplicationExecutor::new(
-        core_executor,
-        store.clone(),
-    ));
-    let executor = Arc::new(veilway_mcp::credentials::CredentialExecutor::new(
-        core_executor,
-        store.clone(),
-    ));
+    let executor: Arc<dyn ActionExecutor> = Arc::new(ApplicationExecutor::new(store.clone()));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
 
     let gateway = Arc::new(McpGateway::new(

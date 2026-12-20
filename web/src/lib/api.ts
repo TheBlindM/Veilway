@@ -474,42 +474,6 @@ export interface ConnectionRoute {
   }[]
 }
 
-export interface SshTarget {
-  created_by?: string | null
-  id: string
-  name: string
-  host: string
-  port: number
-  user: string
-  credential_ref: string
-  authentication: SshAuthentication
-  image_repo_allowlist: string[]
-  host_key_sha256: string
-  connection_route: ConnectionRoute
-  description?: string | null
-}
-
-export interface SshConsoleState {
-  version: number
-  phase: 'draft' | 'legacy' | 'ready' | 'review'
-  check_status: 'never' | 'passed' | 'failed'
-  fingerprint: string
-  checked_at: number | null
-  latency_ms?: number
-  error: string | null
-}
-export interface SshConsoleApplication extends SshTarget {
-  console_state: SshConsoleState
-}
-export interface SshConnectionChange {
-  host: string
-  port: number
-  user: string
-  credential_ref: string
-  authentication: SshAuthentication
-  connection_route: ConnectionRoute
-}
-
 export interface ConfigurationEvent {
   id: string
   action: string
@@ -535,7 +499,6 @@ export type ConnectionSource =
 
 export interface ApplicationSummary {
   connection_sources?: ConnectionSource[]
-  console_state?: SshConsoleState
   id: string
   name: string
   type_id: string
@@ -747,21 +710,6 @@ export interface DeviceRuntimeSession {
   started_at: number
   last_seen_at: number
   ended_at: number | null
-}
-
-export interface CreateSshTargetInput {
-  managed?: boolean
-  expected_version?: number
-  name: string
-  host: string
-  port: number
-  user: string
-  credential_ref: string
-  authentication?: SshAuthentication
-  image_repo_allowlist: string[]
-  host_key_sha256: string
-  connection_route?: ConnectionRoute
-  description?: string
 }
 
 export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca'
@@ -1013,13 +961,6 @@ export const api = {
       policy,
     ),
 
-  listSshTargets: (slug: string) =>
-    request<SshTarget[]>('GET', `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets`),
-  listSshConsoleApplications: (slug: string) =>
-    request<SshConsoleApplication[]>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-console`,
-    ),
   listConfigurationEvents: (slug: string, limit = 20, offset = 0) =>
     request<{ events: ConfigurationEvent[]; total: number }>(
       'GET',
@@ -1161,39 +1102,6 @@ export const api = {
     request<DeviceRuntimeSession[]>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/installations/${encodeURIComponent(id)}/sessions`,
-    ),
-  createSshTarget: (slug: string, input: CreateSshTargetInput) =>
-    request<SshTarget>('POST', `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets`, input),
-  getSshTarget: (slug: string, name: string) =>
-    request<SshTarget>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets/${encodeURIComponent(name)}`,
-    ),
-  updateSshTarget: (slug: string, name: string, input: Partial<CreateSshTargetInput>) =>
-    request<SshTarget>(
-      'PUT',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets/${encodeURIComponent(name)}`,
-      input,
-    ),
-  deleteSshTarget: (slug: string, name: string) =>
-    request<void>(
-      'DELETE',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets/${encodeURIComponent(name)}`,
-    ),
-  updateSshConnection: (
-    slug: string,
-    name: string,
-    input: {
-      host_key_sha256: string
-      connection_route: ConnectionRoute
-      authentication?: SshAuthentication
-      credential_ref?: string
-    },
-  ) =>
-    request<SshTarget>(
-      'PUT',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/ssh-targets/${encodeURIComponent(name)}/connection`,
-      input,
     ),
 
   listCredentials: (slug: string) =>

@@ -102,28 +102,6 @@ pub async fn measure_latencies(
                     route,
                 ));
             }
-        } else if app.legacy_kind.as_deref() == Some("ssh")
-            && let Some(target) = state
-                .store
-                .get_ssh_target_by_id(workspace.id, id)
-                .await
-                .map_err(fail)?
-            && state
-                .store
-                .ssh_console_state(&target)
-                .await
-                .map_err(fail)?
-                .check_status
-                == "passed"
-        {
-            targets.push((
-                id,
-                NetworkEndpoint {
-                    host: target.host,
-                    port: target.port,
-                },
-                target.connection_route,
-            ));
         }
     }
     let results = stream::iter(targets)

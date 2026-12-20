@@ -1,5 +1,3 @@
-#[path = "support/postgres.rs"]
-mod postgres;
 // Public account/workspace membership contracts; no HTTP or private row assertions.
 use veilway_domain::{
     JoinSettingsUpdate, JoinStatus, User, UserId, Workspace, WorkspaceId, WorkspaceRole,
@@ -548,17 +546,6 @@ async fn material_delete_contract(url: &str) {
         .delete_user_credential(ws.id, credential.id, owner.id)
         .await
         .unwrap();
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_account_initialization_and_material_authority() {
-    let pg = postgres::Postgres::start().await;
-    account_initialization_contract(&pg.url).await;
-    let pg = postgres::Postgres::start().await;
-    material_delete_contract(&pg.url).await;
 }
 
 #[tokio::test]

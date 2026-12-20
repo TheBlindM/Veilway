@@ -104,7 +104,7 @@ async fn credential_full_crud_lifecycle_and_masking() {
     assert_eq!(updated["description"], "Rotated DB master password");
     assert!(updated.get("password").is_none());
 
-    // 6. V1 never returns saved material, even to the workspace owner.
+    // 6. The reveal route is unmounted; secret material is never disclosed.
     let (status, refused) = post(
         &app,
         &format!("/api/v1/workspaces/cred-test/credentials/{cred_id}/reveal"),
@@ -112,8 +112,7 @@ async fn credential_full_crud_lifecycle_and_masking() {
         json!({}),
     )
     .await;
-    assert_eq!(status, 403, "reveal must be refused: {refused}");
-    assert_eq!(refused["error"]["code"], "CAPABILITY_DENIED");
+    assert_eq!(status, 404, "reveal route must be unmounted: {refused}");
     assert!(!refused.to_string().contains("newsupersecret456"));
     assert!(!refused.to_string().contains("supersecretpassword123"));
     let audit_events = store.list_admin_auth_events(None, None, 20).await.unwrap();
@@ -232,23 +231,42 @@ async fn referential_integrity_blocks_deletion_with_409_conflict() {
     assert_eq!(status, 201);
     let cred_id = created["id"].as_str().unwrap().to_string();
 
-    // 2. Bind credential to an SSH Target
+    // 2. Bind credential to a native SSH tunnel application
+    let app_id = veilway_domain::ConnectorId::new();
+    let now = time::OffsetDateTime::now_utc();
     store
-        .create_ssh_target(&veilway_domain::SshTarget {
-            id: veilway_domain::ConnectorId::new(),
-            workspace_id: ws.id,
-            name: "worker-node-1".into(),
-            description: None,
-            host: "192.168.1.10".into(),
-            port: 22,
-            user: "ubuntu".into(),
-            credential_ref: format!("cred_{cred_id}"),
-            authentication: veilway_domain::SshAuthentication::PrivateKey,
-            host_key_sha256: "dummy-key".into(),
-            connection_route: veilway_domain::ConnectionRoute::default(),
-            image_repo_allowlist: vec![],
-            created_at: time::OffsetDateTime::now_utc(),
-        })
+        .create_application(
+            &veilway_domain::Application {
+                id: app_id,
+                workspace_id: ws.id,
+                name: "worker-node-1".into(),
+                type_id: "ssh-tunnel".into(),
+                config_schema_version: 1,
+                config: json!({
+                    "host": "192.168.1.10",
+                    "port": 22,
+                    "user": "ubuntu",
+                    "authentication": "private_key",
+                    "host_key_sha256": "dummy-key"
+                }),
+                credential_bindings: std::collections::BTreeMap::from([(
+                    "primary".into(),
+                    format!("cred_{cred_id}"),
+                )]),
+                network_bindings: Default::default(),
+                operations: vec!["ssh.connect".into()],
+                policy: Default::default(),
+                config_version: 1,
+                connection_state: veilway_domain::ApplicationConnectionState::Draft,
+                legacy_kind: None,
+                owner_user_id: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            },
+            None,
+            None,
+        )
         .await
         .unwrap();
 
@@ -293,11 +311,8 @@ async fn referential_integrity_blocks_deletion_with_409_conflict() {
         "error message must state referenced count: {err}"
     );
 
-    // 5. Remove SSH target
-    store
-        .delete_ssh_target(ws.id, "worker-node-1")
-        .await
-        .unwrap();
+    // 5. Remove referencing application
+    store.delete_application(ws.id, app_id, None).await.unwrap();
 
     // 6. Delete now succeeds with 204
     let (status, _) = delete(
@@ -378,7 +393,7 @@ async fn all_credential_kinds_are_stored_without_ever_returning_secret_material(
             json!({}),
         )
         .await;
-        assert_eq!(status, 403, "reveal of {name} must be refused: {refused}");
+        assert_eq!(status, 404, "reveal of {name} must be unmounted: {refused}");
         assert!(!refused.to_string().contains(kind));
     }
 }

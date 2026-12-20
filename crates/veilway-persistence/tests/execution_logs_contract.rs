@@ -11,8 +11,6 @@ use veilway_persistence::{
     DatabaseStore, MasterKey, connect_and_migrate,
     execution_logs::{ExecutionLog, LogBody},
 };
-#[path = "support/postgres.rs"]
-mod postgres;
 
 fn event(workspace: WorkspaceId) -> AuditEvent {
     AuditEvent {
@@ -83,15 +81,6 @@ async fn seed_historical_content(
 #[tokio::test]
 async fn owner_can_read_historical_content_but_list_only_returns_metadata() {
     content_roundtrip("sqlite::memory:").await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_execution_content_roundtrip() {
-    let pg = postgres::Postgres::start().await;
-    content_roundtrip(&pg.url).await;
 }
 
 async fn content_roundtrip(url: &str) {

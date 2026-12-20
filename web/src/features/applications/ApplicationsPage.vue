@@ -17,11 +17,9 @@ import {
   type ApplicationGroupSummary,
   type ApplicationSummary,
   type ApplicationTypeView,
-  type SshConsoleApplication,
-  type SshTarget,
   type Workspace,
 } from '../../lib/api'
-import { t, formatDateTime } from '../../lib/i18n'
+import { t } from '../../lib/i18n'
 import { formatDuration } from '../../lib/format'
 import { authState } from '../../lib/auth-session'
 import { formatHttpBaseUrl, parseHttpBaseUrl } from '../../lib/http-base-url'
@@ -35,10 +33,8 @@ import BasePopover from '../../components/base/BasePopover.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
 import BaseSelect from '../../components/base/BaseSelect.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
-import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import LatencyMeter from '../../components/base/LatencyMeter.vue'
-import SshApplicationModal from './SshApplicationModal.vue'
 import ApplicationIcon from './ApplicationIcon.vue'
 import ApplicationRouteSummary from './ApplicationRouteSummary.vue'
 import ApplicationModal from './ApplicationModal.vue'
@@ -94,32 +90,23 @@ interface EndpointParts {
   full: string
 }
 
-/** The application directory drives the list. SSH deployment targets supply their management details. */
+/** The application directory drives the list. */
 interface ApplicationRow {
   id: string
   name: string
   summary: ApplicationSummary
-  runner: 'connection' | 'legacy-ssh'
   upstream: string
   endpoint: EndpointParts | null
-  ssh?: SshConsoleApplication
   search: string
 }
 
 const router = useRouter(),
   route = useRoute()
-const sshApps = ref<SshConsoleApplication[]>([])
-const credentials = ref<Record<string, string>>({})
 const query = ref(''),
   error = ref(''),
   actionError = ref(''),
   notice = ref<string | { text: string; tone: 'success' | 'warning'; applicationId?: string }>('')
-const loading = ref(false),
-  busyId = ref('')
-const selectedId = ref<string | null>(null),
-  editId = ref<string | null>(null)
-const editorOpen = ref(false),
-  confirmOpen = ref(false)
+const loading = ref(false)
 const newApplicationOpen = ref(false)
 const newApplicationGroup = ref<ApplicationGroupSummary | null>(null)
 const duplicateOpen = ref(false)
@@ -222,7 +209,6 @@ const moveNewGroupOpen = ref(false)
 const moveNewGroup = ref('')
 const moveBusy = ref(false)
 const moveError = ref('')
-const selected = computed(() => sshApps.value.find((a) => a.id === selectedId.value))
 const {
   directory,
   details: appDetails,
@@ -277,51 +263,24 @@ const createdApplication = computed(() => {
   const id = typeof notice.value === 'object' && notice.value.applicationId
   return id ? directory.value.find((app) => app.id === id) : undefined
 })
-const editing = computed(() => sshApps.value.find((a) => a.id === editId.value))
-const detailOpen = computed({
-  get: () => Boolean(selected.value),
-  set: (value) => {
-    if (!value) selectedId.value = null
-  },
-})
 /** Application cards in directory order. */
-const rows = computed<ApplicationRow[]>(() => {
-  const sshById = new Map(sshApps.value.map((app) => [app.id, app] as const))
-  return directory.value.map((summary) => {
-    const native = summary.type_id === 'ssh'
-    const ssh = native ? sshById.get(summary.id) : undefined
+const rows = computed<ApplicationRow[]>(() =>
+  directory.value.map((summary) => {
     const endpoint = canEditWorkspace.value ? applicationEndpoint(summary) : null
     const upstream = endpoint?.full ?? ''
-    // Search covers what each card shows, so both runners behave the same.
-    const search = [
-      summary.name,
-      summary.type_id,
-      upstream,
-      ...summary.operations,
-      ssh?.description ?? '',
-      ssh?.host ?? '',
-      ssh?.user ?? '',
-    ].join(' ')
+    const search = [summary.name, summary.type_id, upstream, ...summary.operations].join(' ')
     return {
       id: summary.id,
       name: summary.name,
       summary,
-      runner: native ? ('legacy-ssh' as const) : ('connection' as const),
       upstream,
       endpoint,
-      ssh,
       search,
     }
-  })
-})
+  }),
+)
 /** Persisted connection-check result. Drives latency probe eligibility without feedback loops. */
 function savedCheckResult(row: ApplicationRow): 'verified' | 'failed' | undefined {
-  if (row.runner === 'legacy-ssh') {
-    const result = row.ssh?.console_state.check_status
-    if (result === 'passed') return 'verified'
-    if (result === 'failed') return 'failed'
-    return
-  }
   if (!row.summary.policy.enabled || !applicationType(row.summary)) return
   const result = connectionState(row.summary)
   if (result === 'connected') return 'verified'
@@ -341,7 +300,7 @@ const latency = useApplicationLatencies(
           )
           .map((row) => ({
             id: row.id,
-            version: row.ssh?.console_state.version ?? row.summary.config_version,
+            version: row.summary.config_version,
           }))
       : [],
   ),
@@ -727,12 +686,10 @@ function inspectLogs(row: ApplicationRow) {
 }
 
 let generation = 0
-let requestVersion = 0
 async function load() {
   const workspace = currentWorkspace.value,
     version = ++generation
   if (!workspace) {
-    sshApps.value = []
     groups.value = []
     setDirectory([])
     loading.value = false
@@ -741,35 +698,20 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    // The directory drives the list. SSH deployment targets use their own detail endpoint.
-    const [apps, groupList, catalog, creds, ssh] = await Promise.all([
+    const [apps, groupList, catalog] = await Promise.all([
       api.listApplications(workspace.slug),
       supportsGroups.value ? api.listApplicationGroups(workspace.slug) : Promise.resolve([]),
       // The catalog only drives optional management affordances. Its failure
       // must not turn the whole page into an error state for applications the
       // workspace can still list and check.
       api.listApplicationTypes().catch(() => [] as ApplicationTypeView[]),
-      api.listCredentials(workspace.slug).catch(() => []),
-      api.listSshConsoleApplications(workspace.slug).catch(() => []),
     ])
     if (version !== generation) return
     setCatalog(catalog)
     setDirectory(apps)
     groups.value = groupList
-    sshApps.value = ssh
-    credentials.value = Object.fromEntries(
-      creds.flatMap((c) => [
-        [c.id, c.name],
-        ['cred_' + c.id, c.name],
-      ]),
-    )
     await loadDetails(apps)
     if (version !== generation) return
-    if (
-      typeof route.query.application === 'string' &&
-      ssh.some((a) => a.id === route.query.application)
-    )
-      selectedId.value = route.query.application
   } catch (cause) {
     if (version === generation)
       error.value = cause instanceof ApiError ? cause.message : t('Failed to load applications.')
@@ -781,8 +723,6 @@ watch(
   currentWorkspace,
   () => {
     generation++
-    requestVersion++
-    sshApps.value = []
     groups.value = []
     draggingRowId.value = null
     dragOverGroupKey.value = null
@@ -800,11 +740,6 @@ watch(
     moveNewGroupOpen.value = false
     moveNewGroup.value = ''
     moveError.value = ''
-    credentials.value = {}
-    selectedId.value = null
-    editId.value = null
-    editorOpen.value = false
-    confirmOpen.value = false
     newApplicationOpen.value = false
     newApplicationGroup.value = null
     duplicateOpen.value = false
@@ -818,7 +753,6 @@ watch(
     clearTimeout(copiedEndpointTimer)
     expandedCommandId.value = null
     actionError.value = ''
-    busyId.value = ''
     clearFilters()
     notice.value = ''
     resetApplications()
@@ -833,35 +767,11 @@ watch(
     if (value && consumeCreatedSignal()) void load()
   },
 )
-watch(
-  () => route.query.application,
-  (value) => {
-    if (typeof value === 'string' && sshApps.value.some((a) => a.id === value))
-      selectedId.value = value
-  },
-)
 onBeforeUnmount(() => {
   generation++
-  requestVersion++
   clearTimeout(copyFeedbackTimer)
   clearTimeout(copiedEndpointTimer)
 })
-function phase(app: SshConsoleApplication) {
-  return t(
-    app.console_state.phase === 'draft'
-      ? 'Draft'
-      : app.console_state.phase === 'ready'
-        ? 'Ready'
-        : 'Not checked',
-  )
-}
-function checkLabel(app: SshConsoleApplication) {
-  if (busyId.value === app.id) return t('Checking connection…')
-  const { check_status, latency_ms } = app.console_state
-  if (check_status === 'passed')
-    return latency_ms === undefined ? t('Latency unavailable') : formatDuration(latency_ms)
-  return t(check_status === 'failed' ? 'Check failed' : 'Not checked')
-}
 
 function openCreateGroup() {
   groupDialogMode.value = 'create'
@@ -962,13 +872,13 @@ async function submitMove() {
  * link but is not a second toolbar entry point.
  */
 function openNewApplication() {
-  if (busyId.value || applicationBusyId.value) return
+  if (applicationBusyId.value) return
   newApplicationGroup.value = activeGroupObject.value
   newApplicationOpen.value = true
 }
 
 function openNewApplicationForGroup(group: ApplicationGroupSummary) {
-  if (busyId.value || applicationBusyId.value) return
+  if (applicationBusyId.value) return
   newApplicationGroup.value = group
   newApplicationOpen.value = true
 }
@@ -1021,11 +931,7 @@ async function newApplicationSaved(
 }
 
 function ownsApplication(row: ApplicationRow): boolean {
-  return (
-    row.runner === 'connection' &&
-    !!currentUserId.value &&
-    row.summary.owner_user_id === currentUserId.value
-  )
+  return !!currentUserId.value && row.summary.owner_user_id === currentUserId.value
 }
 
 function canDuplicate(row: ApplicationRow): boolean {
@@ -1092,46 +998,6 @@ function consumeCreatedSignal(): boolean {
   void router.replace({ path: route.path, query })
   return true
 }
-function edit(app: SshConsoleApplication) {
-  editId.value = app.id
-  selectedId.value = null
-  editorOpen.value = true
-}
-async function saved(target: SshTarget) {
-  const workspace = currentWorkspace.value,
-    version = generation
-  await load()
-  if (workspace?.slug !== currentWorkspace.value?.slug || version + 1 !== generation) return
-  selectedId.value = target.id
-}
-async function finishConfirmation() {
-  const app = selected.value,
-    workspace = currentWorkspace.value,
-    version = generation
-  if (!app || !workspace || busyId.value) return
-  confirmOpen.value = false
-  busyId.value = app.id
-  const request = ++requestVersion
-  error.value = ''
-  try {
-    await api.deleteSshTarget(workspace.slug, app.name)
-    if (version !== generation) return
-    selectedId.value = null
-    sshApps.value = sshApps.value.filter((item) => item.id !== app.id)
-    // Drop the row from the directory snapshot so the card disappears
-    // without refetching the whole page behind the closed dialog.
-    directory.value = directory.value.filter((item) => item.id !== app.id)
-    notice.value = t('Application deleted. Its credentials remain in the library.')
-  } catch (cause) {
-    if (version === generation)
-      error.value = cause instanceof ApiError ? cause.message : t('Unable to update application.')
-  } finally {
-    if (request === requestVersion) busyId.value = ''
-  }
-}
-function authorize(app: SshConsoleApplication) {
-  void router.push({ path: '/devices', query: { application: app.id } })
-}
 </script>
 <template>
   <div :class="props.embedded ? '' : 'page-container catalog-page'">
@@ -1156,13 +1022,13 @@ function authorize(app: SshConsoleApplication) {
         v-if="currentWorkspace && totalApplications"
         variant="secondary"
         :loading="loading"
-        :disabled="!!busyId || !!applicationBusyId"
+        :disabled="!!applicationBusyId"
         @click="refreshList"
         ><BaseIcon v-if="!loading" name="refresh" :size="16" />{{ t('Refresh') }}</BaseButton
       >
       <BaseButton
         v-if="currentWorkspace && canEditWorkspace"
-        :disabled="!!busyId || !!applicationBusyId"
+        :disabled="!!applicationBusyId"
         @click="openNewApplication"
       >
         <BaseIcon name="plus" :size="16" />{{
@@ -1176,7 +1042,7 @@ function authorize(app: SshConsoleApplication) {
           v-if="currentWorkspace && (totalApplications || groups.length) && !error"
           variant="secondary"
           :loading="loading"
-          :disabled="!!busyId || !!applicationBusyId"
+          :disabled="!!applicationBusyId"
           @click="refreshList"
           ><BaseIcon v-if="!loading" name="refresh" :size="16" />{{ t('Refresh') }}</BaseButton
         >
@@ -1186,7 +1052,7 @@ function authorize(app: SshConsoleApplication) {
             canEditWorkspace &&
             (loading || totalApplications || error || workspaceState.error)
           "
-          :disabled="!!busyId || !!applicationBusyId"
+          :disabled="!!applicationBusyId"
           @click="openNewApplication"
           ><BaseIcon name="plus" :size="16" />{{
             t(inSharedSpace ? 'Add application' : 'New application')
@@ -1532,7 +1398,7 @@ function authorize(app: SshConsoleApplication) {
         <BaseButton
           v-if="canEditWorkspace"
           size="sm"
-          :disabled="!!busyId || !!applicationBusyId"
+          :disabled="!!applicationBusyId"
           @click="openNewApplicationForGroup(activeGroupObject)"
         >
           <BaseIcon name="plus" :size="15" />{{ t('Add application') }}
@@ -1596,67 +1462,7 @@ function authorize(app: SshConsoleApplication) {
           @dragstart="onRowDragStart($event, row)"
           @dragend="onRowDragEnd"
         >
-          <button
-            v-if="row.ssh"
-            class="application-card application-card--connection"
-            @click="selectedId = row.ssh.id"
-          >
-            <span class="application-heading">
-              <BaseIcon
-                v-if="canManageRowGroup(row)"
-                name="grip"
-                :size="14"
-                class="row-drag-grip"
-              />
-              <ApplicationIcon :type-id="row.summary.type_id" />
-              <span class="application-card-main">
-                <component :is="props.embedded ? 'h4' : 'h3'" class="card-title">{{
-                  row.name
-                }}</component>
-                <span class="application-meta">
-                  <span>{{ row.ssh.description || 'SSH' }}</span>
-                  <template v-if="supportsGroups && groups.length && rowGroup(row)">
-                    <span aria-hidden="true">·</span>
-                    <span class="row-group-badge">
-                      <BaseIcon name="folder" :size="11" />{{ rowGroup(row)?.name }}
-                    </span>
-                  </template>
-                </span>
-              </span>
-            </span>
-            <span class="application-endpoint">
-              <code v-if="canEditWorkspace" class="technical-value application-endpoint-code"
-                ><span class="application-endpoint-prefix"
-                  ><BaseIdentifier :value="`${row.ssh.user}@`" /></span
-                ><span class="application-endpoint-address"
-                  ><BaseIdentifier :value="`${row.ssh.host}:${row.ssh.port}`" /></span
-              ></code>
-              <span v-else aria-hidden="true" class="text-muted">—</span>
-            </span>
-            <BaseTag
-              class="application-status-tag"
-              :title="latency[row.id] !== undefined ? t('Gateway TCP connection time') : undefined"
-              :tone="
-                latency[row.id] === null
-                  ? 'danger'
-                  : row.ssh.console_state.check_status === 'passed'
-                    ? 'success'
-                    : row.ssh.console_state.check_status === 'failed'
-                      ? 'danger'
-                      : 'neutral'
-              "
-              >{{ liveLatencyLabel(row.id) ?? checkLabel(row.ssh) }}</BaseTag
-            >
-            <span class="application-row-actions"
-              ><BaseIcon name="chevron" :size="16" class="ml-auto text-muted"
-            /></span>
-            <span
-              v-if="row.ssh.console_state.error"
-              class="application-card-detail text-sm text-danger"
-              >{{ t(row.ssh.console_state.error) }}</span
-            >
-          </button>
-          <div v-else class="application-card application-card--connection">
+          <div class="application-card application-card--connection">
             <div class="application-heading">
               <BaseIcon
                 v-if="canManageRowGroup(row)"
@@ -1788,11 +1594,7 @@ function authorize(app: SshConsoleApplication) {
               />
             </div>
             <LatencyMeter
-              v-if="
-                row.runner !== 'legacy-ssh' &&
-                applicationCheckingId !== row.id &&
-                typeof latency[row.id] === 'number'
-              "
+              v-if="applicationCheckingId !== row.id && typeof latency[row.id] === 'number'"
               class="application-status"
               :title="t('Gateway TCP connection time')"
               :latency-ms="latency[row.id]"
@@ -1811,11 +1613,9 @@ function authorize(app: SshConsoleApplication) {
               :role="applicationCheckingId === row.id ? 'status' : undefined"
             >
               {{
-                row.runner === 'legacy-ssh'
-                  ? t('Unavailable')
-                  : applicationCheckingId === row.id
-                    ? t('Checking connection…')
-                    : (liveLatencyLabel(row.id) ?? stateLabel(row.summary))
+                applicationCheckingId === row.id
+                  ? t('Checking connection…')
+                  : (liveLatencyLabel(row.id) ?? stateLabel(row.summary))
               }}
             </span>
             <div class="application-row-actions">
@@ -2038,40 +1838,10 @@ function authorize(app: SshConsoleApplication) {
               tone="danger"
               :diagnostic="failureMessage(row.summary)"
             />
-            <p
-              v-if="row.runner === 'legacy-ssh'"
-              class="application-card-detail text-sm text-danger"
-            >
-              {{ t('Connection details are unavailable. Refresh to retry.') }}
-            </p>
           </div>
-          <BaseButton
-            v-if="row.ssh && supportsGroups && !row.summary.shared && canEditWorkspace"
-            class="mt-2"
-            size="sm"
-            variant="ghost"
-            @click="openMove(row)"
-            >{{ t('Move to group') }}</BaseButton
-          >
-          <BaseButton
-            v-if="row.runner === 'legacy-ssh' && row.summary.shared && canEditWorkspace"
-            class="mt-2"
-            size="sm"
-            variant="ghost"
-            @click="removeApplication(row.summary)"
-            >{{ t('Remove from space') }}</BaseButton
-          >
         </li>
       </ul>
     </div>
-    <SshApplicationModal
-      v-if="currentWorkspace && editing"
-      v-model="editorOpen"
-      :workspace="currentWorkspace"
-      :target="editing"
-      :expected-version="editing.console_state.version"
-      @saved="saved"
-    />
     <ApplicationModal
       v-if="currentWorkspace && applicationModalOpen"
       v-model="applicationModalOpen"
@@ -2105,91 +1875,6 @@ function authorize(app: SshConsoleApplication) {
       :application="shareRow.summary"
       @changed="load"
     />
-    <BaseModal v-model="detailOpen" variant="drawer" :title="selected?.name || t('SSH connection')"
-      ><div v-if="selected" class="grid gap-5">
-        <p class="text-xs text-muted">{{ phase(selected) }} · {{ checkLabel(selected) }}</p>
-        <p class="break-all font-mono text-sm">
-          {{ selected.user }}@{{ selected.host }}:{{ selected.port }}
-        </p>
-        <p class="text-sm">
-          {{ t('Credential') }} ·
-          {{ credentials[selected.credential_ref] || selected.credential_ref }}
-        </p>
-        <p
-          v-if="selected.console_state.error"
-          role="alert"
-          class="rounded-lg bg-danger/10 p-3 text-sm text-danger"
-        >
-          {{ t(selected.console_state.error) }}
-        </p>
-        <p class="text-xs text-muted">
-          {{
-            t('SSH commands use the remote account permissions and may change files or services.')
-          }}
-        </p>
-        <div class="flex flex-wrap gap-2">
-          <BaseButton
-            v-if="
-              ownsWorkspace &&
-              selected.console_state.phase === 'ready' &&
-              selected.console_state.check_status === 'passed'
-            "
-            @click="authorize(selected)"
-            >{{ t('Authorize Agent') }}</BaseButton
-          ><BaseButton
-            variant="secondary"
-            :disabled="!!busyId"
-            v-if="canEditWorkspace"
-            @click="edit(selected)"
-            >{{ t('Edit application') }}</BaseButton
-          >
-        </div>
-        <p class="text-xs text-muted">
-          {{
-            t(
-              'Connection checks for legacy SSH targets are retired. Use a native SSH application to verify the connection.',
-            )
-          }}
-        </p>
-        <p v-if="selected.console_state.checked_at" class="text-xs text-muted">
-          {{ t('Last check') }} ·
-          {{ formatDateTime(new Date(selected.console_state.checked_at * 1000).toISOString()) }}
-        </p>
-        <p v-if="error" role="alert" class="text-sm text-danger">{{ error }}</p>
-        <details v-if="canEditWorkspace" class="rounded-lg border border-line p-4">
-          <summary class="cursor-pointer text-xs text-muted">
-            {{ t('Host trust and maintenance') }}
-          </summary>
-          <p class="my-4 break-all font-mono text-xs">
-            {{ selected.console_state.fingerprint || t('Not recorded yet') }}
-          </p>
-          <div class="flex flex-wrap gap-2">
-            <BaseButton variant="danger" :disabled="!!busyId" @click="confirmOpen = true">{{
-              t('Delete application')
-            }}</BaseButton>
-          </div>
-        </details>
-      </div></BaseModal
-    >
-    <BaseModal v-model="confirmOpen" :title="t('Delete application')"
-      ><template v-if="selected"
-        ><p class="mb-3 break-all text-sm">
-          {{ selected.name }} · {{ selected.user }}@{{ selected.host }}
-        </p>
-        <p class="text-sm text-muted">
-          {{
-            t(
-              'Deleting this application removes its access entry. Credentials remain in the library.',
-            )
-          }}
-        </p></template
-      ><template #footer
-        ><BaseButton variant="secondary" @click="confirmOpen = false">{{ t('Cancel') }}</BaseButton
-        ><BaseButton :loading="!!busyId" @click="finishConfirmation">{{
-          t('Confirm')
-        }}</BaseButton></template
-      ></BaseModal
-    >
     <BaseModal
       v-if="currentWorkspace"
       v-model="groupDialogOpen"

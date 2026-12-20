@@ -71,13 +71,12 @@ pub fn application_contracts() -> Vec<ToolContract> {
 }
 
 pub struct ApplicationExecutor {
-    fallback: Arc<dyn ActionExecutor>,
     store: Arc<dyn ApplicationStore>,
 }
 
 impl ApplicationExecutor {
-    pub fn new(fallback: Arc<dyn ActionExecutor>, store: Arc<dyn ApplicationStore>) -> Self {
-        Self { fallback, store }
+    pub fn new(store: Arc<dyn ApplicationStore>) -> Self {
+        Self { store }
     }
 }
 
@@ -131,7 +130,7 @@ impl ActionExecutor for ApplicationExecutor {
         match contract.name.as_str() {
             "applications.list" => self.list(principal).await,
             "applications.describe" => self.describe(input, principal).await,
-            _ => self.fallback.execute(contract, input, principal).await,
+            other => Err(DomainError::not_found(format!("unknown tool '{other}'"))),
         }
     }
 }

@@ -16,15 +16,6 @@ pub trait ToolCatalog: Send + Sync {
     /// capabilities (name/description/schema only — no connector detail).
     async fn visible_tools(&self, principal: &Principal) -> Result<Vec<ToolContract>, DomainError>;
 
-    /// Full action set available through scoped Discovery. Core-only
-    /// catalogs default to the same contracts as Direct mode.
-    async fn searchable_tools(
-        &self,
-        principal: &Principal,
-    ) -> Result<Vec<ToolContract>, DomainError> {
-        self.visible_tools(principal).await
-    }
-
     /// Resolve a contract by name for call-time authorization.
     async fn resolve(&self, name: &str) -> Result<Option<ToolContract>, DomainError>;
 

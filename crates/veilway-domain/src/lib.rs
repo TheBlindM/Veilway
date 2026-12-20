@@ -10,15 +10,12 @@ pub mod audit;
 pub mod capability;
 pub mod connection;
 pub mod credential;
-pub mod deploy;
 pub mod error;
 pub mod ids;
 pub mod principal;
-pub mod proxy_rule;
 pub mod recording;
 pub mod secret_backend;
 pub mod session;
-pub mod target;
 pub mod tool_contract;
 
 pub use agent_identity::{
@@ -54,14 +51,12 @@ pub use credential::{
     Credential, CredentialData, CredentialKind, CredentialSummary, CredentialUsage,
     CredentialUsageApplication, validate_credential_name,
 };
-pub use deploy::{AcrCredential, SshTarget, validate_image_ref};
 pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{
     AgentId, ApplicationGroupId, ApplicationShareId, CapabilityId, ClientKeyId, ConnectorId,
     CredentialId, InvocationId, SecretBackendId, SessionId, ToolContractId, UserId, WorkspaceId,
 };
 pub use principal::Principal;
-pub use proxy_rule::{InjectionMode, ProxyRule};
 pub use recording::{
     BackpressureMode, DEFAULT_MAX_SUMMARY_BYTES, MAX_MAX_SUMMARY_BYTES, MIN_MAX_SUMMARY_BYTES,
     RecordingKind, SessionActivityEvent, SessionActivityPayload, SessionRecordingSummary,
@@ -76,10 +71,6 @@ pub use session::{
     AgentSession, ClientKey, ClientKeySessionPolicy, SessionIssueRequest, SessionIssuerPolicy,
     SessionRequirement, SessionScope, SessionStatus, ValidatedSession, hash_token,
     validate_session_audience, validate_session_scopes,
-};
-pub use target::{
-    MysqlConnection, MysqlOrderBy, MysqlOrderDirection, MysqlReadQuery, MysqlTarget,
-    RedisConnection, RedisTarget, validate_cache_key,
 };
 pub use tool_contract::{
     ContractStatus, Idempotency, ImplementationProvenance, Risk, SideEffect, ToolContract,

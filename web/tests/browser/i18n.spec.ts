@@ -10,14 +10,6 @@ async function signIn(page: Page) {
       return route.fulfill({
         json: [{ id: 'team', slug: 'team', display_name: 'Workspaces', role: 'owner' }],
       })
-    if (path.endsWith('/session-policy'))
-      return route.fulfill({
-        json: {
-          audience: 'https://gateway.test',
-          scopes: ['mcp:access', 'proxy:access'],
-          max_session_ttl_minutes: 30,
-        },
-      })
     if (path.endsWith('/audit-events')) return route.fulfill({ json: { events: [] } })
     return route.fulfill({ json: [] })
   })

@@ -5,9 +5,8 @@ use crate::DatabaseStore;
 use crate::agent_identity::lock_guard;
 use crate::capability_quota::lock_workspace;
 use serde::Serialize;
-use serde_json::Value;
 use sqlx::{Any, Row, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use veilway_domain::application::is_connection_type;
 use veilway_domain::*;
 
@@ -70,14 +69,6 @@ fn timestamp(epoch: i64) -> Result<String, DomainError> {
     Ok(crate::store::fmt_time(
         &time::OffsetDateTime::from_unix_timestamp(epoch).map_err(|_| DomainError::internal())?,
     ))
-}
-
-fn legacy_operations(kind: &str) -> Vec<String> {
-    match kind {
-        "ssh" => vec!["ssh.exec".into()],
-        "redis" => vec!["redis.exec".into()],
-        _ => Vec::new(),
-    }
 }
 
 fn row_to_application(row: &sqlx::any::AnyRow) -> Result<Application, DomainError> {
@@ -311,15 +302,6 @@ async fn ensure_local_bindings_tx(
     Ok(())
 }
 
-async fn insert_application_tx(
-    tx: &mut Transaction<'_, Any>,
-    application: &Application,
-) -> Result<(), DomainError> {
-    insert_application_row_tx(tx, application).await?;
-    ensure_local_bindings_tx(tx, application).await?;
-    insert_application_bindings_tx(tx, application).await
-}
-
 async fn insert_application_row_tx(
     tx: &mut Transaction<'_, Any>,
     application: &Application,
@@ -445,180 +427,6 @@ async fn update_application_tx(
         .map_err(db)?;
     }
     Ok(())
-}
-
-/// Compatibility projection used by the legacy create path. It keeps the
-/// unified directory in sync with a legacy target without becoming a second
-/// executable application model.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn project_legacy_application_tx(
-    tx: &mut Transaction<'_, Any>,
-    kind: &str,
-    id: ConnectorId,
-    workspace: WorkspaceId,
-    name: &str,
-    config: serde_json::Value,
-    credential_ref: &str,
-    host: &str,
-    port: u16,
-    state: ApplicationConnectionState,
-    created_by: Option<UserId>,
-    created_at: time::OffsetDateTime,
-) -> Result<(), DomainError> {
-    let application = Application {
-        id,
-        workspace_id: workspace,
-        name: name.to_string(),
-
-        type_id: kind.to_string(),
-
-        config_schema_version: 1,
-        config,
-        credential_bindings: BTreeMap::from([("primary".to_string(), credential_ref.to_string())]),
-        network_bindings: BTreeMap::from([(
-            "primary".to_string(),
-            NetworkBinding {
-                transport: NetworkTransport::Tcp,
-                host: host.to_string(),
-                port,
-            },
-        )]),
-        operations: legacy_operations(kind),
-        policy: ApplicationPolicy::default(),
-        config_version: 1,
-        connection_state: state,
-        legacy_kind: Some(kind.to_string()),
-        owner_user_id: created_by,
-        created_by,
-        created_at,
-        updated_at: time::OffsetDateTime::now_utc(),
-    };
-    insert_application_tx(tx, &application).await
-}
-
-/// Remove the compatibility projection together with a deleted legacy target.
-pub(crate) async fn remove_legacy_application_tx(
-    tx: &mut Transaction<'_, Any>,
-    workspace: WorkspaceId,
-    id: ConnectorId,
-) -> Result<(), DomainError> {
-    sqlx::query(
-        "DELETE FROM application_group_members WHERE workspace_id = $1 AND application_id = $2
-         AND EXISTS (SELECT 1 FROM applications WHERE workspace_id = $1 AND id = $2 AND legacy_kind IS NOT NULL)",
-    )
-    .bind(workspace.to_string())
-    .bind(id.to_string())
-    .execute(&mut **tx)
-    .await
-    .map_err(db)?;
-    sqlx::query(
-        "DELETE FROM applications WHERE workspace_id = $1 AND id = $2 AND legacy_kind IS NOT NULL",
-    )
-    .bind(workspace.to_string())
-    .bind(id.to_string())
-    .execute(&mut **tx)
-    .await
-    .map_err(db)?;
-    Ok(())
-}
-
-/// Mirror the legacy SSH console state and policy into the generic record.
-pub(crate) async fn sync_legacy_ssh_application_tx(
-    tx: &mut Transaction<'_, Any>,
-    target: &SshTarget,
-    state: &crate::ssh_console::SshConsoleState,
-) -> Result<(), DomainError> {
-    let Some(mut application) = get_application_tx(tx, target.workspace_id, target.id).await?
-    else {
-        return Ok(());
-    };
-    if application.legacy_kind.as_deref() != Some("ssh") {
-        return Ok(());
-    }
-    let config = ssh_config(target);
-    let credentials = BTreeMap::from([("primary".to_string(), target.credential_ref.clone())]);
-    let network = BTreeMap::from([(
-        "primary".to_string(),
-        NetworkBinding {
-            transport: NetworkTransport::Tcp,
-            host: target.host.clone(),
-            port: target.port,
-        },
-    )]);
-    let configuration_changed = application.name != target.name
-        || application.config != config
-        || application.credential_bindings != credentials
-        || application.network_bindings != network;
-    if configuration_changed {
-        application.config_version += 1;
-    }
-    let version = application.config_version;
-    let connection_state = if state.phase == "ready" {
-        ApplicationConnectionState::Connected {
-            checked_config_version: version,
-            checked_at: state
-                .checked_at
-                .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
-                .unwrap_or_else(time::OffsetDateTime::now_utc),
-            latency_ms: state.latency_ms,
-            message: Some("SSH connection check passed".into()),
-        }
-    } else if state.check_status == "failed" {
-        ApplicationConnectionState::Failed {
-            checked_config_version: version,
-            checked_at: state
-                .checked_at
-                .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
-                .unwrap_or_else(time::OffsetDateTime::now_utc),
-            message: state
-                .error
-                .clone()
-                .unwrap_or_else(|| "SSH connection check failed".into()),
-            connection: None,
-        }
-    } else if state.phase == "draft" {
-        ApplicationConnectionState::Draft
-    } else {
-        ApplicationConnectionState::Migrated {
-            migrated_at: time::OffsetDateTime::now_utc(),
-            message: Some("migrated legacy SSH application".into()),
-        }
-    };
-    let raw_policy: Option<String> = sqlx::query_scalar(
-        "SELECT policy FROM ssh_application_policies WHERE target_id = $1 AND workspace_id = $2",
-    )
-    .bind(target.id.to_string())
-    .bind(target.workspace_id.to_string())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?;
-    let policy: ApplicationPolicy = raw_policy
-        .as_deref()
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
-    application.name = target.name.clone();
-    application.config = config;
-    application.credential_bindings = credentials;
-    application.network_bindings = network;
-    application.policy = policy;
-    application.connection_state = connection_state;
-    application.updated_at = time::OffsetDateTime::now_utc();
-    update_application_tx(tx, &application).await
-}
-
-fn ssh_config(target: &SshTarget) -> serde_json::Value {
-    serde_json::json!({
-        "host": target.host,
-        "port": target.port,
-        "user": target.user,
-        "authentication": target.authentication.as_str(),
-        "host_key_sha256": target.host_key_sha256,
-        "connection_route": serde_json::to_value(&target.connection_route).unwrap_or(serde_json::Value::Null),
-        // Deploy image policy stays on the SSH target; an application never
-        // carries it, so the deploy capability keeps its own surface.
-        "description": target.description,
-    })
 }
 
 impl DatabaseStore {
@@ -1293,31 +1101,9 @@ impl DatabaseStore {
             .await?
             .ok_or_else(|| DomainError::not_found("application not found"))?;
         policy.validate_for_type(&application.type_id)?;
-        if policy.enabled && application.legacy_kind.as_deref() == Some("ssh") {
-            // The SSH host-trust gate is authorization policy, not a template
-            // detail: an unchecked or review-pending SSH application cannot be
-            // enabled through any policy endpoint.
-            crate::ssh_console::ensure_can_enable(&mut tx, workspace, id).await?;
-        }
         application.policy = policy.clone();
         application.updated_at = time::OffsetDateTime::now_utc();
         update_application_tx(&mut tx, &application).await?;
-        if let Some(kind) = application.legacy_kind.as_deref() {
-            let table = match kind {
-                "ssh" => "ssh_application_policies",
-                "mysql" => "mysql_application_policies",
-                _ => "redis_application_policies",
-            };
-            sqlx::query(&format!(
-                "INSERT INTO {table} (target_id, workspace_id, policy) VALUES ($1,$2,$3) ON CONFLICT (target_id) DO UPDATE SET policy = excluded.policy"
-            ))
-            .bind(id.to_string())
-            .bind(workspace.to_string())
-            .bind(encode(policy)?)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        }
         if let Some(event) = audit {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
@@ -1376,8 +1162,8 @@ impl DatabaseStore {
         tx.commit().await.map_err(db)
     }
 
-    /// Delete an application, its bindings and grants, and the legacy target
-    /// projection. Workspace credentials are not deleted with it.
+    /// Delete an application, its bindings, and inline bound credentials.
+    /// Reusable workspace credentials are not deleted with it.
     pub async fn delete_application(
         &self,
         workspace: WorkspaceId,
@@ -1385,7 +1171,7 @@ impl DatabaseStore {
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<(), DomainError> {
         let mut tx = self.application_transaction(workspace).await?;
-        let application = get_application_tx(&mut tx, workspace, id)
+        get_application_tx(&mut tx, workspace, id)
             .await?
             .ok_or_else(|| DomainError::not_found("application not found"))?;
         sqlx::query(
@@ -1419,29 +1205,6 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        if let Some(kind) = application.legacy_kind.as_deref() {
-            let (targets, policies) = match kind {
-                "ssh" => ("ssh_targets", "ssh_application_policies"),
-                "mysql" => ("mysql_targets", "mysql_application_policies"),
-                _ => ("redis_targets", "redis_application_policies"),
-            };
-            sqlx::query(&format!(
-                "DELETE FROM {policies} WHERE workspace_id = $1 AND target_id = $2"
-            ))
-            .bind(workspace.to_string())
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-            sqlx::query(&format!(
-                "DELETE FROM {targets} WHERE workspace_id = $1 AND id = $2"
-            ))
-            .bind(workspace.to_string())
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        }
         if let Some(event) = audit {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
@@ -1575,333 +1338,6 @@ impl DatabaseStore {
         }
         Ok(material)
     }
-
-    pub async fn list_ssh_applications(
-        &self,
-        workspace: WorkspaceId,
-    ) -> Result<Vec<ApplicationSummary>, DomainError> {
-        self.list_applications_of_kind(workspace, "ssh").await
-    }
-
-    pub async fn list_redis_applications(
-        &self,
-        workspace: WorkspaceId,
-    ) -> Result<Vec<ApplicationSummary>, DomainError> {
-        self.list_applications_of_kind(workspace, "redis").await
-    }
-
-    pub async fn list_mysql_applications(
-        &self,
-        workspace: WorkspaceId,
-    ) -> Result<Vec<ApplicationSummary>, DomainError> {
-        self.list_applications_of_kind(workspace, "mysql").await
-    }
-
-    async fn list_applications_of_kind(
-        &self,
-        workspace: WorkspaceId,
-        kind: &str,
-    ) -> Result<Vec<ApplicationSummary>, DomainError> {
-        let applications = self.list_applications(workspace).await?;
-        Ok(applications
-            .into_iter()
-            .filter(|application| application.type_id == kind)
-            .collect())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Legacy data migration
-// ---------------------------------------------------------------------------
-
-struct LegacyRow {
-    kind: &'static str,
-    id: ConnectorId,
-    workspace: WorkspaceId,
-    name: String,
-    config: serde_json::Value,
-    credential_ref: String,
-    host: String,
-    port: u16,
-    policy: ApplicationPolicy,
-    state: ApplicationConnectionState,
-    created_at: time::OffsetDateTime,
-    created_by: Option<UserId>,
-}
-
-fn legacy_state(
-    kind: &str,
-    console: Option<crate::ssh_console::SshConsoleState>,
-) -> ApplicationConnectionState {
-    let now = time::OffsetDateTime::now_utc();
-    if kind == "ssh" {
-        let Some(console) = console else {
-            return ApplicationConnectionState::Migrated {
-                migrated_at: now,
-                message: Some("migrated without a connection check record".into()),
-            };
-        };
-        return match console.phase.as_str() {
-            "ready" => ApplicationConnectionState::Connected {
-                checked_config_version: 1,
-                checked_at: console
-                    .checked_at
-                    .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
-                    .unwrap_or(now),
-                latency_ms: console.latency_ms,
-                message: Some("migrated from the SSH connection check".into()),
-            },
-            "draft" => ApplicationConnectionState::Draft,
-            _ => ApplicationConnectionState::Migrated {
-                migrated_at: now,
-                message: Some("migrated legacy SSH application".into()),
-            },
-        };
-    }
-    ApplicationConnectionState::Migrated {
-        migrated_at: now,
-        message: Some("migrated legacy application; no new connection check was performed".into()),
-    }
-}
-
-async fn collect_legacy_rows(pool: &sqlx::Pool<Any>) -> Result<Vec<LegacyRow>, DomainError> {
-    let mut rows = Vec::new();
-    let ssh = sqlx::query(
-        "SELECT t.id, t.workspace_id, t.name, t.host, t.port, t.\"user\", t.credential_ref, t.created_at, t.authentication, t.host_key_sha256, t.connection_route, t.image_repo_allowlist, t.description,
-                p.policy, s.record, c.user_id
-         FROM ssh_targets t
-         LEFT JOIN ssh_application_policies p ON p.target_id = t.id AND p.workspace_id = t.workspace_id
-         LEFT JOIN ssh_console_states s ON s.target_id = t.id
-         LEFT JOIN workspace_resource_creators c ON c.workspace_id = t.workspace_id AND c.resource_id = t.id",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(db)?;
-    for row in ssh {
-        let policy: Option<String> = row.try_get(13).map_err(|_| DomainError::internal())?;
-        let console: Option<String> = row.try_get(14).map_err(|_| DomainError::internal())?;
-        let console = console
-            .as_deref()
-            .map(decode::<crate::ssh_console::SshConsoleState>)
-            .transpose()?;
-        let host: String = row.try_get(3).map_err(|_| DomainError::internal())?;
-        let port = u16::try_from(
-            row.try_get::<i64, _>(4)
-                .map_err(|_| DomainError::internal())?,
-        )
-        .unwrap_or(22);
-        rows.push(LegacyRow {
-            kind: "ssh",
-            id: row
-                .try_get::<String, _>(0)
-                .map_err(|_| DomainError::internal())?
-                .parse()
-                .map_err(|_| DomainError::internal())?,
-            workspace: row
-                .try_get::<String, _>(1)
-                .map_err(|_| DomainError::internal())?
-                .parse()
-                .map_err(|_| DomainError::internal())?,
-            name: row.try_get(2).map_err(|_| DomainError::internal())?,
-            config: serde_json::json!({
-                "host": host,
-                "port": port,
-                "user": row.try_get::<String, _>(5).map_err(|_| DomainError::internal())?,
-                "authentication": row.try_get::<String, _>(8).map_err(|_| DomainError::internal())?,
-                "host_key_sha256": row.try_get::<String, _>(9).map_err(|_| DomainError::internal())?,
-                "connection_route": row.try_get::<String, _>(10).ok().and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok()).unwrap_or(serde_json::Value::Null),
-                "image_repo_allowlist": row.try_get::<String, _>(11).ok().and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok()).unwrap_or(serde_json::Value::Null),
-                "description": row.try_get::<Option<String>, _>(12).map_err(|_| DomainError::internal())?,
-            }),
-            credential_ref: row.try_get(6).map_err(|_| DomainError::internal())?,
-            host,
-            port,
-            policy: policy.as_deref().map(decode).transpose()?.unwrap_or_default(),
-            state: legacy_state("ssh", console),
-            created_at: time::OffsetDateTime::parse(
-                &row.try_get::<String, _>(7).map_err(|_| DomainError::internal())?,
-                &time::format_description::well_known::Rfc3339,
-            )
-            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
-            created_by: row
-                .try_get::<Option<String>, _>(15)
-                .map_err(|_| DomainError::internal())?
-                .map(|value| value.parse().map_err(|_| DomainError::internal()))
-                .transpose()?,
-        });
-    }
-    for (kind, targets, policies) in [
-        ("mysql", "mysql_targets", "mysql_application_policies"),
-        ("redis", "redis_targets", "redis_application_policies"),
-    ] {
-        let rows_raw = sqlx::query(&format!(
-            "SELECT t.id, t.workspace_id, t.name, t.connection, t.credential_ref, t.created_at, p.policy, c.user_id
-             FROM {targets} t
-             LEFT JOIN {policies} p ON p.target_id = t.id AND p.workspace_id = t.workspace_id
-             LEFT JOIN workspace_resource_creators c ON c.workspace_id = t.workspace_id AND c.resource_id = t.id"
-        ))
-        .fetch_all(pool)
-        .await
-        .map_err(db)?;
-        for row in rows_raw {
-            let connection: String = row.try_get(3).map_err(|_| DomainError::internal())?;
-            let connection: serde_json::Value =
-                serde_json::from_str(&connection).map_err(|_| DomainError::internal())?;
-            let endpoint = connection
-                .get("endpoint")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let host = endpoint
-                .get("host")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let port = endpoint
-                .get("port")
-                .and_then(Value::as_u64)
-                .and_then(|port| u16::try_from(port).ok())
-                .unwrap_or(if kind == "mysql" { 3306 } else { 6379 });
-            let policy: Option<String> = row.try_get(6).map_err(|_| DomainError::internal())?;
-            let mut config = serde_json::Map::new();
-            config.insert("host".into(), serde_json::json!(host));
-            config.insert("port".into(), serde_json::json!(port));
-            if let Some(object) = connection.as_object() {
-                for (key, value) in object {
-                    if key != "endpoint" {
-                        config.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-            rows.push(LegacyRow {
-                kind: if kind == "mysql" { "mysql" } else { "redis" },
-                id: row
-                    .try_get::<String, _>(0)
-                    .map_err(|_| DomainError::internal())?
-                    .parse()
-                    .map_err(|_| DomainError::internal())?,
-                workspace: row
-                    .try_get::<String, _>(1)
-                    .map_err(|_| DomainError::internal())?
-                    .parse()
-                    .map_err(|_| DomainError::internal())?,
-                name: row.try_get(2).map_err(|_| DomainError::internal())?,
-                config: serde_json::Value::Object(config),
-                credential_ref: row.try_get(4).map_err(|_| DomainError::internal())?,
-                host,
-                port,
-                policy: policy
-                    .as_deref()
-                    .map(decode)
-                    .transpose()?
-                    .unwrap_or_default(),
-                state: legacy_state(kind, None),
-                created_at: time::OffsetDateTime::parse(
-                    &row.try_get::<String, _>(5)
-                        .map_err(|_| DomainError::internal())?,
-                    &time::format_description::well_known::Rfc3339,
-                )
-                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH),
-                created_by: row
-                    .try_get::<Option<String>, _>(7)
-                    .map_err(|_| DomainError::internal())?
-                    .map(|value| value.parse().map_err(|_| DomainError::internal()))
-                    .transpose()?,
-            });
-        }
-    }
-    rows.sort_by(|left, right| {
-        left.created_at
-            .cmp(&right.created_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    Ok(rows)
-}
-
-/// Idempotent backfill of the generic table from the legacy target tables.
-/// Re-running it never duplicates an application id or changes a name that
-/// already exists.
-pub async fn backfill_legacy_applications(pool: &sqlx::Pool<Any>) -> Result<(), DomainError> {
-    const MIGRATION: &str = "0030_generic_application_backfill";
-    let already: Option<String> =
-        sqlx::query_scalar("SELECT name FROM application_migrations WHERE name = $1")
-            .bind(MIGRATION)
-            .fetch_optional(pool)
-            .await
-            .map_err(db)?;
-    if already.is_some() {
-        return Ok(());
-    }
-    let rows = collect_legacy_rows(pool).await?;
-    let mut tx = pool.begin().await.map_err(db)?;
-    let existing_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM applications")
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
-    let existing_ids: BTreeSet<String> = existing_ids.into_iter().collect();
-    for row in rows {
-        if existing_ids.contains(&row.id.to_string()) {
-            continue;
-        }
-        // Resolve a cross-protocol name collision deterministically instead
-        // of failing the whole migration.
-        let mut name = row.name.clone();
-        let mut suffix = 1;
-        loop {
-            let taken: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM applications WHERE workspace_id = $1 AND name = $2",
-            )
-            .bind(row.workspace.to_string())
-            .bind(&name)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-            if taken.is_none() {
-                break;
-            }
-            name = if suffix == 1 {
-                format!("{} ({})", row.name, row.kind)
-            } else {
-                format!("{} ({}) {}", row.name, row.kind, suffix)
-            };
-            suffix += 1;
-        }
-        let application = Application {
-            id: row.id,
-            workspace_id: row.workspace,
-            name,
-
-            type_id: row.kind.to_string(),
-
-            config_schema_version: 1,
-            config: row.config,
-            credential_bindings: BTreeMap::from([("primary".to_string(), row.credential_ref)]),
-            network_bindings: BTreeMap::from([(
-                "primary".to_string(),
-                NetworkBinding {
-                    transport: NetworkTransport::Tcp,
-                    host: row.host,
-                    port: row.port,
-                },
-            )]),
-            operations: legacy_operations(row.kind),
-            policy: row.policy,
-            config_version: 1,
-            connection_state: row.state,
-            legacy_kind: Some(row.kind.to_string()),
-            owner_user_id: row.created_by,
-            created_by: row.created_by,
-            created_at: row.created_at,
-            updated_at: time::OffsetDateTime::now_utc(),
-        };
-        insert_application_tx(&mut tx, &application).await?;
-    }
-    sqlx::query("INSERT INTO application_migrations (name, completed_at) VALUES ($1, $2)")
-        .bind(MIGRATION)
-        .bind(crate::store::fmt_time(&time::OffsetDateTime::now_utc()))
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    tx.commit().await.map_err(db)
 }
 
 // ---------------------------------------------------------------------------
@@ -2183,80 +1619,6 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
             applications.push(summary);
         }
         Ok(applications)
-    }
-}
-
-impl DatabaseStore {
-    /// Compatibility setters for the legacy SSH/MySQL/Redis policy endpoints.
-    /// Every setter writes the unified record first and then the legacy
-    /// projection.
-    pub async fn set_ssh_application_policy(
-        &self,
-        workspace: WorkspaceId,
-        id: ConnectorId,
-        policy: &ApplicationPolicy,
-    ) -> Result<(), DomainError> {
-        self.set_typed_application_policy(workspace, id, policy, "ssh")
-            .await
-    }
-
-    pub async fn set_redis_application_policy(
-        &self,
-        workspace: WorkspaceId,
-        id: ConnectorId,
-        policy: &ApplicationPolicy,
-    ) -> Result<(), DomainError> {
-        self.set_typed_application_policy(workspace, id, policy, "redis")
-            .await
-    }
-
-    pub async fn set_mysql_application_policy(
-        &self,
-        workspace: WorkspaceId,
-        id: ConnectorId,
-        policy: &ApplicationPolicy,
-    ) -> Result<(), DomainError> {
-        self.set_typed_application_policy(workspace, id, policy, "mysql")
-            .await
-    }
-
-    async fn set_typed_application_policy(
-        &self,
-        workspace: WorkspaceId,
-        id: ConnectorId,
-        policy: &ApplicationPolicy,
-        expected_type: &str,
-    ) -> Result<(), DomainError> {
-        policy.validate()?;
-        let mut tx = self.application_transaction(workspace).await?;
-        let application = get_application_tx(&mut tx, workspace, id)
-            .await?
-            .ok_or_else(|| DomainError::not_found("application not found"))?;
-        if application.type_id != expected_type {
-            return Err(DomainError::not_found("application not found"));
-        }
-        if policy.enabled && expected_type == "ssh" {
-            crate::ssh_console::ensure_can_enable(&mut tx, workspace, id).await?;
-        }
-        let mut updated = application;
-        updated.policy = policy.clone();
-        updated.updated_at = time::OffsetDateTime::now_utc();
-        update_application_tx(&mut tx, &updated).await?;
-        let table = match expected_type {
-            "ssh" => "ssh_application_policies",
-            "mysql" => "mysql_application_policies",
-            _ => "redis_application_policies",
-        };
-        sqlx::query(&format!(
-            "INSERT INTO {table} (target_id, workspace_id, policy) VALUES ($1, $2, $3) ON CONFLICT (target_id) DO UPDATE SET policy = excluded.policy"
-        ))
-        .bind(id.to_string())
-        .bind(workspace.to_string())
-        .bind(encode(policy)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)
     }
 }
 

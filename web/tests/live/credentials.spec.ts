@@ -97,24 +97,31 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     expect(JSON.stringify(summaries)).not.toContain(password)
     expect(await readFile(join(directory, 'gateway.db'), 'utf8')).not.toContain(password)
     await expect(stat(join(directory, '.veilway/master.key'))).rejects.toThrow()
-    // Bind two distinct nodes to the same credential, then validate reference protection.
+    // Bind two distinct native SSH applications to the same credential, then validate reference protection.
+    const appIds: string[] = []
     for (const name of ['node-one', 'node-two']) {
-      expect(
-        (
-          await page.request.post(`${origin}/api/v1/workspaces/${scope}/ssh-targets`, {
-            headers,
-            data: {
-              name,
+      const createdApp = await page.request.post(
+        `${origin}/api/v1/workspaces/${scope}/applications`,
+        {
+          headers,
+          data: {
+            name,
+            type_id: 'ssh-tunnel',
+            config: {
               host: '127.0.0.1',
+              port: 22,
               user: 'deployer',
-              credential_ref: `cred_${id}`,
               authentication: 'password',
               host_key_sha256: `SHA256:${'B'.repeat(43)}`,
-              image_repo_allowlist: [],
             },
-          })
-        ).status(),
-      ).toBe(201)
+            credential_bindings: {
+              primary: `cred_${id}`,
+            },
+          },
+        },
+      )
+      expect(createdApp.status()).toBe(201)
+      appIds.push((await createdApp.json()).id)
     }
     await page.reload()
     await expect(card.getByText('2 references', { exact: true })).toBeVisible()
@@ -131,7 +138,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
       `${origin}/api/v1/workspaces/${scope}/credentials/${id}/reveal`,
       { headers, data: {} },
     )
-    expect(reveal.status()).toBe(403)
+    expect(reveal.status()).toBe(404)
     expect(await reveal.text()).not.toContain(rotated)
     const database = new DatabaseSync(join(directory, 'gateway.db'), { readOnly: true })
     try {
@@ -152,10 +159,10 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
     await dialog.getByRole('button', { name: 'Delete', exact: true }).click()
     expect((await rejection).status()).toBe(409)
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
-    for (const name of ['node-one', 'node-two'])
+    for (const appId of appIds)
       expect(
         (
-          await page.request.delete(`${origin}/api/v1/workspaces/${scope}/ssh-targets/${name}`, {
+          await page.request.delete(`${origin}/api/v1/workspaces/${scope}/applications/${appId}`, {
             headers,
           })
         ).status(),

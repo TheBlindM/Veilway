@@ -1,6 +1,4 @@
 //! Management identity contracts through the public repository boundary.
-#[path = "support/postgres.rs"]
-mod postgres;
 
 use time::OffsetDateTime;
 use veilway_domain::hash_token;
@@ -24,15 +22,6 @@ async fn sqlite_auth_audit_is_persistent_bounded_and_identity_scoped() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", directory.path().join("audit.db").display());
     audit_contract(&url).await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_auth_audit_is_persistent_bounded_and_identity_scoped() {
-    let postgres = postgres::Postgres::start().await;
-    audit_contract(&postgres.url).await;
 }
 
 async fn audit_contract(url: &str) {
@@ -235,15 +224,6 @@ async fn purge_admin_auth_events_removes_only_expired_rows() {
     pool.close().await;
 }
 
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_admin_sessions_rotate_revoke_and_survive_restart() {
-    let postgres = postgres::Postgres::start().await;
-    session_contract(&postgres.url).await;
-}
-
 async fn session_contract(url: &str) {
     let pool = connect_and_migrate(url).await.unwrap();
     let store = DatabaseStore::new(pool.clone());
@@ -353,15 +333,6 @@ async fn sqlite_login_is_bound_single_use_and_persistent() {
     login_contract(&url).await;
 }
 
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_login_is_bound_single_use_and_persistent() {
-    let postgres = postgres::Postgres::start().await;
-    login_contract(&postgres.url).await;
-}
-
 async fn login_contract(url: &str) {
     let pool = connect_and_migrate(url).await.unwrap();
     let store = DatabaseStore::new(pool.clone());
@@ -399,15 +370,6 @@ async fn sqlite_expiry_replacement_and_raw_credential_inputs_fail_closed() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", directory.path().join("expiry.db").display());
     expiry_contract(&url).await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_expiry_replacement_and_raw_credential_inputs_fail_closed() {
-    let postgres = postgres::Postgres::start().await;
-    expiry_contract(&postgres.url).await;
 }
 
 async fn expiry_contract(url: &str) {
@@ -554,15 +516,6 @@ async fn sqlite_two_processes_cannot_consume_the_same_login() {
     process_contract(&url).await;
 }
 
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_two_processes_cannot_consume_the_same_login() {
-    let postgres = postgres::Postgres::start().await;
-    process_contract(&postgres.url).await;
-}
-
 async fn process_contract(url: &str) {
     let directory = tempfile::Builder::new()
         .prefix("veilway-admin-contract-")
@@ -637,15 +590,6 @@ async fn sqlite_concurrent_subject_session_admission_never_exceeds_128() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", directory.path().join("quota.db").display());
     subject_quota_contract(&url).await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_concurrent_subject_session_admission_never_exceeds_128() {
-    let postgres = postgres::Postgres::start().await;
-    subject_quota_contract(&postgres.url).await;
 }
 
 async fn subject_quota_contract(url: &str) {
@@ -747,15 +691,6 @@ async fn sqlite_global_login_and_session_limits_hold_across_independent_pools() 
         directory.path().join("global-quota.db").display()
     );
     global_quota_contract(&url).await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_global_login_and_session_limits_hold_across_independent_pools() {
-    let postgres = postgres::Postgres::start().await;
-    global_quota_contract(&postgres.url).await;
 }
 
 async fn global_quota_contract(url: &str) {
@@ -879,15 +814,6 @@ async fn sqlite_waiting_for_a_connection_cannot_extend_login_or_session_expiry()
         directory.path().join("queued-expiry.db").display()
     );
     queued_expiry_contract(&url).await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_waiting_for_a_connection_cannot_extend_login_or_session_expiry() {
-    let postgres = postgres::Postgres::start().await;
-    queued_expiry_contract(&postgres.url).await;
 }
 
 async fn queued_expiry_contract(url: &str) {

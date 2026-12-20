@@ -14,22 +14,6 @@ const router = createRouter({
     }
   },
   routes: [
-    ...(import.meta.env.DEV
-      ? [
-          {
-            path: '/prototype/ssh-console',
-            name: 'ssh-console-prototype',
-            component: () => import('../features/applications/prototype/SshConsolePrototype.vue'),
-            meta: { public: true, prototype: true },
-          },
-          {
-            path: '/prototype/applications',
-            name: 'applications-prototype',
-            component: () => import('../features/applications/prototype/ApplicationsPrototype.vue'),
-            meta: { public: true, prototype: true },
-          },
-        ]
-      : []),
     {
       path: '/join',
       name: 'join',

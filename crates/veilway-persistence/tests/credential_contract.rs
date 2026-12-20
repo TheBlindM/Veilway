@@ -1,6 +1,4 @@
-#[path = "support/postgres.rs"]
-mod postgres;
-
+use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use veilway_domain::*;
 use veilway_persistence::{DatabaseStore, MasterKey, connect_and_migrate};
@@ -8,15 +6,6 @@ use veilway_persistence::{DatabaseStore, MasterKey, connect_and_migrate};
 #[tokio::test]
 async fn sqlite_credential_persistence_and_referential_integrity() {
     credential_contract("sqlite::memory:").await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_credential_persistence_and_referential_integrity() {
-    let postgres = postgres::Postgres::start().await;
-    credential_contract(&postgres.url).await;
 }
 
 async fn credential_contract(url: &str) {
@@ -84,14 +73,19 @@ async fn credential_contract(url: &str) {
         "database row must not contain plaintext password"
     );
 
-    // 4. Reveal credential decrypts correctly
-    let (revealed_cred, revealed_data) = store
-        .reveal_credential(ws.id, cred1_id)
+    // 4. Resolve credential decrypts correctly
+    let summary = store
+        .get_credential_summary(ws.id, cred1_id)
         .await
         .unwrap()
         .expect("credential must exist");
-    assert_eq!(revealed_cred.name, "db-master-pass");
-    assert_eq!(revealed_data, data1);
+    assert_eq!(summary.name, "db-master-pass");
+    let resolved_data = store
+        .resolve_credential_by_id(ws.id, &format!("cred_{cred1_id}"))
+        .await
+        .unwrap()
+        .expect("credential must resolve");
+    assert_eq!(resolved_data, data1);
 
     store.verify_credential_key().await.unwrap();
 
@@ -100,7 +94,7 @@ async fn credential_contract(url: &str) {
         DatabaseStore::with_master_key(pool.clone(), MasterKey::from_bytes([99u8; 32]));
     assert!(
         other_store
-            .reveal_credential(ws.id, cred1_id)
+            .resolve_credential_by_id(ws.id, &format!("cred_{cred1_id}"))
             .await
             .is_err(),
         "decrypting with wrong master key must fail"
@@ -152,7 +146,7 @@ async fn credential_contract(url: &str) {
     );
     assert!(
         store
-            .reveal_credential(other_ws.id, cred2_id)
+            .get_credential_summary(other_ws.id, cred2_id)
             .await
             .unwrap()
             .is_none()
@@ -202,11 +196,10 @@ async fn credential_contract(url: &str) {
         store.create_credential(&credential, &data).await.unwrap();
         assert_eq!(
             store
-                .reveal_credential(ws.id, credential.id)
+                .resolve_credential_by_id(ws.id, &format!("cred_{}", credential.id))
                 .await
                 .unwrap()
-                .unwrap()
-                .1,
+                .unwrap(),
             data
         );
         store.delete_credential(ws.id, credential.id).await.unwrap();
@@ -244,65 +237,71 @@ async fn credential_contract(url: &str) {
         ErrorCode::Conflict
     );
 
-    // 8. Bind cred2 to an SSH target and test referential integrity
-    let target = SshTarget {
-        id: ConnectorId::new(),
-        workspace_id: ws.id,
-        name: "node-1".into(),
-        description: None,
-        host: "10.0.0.1".into(),
-        port: 22,
-        user: "ubuntu".into(),
-        credential_ref: format!("cred_{cred2_id}"),
-        authentication: SshAuthentication::PrivateKey,
-        host_key_sha256: "dummy-key".into(),
-        connection_route: ConnectionRoute::default(),
-        image_repo_allowlist: vec![],
-        created_at: now,
-    };
-    store.create_ssh_target(&target).await.unwrap();
-    let foreign_target = SshTarget {
-        id: ConnectorId::new(),
-        workspace_id: other_ws.id,
-        name: "foreign".into(),
-        ..target.clone()
-    };
-    assert_eq!(
-        store
-            .create_ssh_target(&foreign_target)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::ResourceNotFound
-    );
-    let missing_target = SshTarget {
-        id: ConnectorId::new(),
-        name: "missing".into(),
-        credential_ref: format!("cred_{}", CredentialId::new()),
-        ..target.clone()
-    };
-    assert!(store.create_ssh_target(&missing_target).await.is_err());
-    // A route-only dependency is also protected, and is counted once per target.
-    let routed = SshTarget {
-        id: ConnectorId::new(),
-        name: "routed".into(),
-        credential_ref: "external-reference".into(),
-        connection_route: ConnectionRoute {
-            proxy: None,
-            jump_hosts: vec![SshJumpHost {
-                endpoint: NetworkEndpoint {
-                    host: "jump.test".into(),
+    // 8. Bind cred2 to native applications and test referential integrity
+    let make_app =
+        |workspace_id: WorkspaceId, name: &str, bindings: BTreeMap<String, String>| Application {
+            id: ConnectorId::new(),
+            workspace_id,
+            name: name.into(),
+            type_id: "ssh-tunnel".into(),
+            config_schema_version: 1,
+            config: serde_json::json!({"host": "10.0.0.1", "port": 22, "user": "ubuntu"}),
+            credential_bindings: bindings,
+            network_bindings: BTreeMap::from([(
+                "database".into(),
+                NetworkBinding {
+                    transport: NetworkTransport::Tcp,
+                    host: "10.0.0.1".into(),
                     port: 22,
                 },
-                user: "jump".into(),
-                credential_ref: format!("cred_{cred2_id}"),
-                host_key_sha256: format!("SHA256:{}", "B".repeat(43)),
-                authentication: SshAuthentication::PrivateKey,
-            }],
-        },
-        ..target.clone()
-    };
-    store.create_ssh_target(&routed).await.unwrap();
+            )]),
+            operations: vec!["ssh.connect".into()],
+            policy: ApplicationPolicy::default(),
+            config_version: 1,
+            connection_state: ApplicationConnectionState::Draft,
+            legacy_kind: None,
+            owner_user_id: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+    let app1 = make_app(
+        ws.id,
+        "node-1",
+        BTreeMap::from([("primary".into(), format!("cred_{cred2_id}"))]),
+    );
+    store.create_application(&app1, None, None).await.unwrap();
+    let foreign_app = make_app(
+        other_ws.id,
+        "foreign",
+        BTreeMap::from([("primary".into(), format!("cred_{cred2_id}"))]),
+    );
+    assert!(
+        store
+            .create_application(&foreign_app, None, None)
+            .await
+            .is_err()
+    );
+    let missing_app = make_app(
+        ws.id,
+        "missing",
+        BTreeMap::from([("primary".into(), format!("cred_{}", CredentialId::new()))]),
+    );
+    assert!(
+        store
+            .create_application(&missing_app, None, None)
+            .await
+            .is_err()
+    );
+    let routed_app = make_app(
+        ws.id,
+        "routed",
+        BTreeMap::from([("jump_0".into(), format!("cred_{cred2_id}"))]),
+    );
+    store
+        .create_application(&routed_app, None, None)
+        .await
+        .unwrap();
     assert_eq!(
         store
             .get_credential_summary(ws.id, cred2_id)
@@ -312,7 +311,10 @@ async fn credential_contract(url: &str) {
             .referenced_count,
         2
     );
-    store.delete_ssh_target(ws.id, "routed").await.unwrap();
+    store
+        .delete_application(ws.id, routed_app.id, None)
+        .await
+        .unwrap();
 
     // Summary should now reflect referenced_count == 1
     let summaries = store.list_credentials(ws.id).await.unwrap();
@@ -325,8 +327,11 @@ async fn credential_contract(url: &str) {
         "deleting a referenced credential must be rejected"
     );
 
-    // Delete target, then delete cred2 should succeed
-    store.delete_ssh_target(ws.id, &target.name).await.unwrap();
+    // Delete application, then delete cred2 should succeed
+    store
+        .delete_application(ws.id, app1.id, None)
+        .await
+        .unwrap();
     store.delete_credential(ws.id, cred2_id).await.unwrap();
 
     let racing = Credential {
@@ -335,15 +340,13 @@ async fn credential_contract(url: &str) {
         ..cred1.clone()
     };
     store.create_credential(&racing, &data1).await.unwrap();
-    let racing_target = SshTarget {
-        id: ConnectorId::new(),
-        name: "racing-target".into(),
-        credential_ref: format!("cred_{}", racing.id),
-        authentication: SshAuthentication::Password,
-        ..target.clone()
-    };
+    let racing_app = make_app(
+        ws.id,
+        "racing-target",
+        BTreeMap::from([("primary".into(), format!("cred_{}", racing.id))]),
+    );
     let (bound, deleted) = tokio::join!(
-        store.create_ssh_target(&racing_target),
+        store.create_application(&racing_app, None, None),
         store.delete_credential(ws.id, racing.id)
     );
     assert_ne!(
@@ -351,12 +354,10 @@ async fn credential_contract(url: &str) {
         deleted.is_ok(),
         "binding and deletion must never both commit"
     );
-    if let Err(error) = bound {
-        assert_eq!(error.code, ErrorCode::ResourceNotFound);
-    } else {
+    if bound.is_ok() {
         assert_eq!(deleted.unwrap_err().code, ErrorCode::CredentialInUse);
         store
-            .delete_ssh_target(ws.id, &racing_target.name)
+            .delete_application(ws.id, racing_app.id, None)
             .await
             .unwrap();
         store.delete_credential(ws.id, racing.id).await.unwrap();
@@ -369,12 +370,17 @@ async fn credential_contract(url: &str) {
         .execute(&pool)
         .await
         .unwrap();
-    assert!(store.reveal_credential(ws.id, cred1_id).await.is_err());
+    assert!(
+        store
+            .resolve_credential_by_id(ws.id, &format!("cred_{cred1_id}"))
+            .await
+            .is_err()
+    );
 
     // Verify cred2 is gone
     assert!(
         store
-            .reveal_credential(ws.id, cred2_id)
+            .resolve_credential_by_id(ws.id, &format!("cred_{cred2_id}"))
             .await
             .unwrap()
             .is_none(),
@@ -434,8 +440,8 @@ async fn keyring_zero_downtime_rotation_reencrypts_and_preserves_device_pairing(
     // Retiring the old key completely now succeeds with only new_key.
     let post_rotation_store = DatabaseStore::with_master_key(pool, new_key);
     post_rotation_store.verify_credential_key().await.unwrap();
-    let (_, recovered) = post_rotation_store
-        .reveal_credential(ws.id, cred.id)
+    let recovered = post_rotation_store
+        .resolve_credential_by_id(ws.id, &format!("cred_{}", cred.id))
         .await
         .unwrap()
         .unwrap();
@@ -660,7 +666,7 @@ async fn inline_application_credentials_stay_hidden_prevent_cross_binding_cleanu
     let secrets = store.application_secret_material(&app).await.unwrap();
     assert_eq!(secrets.get("primary"), Some(&inline_data_1));
 
-    // 2. Another application, legacy target, or duplicate slot cannot hijack an inline credential owned by `app`.
+    // 2. Another application or duplicate slot cannot hijack an inline credential owned by `app`.
     let other_app = Application {
         id: ConnectorId::new(),
         name: "hijack-attempt".into(),
@@ -684,22 +690,6 @@ async fn inline_application_credentials_stay_hidden_prevent_cross_binding_cleanu
             .await
             .is_err()
     );
-    let hijack_target = SshTarget {
-        id: ConnectorId::new(),
-        workspace_id: ws.id,
-        name: "target-hijack-attempt".into(),
-        description: None,
-        host: "10.0.0.9".into(),
-        port: 22,
-        user: "root".into(),
-        credential_ref: inline_ref_1.clone(),
-        authentication: SshAuthentication::Password,
-        host_key_sha256: "SHA256:test".into(),
-        connection_route: ConnectionRoute::default(),
-        image_repo_allowlist: vec![],
-        created_at: now,
-    };
-    assert!(store.create_ssh_target(&hijack_target).await.is_err());
 
     let mut duplicate_slot_app = app.clone();
     duplicate_slot_app

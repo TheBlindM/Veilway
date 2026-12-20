@@ -136,8 +136,6 @@ function normalizeConnectionState(
   if (state === 'connected') return 'connected'
   if (state === 'failed') return 'failed'
   if (state === 'draft') return 'draft'
-  if (app.console_state?.check_status === 'passed') return 'connected'
-  if (app.console_state?.check_status === 'failed') return 'failed'
   return 'unknown'
 }
 

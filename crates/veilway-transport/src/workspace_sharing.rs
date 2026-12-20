@@ -82,12 +82,7 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
         let resource = tail.split('/').next().unwrap_or_default();
         if matches!(
             resource,
-            "applications"
-                | "application-groups"
-                | "ssh-targets"
-                | "mysql-targets"
-                | "redis-targets"
-                | "credentials"
+            "applications" | "application-groups" | "credentials"
         ) {
             return Ok(());
         }
@@ -100,7 +95,6 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
     let application_types = read
         && (path == "/api/v1/application-types" || path.starts_with("/api/v1/application-types/"));
     if application_types
-        || read && path == "/api/v1/session-policy"
         || read && path == "/api/v1/secret-backends/summary"
         // Every signed-in human owns their own account security settings;
         // these routes never name a workspace and never widen its role.
@@ -109,8 +103,7 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
         || account.platform_admin
             && (path.starts_with("/api/v1/users")
                 || path.starts_with("/api/v1/settings")
-                || path.starts_with("/api/v1/secret-backends")
-                || path.starts_with("/api/v1/sessions/"))
+                || path.starts_with("/api/v1/secret-backends"))
     {
         return Ok(());
     }

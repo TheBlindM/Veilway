@@ -253,7 +253,7 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
                 application_id: Some(app_id),
                 application_name: Some("orders-db".into()),
                 application_type: Some("mysql-tunnel".into()),
-                operation: Some("deploy.image.pull".into()),
+                operation: Some("applications.describe".into()),
                 connection: None,
             }),
             id: denied_invocation_id,
@@ -262,7 +262,7 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
             session_id: veilway_domain::SessionId::new(),
             run_id: None,
             mcp_request_id: None,
-            tool_name: "deploy.image.pull".into(),
+            tool_name: "applications.describe".into(),
             contract_version: Some(1),
             capability_id: None,
             normalized_input_hash: String::new(),
@@ -417,7 +417,7 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
     assert_eq!(blocked_sftp["tone"], "blocked");
     assert_eq!(blocked_sftp["badge_label"], "blocked · sftp disabled");
 
-    let denied_mcp = find_item("deploy.image.pull");
+    let denied_mcp = find_item("applications.describe");
     assert_eq!(denied_mcp["tone"], "blocked");
     assert_eq!(denied_mcp["badge_label"], "blocked · rate limit");
     assert_eq!(

@@ -1,6 +1,3 @@
-#[path = "support/postgres.rs"]
-mod postgres;
-
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use veilway_domain::*;
@@ -9,15 +6,6 @@ use veilway_persistence::{DatabaseStore, connect_and_migrate};
 #[tokio::test]
 async fn sqlite_repository_preserves_nullable_values_constraints_and_workspace_scope() {
     repository_contract("sqlite::memory:").await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_repository_preserves_nullable_values_constraints_and_workspace_scope() {
-    let postgres = postgres::Postgres::start().await;
-    repository_contract(&postgres.url).await;
 }
 
 async fn repository_contract(url: &str) {
@@ -60,11 +48,6 @@ async fn repository_contract(url: &str) {
     );
     agent.workspace_id = workspace.id;
     store.create_agent(&agent).await.unwrap();
-    assert_eq!(
-        store.list_agents(workspace.id).await.unwrap()[0].id,
-        agent.id
-    );
-    assert!(store.list_agents(other.id).await.unwrap().is_empty());
 
     let mut key = ClientKey {
         id: ClientKeyId::new(),
@@ -89,16 +72,6 @@ async fn repository_contract(url: &str) {
         .unwrap()
         .unwrap();
     assert!(found.agent_id.is_none() && found.revoked_at.is_none() && found.last_used_at.is_none());
-    store.touch_client_key(key.id).await.unwrap();
-    assert!(
-        store
-            .find_client_key_by_hash(&key.key_hash)
-            .await
-            .unwrap()
-            .unwrap()
-            .last_used_at
-            .is_some()
-    );
     key.id = ClientKeyId::new();
     key.agent_id = Some(agent.id);
     key.key_hash = hash_token("another-disposable-client-key");
@@ -202,31 +175,23 @@ async fn repository_contract(url: &str) {
         id: CapabilityId::new(),
         workspace_id: workspace.id,
         agent_id: None,
-        tool_patterns: vec!["project.cache.get".into()],
-        resource_constraints: BTreeMap::from([("key".into(), vec!["build".into()])]),
-        rate_limit_per_minute: None,
-        approval_required: vec![],
+        tool_patterns: vec!["applications.describe".into()],
+        resource_constraints: BTreeMap::from([("application_id".into(), vec!["app-1".into()])]),
         expires_at: now + time::Duration::hours(1),
         created_at: now,
     };
     store.create_capability(&capability).await.unwrap();
     capability.id = CapabilityId::new();
     capability.agent_id = Some(agent.id);
-    capability.rate_limit_per_minute = Some(u32::MAX);
     store.create_capability(&capability).await.unwrap();
     let capabilities = store.list_capabilities(workspace.id).await.unwrap();
     assert_eq!(capabilities.len(), 2);
-    assert!(
-        capabilities
-            .iter()
-            .any(|c| c.agent_id.is_none() && c.rate_limit_per_minute.is_none())
+    assert!(capabilities.iter().any(|c| c.agent_id.is_none()));
+    assert!(capabilities.iter().any(|c| c.agent_id == Some(agent.id)));
+    assert_eq!(
+        capabilities[0].resource_constraints["application_id"],
+        ["app-1"]
     );
-    assert!(
-        capabilities
-            .iter()
-            .any(|c| c.agent_id == Some(agent.id) && c.rate_limit_per_minute == Some(u32::MAX))
-    );
-    assert_eq!(capabilities[0].resource_constraints["key"], ["build"]);
     assert!(store.list_capabilities(other.id).await.unwrap().is_empty());
 
     let mut contract = ToolContract {
@@ -408,131 +373,6 @@ async fn repository_contract(url: &str) {
             .await
             .is_err()
     );
-
-    let target = SshTarget {
-        id: ConnectorId::new(),
-        workspace_id: workspace.id,
-        name: "production".into(),
-        description: Some("production ssh target".into()),
-        host: "target.internal".into(),
-        port: 65535,
-        user: "deploy".into(),
-        credential_ref: "ssh-certificate-ref".into(),
-        authentication: SshAuthentication::Certificate,
-        host_key_sha256: format!("SHA256:{}", "A".repeat(43)),
-        connection_route: ConnectionRoute::default(),
-        image_repo_allowlist: vec!["registry.internal/app".into()],
-        created_at: now,
-    };
-    store.create_ssh_target(&target).await.unwrap();
-    let loaded = store
-        .get_ssh_target(workspace.id, &target.name)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(loaded.description.as_deref(), Some("production ssh target"));
-    assert_eq!(loaded.port, 65535);
-    assert_eq!(loaded.user, "deploy");
-    assert_eq!(loaded.authentication, SshAuthentication::Certificate);
-    store
-        .update_ssh_connection(
-            workspace.id,
-            &target.name,
-            &target.host_key_sha256,
-            &target.connection_route,
-            Some(SshAuthentication::PrivateKey),
-            Some("rotated-ssh-ref"),
-        )
-        .await
-        .unwrap();
-    let loaded = store.list_ssh_targets(workspace.id).await.unwrap();
-    assert_eq!(loaded[0].credential_ref, "rotated-ssh-ref");
-    assert_eq!(loaded[0].authentication, SshAuthentication::PrivateKey);
-    assert!(
-        store
-            .get_ssh_target(other.id, &target.name)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        store
-            .update_ssh_connection(
-                other.id,
-                &target.name,
-                &target.host_key_sha256,
-                &target.connection_route,
-                None,
-                None
-            )
-            .await
-            .is_err()
-    );
-    let acr = AcrCredential {
-        id: ConnectorId::new(),
-        workspace_id: workspace.id,
-        name: "registry".into(),
-        registry: "registry.internal".into(),
-        credential_ref: "registry-account".into(),
-        created_at: now,
-    };
-    store.create_acr_credential(&acr).await.unwrap();
-    assert_eq!(
-        store
-            .get_acr_credential(workspace.id, &acr.name)
-            .await
-            .unwrap()
-            .unwrap()
-            .credential_ref,
-        "registry-account"
-    );
-    assert_eq!(
-        store
-            .list_acr_credentials(workspace.id)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(
-        store
-            .list_acr_credentials(other.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let proxy = ProxyRule {
-        id: ConnectorId::new(),
-        workspace_id: workspace.id,
-        slug: "crm".into(),
-        upstream_base_url: "https://crm.example".into(),
-        allowed_methods: vec!["GET".into()],
-        allowed_path_prefix: "/customers".into(),
-        allowed_headers: vec![],
-        credential_ref: "crm-account".into(),
-        injection_mode: InjectionMode::Bearer,
-        injection_name: None,
-        timeout_ms: u32::MAX,
-        max_response_bytes: u32::MAX,
-        created_at: now,
-    };
-    store.create_proxy_rule(&proxy).await.unwrap();
-    let loaded = store
-        .get_proxy_rule(workspace.id, &proxy.slug)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(loaded.injection_name.is_none());
-    assert_eq!(loaded.max_response_bytes, u32::MAX);
-    assert_eq!(store.list_proxy_rules(workspace.id).await.unwrap().len(), 1);
-    assert!(
-        store
-            .get_proxy_rule(other.id, &proxy.slug)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(store.list_proxy_rules(other.id).await.unwrap().is_empty());
 }
 
 #[tokio::test]

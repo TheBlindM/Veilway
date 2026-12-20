@@ -8,7 +8,6 @@ members = [
     "crates/veilway-connect",
     "crates/veilway-persistence",
     "crates/veilway-mcp",
-    "crates/veilway-ssh",
     "crates/veilway-transport",
     "crates/veilway-server",
 ]
@@ -17,7 +16,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/veilway/veilway"
+repository = "https://github.com/TheBlindM/Veilway"
 
 [workspace.dependencies]
 # Internal crates
@@ -28,7 +27,6 @@ veilway-credential = { path = "crates/veilway-credential" }
 veilway-connect = { path = "crates/veilway-connect" }
 veilway-persistence = { path = "crates/veilway-persistence" }
 veilway-mcp = { path = "crates/veilway-mcp" }
-veilway-ssh = { path = "crates/veilway-ssh" }
 veilway-transport = { path = "crates/veilway-transport" }
 
 # Async runtime

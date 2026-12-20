@@ -367,7 +367,7 @@ async fn management_audits_record_identity_and_safe_route_templates_without_requ
     let response = request(
         &app,
         "POST",
-        "/api/v1/workspaces/audit/agents",
+        "/api/v1/workspaces/audit/credentials",
         &[("cookie", &cookie)],
         Value::Null,
     )
@@ -387,7 +387,7 @@ async fn management_audits_record_identity_and_safe_route_templates_without_requ
         (
             "management.denied",
             "denied",
-            "/api/v1/workspaces/{slug}/agents",
+            "/api/v1/workspaces/{slug}/credentials",
         ),
         ("logout.completed", "success", "/api/v1/auth/logout"),
     ] {

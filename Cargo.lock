@@ -4751,7 +4751,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "veilway-credential",
  "veilway-domain",
  "veilway-policy",
 ]
@@ -4832,27 +4831,8 @@ dependencies = [
  "veilway-mcp",
  "veilway-persistence",
  "veilway-policy",
- "veilway-ssh",
  "veilway-transport",
  "webpki-roots 1.0.10",
-]
-
-[[package]]
-name = "veilway-ssh"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "getrandom 0.4.3",
- "russh",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tracing",
- "veilway-connect",
- "veilway-credential",
- "veilway-domain",
 ]
 
 [[package]]

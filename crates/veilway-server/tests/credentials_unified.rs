@@ -1,13 +1,16 @@
-//! Unified end-to-end integration tests for Workspace Credentials, Agent MCP enrollment,
+//! Unified end-to-end integration tests for Workspace Credentials, Device MCP enrollment,
 //! and protocol execution resolution.
 
 #[path = "../../veilway-transport/tests/support/agent_identity.rs"]
 mod agent_identity;
 
-use async_trait::async_trait;
+#[path = "support/routed_ssh.rs"]
+#[allow(dead_code)]
+mod routed_ssh;
+
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 use time::OffsetDateTime;
 use tower::ServiceExt;
 use veilway_domain::*;
@@ -16,116 +19,30 @@ use veilway_transport::AppState;
 
 const ADMIN_SESSION: &str = agent_identity::ADMIN_SESSION_TOKEN;
 
-#[derive(Default)]
-struct CapturingRunner {
-    calls: Mutex<Vec<(String, String, String)>>, // (image, ssh_secret, acr_secret)
-}
-
-#[async_trait]
-impl veilway_mcp::SshRunner for CapturingRunner {
-    async fn exec_command(
-        &self,
-        target: &SshTarget,
-        secret: &str,
-        command: &str,
-        timeout_seconds: u32,
-    ) -> Result<Value, DomainError> {
-        veilway_ssh::RusshExecutor::new()
-            .run_command(target, secret, command, timeout_seconds)
-            .await
-    }
-    async fn pull_image(
-        &self,
-        _target: &SshTarget,
-        ssh_secret: &str,
-        _registry: &str,
-        acr_secret: &str,
-        image: &str,
-    ) -> Result<Value, DomainError> {
-        self.calls.lock().unwrap().push((
-            image.to_string(),
-            ssh_secret.to_string(),
-            acr_secret.to_string(),
-        ));
-        Ok(json!({
-            "step": "pull",
-            "exit_ok": true,
-            "stdout_tail": format!("Status: Image is up to date for {}", image),
-        }))
-    }
-}
-
 struct Fixture {
     app: axum::Router,
     store: Arc<DatabaseStore>,
-    session_token: String,
-    admin_user_id: Option<UserId>,
+    admin_user_id: UserId,
     ws_id: WorkspaceId,
-    runner: Arc<CapturingRunner>,
-    pool: sqlx::Pool<sqlx::Any>,
 }
 
 async fn fixture() -> Fixture {
-    build_fixture(false).await
+    fixture_with_origins("https://gateway.test", false).await
 }
 
-async fn legacy_mcp_fixture() -> Fixture {
-    build_fixture(true).await
-}
-
-async fn build_fixture(legacy_mcp: bool) -> Fixture {
+async fn fixture_with_origins(origin: &str, loopback_development: bool) -> Fixture {
     let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
         .await
         .unwrap();
     let store = Arc::new(DatabaseStore::with_master_key(
-        pool.clone(),
+        pool,
         veilway_persistence::MasterKey::from_bytes([42; 32]),
     ));
 
-    // Seed contracts
-    for contract in veilway_mcp::credentials::credential_contracts() {
-        store.upsert_tool_contract(&contract).await.unwrap();
-    }
     for contract in veilway_mcp::applications::application_contracts() {
         store.upsert_tool_contract(&contract).await.unwrap();
     }
 
-    // deploy.image.pull contract
-    store
-        .upsert_tool_contract(&ToolContract {
-            id: ids::ToolContractId::new(),
-            name: "deploy.image.pull".into(),
-            pack: "deploy".into(),
-            contract_version: 1,
-            title: "Pull image".into(),
-            description: "d".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string"},
-                    "image": {"type": "string"},
-                    "credential": {"type": "string"}
-                },
-                "required": ["target", "image"],
-                "additionalProperties": false
-            }),
-            output_schema: json!({"type": "object"}),
-            risk: Risk::Write,
-            side_effect: SideEffect::External,
-            idempotency: Idempotency::NaturallyIdempotent,
-            timeout_ms: 120_000,
-            max_output_bytes: 16_384,
-            resource_binding: None,
-            connector_ref: "ssh-executor".into(),
-            output_profile: None,
-            implementation: None,
-            status: ContractStatus::Active,
-            published_at: OffsetDateTime::now_utc(),
-        })
-        .await
-        .unwrap();
-
-    // Workspace + agent
     let ws = Workspace {
         id: WorkspaceId::new(),
         slug: "ops".into(),
@@ -134,50 +51,6 @@ async fn build_fixture(legacy_mcp: bool) -> Fixture {
     };
     store.create_workspace(&ws).await.unwrap();
 
-    let agent = Agent {
-        id: AgentId::new(),
-        workspace_id: ws.id,
-        name: "DevAgent".into(),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    store.create_agent(&agent).await.unwrap();
-
-    // ACR credential named "default"
-    store
-        .create_acr_credential(&AcrCredential {
-            id: ConnectorId::new(),
-            workspace_id: ws.id,
-            name: "default".into(),
-            registry: "registry.example.com".into(),
-            credential_ref: "acr-secret-ref".into(),
-            created_at: OffsetDateTime::now_utc(),
-        })
-        .await
-        .unwrap();
-
-    // Capability granting credentials.* and deploy.*
-    store
-        .create_capability(&Capability {
-            revoked_at: None,
-            id: CapabilityId::new(),
-            workspace_id: ws.id,
-            agent_id: None,
-            tool_patterns: vec!["credentials.*".into(), "deploy.*".into()],
-            resource_constraints: Default::default(),
-            rate_limit_per_minute: None,
-            approval_required: vec![],
-            expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(30),
-            created_at: OffsetDateTime::now_utc(),
-        })
-        .await
-        .unwrap();
-
-    // Set fallback env secret for ACR
-    unsafe {
-        std::env::set_var("VEILWAY_SECRET__ACR_SECRET_REF", "acr-user:acr-pass-xyz");
-    }
-
-    let runner = Arc::new(CapturingRunner::default());
     let provider = Arc::new(
         veilway_credential::CompositeCredentialProvider::new().with_vault_resolver(store.clone()),
     );
@@ -188,69 +61,44 @@ async fn build_fixture(legacy_mcp: bool) -> Fixture {
         store.clone(),
         store.clone(),
     ));
-
-    let core_executor = Arc::new(
-        veilway_mcp::FixedActionExecutor::new(provider.clone())
-            .with_deploy(store.clone())
-            .with_ssh_runner(runner.clone()),
-    );
     let app_executor = Arc::new(veilway_mcp::applications::ApplicationExecutor::new(
-        core_executor,
-        store.clone(),
-    ));
-    let cred_executor = Arc::new(veilway_mcp::credentials::CredentialExecutor::new(
-        app_executor,
         store.clone(),
     ));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
     let gateway = Arc::new(veilway_mcp::McpGateway::new(
         catalog,
         authorizer.clone(),
-        cred_executor,
+        app_executor,
         audit.clone(),
     ));
 
-    let (admin_auth, admin_user_id) = if legacy_mcp {
-        agent_identity::seed_oidc_admin(&store).await;
-        (agent_identity::oidc_admin_auth(), None)
-    } else {
-        let user = agent_identity::seed_local_admin(&store).await;
-        (agent_identity::local_admin_auth(), Some(user.id))
-    };
+    let user = agent_identity::seed_local_admin(&store).await;
+    let admin_auth =
+        veilway_transport::admin_auth::AdminAuth::local(origin, loopback_development).unwrap();
+    let agent_origin = origin.replacen("http://", "https://", 1);
     let state = AppState {
-        agent_auth: agent_identity::agent_auth("https://gateway.test", 30),
+        agent_auth: veilway_transport::agent_auth::AgentAuth::new(
+            agent_identity::token_service(&agent_origin),
+            agent_origin,
+            30,
+            veilway_domain::DpopReplayPolicy::default(),
+        )
+        .unwrap(),
         store: store.clone(),
         gateway,
         authorizer,
         audit,
-        proxy_credential: provider.clone(),
+        proxy_credential: provider,
         admin_auth,
     };
 
     let app = agent_identity::test_router(state);
-    let session_token = if legacy_mcp {
-        agent_identity::issue_session(
-            &app,
-            ADMIN_SESSION,
-            "ops",
-            "DevAgent",
-            None,
-            &[SessionScope::McpAccess],
-            30,
-        )
-        .await
-    } else {
-        String::new()
-    };
 
     Fixture {
         app,
         store,
-        session_token,
-        admin_user_id,
+        admin_user_id: user.id,
         ws_id: ws.id,
-        runner,
-        pool,
     }
 }
 
@@ -306,190 +154,6 @@ async fn admin_request(app: &axum::Router, method: &str, path: &str, body: Value
 }
 
 #[tokio::test]
-async fn credentials_unified_end_to_end_flow() {
-    let fx = legacy_mcp_fixture().await;
-
-    // 1. Tool listing exposes credentials.list and credentials.create, but NEVER any reveal/get_secret!
-    let tools_res = list_tools(&fx.app, &fx.session_token).await;
-    let tool_names: Vec<String> = tools_res["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap().to_string())
-        .collect();
-    assert!(tool_names.contains(&"credentials.list".to_string()));
-    assert!(tool_names.contains(&"credentials.create".to_string()));
-    assert!(
-        !tool_names
-            .iter()
-            .any(|n| n.contains("reveal") || n.contains("secret")),
-        "Agent tool catalogue must NEVER include reveal or get_secret!"
-    );
-
-    // 2. Agent calls credentials.list -> initially empty
-    let (is_err, list_res) =
-        call_tool(&fx.app, &fx.session_token, "credentials.list", json!({})).await;
-    assert!(!is_err);
-    assert_eq!(list_res["credentials"].as_array().unwrap().len(), 0);
-
-    // 3. Agent blindly enrolls a new Keypair credential via credentials.create
-    let private_key_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret-key-material\n-----END OPENSSH PRIVATE KEY-----";
-    let (is_err, create_res) = call_tool(
-        &fx.app,
-        &fx.session_token,
-        "credentials.create",
-        json!({
-            "name": "cluster-ssh-key",
-            "kind": "keypair",
-            "description": "Shared cluster SSH key",
-            "data": {
-                "private_key": private_key_pem,
-                "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
-            }
-        }),
-    )
-    .await;
-    assert!(!is_err, "credentials.create failed: {create_res}");
-    let cred_ref = create_res["credential_id"].as_str().unwrap().to_string();
-    assert!(
-        cred_ref.starts_with("cred_"),
-        "credential_id must start with cred_ prefix"
-    );
-    assert_eq!(create_res["name"], "cluster-ssh-key");
-    assert_eq!(create_res["kind"], "keypair");
-    assert!(create_res.get("private_key").is_none());
-
-    // 4. Agent calls credentials.list again -> sees metadata, no secret bytes
-    let (is_err, list_res2) =
-        call_tool(&fx.app, &fx.session_token, "credentials.list", json!({})).await;
-    assert!(!is_err);
-    let creds = list_res2["credentials"].as_array().unwrap();
-    assert_eq!(creds.len(), 1);
-    assert_eq!(creds[0]["name"], "cluster-ssh-key");
-    assert_eq!(creds[0]["kind"], "keypair");
-    assert_eq!(creds[0]["description"], "Shared cluster SSH key");
-    assert!(creds[0].get("private_key").is_none());
-
-    // 5. Agent attempts to create duplicate credential name -> 409 Conflict rejection
-    let (is_err, dup_err) = call_tool(
-        &fx.app,
-        &fx.session_token,
-        "credentials.create",
-        json!({
-            "name": "cluster-ssh-key",
-            "kind": "password",
-            "data": { "password": "other-secret" }
-        }),
-    )
-    .await;
-    assert!(is_err);
-    let err_str = dup_err.to_string();
-    assert!(
-        err_str.contains("CONFLICT") || err_str.contains("already exists"),
-        "duplicate creation must fail with CONFLICT: {dup_err}"
-    );
-
-    // 6. Admin binds an SSH target using this credential_ref
-    let (status, target) = admin_request(
-        &fx.app,
-        "POST",
-        "/api/v1/workspaces/ops/ssh-targets",
-        json!({
-            "name": "prod-node-1",
-            "host": "10.0.0.10",
-            "port": 22,
-            "user": "ubuntu",
-            "credential_ref": cred_ref,
-            "authentication": "private_key",
-            "host_key_sha256": format!("SHA256:{}", "B".repeat(43)),
-            "connection_route": {"proxy": null, "jump_hosts": []},
-            "image_repo_allowlist": ["registry.example.com/app/infer"]
-        }),
-    )
-    .await;
-    assert_eq!(status, 201, "SSH target creation failed: {target}");
-
-    // 7. Agent triggers deploy.image.pull on that target
-    // Protocol resolution: CompositeCredentialProvider resolves cred_ -> decrypts -> passes to runner
-    let (is_err, pull_res) = call_tool(
-        &fx.app,
-        &fx.session_token,
-        "deploy.image.pull",
-        json!({
-            "target": "prod-node-1",
-            "image": "registry.example.com/app/infer:v1"
-        }),
-    )
-    .await;
-    assert!(!is_err, "deploy.image.pull failed: {pull_res}");
-    assert_eq!(pull_res["step"], "pull");
-    assert_eq!(pull_res["status"], "pulled");
-
-    // Verify CapturingRunner received the exact decrypted private key inside trust domain!
-    {
-        let calls = fx.runner.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "registry.example.com/app/infer:v1");
-        assert_eq!(
-            calls[0].1, private_key_pem,
-            "runner must receive decrypted private key"
-        );
-        assert_eq!(calls[0].2, "acr-user:acr-pass-xyz");
-    }
-
-    // 8. Admins cannot read stored material either; rotation is the only path.
-    let cred_uuid = cred_ref.trim_start_matches("cred_");
-    let (status, refused) = admin_request(
-        &fx.app,
-        "POST",
-        &format!("/api/v1/workspaces/ops/credentials/{cred_uuid}/reveal"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, 403);
-    assert!(!refused.to_string().contains(private_key_pem));
-    assert!(!refused.to_string().contains("secret-key-material"));
-    let audit_events = fx
-        .store
-        .list_admin_auth_events(None, None, 10)
-        .await
-        .unwrap();
-    assert!(
-        !audit_events
-            .iter()
-            .any(|e| e.action == "credential.reveal" && e.outcome == "success"),
-        "no successful plaintext disclosure may be recorded"
-    );
-
-    // 9. Deleting the credential while referenced by SSH target is rejected with 409 Conflict
-    let (status, del_err) = admin_request(
-        &fx.app,
-        "DELETE",
-        &format!("/api/v1/workspaces/ops/credentials/{cred_uuid}"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(
-        status, 409,
-        "deleting referenced credential must be 409: {del_err}"
-    );
-
-    // 10. Delete the SSH target, then delete credential succeeds
-    fx.store
-        .delete_ssh_target(fx.ws_id, "prod-node-1")
-        .await
-        .unwrap();
-    let (status, _) = admin_request(
-        &fx.app,
-        "DELETE",
-        &format!("/api/v1/workspaces/ops/credentials/{cred_uuid}"),
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, 204);
-}
-
-#[tokio::test]
 async fn admin_crud_rotates_material_and_summaries_never_contain_secrets() {
     let fx = fixture().await;
     let base = "/api/v1/workspaces/ops/credentials";
@@ -536,7 +200,7 @@ async fn admin_crud_rotates_material_and_summaries_never_contain_secrets() {
         assert_eq!(updated["created_by"], summary["created_by"]);
         let (status, refused) =
             admin_request(&fx.app, "POST", &format!("{path}/reveal"), json!({})).await;
-        assert_eq!(status, 403);
+        assert_eq!(status, 404);
         assert!(!refused.to_string().contains("canary"));
         let (status, _) = admin_request(&fx.app, "DELETE", &path, json!({})).await;
         assert_eq!(status, 204);
@@ -557,9 +221,67 @@ async fn admin_crud_rotates_material_and_summaries_never_contain_secrets() {
     assert!(!serde_json::to_string(&events).unwrap().contains("canary"));
 }
 
+async fn enroll_device_token(fx: &Fixture) -> String {
+    let (status, request) = device_request(
+        &fx.app,
+        "/api/v1/device-enrollments",
+        json!({
+            "user_id": fx.admin_user_id,
+            "device_name": "Boundary Device",
+            "client_name": "codex",
+            "registration_id": uuid::Uuid::new_v4().to_string(),
+            "public_key_jwk": agent_identity::public_jwk()
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "{request}");
+    let (status, preview) = admin_request(
+        &fx.app,
+        "POST",
+        "/api/v1/device-enrollments/lookup",
+        json!({ "user_code": request["user_code"] }),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    let (status, _) = admin_request(
+        &fx.app,
+        "POST",
+        &format!(
+            "/api/v1/device-enrollments/{}/approve",
+            request["enrollment_id"].as_str().unwrap()
+        ),
+        json!({ "expected_version": preview["version"] }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, enrolled) = device_request(
+        &fx.app,
+        "/api/v1/device-enrollments/token",
+        json!({ "enrollment_id": request["enrollment_id"] }),
+        request["device_code"].as_str(),
+    )
+    .await;
+    assert_eq!(status, 200, "{enrolled}");
+    let (status, session) = device_request(
+        &fx.app,
+        "/api/v1/auth/token",
+        json!({
+            "installation_id": enrolled["installation"]["id"],
+            "user_id": fx.admin_user_id,
+            "client_type": "codex"
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "{session}");
+    session["session_token"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
-async fn credentials_enforce_workspace_capability_and_admin_boundaries() {
-    let fx = legacy_mcp_fixture().await;
+async fn credentials_enforce_workspace_and_mcp_boundaries() {
+    let fx = fixture().await;
+    let session_token = enroll_device_token(&fx).await;
     let (status, created) = admin_request(
         &fx.app,
         "POST",
@@ -598,88 +320,27 @@ async fn credentials_enforce_workspace_capability_and_admin_boundaries() {
     }
     let response = agent_identity::request(
         &fx.app,
-        "POST",
-        &format!("/api/v1/workspaces/ops/credentials/{id}/reveal"),
-        Some(&fx.session_token),
-        json!({}),
+        "GET",
+        "/api/v1/workspaces/ops/credentials",
+        Some(&session_token),
+        Value::Null,
     )
     .await;
     assert_eq!(response.status(), 401);
     for name in [
+        "credentials.list",
+        "credentials.create",
         "credentials.reveal",
         "credentials.get_secret",
         "credentials.delete",
         "credentials.update",
+        "deploy.image.pull",
     ] {
-        let (error, response) = call_tool(&fx.app, &fx.session_token, name, json!({"id":id})).await;
-        assert!(error);
+        let (error, response) = call_tool(&fx.app, &session_token, name, json!({"id":id})).await;
+        assert!(error, "retired or secret MCP tool {name} must fail");
         assert!(!response.to_string().contains("stored-secret-canary"));
     }
-    let (error, response) = call_tool(&fx.app,&fx.session_token,"credentials.create",json!({"name":"invalid","kind":"token","data":{"secret":"input-secret-canary","extra":"must-reject"}})).await;
-    assert!(error);
-    assert!(!response.to_string().contains("input-secret-canary"));
-    let capabilities = fx.store.list_capabilities(fx.ws_id).await.unwrap();
-    assert_eq!(
-        admin_request(
-            &fx.app,
-            "POST",
-            &format!(
-                "/api/v1/workspaces/ops/capabilities/{}/revoke",
-                capabilities[0].id
-            ),
-            json!({})
-        )
-        .await
-        .0,
-        204
-    );
-    let tools = list_tools(&fx.app, &fx.session_token).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 0);
-    assert!(
-        call_tool(&fx.app, &fx.session_token, "credentials.list", json!({}))
-            .await
-            .0
-    );
-    assert!(
-        call_tool(
-            &fx.app,
-            &fx.session_token,
-            "credentials.create",
-            json!({"name":"denied","kind":"token","data":{"secret":"new-canary"}})
-        )
-        .await
-        .0
-    );
     assert_eq!(fx.store.list_credentials(fx.ws_id).await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn reveal_fails_closed_when_audit_storage_is_unavailable() {
-    let fx = fixture().await;
-    let (status, created) = admin_request(
-        &fx.app,
-        "POST",
-        "/api/v1/workspaces/ops/credentials",
-        json!({"name":"audited","kind":"token","data":{"secret":"audit-secret-canary"}}),
-    )
-    .await;
-    assert_eq!(status, 201);
-    sqlx::query("DROP TABLE admin_auth_events")
-        .execute(&fx.pool)
-        .await
-        .unwrap();
-    let (status, response) = admin_request(
-        &fx.app,
-        "POST",
-        &format!(
-            "/api/v1/workspaces/ops/credentials/{}/reveal",
-            created["id"].as_str().unwrap()
-        ),
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, 500);
-    assert!(!response.to_string().contains("audit-secret-canary"));
 }
 
 #[tokio::test]
@@ -776,128 +437,83 @@ async fn local_credentials_preserve_protocol_material_and_rotation() {
     }
 }
 
-#[path = "support/routed_ssh.rs"]
-#[allow(dead_code)]
-mod routed_ssh;
-
 #[tokio::test]
-async fn legacy_ssh_check_is_retired_without_dialing_or_updating_trust() {
-    let fx = fixture().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    let (status, credential) = admin_request(
-        &fx.app,
+async fn native_ssh_tunnel_application_authenticates_stored_credential() {
+    let f = fixture_with_origins("https://127.0.0.1:8088", true).await;
+    let loopback_admin = |method: &str, path: &str, body: Value| {
+        let app = f.app.clone();
+        let method = method.to_owned();
+        let path = path.to_owned();
+        async move {
+            let req = axum::http::Request::builder()
+                .method(method.as_str())
+                .uri(path)
+                .header("host", "127.0.0.1:8088")
+                .header("origin", "https://127.0.0.1:8088")
+                .header("content-type", "application/json")
+                .header("cookie", format!("__Host-veilway_admin={ADMIN_SESSION}"))
+                .header(
+                    "x-csrf-token",
+                    agent_identity::admin_csrf_token(ADMIN_SESSION),
+                )
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let personal_slug = format!("ws-{}", f.admin_user_id);
+    let network = routed_ssh::Network::start().await;
+    let (status, created) = loopback_admin(
         "POST",
-        "/api/v1/workspaces/ops/credentials",
-        json!({"name":"console-password","kind":"password","data":{"password":"ssh-password-abc"}}),
+        &format!("/api/v1/workspaces/{personal_slug}/credentials"),
+        json!({"name":"ssh-wire","kind":"password","data":{"username":"deploy","password":"ssh-password-abc"}}),
     )
     .await;
     assert_eq!(status, 201);
-    let reference = format!("cred_{}", credential["id"].as_str().unwrap());
-    let (status, target) = admin_request(
-        &fx.app,
+    let reference = format!("cred_{}", created["id"].as_str().unwrap());
+    let (status, ssh_app) = loopback_admin(
         "POST",
-        "/api/v1/workspaces/ops/ssh-targets",
+        &format!("/api/v1/workspaces/{personal_slug}/applications"),
         json!({
-            "name": "console-host",
-            "host": endpoint.ip().to_string(),
-            "port": endpoint.port(),
-            "user": "deploy",
-            "credential_ref": reference,
-            "authentication": "password",
+            "name": "ssh-wire",
+            "type_id": "ssh-tunnel",
+            "config": {
+                "host": network.target.host,
+                "port": network.target.port,
+                "user": "deploy",
+                "authentication": "password",
+                "host_key_sha256": network.target_pin
+            },
+            "credential_bindings": {
+                "primary": reference
+            },
+            "policy": {
+                "enabled": true,
+                "max_duration_seconds": 30
+            }
         }),
     )
     .await;
-    assert_eq!(status, 201);
-    for body in [
+    assert_eq!(status, 201, "{ssh_app}");
+    let app_id = ssh_app["id"].as_str().unwrap();
+    let (status, checked) = loopback_admin(
+        "POST",
+        &format!("/api/v1/workspaces/{personal_slug}/applications/{app_id}/check"),
         json!({}),
-        json!({"replace_host_trust":true,"expected_version":1}),
-    ] {
-        let (status, _) = admin_request(
-            &fx.app,
-            "POST",
-            "/api/v1/workspaces/ops/ssh-targets/console-host/check",
-            body,
-        )
-        .await;
-        assert_eq!(status, 404);
-    }
-    let (status, inventory) = admin_request(
-        &fx.app,
-        "GET",
-        "/api/v1/workspaces/ops/ssh-console",
-        Value::Null,
     )
     .await;
-    assert_eq!(status, 200);
-    let saved = inventory
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == target["id"])
-        .unwrap();
-    assert_eq!(saved["console_state"]["phase"], "draft");
-    assert_eq!(saved["console_state"]["fingerprint"], "");
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
-            .await
-            .is_err(),
-        "the retired endpoint must not make a TCP connection"
-    );
-}
-
-#[tokio::test]
-async fn stored_credential_authenticates_a_real_ssh_connection() {
-    use veilway_credential::{CredentialProvider, CredentialRef, OutboundRequest};
-    let fx = fixture().await;
-    let network = routed_ssh::Network::start().await;
-    let (status, created) = admin_request(&fx.app,"POST","/api/v1/workspaces/ops/credentials",json!({"name":"ssh-wire","kind":"password","data":{"username":"deploy","password":"ssh-password-abc"}})).await;
-    assert_eq!(status, 201);
-    let reference = format!("cred_{}", created["id"].as_str().unwrap());
-    let (status, _) = admin_request(&fx.app,"POST","/api/v1/workspaces/ops/ssh-targets",json!({"name":"ssh-wire","host":network.target.host,"port":network.target.port,"user":"deploy","credential_ref":reference,"authentication":"password","host_key_sha256":network.target_pin})).await;
-    assert_eq!(status, 201);
-    let target = fx
-        .store
-        .get_ssh_target(fx.ws_id, "ssh-wire")
-        .await
-        .unwrap()
-        .unwrap();
-    let provider = Arc::new(
-        veilway_credential::CompositeCredentialProvider::new()
-            .with_vault_resolver(fx.store.clone()),
-    );
-    let resolved = provider
-        .execute_with_credential(
-            &CredentialRef::new(&reference),
-            OutboundRequest {
-                workspace_id: Some(fx.ws_id),
-                operation: "resolve_secret".into(),
-                target: String::new(),
-                params: std::collections::BTreeMap::from([(
-                    "credential_format".into(),
-                    "ssh".into(),
-                )]),
-            },
-        )
-        .await
-        .unwrap();
-    let result = veilway_ssh::RusshExecutor::new()
-        .with_credential_provider(provider)
-        .run_command(
-            &target,
-            resolved.body["secret"].as_str().unwrap(),
-            "printf credential-integration",
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(result["exit_code"], 0);
-    assert!(!result.to_string().contains("ssh-password-abc"));
+    assert_eq!(status, 200, "{checked}");
+    assert_eq!(checked["connection_state"]["state"], "connected");
+    assert!(!checked.to_string().contains("ssh-password-abc"));
     assert_eq!(network.observed.lock().unwrap().auth_count, 1);
-    assert_eq!(
-        network.observed.lock().unwrap().command,
-        "printf credential-integration"
-    );
 }
 
 async fn device_request(
@@ -948,7 +564,7 @@ async fn device_request(
 #[tokio::test]
 async fn a_new_device_requires_explicit_browser_approval_before_receiving_an_identity() {
     let f = fixture().await;
-    let user_id = f.admin_user_id.unwrap();
+    let user_id = f.admin_user_id;
     let personal_slug = format!("ws-{user_id}");
     let (status, request) = device_request(&f.app, "/api/v1/device-enrollments", json!({
         "user_id": user_id, "device_name":"Test computer", "client_name":"codex",
@@ -993,9 +609,9 @@ async fn a_new_device_requires_explicit_browser_approval_before_receiving_an_ide
 }
 
 #[tokio::test]
-async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejects_its_token() {
+async fn approved_device_exposes_only_application_discovery_and_revocation_rejects_its_token() {
     let f = fixture().await;
-    let user_id = f.admin_user_id.unwrap();
+    let user_id = f.admin_user_id;
     let personal_slug = format!("ws-{user_id}");
     let network = routed_ssh::Network::start().await;
     let (_, credential) = admin_request(
@@ -1007,37 +623,64 @@ async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejec
     .await;
     let personal_ws = f.store.get_workspace_by_slug(&personal_slug).await.unwrap();
     let target_id = ConnectorId::new();
+    let now = OffsetDateTime::now_utc();
     f.store
-        .create_ssh_target(&SshTarget {
-            id: target_id,
-            workspace_id: personal_ws.id,
-            name: "device-host".into(),
-            description: None,
-            host: network.target.host.clone(),
-            port: network.target.port,
-            user: "deploy".into(),
-            credential_ref: format!("cred_{}", credential["id"].as_str().unwrap()),
-            authentication: SshAuthentication::Password,
-            host_key_sha256: network.target_pin.clone(),
-            connection_route: ConnectionRoute::default(),
-            image_repo_allowlist: vec![],
-            created_at: OffsetDateTime::now_utc(),
-        })
+        .create_application(
+            &Application {
+                id: target_id,
+                workspace_id: personal_ws.id,
+                name: "device-host".into(),
+                type_id: "ssh".into(),
+                config_schema_version: 1,
+                config: json!({
+                    "host": network.target.host,
+                    "port": network.target.port,
+                    "user": "deploy",
+                    "authentication": "password",
+                    "host_key_sha256": network.target_pin
+                }),
+                credential_bindings: BTreeMap::from([(
+                    "primary".into(),
+                    format!("cred_{}", credential["id"].as_str().unwrap()),
+                )]),
+                network_bindings: BTreeMap::new(),
+                operations: vec!["ssh.exec".into()],
+                policy: ApplicationPolicy {
+                    enabled: true,
+                    max_duration_seconds: 30,
+                },
+                config_version: 1,
+                connection_state: ApplicationConnectionState::Connected {
+                    checked_config_version: 1,
+                    checked_at: now,
+                    latency_ms: None,
+                    message: None,
+                },
+                legacy_kind: Some("ssh".into()),
+                owner_user_id: Some(user_id),
+                created_by: Some(user_id),
+                created_at: now,
+                updated_at: now,
+            },
+            Some(user_id),
+            None,
+        )
         .await
         .unwrap();
     let id = target_id.to_string();
-    assert_eq!(
-        admin_request(
-            &f.app,
-            "PUT",
-            &format!("/api/v1/workspaces/{personal_slug}/applications/{id}/policy"),
-            json!({"enabled":true,"max_duration_seconds":30})
-        )
-        .await
-        .0,
-        204
-    );
-    let (_,request)=device_request(&f.app,"/api/v1/device-enrollments",json!({"user_id":user_id,"device_name":"Independent computer","client_name":"codex","registration_id":uuid::Uuid::new_v4().to_string(),"public_key_jwk":agent_identity::public_jwk()}),None).await;
+    let (_, request) = device_request(
+        &f.app,
+        "/api/v1/device-enrollments",
+        json!({
+            "user_id": user_id,
+            "device_name": "Independent computer",
+            "client_name": "codex",
+            "registration_id": uuid::Uuid::new_v4().to_string(),
+            "public_key_jwk": agent_identity::public_jwk()
+        }),
+        None,
+    )
+    .await;
     let (status, preview) = admin_request(
         &f.app,
         "POST",
@@ -1086,13 +729,29 @@ async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejec
     );
     let token = session["session_token"].as_str().unwrap();
     let catalog = list_tools(&f.app, token).await;
-    assert!(
-        !catalog.to_string().contains("credentials.create"),
-        "new devices cannot inherit unbound workspace-wide grants"
+    let mut tool_names: Vec<String> = catalog["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    tool_names.sort();
+    assert_eq!(
+        tool_names,
+        vec![
+            "applications.describe".to_owned(),
+            "applications.list".to_owned(),
+        ]
     );
 
     assert!(session["runtime_session_id"].is_string());
-    let (failed,outcome)=call_tool(&f.app,token,"applications.invoke",json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf device-pairing-live"}})).await;
+    let (failed, outcome) = call_tool(
+        &f.app,
+        token,
+        "applications.invoke",
+        json!({"application_id":id,"operation":"ssh.exec","input":{"command":"printf device-pairing-live"}}),
+    )
+    .await;
     assert!(
         failed,
         "Pairing cannot authorize retired SSH application execution"
@@ -1106,7 +765,14 @@ async fn approved_device_cannot_use_retired_ssh_application_and_revocation_rejec
     )
     .await;
     assert_eq!(revoked["status"], "revoked");
-    let response=agent_identity::request(&f.app,"POST","/mcp",Some(token),json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})).await;
+    let response = agent_identity::request(
+        &f.app,
+        "POST",
+        "/mcp",
+        Some(token),
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+    )
+    .await;
     assert_eq!(
         response.status(),
         401,

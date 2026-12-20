@@ -17,14 +17,11 @@ pub mod credential_encryption;
 mod migration_lock;
 pub mod secret_backends;
 pub mod session_recording;
-pub mod ssh_console;
 pub mod store;
 mod workspace_authority;
 pub mod workspace_members;
 
-pub use admin_auth::{
-    AdminAuthEvent, AdminLogin, AdminMutationContext, AdminSession, CapabilityRevocation,
-};
+pub use admin_auth::{AdminAuthEvent, AdminLogin, AdminMutationContext, AdminSession};
 pub use credential_encryption::{Keyring, MASTER_KEY_ENV, MASTER_KEY_OLD_ENV, MasterKey};
 pub use store::DatabaseStore;
 /// Compatibility name for existing local deployments and integration tests.
@@ -163,9 +160,6 @@ pub async fn connect_and_migrate(url: &str) -> Result<Pool<Any>, DomainError> {
         DomainError::internal()
     })?;
 
-    // Backfill the generic application directory from the legacy target
-    // tables. The step is idempotent and runs under the same migration lock.
-    applications::backfill_legacy_applications(&pool).await?;
     workspace_members::backfill_missing_personal_scopes(&pool).await?;
     Ok(pool)
 }

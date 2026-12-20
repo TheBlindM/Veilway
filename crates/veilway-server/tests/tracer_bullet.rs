@@ -4,31 +4,70 @@
 //!   admin token → workspace → agent → client key → session →
 //!   capability → MCP initialize/tools.list/tools.call → audit events,
 //! plus the security negative cases (deny-by-default, cross-workspace,
-//! revoked session, schema violation, secret scrubbing).
+//! revoked session, schema violation, resource constraint enforcement).
 
 #[path = "../../veilway-transport/tests/support/agent_identity.rs"]
 mod agent_identity;
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use veilway_domain::{
-    Agent, Capability, ClientKey, ContractStatus, Idempotency, Risk, SessionStatus, SideEffect,
-    ToolContract, Workspace, hash_token, ids::*,
+    Agent, ApplicationPolicy, ApplicationSummary, Capability, ClientKey, ConnectionSource,
+    DomainError, Principal, SessionStatus, Workspace, hash_token, ids::*,
 };
-use veilway_mcp::McpGateway;
+use veilway_mcp::{ApplicationExecutor, McpGateway, applications::application_contracts};
 use veilway_persistence::SqliteStore;
-use veilway_policy::CapabilityAuthorizer;
+use veilway_policy::{ApplicationStore, CapabilityAuthorizer};
 use veilway_transport::AppState;
 
 const ADMIN_SESSION: &str = agent_identity::ADMIN_SESSION_TOKEN;
+const APP_ONE_ID: &str = "01900000-0000-7000-8000-000000000001";
+const APP_TWO_ID: &str = "01900000-0000-7000-8000-000000000002";
+
+struct FixtureApplicationDirectory;
+
+#[async_trait]
+impl ApplicationStore for FixtureApplicationDirectory {
+    async fn accessible_applications(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<ApplicationSummary>, DomainError> {
+        let make = |raw_id: &str, name: &str| ApplicationSummary {
+            id: raw_id.parse().unwrap(),
+            name: name.into(),
+            type_id: "mysql-tunnel".into(),
+            operations: vec![],
+            policy: ApplicationPolicy {
+                enabled: true,
+                max_duration_seconds: 60,
+            },
+            shared: false,
+            config_version: Some(1),
+            connection_state: Some("connected".into()),
+            owner_user_id: None,
+            owner_display_name: None,
+            group_id: None,
+            connection_sources: vec![ConnectionSource::Personal {
+                workspace_id: principal.workspace_id,
+            }],
+        };
+        Ok(vec![
+            make(APP_ONE_ID, "orders-db"),
+            make(APP_TWO_ID, "billing-db"),
+        ])
+    }
+}
 
 async fn test_state() -> (AppState, Arc<SqliteStore>) {
     let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
         .await
         .unwrap();
     let store = Arc::new(SqliteStore::new(pool));
-    seed_contract(&store).await;
+    for contract in application_contracts() {
+        store.upsert_tool_contract(&contract).await.unwrap();
+    }
 
     let authorizer: Arc<dyn veilway_policy::Authorize> =
         Arc::new(CapabilityAuthorizer::new(store.clone()));
@@ -36,8 +75,9 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
         store.clone(),
         store.clone(),
     ));
-    let provider = Arc::new(veilway_credential::MockCredentialProvider::new());
-    let executor = Arc::new(veilway_mcp::FixedActionExecutor::new(provider));
+    let executor = Arc::new(ApplicationExecutor::new(Arc::new(
+        FixtureApplicationDirectory,
+    )));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
     let gateway = Arc::new(McpGateway::new(
         catalog,
@@ -56,45 +96,6 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
         admin_auth: agent_identity::local_admin_auth(),
     };
     (state, store)
-}
-
-async fn seed_contract(store: &SqliteStore) {
-    let contract = ToolContract {
-        id: ToolContractId::new(),
-        name: "customer.summary.read".into(),
-        pack: "crm-reader".into(),
-        contract_version: 1,
-        title: "Read customer summary".into(),
-        description: "Read the authorized summary for one customer.".into(),
-        input_schema: json!({
-            "type": "object",
-            "required": ["customer_id"],
-            "additionalProperties": false,
-            "properties": { "customer_id": { "type": "string", "pattern": "^cust_[a-z0-9_]+$" } }
-        }),
-        output_schema: json!({
-            "type": "object",
-            "required": ["customer_id", "status"],
-            "properties": {
-                "customer_id": { "type": "string" },
-                "display_name": { "type": "string" },
-                "status": { "type": "string", "enum": ["active", "inactive", "unknown"] },
-                "tier": { "type": "string" }
-            }
-        }),
-        risk: Risk::Read,
-        side_effect: SideEffect::None,
-        idempotency: Idempotency::NaturallyIdempotent,
-        timeout_ms: 3000,
-        max_output_bytes: 8192,
-        resource_binding: Some("customer_id".into()),
-        connector_ref: "mock-customer-api".into(),
-        output_profile: Some("redact-pii".into()),
-        implementation: None,
-        status: ContractStatus::Active,
-        published_at: OffsetDateTime::now_utc(),
-    };
-    store.upsert_tool_contract(&contract).await.unwrap();
 }
 
 struct Fixture {
@@ -178,8 +179,6 @@ async fn grant(store: &SqliteStore, ws_id: WorkspaceId, patterns: Vec<&str>) {
             agent_id: None,
             tool_patterns: patterns.into_iter().map(String::from).collect(),
             resource_constraints: Default::default(),
-            rate_limit_per_minute: None,
-            approval_required: vec![],
             expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(15),
             created_at: OffsetDateTime::now_utc(),
         })
@@ -287,7 +286,7 @@ async fn tools_list_empty_without_capability() {
 async fn tools_list_and_call_with_capability() {
     let (state, store) = test_state().await;
     let fx = provision(&store, "happy-ws").await;
-    grant(&store, fx.ws.id, vec!["customer.summary.read"]).await;
+    grant(&store, fx.ws.id, vec!["applications.describe"]).await;
     let p = principal_for_async(&store, &fx.raw_session_token).await;
 
     // tools/list shows the granted tool.
@@ -298,16 +297,16 @@ async fn tools_list_and_call_with_capability() {
         .unwrap();
     let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "customer.summary.read");
+    assert_eq!(tools[0]["name"], "applications.describe");
 
-    // tools/call executes the fixed action.
+    // tools/call executes discovery without leaking secrets.
     let resp = state
         .gateway
         .handle(
             &p,
             mcp_req(
                 "tools/call",
-                json!({"name": "customer.summary.read", "arguments": {"customer_id": "cust_001"}}),
+                json!({"name": "applications.describe", "arguments": {"application_id": APP_ONE_ID}}),
             ),
         )
         .await
@@ -315,22 +314,15 @@ async fn tools_list_and_call_with_capability() {
     let result = resp.result.unwrap();
     assert_eq!(result["isError"], false);
     let structured = &result["structuredContent"];
-    assert_eq!(structured["customer_id"], "cust_001");
-    assert_eq!(structured["status"], "active");
-
-    // Projected output must not contain undeclared fields or secrets.
-    let serialized = structured.to_string();
-    assert!(!serialized.contains("internal_note"));
-    assert!(!serialized.contains("api_key"));
-    assert!(!serialized.contains("sk-should-never-leak"));
-    assert!(!serialized.contains("hunter2"));
+    assert_eq!(structured["application_id"], APP_ONE_ID);
+    assert_eq!(structured["type_id"], "mysql-tunnel");
 
     // Audit event recorded.
     let events = store.list_audit_events(fx.ws.id, 10).await.unwrap();
     assert!(!events.is_empty());
     let ev = events
         .iter()
-        .find(|e| e.tool_name == "customer.summary.read")
+        .find(|e| e.tool_name == "applications.describe")
         .unwrap();
     assert!(ev.decision_allow);
     assert_eq!(ev.status, veilway_domain::AuditStatus::Success);
@@ -348,7 +340,7 @@ async fn call_denied_without_capability_even_if_contract_exists() {
             &p,
             mcp_req(
                 "tools/call",
-                json!({"name": "customer.summary.read", "arguments": {"customer_id": "cust_001"}}),
+                json!({"name": "applications.describe", "arguments": {"application_id": APP_ONE_ID}}),
             ),
         )
         .await
@@ -365,7 +357,7 @@ async fn call_denied_without_capability_even_if_contract_exists() {
     let events = store.list_audit_events(fx.ws.id, 10).await.unwrap();
     let ev = events
         .iter()
-        .find(|e| e.tool_name == "customer.summary.read")
+        .find(|e| e.tool_name == "applications.describe")
         .expect("deny is audited");
     assert!(!ev.decision_allow);
     assert_eq!(
@@ -380,7 +372,7 @@ async fn cross_workspace_capability_does_not_leak() {
     let fx_a = provision(&store, "ws-a").await;
     let fx_b = provision(&store, "ws-b").await;
     // Capability belongs to workspace B only.
-    grant(&store, fx_b.ws.id, vec!["customer.summary.read"]).await;
+    grant(&store, fx_b.ws.id, vec!["applications.describe"]).await;
 
     // Session of workspace A must not see or call the tool.
     let p_a = principal_for_async(&store, &fx_a.raw_session_token).await;
@@ -397,7 +389,7 @@ async fn cross_workspace_capability_does_not_leak() {
             &p_a,
             mcp_req(
                 "tools/call",
-                json!({"name": "customer.summary.read", "arguments": {"customer_id": "cust_001"}}),
+                json!({"name": "applications.describe", "arguments": {"application_id": APP_ONE_ID}}),
             ),
         )
         .await
@@ -409,7 +401,7 @@ async fn cross_workspace_capability_does_not_leak() {
 async fn invalid_input_rejected_before_authorization() {
     let (state, store) = test_state().await;
     let fx = provision(&store, "schema-ws").await;
-    grant(&store, fx.ws.id, vec!["customer.summary.read"]).await;
+    grant(&store, fx.ws.id, vec!["applications.describe"]).await;
     let p = principal_for_async(&store, &fx.raw_session_token).await;
 
     // Unknown extra field is rejected by additionalProperties: false.
@@ -419,8 +411,8 @@ async fn invalid_input_rejected_before_authorization() {
             &p,
             mcp_req(
                 "tools/call",
-                json!({"name": "customer.summary.read",
-                       "arguments": {"customer_id": "cust_001", "sql": "DROP TABLE users"}}),
+                json!({"name": "applications.describe",
+                       "arguments": {"application_id": APP_ONE_ID, "sql": "DROP TABLE users"}}),
             ),
         )
         .await
@@ -439,19 +431,17 @@ async fn invalid_input_rejected_before_authorization() {
 async fn resource_constraint_enforced_at_call_time() {
     let (state, store) = test_state().await;
     let fx = provision(&store, "constrain-ws").await;
-    // Grant only cust_001.
+    // Grant only APP_ONE_ID.
     let mut constraints = std::collections::BTreeMap::new();
-    constraints.insert("customer_id".to_string(), vec!["cust_001".to_string()]);
+    constraints.insert("application_id".to_string(), vec![APP_ONE_ID.to_string()]);
     store
         .create_capability(&Capability {
             revoked_at: None,
             id: CapabilityId::new(),
             workspace_id: fx.ws.id,
             agent_id: None,
-            tool_patterns: vec!["customer.summary.read".into()],
+            tool_patterns: vec!["applications.describe".into()],
             resource_constraints: constraints,
-            rate_limit_per_minute: None,
-            approval_required: vec![],
             expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(15),
             created_at: OffsetDateTime::now_utc(),
         })
@@ -459,28 +449,28 @@ async fn resource_constraint_enforced_at_call_time() {
         .unwrap();
     let p = principal_for_async(&store, &fx.raw_session_token).await;
 
-    // Allowed customer succeeds.
+    // Allowed application succeeds.
     let ok = state
         .gateway
         .handle(
             &p,
             mcp_req(
                 "tools/call",
-                json!({"name": "customer.summary.read", "arguments": {"customer_id": "cust_001"}}),
+                json!({"name": "applications.describe", "arguments": {"application_id": APP_ONE_ID}}),
             ),
         )
         .await
         .unwrap();
     assert_eq!(ok.result.unwrap()["isError"], false);
 
-    // A different customer is denied even though the tool pattern matches.
+    // A different application is denied even though the tool pattern matches.
     let denied = state
         .gateway
         .handle(
             &p,
             mcp_req(
                 "tools/call",
-                json!({"name": "customer.summary.read", "arguments": {"customer_id": "cust_002"}}),
+                json!({"name": "applications.describe", "arguments": {"application_id": APP_TWO_ID}}),
             ),
         )
         .await
@@ -492,7 +482,7 @@ async fn resource_constraint_enforced_at_call_time() {
 async fn revoked_session_cannot_call() {
     let (_state, store) = test_state().await;
     let fx = provision(&store, "revoke-ws").await;
-    grant(&store, fx.ws.id, vec!["customer.summary.read"]).await;
+    grant(&store, fx.ws.id, vec!["applications.describe"]).await;
     let p = principal_for_async(&store, &fx.raw_session_token).await;
     store.revoke_session(p.session_id).await.unwrap();
 

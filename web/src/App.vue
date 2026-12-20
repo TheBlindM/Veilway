@@ -19,7 +19,6 @@ const isLogin = computed(
   () =>
     route.name === 'login' ||
     route.name === 'join' ||
-    (import.meta.env.DEV && route.meta.prototype) ||
     !authState.authenticated ||
     !route.matched.length,
 )

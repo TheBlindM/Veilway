@@ -9,15 +9,8 @@ import {
   sign,
 } from "node:crypto";
 import { constants } from "node:fs";
-import {
-  open,
-  readFile,
-  writeFile,
-  lstat,
-  rename,
-  unlink,
-} from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { open, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import http from "node:http";
 import https from "node:https";
@@ -63,27 +56,6 @@ export async function readAgentPrivateKey(path) {
   const key = createPrivateKey(await readProtected(path));
   publicJwk(key);
   return key;
-}
-
-async function protectedReplace(path, data) {
-  try {
-    const info = await lstat(path);
-    if (
-      !info.isFile() ||
-      (info.mode & 0o077) !== 0 ||
-      (process.getuid && info.uid !== process.getuid())
-    )
-      fail("Unsafe session file.");
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  const temporary = `${path}.${randomBytes(12).toString("hex")}.tmp`;
-  try {
-    await writeFile(temporary, data, { flag: "wx", mode: 0o600 });
-    await rename(temporary, path);
-  } finally {
-    await unlink(temporary).catch(() => {});
-  }
 }
 
 export async function generateKeyFiles(privatePath, publicPath) {
@@ -169,48 +141,12 @@ export function createProof(privateKey, { method, url, nonce, accessToken }) {
   return `${input}.${signature.toString("base64url")}`;
 }
 
-async function loadJson(path, limit = DOCUMENT_LIMIT) {
-  const info = await lstat(path);
-  if (!info.isFile() || info.size > limit)
-    fail("Invalid or oversized JSON file.");
-  return JSON.parse(await readFile(path, "utf8"));
-}
-
-export async function loadConfig(path) {
-  const config = await loadJson(path);
-  const origin = targetUrl(config.public_origin);
-  if (origin.pathname !== "/" || origin.search)
-    fail("public_origin must contain only an HTTPS origin.");
-  if (
-    typeof config.audience !== "string" ||
-    !config.audience ||
-    config.audience.length > 2048
-  )
-    fail("A fixed audience is required.");
-  const base = dirname(resolve(path));
-  const file = (name) => {
-    if (typeof config[name] !== "string" || !config[name])
-      fail("Missing credential file configuration.");
-    return resolve(base, config[name]);
-  };
-  return {
-    publicOrigin: origin.origin,
-    audience: config.audience,
-    privateKey: await readAgentPrivateKey(file("private_key_file")),
-    clientKeyFile: file("client_key_file"),
-    sessionFile:
-      config.session_file === undefined ? undefined : file("session_file"),
-    ca: config.ca_file ? await readFile(file("ca_file")) : undefined,
-    nonceCache: {},
-  };
-}
-
-function nonceBinding(config, accessToken, clientKey) {
+function nonceBinding(config, accessToken) {
   return {
     origin: config.publicOrigin,
     jkt: jwkThumbprint(publicJwk(config.privateKey)),
     context: accessToken === undefined ? "bootstrap" : "resource",
-    credential_hash: hash(accessToken ?? clientKey ?? "device-bootstrap"),
+    credential_hash: hash(accessToken ?? "device-bootstrap"),
   };
 }
 
@@ -306,15 +242,22 @@ const GATEWAY_FAILURES = Object.freeze({
 });
 
 export function diagnosticId(value) {
-  return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
-    ? value : undefined;
+  return typeof value === "string" &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
+    ? value
+    : undefined;
 }
 
 export function gatewayError(status, body) {
-  const error = new Error(`Gateway request failed (HTTP ${status}); no business retry was attempted.`);
+  const error = new Error(
+    `Gateway request failed (HTTP ${status}); no business retry was attempted.`,
+  );
   error.status = status;
   if (typeof body?.error?.code === "string") error.code = body.error.code;
-  else if (typeof body?.error === "string" && Object.hasOwn(GATEWAY_FAILURES, body.error)) {
+  else if (
+    typeof body?.error === "string" &&
+    Object.hasOwn(GATEWAY_FAILURES, body.error)
+  ) {
     error.code = body.error;
   }
   error.requestId = diagnosticId(body?.error?.request_id ?? body?.request_id);
@@ -322,11 +265,22 @@ export function gatewayError(status, body) {
 }
 
 export function gatewayFailure(error) {
-  if (!Number.isInteger(error?.status) || error.status < 100 || error.status > 599) return undefined;
-  const code = typeof error.code === "string" && Object.hasOwn(GATEWAY_FAILURES, error.code)
-    ? error.code : undefined;
+  if (
+    !Number.isInteger(error?.status) ||
+    error.status < 100 ||
+    error.status > 599
+  )
+    return undefined;
+  const code =
+    typeof error.code === "string" && Object.hasOwn(GATEWAY_FAILURES, error.code)
+      ? error.code
+      : undefined;
   const request_id = diagnosticId(error.requestId);
-  const labels = [`HTTP ${error.status}`, code, request_id && `request ${request_id}`].filter(Boolean);
+  const labels = [
+    `HTTP ${error.status}`,
+    code,
+    request_id && `request ${request_id}`,
+  ].filter(Boolean);
   return {
     message: `${code ? GATEWAY_FAILURES[code] : "Gateway request failed"} (${labels.join(", ")}).`,
     status: error.status,
@@ -343,7 +297,6 @@ export async function requestWithDpop(
     path,
     body,
     accessToken,
-    clientKey,
     stream,
     onNonce,
     mcpSessionId,
@@ -360,12 +313,8 @@ export async function requestWithDpop(
   const url = targetUrl(config.publicOrigin + path);
   if (url.origin !== config.publicOrigin)
     fail("Endpoint origin differs from the configured gateway.");
-  if (
-    publicBootstrap
-      ? accessToken !== undefined || clientKey !== undefined
-      : (accessToken === undefined) === (clientKey === undefined)
-  )
-    fail("Exactly one credential kind is required outside device bootstrap.");
+  if (publicBootstrap ? accessToken !== undefined : accessToken === undefined)
+    fail("An access token is required outside device bootstrap.");
   if (body && Buffer.byteLength(body) > DOCUMENT_LIMIT)
     fail("Request body is too large.");
   if (
@@ -375,7 +324,7 @@ export async function requestWithDpop(
     fail("Invalid MCP session identifier.");
   if (!["2024-11-05", "2025-03-26", "2025-06-18"].includes(mcpProtocolVersion))
     fail("Unsupported MCP protocol version.");
-  const binding = nonceBinding(config, accessToken, clientKey);
+  const binding = nonceBinding(config, accessToken);
   config.nonceCache ??= {};
   let nonce = cachedNonce(config.nonceCache[binding.context], binding);
   const remember = async (value) => {
@@ -399,11 +348,7 @@ export async function requestWithDpop(
       accessToken,
     });
     const authorization =
-      accessToken !== undefined
-        ? `DPoP ${accessToken}`
-        : clientKey !== undefined
-          ? `Bearer ${clientKey}`
-          : undefined;
+      accessToken !== undefined ? `DPoP ${accessToken}` : undefined;
     const response = await makeRequest(
       url,
       {
@@ -463,57 +408,34 @@ export async function requestWithDpop(
   fail("Nonce challenge retry limit reached.");
 }
 
-export async function requestSession(config, request) {
-  if (config.installationId) {
-    const response = await requestWithDpop(config, {
-      method: "POST",
-      path: "/api/v1/auth/token",
-      publicBootstrap: true,
-      body: JSON.stringify({
-        installation_id: config.installationId,
-        ...(config.userId ? {user_id:config.userId} : {}),
-        client_type: config.clientType || "mcp",
-        ...(config.runtimeSessionId
-          ? { runtime_session_id: config.runtimeSessionId }
-          : {}),
-        ...(request.run_id ? { run_id: request.run_id } : {}),
-      }),
-    });
-    const session = JSON.parse(response.body.toString("utf8"));
-    if (
-      session.installation_id !== config.installationId ||
-      session.token_type !== "DPoP" ||
-      typeof session.session_token !== "string" ||
-      typeof session.runtime_session_id !== "string" ||
-      typeof session.audience !== "string" ||
-      (config.audience && session.audience !== config.audience)
-    )
-      fail("Invalid device session response.");
-    config.audience = session.audience;
-    config.runtimeSessionId = session.runtime_session_id;
-    return session;
-  }
-
-  if (request.audience !== config.audience)
-    fail("Requested audience differs from configured audience.");
-  const clientKey =
-    config.clientKey ?? (await readProtected(config.clientKeyFile)).trim();
-  if (!/^[\x21-\x7e]{1,4096}$/.test(clientKey))
-    fail("Invalid client key file.");
+export async function requestSession(config, request = {}) {
+  if (!config.installationId) fail("An installation_id is required.");
   const response = await requestWithDpop(config, {
     method: "POST",
-    path: "/api/v1/sessions",
-    body: JSON.stringify(request),
-    clientKey,
+    path: "/api/v1/auth/token",
+    publicBootstrap: true,
+    body: JSON.stringify({
+      installation_id: config.installationId,
+      ...(config.userId ? { user_id: config.userId } : {}),
+      client_type: config.clientType || "mcp",
+      ...(config.runtimeSessionId
+        ? { runtime_session_id: config.runtimeSessionId }
+        : {}),
+      ...(request.run_id ? { run_id: request.run_id } : {}),
+    }),
   });
   const session = JSON.parse(response.body.toString("utf8"));
   if (
+    session.installation_id !== config.installationId ||
     session.token_type !== "DPoP" ||
-    session.audience !== config.audience ||
     typeof session.session_token !== "string" ||
-    !/^[\x21-\x7e]{1,16384}$/.test(session.session_token)
+    typeof session.runtime_session_id !== "string" ||
+    typeof session.audience !== "string" ||
+    (config.audience && session.audience !== config.audience)
   )
-    fail("Invalid session response.");
+    fail("Invalid device session response.");
+  config.audience = session.audience;
+  config.runtimeSessionId = session.runtime_session_id;
   return session;
 }
 
@@ -560,35 +482,6 @@ export function createSessionClient(config) {
   };
 }
 
-export async function exchangeSession(config, request) {
-  if (!config.sessionFile) fail("CLI session commands require session_file.");
-  const session = await requestSession(config, request);
-  await protectedReplace(config.sessionFile, JSON.stringify(session) + "\n");
-  return sessionSummary(session);
-}
-
-export async function resourceRequest(config, options) {
-  if (!config.sessionFile) fail("CLI session commands require session_file.");
-  const session = JSON.parse(await readProtected(config.sessionFile));
-  if (session.token_type !== "DPoP" || session.audience !== config.audience)
-    fail("Session belongs to a different profile or audience.");
-  // A separate protected file avoids a stale CLI process overwriting a newly
-  // exchanged JWT while saving its nonce. Binding includes the raw token hash.
-  const cacheFile = `${config.sessionFile}.dpop-nonce.json`;
-  config.nonceCache ??= {};
-  try {
-    config.nonceCache.resource = JSON.parse(await readProtected(cacheFile));
-  } catch (error) {
-    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
-  }
-  return requestWithDpop(config, {
-    ...options,
-    accessToken: session.session_token,
-    onNonce: (entry) =>
-      protectedReplace(cacheFile, JSON.stringify(entry) + "\n"),
-  });
-}
-
 async function main(args) {
   const [command, ...rest] = args;
   const flags = new Map();
@@ -598,7 +491,7 @@ async function main(args) {
     flags.set(rest[i], rest[i + 1]);
   }
   const required = (flag) =>
-    flags.get(flag) ?? fail("A required option is missing; see README.");
+    flags.get(flag) ?? fail("A required option is missing.");
   if (command === "keygen") {
     process.stdout.write(
       JSON.stringify(
@@ -610,25 +503,7 @@ async function main(args) {
     );
     return;
   }
-  const config = await loadConfig(required("--config"));
-  if (command === "session") {
-    process.stdout.write(
-      JSON.stringify(
-        await exchangeSession(config, await loadJson(required("--request"))),
-      ) + "\n",
-    );
-  } else if (command === "request" || command === "sse") {
-    const body = flags.has("--body")
-      ? JSON.stringify(await loadJson(flags.get("--body")))
-      : undefined;
-    const response = await resourceRequest(config, {
-      method: command === "sse" ? "GET" : required("--method"),
-      path: required("--path"),
-      body,
-      stream: command === "sse" ? process.stdout : undefined,
-    });
-    if (command !== "sse") process.stdout.write(response.body);
-  } else fail("Unknown command; see README.");
+  fail("Unknown command.");
 }
 
 if (
@@ -636,9 +511,8 @@ if (
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
   main(process.argv.slice(2)).catch(() => {
-    // Native crypto/TLS/filesystem errors may contain sensitive file paths or input.
     process.stderr.write(
-      "Agent request failed. Check configuration, protected files, TLS trust and gateway status. No automatic business retry was performed.\n",
+      "Agent key generation failed. Check target paths and file permissions.\n",
     );
     process.exitCode = 1;
   });

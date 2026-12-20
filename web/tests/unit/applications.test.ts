@@ -10,7 +10,6 @@ import {
   type ApplicationGroupSummary,
   type ApplicationSummary,
   type ApplicationTypeView,
-  type SshConsoleApplication,
 } from '../../src/lib/api'
 import { clearWorkspaces, refreshWorkspaces, selectWorkspace } from '../../src/app/workspace'
 
@@ -20,38 +19,52 @@ const spaces = [
   { id: 'one', slug: 'first', display_name: 'First team' },
   { id: 'two', slug: 'second', display_name: 'Second team' },
 ]
-const target = (id: string, host: string): SshConsoleApplication => ({
+
+function sshType(): ApplicationTypeView {
+  return {
+    type_id: 'ssh-tunnel',
+    display_name: 'SSH',
+    declaration: {
+      id: 'ssh-tunnel',
+      display_name: 'SSH',
+      config_schema_version: 1,
+      config_schema: { type: 'object', additionalProperties: false, properties: {} },
+      credential_slots: [],
+      network_slots: [],
+      operations: [],
+      ui: { field_order: [] },
+    },
+  }
+}
+
+const sshSummary = (id: string): ApplicationSummary => ({
   id,
   name: 'test-server',
-  host,
-  port: 22,
-  user: 'developer',
-  authentication: 'private_key',
-  credential_ref: 'cred_shared',
-  host_key_sha256: '',
-  image_repo_allowlist: [],
-  connection_route: { proxy: null, jump_hosts: [] },
-  console_state: {
-    version: 1,
-    phase: 'draft',
-    check_status: 'never',
-    fingerprint: '',
-    checked_at: null,
-    error: null,
-  },
-})
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
-/** The unified directory carries one row per native target. */
-const legacySummary = (app: SshConsoleApplication): ApplicationSummary => ({
-  id: app.id,
-  name: app.name,
-  type_id: 'ssh',
-  operations: ['ssh.exec'],
+  type_id: 'ssh-tunnel',
+  operations: ['ssh.connect'],
   policy: { enabled: true, max_duration_seconds: 30 },
-
   config_version: 1,
-  connection_state: 'migrated',
+  connection_state: 'draft',
 })
+
+const sshDetail = (id: string, host: string): ApplicationDetail => ({
+  id,
+  name: 'test-server',
+  type_id: 'ssh-tunnel',
+  config_schema_version: 1,
+  config: { host, port: 22, user: 'developer' },
+  credential_bindings: {},
+  network_bindings: { database: { transport: 'tcp', host, port: 22 } },
+  operations: ['ssh.connect'],
+  policy: { enabled: true, max_duration_seconds: 30 },
+  config_version: 1,
+  connection_state: { state: 'draft' },
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+})
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
+
 function fixture(
   options: {
     pluginTypes?: ApplicationTypeView[]
@@ -61,9 +74,14 @@ function fixture(
     groups?: ApplicationGroupSummary[]
   } = {},
 ) {
-  const records: Record<string, SshConsoleApplication[]> = {
-    first: [target('a', 'first.example.test')],
-    second: [target('b', 'second.example.test')],
+  const summaries: Record<string, ApplicationSummary[]> = {
+    first: [sshSummary('a')],
+    second: [sshSummary('b')],
+  }
+  const details: Record<string, ApplicationDetail> = {
+    a: sshDetail('a', 'first.example.test'),
+    b: sshDetail('b', 'second.example.test'),
+    ...(options.pluginDetails ?? {}),
   }
   const groupRecords: Record<string, ApplicationGroupSummary[]> = {
     first: [...(options.groups ?? [])],
@@ -98,7 +116,8 @@ function fixture(
       }
       if (path === '/api/v1/workspaces') return json(spaces)
       const slug = path.includes('/second/') ? 'second' : 'first'
-      if (path === '/api/v1/application-types') return json(options.pluginTypes ?? [])
+      if (path === '/api/v1/application-types')
+        return json([sshType(), ...(options.pluginTypes ?? [])])
       if (path.endsWith('/application-groups') && (init?.method || 'GET') === 'GET')
         return json(groupRecords[slug])
       if (path.endsWith('/application-groups') && init?.method === 'POST') {
@@ -132,7 +151,7 @@ function fixture(
       if (path.endsWith('/group') && init?.method === 'PUT') {
         const body = JSON.parse(String(init?.body || '{}'))
         requests.push({ path, body })
-        const id = path.split('/').slice(-2)[0]
+        const id = path.split('/').slice(-2)[0]!
         if (body.group_id) assignments[id] = String(body.group_id)
         else delete assignments[id]
         return new Response(null, { status: 204 })
@@ -151,64 +170,33 @@ function fixture(
                 ...(Object.hasOwn(assignments, app.id) ? { group_id: assignments[app.id] } : {}),
               }))
             : []),
-          ...records[slug].map((app) => ({
-            ...legacySummary(app),
+          ...summaries[slug]!.map((app) => ({
+            ...app,
             ...(assignments[app.id] ? { group_id: assignments[app.id] } : {}),
           })),
         ])
       }
-      // Plugin detail reads are advisory for the list, and native rows never
-      // request one.
       if (path.includes('/applications/') && (init?.method || 'GET') === 'GET') {
         const id = path.split('/').pop() ?? ''
-        const detail = options.pluginDetails?.[id]
+        const detail = details[id]
         return detail
           ? json(detail)
           : json({ error: { code: 'NOT_FOUND', message: 'unknown application' } }, 404)
       }
-      if (path.endsWith('/ssh-console')) return json(records[slug])
       if (path.endsWith('/members')) return json([member(slug === 'second' ? 'two' : 'one')])
       if (path.endsWith('/credentials') && init?.method !== 'POST')
         return json([{ id: 'shared', name: 'shared SSH key', kind: 'keypair' }])
-      if (
-        (path.endsWith('/mysql-targets') || path.endsWith('/redis-targets')) &&
-        init?.method !== 'POST'
-      )
-        return json([])
-      const body = JSON.parse(String(init?.body || '{}'))
-      requests.push({ path, body })
-      if (path.endsWith('/credentials') && init?.method === 'POST')
-        return json({ id: 'new-password', name: body.name, kind: body.kind }, 201)
-      if (path.endsWith('/ssh-targets') && init?.method === 'POST') {
-        const app = {
-          ...target('created', body.host),
-          ...body,
-          console_state: target('created', body.host).console_state,
-        }
-        records[slug].push(app)
-        return json(app, 201)
-      }
-      if (path.includes('/ssh-targets/') && init?.method === 'PUT') {
-        const body = JSON.parse(String(init?.body || '{}'))
-        const name = decodeURIComponent(path.split('/').pop() ?? '')
-        const app = records[slug].find((entry) => entry.name === name)
-        if (!app) throw new Error('unknown ssh target')
-        const changes: Record<string, unknown> = { ...body }
-        delete changes.expected_version
-        Object.assign(app, changes)
-        return json(app)
-      }
-      throw new Error('Unexpected API request')
+      throw new Error(`Unexpected API request ${method} ${path}`)
     }),
   )
   return {
-    records,
     requests,
     failLoad: (value: boolean) => {
       fail = value
     },
   }
 }
+
 async function mountedPage(path = '/applications') {
   await refreshWorkspaces()
   const router = createRouter({
@@ -220,9 +208,11 @@ async function mountedPage(path = '/applications') {
   await flushPromises()
   return { wrapper, router }
 }
+
 async function overview() {
   return (await mountedPage()).wrapper
 }
+
 function field(name: string) {
   const label = [...document.querySelectorAll<HTMLLabelElement>('label')].find((label) =>
     label.textContent?.trim().startsWith(name),
@@ -230,6 +220,7 @@ function field(name: string) {
   if (!label?.control) throw new Error('Missing field ' + name)
   return new DOMWrapper(label.control)
 }
+
 function click(name: string) {
   const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
     (button) => button.textContent?.trim() === name,
@@ -237,12 +228,7 @@ function click(name: string) {
   if (!button) throw new Error('Missing button ' + name)
   button.click()
 }
-async function openEdit(wrapper: Awaited<ReturnType<typeof overview>>) {
-  await wrapper.get('.application-card').trigger('click')
-  await flushPromises()
-  click('Edit application')
-  await flushPromises()
-}
+
 beforeEach(() => {
   clearWorkspaces()
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
@@ -254,11 +240,13 @@ beforeEach(() => {
     this.removeAttribute('open')
   }
 })
+
 afterEach(() => {
   clearWorkspaces()
   clearSession()
   vi.unstubAllGlobals()
 })
+
 it('shows only the current workspace and changes the inventory when the shared workspace scope changes', async () => {
   fixture()
   const wrapper = await overview()
@@ -273,6 +261,7 @@ it('shows only the current workspace and changes the inventory when the shared w
   expect(wrapper.text()).toContain('No matching applications')
   wrapper.unmount()
 })
+
 it('keeps exactly one create button and opens the new application dialog', async () => {
   fixture({ pluginTypes: [pluginType()] })
   const { wrapper, router } = await mountedPage()
@@ -297,6 +286,7 @@ it('keeps exactly one create button and opens the new application dialog', async
   expect(router.currentRoute.value.path).toBe('/applications')
   wrapper.unmount()
 })
+
 it('consumes the one-shot created signal, shows the success notice and clears the query', async () => {
   fixture()
   const { wrapper, router } = await mountedPage('/applications?created=1')
@@ -306,6 +296,7 @@ it('consumes the one-shot created signal, shows the success notice and clears th
   expect(router.currentRoute.value.query.created).toBeUndefined()
   wrapper.unmount()
 })
+
 it('reports a failed inventory load and retries the current scope without presenting it as an empty inventory', async () => {
   const fx = fixture()
   await refreshWorkspaces()
@@ -326,81 +317,11 @@ it('reports a failed inventory load and retries the current scope without presen
   expect(wrapper.find('[role=alert]').exists()).toBe(false)
   wrapper.unmount()
 })
-it('shows the retired legacy connection check without offering a check or trust update', async () => {
-  const fx = fixture()
-  const wrapper = await overview()
-  await wrapper.get('.application-card').trigger('click')
-  await flushPromises()
-  expect(document.body.textContent).toContain(
-    'Connection checks for legacy SSH targets are retired.',
-  )
-  expect(document.body.textContent).not.toContain('Check connection')
-  expect(document.body.textContent).not.toContain('Update host trust')
-  expect(fx.requests.some((r) => r.path.endsWith('/check'))).toBe(false)
-  wrapper.unmount()
-})
-it('edits a legacy target with an existing credential without starting a connection check', async () => {
-  const fx = fixture()
-  const wrapper = await overview()
-  await openEdit(wrapper)
-  expect(document.body.textContent).not.toContain('Add SSH jump')
-  await field('Application name').setValue('node-99')
-  await field('Host').setValue('node-99.internal')
-  await field('SSH Account').setValue('ubuntu')
-  await new DOMWrapper(document.querySelector('button[form="ssh-application-form"]')!).trigger(
-    'click',
-  )
-  await flushPromises()
-  expect(fx.requests.find((r) => r.path.endsWith('/ssh-targets/test-server'))?.body).toMatchObject({
-    name: 'node-99',
-    host: 'node-99.internal',
-    user: 'ubuntu',
-    credential_ref: 'cred_shared',
-    authentication: 'private_key',
-    connection_route: { proxy: null, jump_hosts: [] },
-    expected_version: 1,
-  })
-  expect(fx.requests.some((r) => r.path.endsWith('/node-99/check'))).toBe(false)
-  expect(wrapper.findAll('.application-card')).toHaveLength(1)
-  expect(wrapper.text()).toContain('node-99')
-  wrapper.unmount()
-})
-it('saves a Chinese-named legacy target and preserves password whitespace in its reusable credential', async () => {
-  const fx = fixture()
-  const wrapper = await overview()
-  await openEdit(wrapper)
-  await field('Application name').setValue('中文业务主机')
-  await field('Host').setValue('private.internal')
-  await field('Description').setValue('用于测试与部署')
-  click('New credential')
-  await flushPromises()
-  await field('Type').setValue('password')
-  await flushPromises()
-  await field('Password').setValue(' whitespace-canary ')
-  await new DOMWrapper(document.querySelector('button[form="ssh-application-form"]')!).trigger(
-    'click',
-  )
-  await flushPromises()
-  expect(fx.requests.find((r) => r.path.endsWith('/credentials'))?.body).toMatchObject({
-    kind: 'password',
-    data: { password: ' whitespace-canary ' },
-  })
-  expect(fx.requests.find((r) => r.path.endsWith('/ssh-targets/test-server'))?.body).toMatchObject({
-    name: '中文业务主机',
-    description: '用于测试与部署',
-    credential_ref: 'cred_new-password',
-  })
-  expect(fx.requests.some((r) => r.path.endsWith('/check'))).toBe(false)
-  expect(document.body.textContent).not.toContain('Authorize Agent')
-  expect(document.body.textContent).not.toContain('whitespace-canary')
-  wrapper.unmount()
-})
 
 function pluginType(): ApplicationTypeView {
   return {
     type_id: 'org.example.kv/cache',
     display_name: 'Example cache',
-
     declaration: {
       id: 'org.example.kv/cache',
       display_name: 'Example cache',
@@ -413,6 +334,7 @@ function pluginType(): ApplicationTypeView {
     },
   }
 }
+
 it('renders application names and types in one grid with a single search and count', async () => {
   const summary: ApplicationSummary = {
     id: 'plugin-app',
@@ -420,16 +342,13 @@ it('renders application names and types in one grid with a single search and cou
     type_id: 'org.example.kv/cache',
     operations: ['kv.read'],
     policy: { enabled: true, max_duration_seconds: 30 },
-
     config_version: 1,
     connection_state: 'connected',
   }
   const detail: ApplicationDetail = {
     id: 'plugin-app',
     name: 'cache-app',
-
     type_id: 'org.example.kv/cache',
-
     config_schema_version: 1,
     config: {},
     credential_bindings: {},
@@ -460,6 +379,7 @@ it('renders application names and types in one grid with a single search and cou
   expect(wrapper.text()).not.toContain('Plugin applications')
   wrapper.unmount()
 })
+
 it('offers one create entry point without retired migration', async () => {
   fixture()
   let wrapper = await overview()
@@ -468,8 +388,6 @@ it('offers one create entry point without retired migration', async () => {
       .findAll('button')
       .map((button) => button.text())
       .filter((label) => label.length > 0)
-  // Creation is always the single toolbar entry point; the removed native
-  // create buttons must not come back.
   expect(labels().filter((label) => label === 'New application')).toHaveLength(1)
   expect(labels()).not.toContain('New plugin application')
   expect(labels()).not.toContain('New SSH application')
@@ -479,8 +397,6 @@ it('offers one create entry point without retired migration', async () => {
 
   fixture({ pluginTypes: [pluginType()] })
   wrapper = await overview()
-  // A remaining native row makes the compatibility migration applicable; the
-  // single create button does not depend on the installed types.
   expect(labels().filter((label) => label === 'New application')).toHaveLength(1)
   expect(labels()).not.toContain('Switch compatible applications')
   expect(labels()).not.toContain('Switch all revisions')
@@ -494,17 +410,18 @@ const group = (id: string, name: string): ApplicationGroupSummary => ({
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:00Z',
 })
+
 const groupedSummary = (id: string, name: string, groupId?: string): ApplicationSummary => ({
   id,
   name,
   type_id: 'org.example.kv/cache',
   operations: ['kv.read'],
   policy: { enabled: true, max_duration_seconds: 30 },
-
   config_version: 1,
   connection_state: 'connected',
   ...(groupId ? { group_id: groupId } : {}),
 })
+
 it('renders horizontal group tabs above a single unified table and filters by active tab', async () => {
   fixture({
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
@@ -514,7 +431,6 @@ it('renders horizontal group tabs above a single unified table and filters by ac
     ],
   })
   const wrapper = await overview()
-  // Single unified table with one header, never repeated per group.
   expect(wrapper.findAll('.catalog-column-head')).toHaveLength(1)
   expect(wrapper.findAll('.application-card')).toHaveLength(3)
   const tabs = wrapper.findAll('[role="tab"]')
@@ -531,6 +447,7 @@ it('renders horizontal group tabs above a single unified table and filters by ac
   expect(wrapper.text()).toContain('first.example.test')
   wrapper.unmount()
 })
+
 it('updates tab match counts while searching and links to matches in other groups', async () => {
   fixture({
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
@@ -544,7 +461,6 @@ it('updates tab match counts while searching and links to matches in other group
   await tabs()[1]!.trigger('click')
   await wrapper.get('input[type=search]').setValue('PRO cache')
   await flushPromises()
-  // Searching inside "fev" shows a shortcut to the match in "pro".
   expect(wrapper.findAll('.application-card')).toHaveLength(0)
   expect(wrapper.text()).toContain('1 matching applications in other groups.')
   expect(tabs().map((tab) => tab.text())).toEqual(['All1', 'fev0', 'pro1', 'Ungrouped0'])
@@ -585,6 +501,7 @@ it('restores the active group tab per workspace from localStorage', async () => 
   reopened.unmount()
   localStorage.removeItem(savedKey)
 })
+
 it('posts a new group name from the toolbar dialog and activates the new tab', async () => {
   const fx = fixture()
   const wrapper = await overview()
@@ -600,6 +517,7 @@ it('posts a new group name from the toolbar dialog and activates the new tab', a
   expect(wrapper.text()).toContain('No applications in fev')
   wrapper.unmount()
 })
+
 it('moves an application into a group via modal, inline switcher, and drag-and-drop', async () => {
   const fx = fixture({
     pluginTypes: [pluginType()],
@@ -607,7 +525,9 @@ it('moves an application into a group via modal, inline switcher, and drag-and-d
     pluginApplications: [groupedSummary('plugin-pro', 'cache-pro', 'g-pro')],
   })
   const wrapper = await overview()
-  // 1. Move legacy SSH row via the Move to group modal.
+  // 1. Move row via the More actions -> Move to group modal.
+  await wrapper.get('button[aria-label="More actions for test-server"]').trigger('click')
+  await flushPromises()
   await wrapper
     .findAll('button')
     .find((button) => button.text() === 'Move to group')
@@ -656,6 +576,7 @@ it('moves an application into a group via modal, inline switcher, and drag-and-d
   })
   wrapper.unmount()
 })
+
 it('shows empty group quick-add and move-existing actions without a redundant group dropdown', async () => {
   const fx = fixture({
     pluginTypes: [pluginType()],
@@ -668,7 +589,6 @@ it('shows empty group quick-add and move-existing actions without a redundant gr
     .find((component) => component.props('ariaLabel') === 'Filter by group')
   expect(groupFilter).toBeUndefined()
 
-  // Switch to empty group "fev" tab -> actionable empty state with Add & Move existing.
   const fevTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('fev'))!
   await fevTab.trigger('click')
   expect(wrapper.text()).toContain('No applications in fev')

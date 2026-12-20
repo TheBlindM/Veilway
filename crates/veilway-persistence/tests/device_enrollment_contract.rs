@@ -62,7 +62,7 @@ fn proof(nonce: Option<String>) -> DpopProofReceipt {
 async fn fixture_with_pool() -> (
     std::sync::Arc<DatabaseStore>,
     Workspace,
-    SshTarget,
+    Application,
     sqlx::AnyPool,
 ) {
     let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
@@ -79,39 +79,57 @@ async fn fixture_with_pool() -> (
         created_at: OffsetDateTime::now_utc(),
     };
     store.create_workspace(&ws).await.unwrap();
-    let target = SshTarget {
-        id: ConnectorId::new(),
-        workspace_id: ws.id,
-        name: "host".into(),
-        description: None,
-        host: "127.0.0.1".into(),
-        port: 22,
-        user: "test".into(),
-        credential_ref: "fixture".into(),
-        authentication: SshAuthentication::Password,
-        host_key_sha256: format!("SHA256:{}", "A".repeat(43)),
-        connection_route: ConnectionRoute::default(),
-        image_repo_allowlist: vec![],
-        created_at: OffsetDateTime::now_utc(),
-    };
+    let target = build_ssh_application(ws.id);
     enable_target(&store, &target).await;
     (store, ws, target, pool)
 }
-async fn enable_target(store: &DatabaseStore, target: &SshTarget) {
-    store.create_ssh_target(target).await.unwrap();
-    store
-        .set_ssh_application_policy(
-            target.workspace_id,
-            target.id,
-            &ApplicationPolicy {
-                enabled: true,
-                max_duration_seconds: 30,
+fn build_ssh_application(workspace_id: WorkspaceId) -> Application {
+    let now = OffsetDateTime::now_utc();
+    Application {
+        id: ConnectorId::new(),
+        workspace_id,
+        name: "host".into(),
+        type_id: "ssh-tunnel".into(),
+        config_schema_version: 1,
+        config: json!({
+            "host": "127.0.0.1",
+            "port": 22,
+            "user": "test",
+            "authentication": "password",
+            "host_key_sha256": format!("SHA256:{}", "A".repeat(43)),
+        }),
+        credential_bindings: Default::default(),
+        network_bindings: std::collections::BTreeMap::from([(
+            "database".into(),
+            NetworkBinding {
+                transport: NetworkTransport::Tcp,
+                host: "127.0.0.1".into(),
+                port: 22,
             },
-        )
-        .await
-        .unwrap();
+        )]),
+        operations: vec!["ssh.connect".into()],
+        policy: ApplicationPolicy {
+            enabled: true,
+            max_duration_seconds: 30,
+        },
+        config_version: 1,
+        connection_state: ApplicationConnectionState::Connected {
+            checked_config_version: 1,
+            checked_at: now,
+            latency_ms: Some(5),
+            message: None,
+        },
+        legacy_kind: None,
+        owner_user_id: None,
+        created_by: None,
+        created_at: now,
+        updated_at: now,
+    }
 }
-async fn fixture() -> (std::sync::Arc<DatabaseStore>, Workspace, SshTarget) {
+async fn enable_target(store: &DatabaseStore, target: &Application) {
+    store.create_application(target, None, None).await.unwrap();
+}
+async fn fixture() -> (std::sync::Arc<DatabaseStore>, Workspace, Application) {
     let (store, ws, target, _) = fixture_with_pool().await;
     (store, ws, target)
 }
@@ -883,10 +901,7 @@ async fn audit_preserves_account_device_and_application_facts_without_command_te
     };
     store.record(event).await.unwrap();
     target.name = "renamed".into();
-    store
-        .update_ssh_target_checked(ws.id, "host", &target, None)
-        .await
-        .unwrap();
+    store.update_application(&target, None, None).await.unwrap();
     let records = store.list_audit_events(ws.id, 10).await.unwrap();
     assert_eq!(
         records[0]
@@ -902,100 +917,4 @@ async fn audit_preserves_account_device_and_application_facts_without_command_te
             .unwrap()
             .contains("never-store-this-command")
     );
-}
-
-#[tokio::test]
-async fn retired_mysql_target_has_no_sql_operation() {
-    let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
-        .await
-        .unwrap();
-    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([7; 32]));
-    let ws = Workspace {
-        id: WorkspaceId::new(),
-        slug: "sql-apps".into(),
-        display_name: "SQL apps".into(),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    store.create_workspace(&ws).await.unwrap();
-    let target = MysqlTarget {
-        id: ConnectorId::new(),
-        workspace_id: ws.id,
-        name: "ops-db".into(),
-        connection: MysqlConnection {
-            endpoint: NetworkEndpoint {
-                host: "mysql.internal".into(),
-                port: 3306,
-            },
-            database: "ops".into(),
-            queries: std::collections::BTreeMap::new(),
-            tls: false,
-            tls_ca_ref: None,
-            tls_client_identity_ref: None,
-            route: ConnectionRoute::default(),
-        },
-        credential_ref: "ops-db".into(),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    target.validate().unwrap();
-    store.create_mysql_target(&target).await.unwrap();
-
-    let policy = ApplicationPolicy {
-        enabled: true,
-        max_duration_seconds: 30,
-    };
-    store
-        .set_mysql_application_policy(ws.id, target.id, &policy)
-        .await
-        .unwrap();
-    let apps = store.list_applications(ws.id).await.unwrap();
-    let app = apps.iter().find(|app| app.id == target.id).unwrap();
-    assert!(app.operations.is_empty());
-}
-
-#[tokio::test]
-async fn redis_application_policy_selects_read_or_write_operation() {
-    let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
-        .await
-        .unwrap();
-    let store = DatabaseStore::with_master_key(pool, MasterKey::from_bytes([8; 32]));
-    let ws = Workspace {
-        id: WorkspaceId::new(),
-        slug: "cache-apps".into(),
-        display_name: "Cache apps".into(),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    store.create_workspace(&ws).await.unwrap();
-    let target = RedisTarget {
-        id: ConnectorId::new(),
-        workspace_id: ws.id,
-        name: "jobs-cache".into(),
-        connection: RedisConnection {
-            endpoint: NetworkEndpoint {
-                host: "redis.internal".into(),
-                port: 6379,
-            },
-            key_prefix: "jobs:".into(),
-            database: 0,
-            tls: false,
-            tls_ca_ref: None,
-            tls_client_identity_ref: None,
-            route: ConnectionRoute::default(),
-        },
-        credential_ref: "jobs-cache".into(),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    target.validate().unwrap();
-    store.create_redis_target(&target).await.unwrap();
-
-    let policy = ApplicationPolicy {
-        enabled: true,
-        max_duration_seconds: 30,
-    };
-    store
-        .set_redis_application_policy(ws.id, target.id, &policy)
-        .await
-        .unwrap();
-    let apps = store.list_applications(ws.id).await.unwrap();
-    let app = apps.iter().find(|app| app.id == target.id).unwrap();
-    assert_eq!(app.operations, vec!["redis.exec".to_string()]);
 }

@@ -249,10 +249,6 @@ fn is_routine_discovery_tool(tool_name: &str) -> bool {
             | "applications_list"
             | "applications.describe"
             | "applications_describe"
-            | "search_actions"
-            | "get_action_guide"
-            | "credentials.list"
-            | "credentials_list"
     )
 }
 

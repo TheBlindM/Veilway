@@ -294,37 +294,105 @@ pub async fn request_bytes_with_headers(
     unreachable!("two attempts always return a response")
 }
 
-/// Issue a bound JWT through the same administrator session and DPoP exchange routes as a client.
+/// Provision a bound fixture Agent + ClientKey directly in persistence for DPoP session issuance tests.
+pub async fn provision_bound_key(
+    store: &veilway_persistence::DatabaseStore,
+    workspace_slug: &str,
+    agent_name: &str,
+    scopes: &[veilway_domain::SessionScope],
+    max_session_ttl_minutes: u32,
+) -> Value {
+    let ws = store
+        .get_workspace_by_slug(workspace_slug)
+        .await
+        .expect("workspace exists");
+    let agent = veilway_domain::Agent {
+        id: veilway_domain::AgentId::new(),
+        workspace_id: ws.id,
+        name: agent_name.to_owned(),
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store
+        .create_agent(&agent)
+        .await
+        .expect("create fixture agent");
+    let raw_key = format!("vwk_fixture_{}", uuid::Uuid::new_v4().simple());
+    let dpop_jkt = jkt();
+    let policy = veilway_domain::ClientKeySessionPolicy {
+        audience: AUDIENCE.to_owned(),
+        scopes: scopes.to_vec(),
+        max_session_ttl_minutes,
+    };
+    let key_id = veilway_domain::ClientKeyId::new();
+    store
+        .create_client_key(&veilway_domain::ClientKey {
+            id: key_id,
+            workspace_id: ws.id,
+            agent_id: Some(agent.id),
+            label: "Integration Agent".into(),
+            key_hash: veilway_domain::hash_token(&raw_key),
+            dpop_jkt: Some(dpop_jkt.clone()),
+            session_policy: Some(policy.clone()),
+            created_at: time::OffsetDateTime::now_utc(),
+            revoked_at: None,
+            last_used_at: None,
+        })
+        .await
+        .expect("create fixture client key");
+    json!({
+        "id": key_id.to_string(),
+        "workspace_id": ws.id.to_string(),
+        "agent_id": agent.id.to_string(),
+        "client_key": raw_key,
+        "dpop_jkt": dpop_jkt,
+        "session_policy": policy,
+    })
+}
+
+pub async fn grant_workspace_tools(
+    store: &veilway_persistence::DatabaseStore,
+    workspace_slug: &str,
+    tool_patterns: &[&str],
+) -> veilway_domain::CapabilityId {
+    let ws = store
+        .get_workspace_by_slug(workspace_slug)
+        .await
+        .expect("workspace exists");
+    let id = veilway_domain::CapabilityId::new();
+    store
+        .create_capability(&veilway_domain::Capability {
+            id,
+            workspace_id: ws.id,
+            agent_id: None,
+            tool_patterns: tool_patterns.iter().map(|p| (*p).to_owned()).collect(),
+            resource_constraints: Default::default(),
+            expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(60),
+            created_at: time::OffsetDateTime::now_utc(),
+            revoked_at: None,
+        })
+        .await
+        .expect("create fixture capability");
+    id
+}
+
+/// Issue a bound JWT through the test DPoP exchange route.
 pub async fn issue_session(
     app: &axum::Router,
-    admin_session: &str,
+    store: &veilway_persistence::DatabaseStore,
     workspace_slug: &str,
     agent_name: &str,
     run_id: Option<&str>,
     scopes: &[veilway_domain::SessionScope],
     ttl_minutes: i64,
 ) -> String {
-    let response = request(
-        app,
-        "POST",
-        &format!("/api/v1/workspaces/{workspace_slug}/client-keys"),
-        Some(admin_session),
-        bound_key_body(json!({
-            "label":"Integration Agent", "scopes":scopes, "max_session_ttl_minutes":ttl_minutes,
-        })),
+    let key = provision_bound_key(
+        store,
+        workspace_slug,
+        agent_name,
+        scopes,
+        ttl_minutes as u32,
     )
     .await;
-    assert_eq!(
-        response.status(),
-        201,
-        "create bound integration client key"
-    );
-    let key: Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
     let response = request(
         app,
         "POST",
@@ -451,24 +519,15 @@ mod isolated_issuer {
             )));
         }
 
-        // If the key is bound to an agent, the requested agent must match.
-        let agents = state.store.list_agents(ws.id).await.map_err(fail)?;
-        let agent = agents
-            .into_iter()
-            .find(|a| a.name == body.agent_name)
+        let _ = &body.agent_name;
+        let agent_id = key
+            .agent_id
             .ok_or_else(|| fail(DomainError::not_found("agent not found")))?;
-        if let Some(bound) = key.agent_id
-            && bound != agent.id
-        {
-            return Err(fail(DomainError::capability_denied(
-                "client key is bound to a different agent",
-            )));
-        }
 
         let request = JwtSessionIssueRequest {
             runtime: None,
             id: SessionId::new(),
-            agent_id: agent.id,
+            agent_id,
             workspace_id: ws.id,
             run_id: body.run_id,
             audience: body.audience,

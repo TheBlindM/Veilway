@@ -40,13 +40,11 @@ it('approves the reviewed device scope without selecting applications', async ()
           {
             id: 'app-1',
             name: 'Development SSH',
-            type_id: 'ssh',
-            operations: ['ssh.exec'],
+            type_id: 'ssh-tunnel',
+            operations: ['ssh.connect'],
             policy: { enabled: true, max_duration_seconds: 30 },
           },
         ])
-      if (path.endsWith('/ssh-console'))
-        return json([{ id: 'app-1', console_state: { phase: 'ready', check_status: 'passed' } }])
       if (path.endsWith('/approve')) {
         writes.push({ path, body: JSON.parse(String(init?.body)) })
         return json({
@@ -144,7 +142,7 @@ it('signs in before reviewing the code and still requires explicit device approv
           expires_at: 2000000000,
         })
       }
-      if (path.endsWith('/applications') || path.endsWith('/ssh-console')) return json([])
+      if (path.endsWith('/applications')) return json([])
       throw new Error('Unexpected request')
     }),
   )

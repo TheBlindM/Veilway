@@ -7,7 +7,6 @@ use crate::catalog::{ToolCatalog, catalog_revision};
 use crate::executor::ActionExecutor;
 use crate::jsonrpc::{
     INVALID_PARAMS, INVALID_REQUEST, JsonRpcRequest, JsonRpcResponse, METHOD_NOT_FOUND,
-    RESOURCE_NOT_FOUND,
 };
 use crate::projector::ResultProjector;
 use base64::Engine;
@@ -18,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use veilway_domain::{
     AuditEvent, AuditSink, AuditStatus, ContractStatus, DomainError, ErrorCode, InvocationId,
-    Principal, ToolContract,
+    Principal,
 };
 use veilway_policy::{Authorize, ExecutionContext, ExecutionDenied, Intent};
 
@@ -99,24 +98,15 @@ struct InvocationContext<'a> {
 }
 
 impl McpGateway {
-    /// Fingerprint the Direct and Discovery contracts currently available to
-    /// this session. Management changes use this to avoid notifying
-    /// unrelated workspaces or agents about changes they cannot see.
+    /// Fingerprint the contracts currently available to this session.
+    /// Management changes use this to avoid notifying unrelated workspaces
+    /// or agents about changes they cannot see.
     pub async fn visible_catalog_revision(
         &self,
         principal: &Principal,
     ) -> Result<String, DomainError> {
         let direct = self.catalog.visible_tools(principal).await?;
-        let searchable = self.catalog.searchable_tools(principal).await?;
-        Ok(Self::combined_catalog_revision(&direct, &searchable))
-    }
-
-    fn combined_catalog_revision(direct: &[ToolContract], searchable: &[ToolContract]) -> String {
-        let mut contracts = direct.to_vec();
-        contracts.extend_from_slice(searchable);
-        contracts.sort_by(|a, b| a.name.cmp(&b.name));
-        contracts.dedup_by(|a, b| a.name == b.name);
-        catalog_revision(&contracts)
+        Ok(catalog_revision(&direct))
     }
 
     pub fn new(
@@ -189,21 +179,6 @@ impl McpGateway {
             "ping" => Some(JsonRpcResponse::result(id, json!({}))),
             "tools/list" => Some(self.handle_tools_list(principal, id, &request.params).await),
             "tools/call" => self.handle_tools_call(context, id, &request.params).await,
-            // Discovery surface (docs/05-mcp-design.md §6): for larger
-            // action catalogs agents search first and fetch the full
-            // contract on demand instead of receiving every schema up front.
-            "search_actions" => Some(
-                self.handle_search_actions(principal, id, &request.params)
-                    .await,
-            ),
-            "get_action_guide" => Some(
-                self.handle_get_action_guide(principal, id, &request.params)
-                    .await,
-            ),
-            "execute_action" => {
-                self.handle_execute_action(context, id, &request.params)
-                    .await
-            }
             _ if request.is_notification() => None,
             _ => Some(JsonRpcResponse::error(
                 id,
@@ -303,32 +278,13 @@ impl McpGateway {
                         })
                     })
                     .collect();
-                let direct_names: std::collections::BTreeSet<&str> =
-                    contracts.iter().map(|c| c.name.as_str()).collect();
-                let searchable = match self.catalog.searchable_tools(principal).await {
-                    Ok(value) => value,
-                    Err(e) => {
-                        return JsonRpcResponse::error(id, INVALID_PARAMS, safe_message(&e));
-                    }
-                };
-                // Keep direct contracts in a deterministic name order, while
-                // retaining the deliberately small and documented order of
-                // the Discovery meta-tools.  Tool order is not semantic, but
-                // stable ordering is important for opaque pagination cursors
-                // and keeps existing clients' first page predictable.
                 tools.sort_by(|left, right| {
                     left["name"]
                         .as_str()
                         .unwrap_or_default()
                         .cmp(right["name"].as_str().unwrap_or_default())
                 });
-                if searchable
-                    .iter()
-                    .any(|contract| !direct_names.contains(contract.name.as_str()))
-                {
-                    tools.extend(discovery_meta_tools());
-                }
-                let revision = Self::combined_catalog_revision(&contracts, &searchable);
+                let revision = catalog_revision(&contracts);
                 let offset = match params.get("cursor").and_then(Value::as_str) {
                     None => 0,
                     Some(cursor) => match self.decode_cursor(cursor, principal, &revision) {
@@ -442,7 +398,6 @@ impl McpGateway {
         id: Value,
         params: &Value,
     ) -> Option<JsonRpcResponse> {
-        let principal = context.principal;
         let tool_name = params
             .get("name")
             .and_then(|v| v.as_str())
@@ -452,27 +407,6 @@ impl McpGateway {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        // Discovery is available both as backwards-compatible JSON-RPC
-        // methods and as ordinary MCP tools so standard Agents can discover
-        // the small fixed surface through `tools/list`.
-        match tool_name.as_str() {
-            "search_actions" => {
-                let response = self
-                    .handle_search_actions(principal, id.clone(), &input)
-                    .await;
-                return Some(wrap_meta_tool_response(id, response));
-            }
-            "get_action_guide" => {
-                let response = self
-                    .handle_get_action_guide(principal, id.clone(), &input)
-                    .await;
-                return Some(wrap_meta_tool_response(id, response));
-            }
-            "execute_action" => {
-                return self.handle_execute_action(context, id, &input).await;
-            }
-            _ => {}
-        }
         self.handle_action_call(context, id, params, &tool_name, input)
             .await
     }
@@ -621,160 +555,6 @@ impl McpGateway {
                 ))
             }
         }
-    }
-
-    /// `search_actions { query, limit? }` → case-insensitive substring match
-    /// over name/title/description, scoped to actions the session can see.
-    async fn handle_search_actions(
-        &self,
-        principal: &Principal,
-        id: Value,
-        params: &Value,
-    ) -> JsonRpcResponse {
-        let query = params
-            .get("query")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let limit = params
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(20)
-            .clamp(1, 50) as usize;
-
-        match self.catalog.searchable_tools(principal).await {
-            Ok(contracts) => {
-                let revision = catalog_revision(&contracts);
-                let matches: Vec<Value> = contracts
-                    .iter()
-                    .filter(|c| c.status == ContractStatus::Active)
-                    .filter(|c| {
-                        query.is_empty()
-                            || c.name.to_ascii_lowercase().contains(&query)
-                            || c.title.to_ascii_lowercase().contains(&query)
-                            || c.description.to_ascii_lowercase().contains(&query)
-                    })
-                    .take(limit)
-                    .map(|c| {
-                        json!({
-                            "name": c.name,
-                            "title": c.title,
-                            "description": c.description,
-                            "risk": risk_str(&c.risk),
-                        })
-                    })
-                    .collect();
-                JsonRpcResponse::result(
-                    id,
-                    json!({
-                        "actions": matches,
-                        "total": matches.len(),
-                        "catalogRevision": revision
-                    }),
-                )
-            }
-            Err(e) => JsonRpcResponse::error(id, INVALID_PARAMS, safe_message(&e)),
-        }
-    }
-
-    /// `get_action_guide { action }` → the full contract for one action
-    /// the session has capability for (input/output schema, timeouts,
-    /// idempotency) — no connector or credential detail.
-    async fn handle_get_action_guide(
-        &self,
-        principal: &Principal,
-        id: Value,
-        params: &Value,
-    ) -> JsonRpcResponse {
-        let name = params
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if name.is_empty() {
-            return JsonRpcResponse::error(id, INVALID_PARAMS, "action is required");
-        }
-
-        match self.catalog.searchable_tools(principal).await {
-            Ok(contracts) => {
-                let contract = contracts
-                    .iter()
-                    .filter(|c| c.status == ContractStatus::Active)
-                    .find(|c| c.name == name);
-                match contract {
-                    Some(c) => JsonRpcResponse::result(
-                        id,
-                        json!({
-                            "name": c.name,
-                            "title": c.title,
-                            "description": c.description,
-                            "risk": risk_str(&c.risk),
-                            "sideEffect": side_effect_str(&c.side_effect),
-                            "idempotency": idempotency_str(&c.idempotency),
-                            "timeoutMs": c.timeout_ms,
-                            "maxOutputBytes": c.max_output_bytes,
-                            "inputSchema": c.input_schema,
-                            "outputSchema": c.output_schema,
-                            "contractVersion": c.contract_version,
-                        }),
-                    ),
-                    // Do not reveal whether the action exists but is
-                    // uncapable: same message for both.
-                    None => JsonRpcResponse::error(
-                        id,
-                        RESOURCE_NOT_FOUND,
-                        "action not available in this session",
-                    ),
-                }
-            }
-            Err(e) => JsonRpcResponse::error(id, INVALID_PARAMS, safe_message(&e)),
-        }
-    }
-
-    /// `execute_action { action, arguments }` → identical pipeline to
-    /// `tools/call` (resolve, validate, authorize, execute, project, audit).
-    /// Rejects the discovery meta-tools themselves to rule out recursion.
-    async fn handle_execute_action(
-        &self,
-        context: InvocationContext<'_>,
-        id: Value,
-        params: &Value,
-    ) -> Option<JsonRpcResponse> {
-        let action = params
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if action.is_empty() {
-            return Some(JsonRpcResponse::error(
-                id,
-                INVALID_PARAMS,
-                "action is required",
-            ));
-        }
-        if is_meta_tool(action) {
-            return Some(JsonRpcResponse::error(
-                id,
-                INVALID_PARAMS,
-                "discovery meta-tools cannot be executed as actions",
-            ));
-        }
-        // Map {action, arguments} onto the tools/call params shape and reuse
-        // the whole pipeline — authorization, projection and auditing all
-        // stay in one place.
-        let mapped = json!({
-            "name": action,
-            "arguments": params.get("arguments").cloned().unwrap_or_else(|| json!({})),
-        });
-        self.handle_action_call(
-            context,
-            id,
-            &mapped,
-            action,
-            params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        )
-        .await
     }
 
     async fn call_inner(
@@ -975,9 +755,6 @@ fn validate_input(
     })?;
     match validator.validate(input) {
         Ok(()) => Ok(()),
-        Err(_) if contract.name == "credentials.create" => {
-            Err(DomainError::validation("invalid credential input"))
-        }
         Err(first) => Err(DomainError::validation(format!(
             "input validation failed: {first}"
         ))),
@@ -992,17 +769,6 @@ fn safe_message(e: &DomainError) -> String {
     format!("{}: {}", e.code.as_str(), e.message)
 }
 
-/// The discovery meta-tools. They are gateway methods, not catalog actions —
-/// executing them as actions must be rejected to rule out recursion and to
-/// keep the audit trail honest (a call to `execute_action` is audited under
-/// the *real* action's name).
-fn is_meta_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "search_actions" | "get_action_guide" | "execute_action"
-    )
-}
-
 fn risk_str(r: &veilway_domain::Risk) -> &'static str {
     match r {
         veilway_domain::Risk::Read => "read",
@@ -1015,85 +781,6 @@ fn side_effect_str(s: &veilway_domain::SideEffect) -> &'static str {
     match s {
         veilway_domain::SideEffect::None => "none",
         veilway_domain::SideEffect::External => "external",
-    }
-}
-
-fn idempotency_str(i: &veilway_domain::Idempotency) -> &'static str {
-    match i {
-        veilway_domain::Idempotency::NaturallyIdempotent => "naturally_idempotent",
-        veilway_domain::Idempotency::IdempotencyKeyRequired => "idempotency_key_required",
-        veilway_domain::Idempotency::NotIdempotent => "not_idempotent",
-    }
-}
-
-fn discovery_meta_tools() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "search_actions",
-            "title": "Search available actions",
-            "description": "Search only the actions granted to this Agent session.",
-            "risk": "read",
-            "sideEffect": "none",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-                }
-            }
-        }),
-        json!({
-            "name": "get_action_guide",
-            "title": "Get an action guide",
-            "description": "Fetch the server-owned schema for one granted action.",
-            "risk": "read",
-            "sideEffect": "none",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "additionalProperties": false,
-                "properties": { "action": { "type": "string" } }
-            }
-        }),
-        json!({
-            "name": "execute_action",
-            "title": "Execute a discovered action",
-            "description": "Execute one server-owned action after call-time authorization.",
-            "risk": "write",
-            "sideEffect": "external",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "additionalProperties": false,
-                "properties": {
-                    "action": { "type": "string" },
-                    "arguments": { "type": "object" }
-                }
-            }
-        }),
-    ]
-}
-
-fn wrap_meta_tool_response(id: Value, response: JsonRpcResponse) -> JsonRpcResponse {
-    match response.result {
-        Some(result) => JsonRpcResponse::result(
-            id,
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&result).unwrap_or_default()
-                }],
-                "structuredContent": result,
-                "isError": false
-            }),
-        ),
-        None => JsonRpcResponse {
-            jsonrpc: response.jsonrpc,
-            id,
-            result: None,
-            error: response.error,
-        },
     }
 }
 
@@ -1144,14 +831,6 @@ mod tests {
             _principal: &Principal,
             intent: &Intent,
             _contract: &ToolContract,
-        ) -> Result<Decision, DomainError> {
-            Ok(Decision::deny(&intent.tool_name, "test"))
-        }
-
-        async fn authorize_proxy(
-            &self,
-            _principal: &Principal,
-            intent: &Intent,
         ) -> Result<Decision, DomainError> {
             Ok(Decision::deny(&intent.tool_name, "test"))
         }

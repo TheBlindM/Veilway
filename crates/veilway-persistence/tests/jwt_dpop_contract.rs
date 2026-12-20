@@ -1,6 +1,3 @@
-#[path = "support/postgres.rs"]
-mod postgres;
-
 use time::OffsetDateTime;
 use veilway_domain::*;
 use veilway_persistence::{DatabaseStore, connect_and_migrate};
@@ -67,16 +64,6 @@ async fn fixture(store: &DatabaseStore) -> (ClientKey, JwtSessionIssueRequest) {
 #[tokio::test]
 async fn sqlite_bound_session_requires_nonce_and_consumes_each_proof_once() {
     let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
-    bound_session_contract(&DatabaseStore::new(pool)).await;
-}
-
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_bound_session_requires_nonce_and_consumes_each_proof_once() {
-    let postgres = postgres::Postgres::start().await;
-    let pool = connect_and_migrate(&postgres.url).await.unwrap();
     bound_session_contract(&DatabaseStore::new(pool)).await;
 }
 
@@ -265,19 +252,10 @@ async fn count(pool: &sqlx::AnyPool, table: &str) -> i64 {
         .unwrap()
 }
 macro_rules! paired_contract {
-    ($sqlite:ident, $postgres:ident, $contract:ident) => {
+    ($sqlite:ident, $_postgres:ident, $contract:ident) => {
         #[tokio::test]
         async fn $sqlite() {
             let pool = connect_and_migrate("sqlite::memory:").await.unwrap();
-            $contract(pool).await;
-        }
-        #[tokio::test]
-        // Obsolete PostgreSQL control-plane contract; see ADR-0023.
-        #[cfg(any())]
-        #[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-        async fn $postgres() {
-            let pg = postgres::Postgres::start().await;
-            let pool = connect_and_migrate(&pg.url).await.unwrap();
             $contract(pool).await;
         }
     };
@@ -867,14 +845,6 @@ async fn sqlite_independent_process_replay_and_waited_deadlines() {
     let url = format!("sqlite://{}", directory.path().join("dpop.db").display());
     process_and_wait_contract(&url).await;
 }
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_independent_process_replay_and_waited_deadlines() {
-    let pg = postgres::Postgres::start().await;
-    process_and_wait_contract(&pg.url).await;
-}
 
 #[tokio::test]
 #[ignore = "subprocess helper launched only by the public repository contract"]
@@ -1059,14 +1029,6 @@ async fn sqlite_real_pre_dpop_schema_upgrade_preserves_history() {
         directory.path().join("upgrade.db").display()
     );
     upgrade_contract(&url, "migrations", 16).await;
-}
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_real_pre_dpop_schema_upgrade_preserves_history() {
-    let pg = postgres::Postgres::start().await;
-    upgrade_contract(&pg.url, "migrations-postgres", 6).await;
 }
 async fn upgrade_contract(url: &str, migration_directory: &str, version: i64) {
     let old = tempfile::tempdir().unwrap();
@@ -1555,14 +1517,6 @@ async fn sqlite_concurrent_capacity_admission_is_bounded() {
         directory.path().join("capacity.db").display()
     );
     concurrent_capacity_contract(&url).await;
-}
-#[tokio::test]
-// Obsolete PostgreSQL control-plane contract; see ADR-0023.
-#[cfg(any())]
-#[ignore = "obsolete: PostgreSQL control-plane storage was retired"]
-async fn postgres_concurrent_capacity_admission_is_bounded() {
-    let pg = postgres::Postgres::start().await;
-    concurrent_capacity_contract(&pg.url).await;
 }
 async fn concurrent_capacity_contract(url: &str) {
     let pool = connect_and_migrate(url).await.unwrap();

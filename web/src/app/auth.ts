@@ -32,8 +32,6 @@ export function installAuthHandling(router: Router) {
 
 export function installAuthGuard(router: Router) {
   router.beforeEach(async (to) => {
-    // This isolated, development-only prototype has no API access or persisted data.
-    if (import.meta.env.DEV && to.meta.prototype) return
     await discoverAuthentication()
     if (!to.meta.public && !authState.authenticated) {
       return {

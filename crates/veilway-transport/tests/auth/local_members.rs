@@ -636,8 +636,8 @@ async fn independent_local_accounts_share_only_the_invited_workspace_and_viewer_
         call(
             &app,
             "POST",
-            "/api/v1/workspaces/alpha/ssh-targets",
-            json!({}),
+            "/api/v1/workspaces/alpha/application-groups",
+            json!({"name": "forbidden"}),
             Some(&viewer_cookie),
             Some(vc)
         )
@@ -928,7 +928,7 @@ async fn signing_in_again_atomically_replaces_the_browser_session() {
 }
 
 #[tokio::test]
-async fn editor_can_bind_space_credentials_and_update_ssh_connections_directly() {
+async fn editor_can_manage_space_credentials_without_secret_reveal() {
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
     let (app, _) = app_with_auth(None, auth).await;
@@ -970,11 +970,30 @@ async fn editor_can_bind_space_credentials_and_update_ssh_connections_directly()
         Some(oc),
     )
     .await;
-    let reference = format!("cred_{}", credential["id"].as_str().unwrap());
-    let (status,target,_)=call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"shared-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":reference,"managed":true}),Some(&owner_cookie),Some(oc)).await;
-    assert_eq!(status, 201);
+    let owner_cred_id = credential["id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/v1/workspaces/alpha/ssh-targets",
+            json!({}),
+            Some(&owner_cookie),
+            Some(oc),
+        )
+        .await
+        .0,
+        404
+    );
     let join_code = join_code_for(&app, "alpha", &owner_cookie, oc, "editor").await;
-    let (_,_,editor_cookie)=call(&app,"POST","/api/v1/auth/register",json!({"join_code":join_code,"username":"editor","display_name":"Editor","password":"Public-fixture-password-43"}),None,None).await;
+    let (_, _, editor_cookie) = call(
+        &app,
+        "POST",
+        "/api/v1/auth/register",
+        json!({"join_code":join_code,"username":"editor","display_name":"Editor","password":"Public-fixture-password-43"}),
+        None,
+        None,
+    )
+    .await;
     let editor_cookie = editor_cookie.unwrap();
     let (_, s, _) = call(
         &app,
@@ -986,72 +1005,22 @@ async fn editor_can_bind_space_credentials_and_update_ssh_connections_directly()
     )
     .await;
     let ec = s["csrf_token"].as_str().unwrap();
-    let (status,new_credential,_)=call(&app,"POST","/api/v1/workspaces/alpha/credentials",json!({"name":"editor-password","kind":"password","data":{"password":"editor-public-fixture"}}),Some(&editor_cookie),Some(ec)).await;
+    let (status, new_credential, _) = call(
+        &app,
+        "POST",
+        "/api/v1/workspaces/alpha/credentials",
+        json!({"name":"editor-password","kind":"password","data":{"password":"editor-public-fixture"}}),
+        Some(&editor_cookie),
+        Some(ec),
+    )
+    .await;
     assert_eq!(status, 201);
     assert_eq!(
         call(
             &app,
             "PUT",
-            "/api/v1/workspaces/alpha/ssh-targets/shared-host",
-            json!({"name":"renamed-host","description":"Edited metadata"}),
-            Some(&editor_cookie),
-            Some(ec)
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        call(
-            &app,
-            "PUT",
-            "/api/v1/workspaces/alpha/ssh-targets/renamed-host",
-            json!({"host":"127.0.0.2"}),
-            Some(&editor_cookie),
-            Some(ec)
-        )
-        .await
-        .0,
-        200
-    );
-    // Editors update connection fields directly, without an approval request.
-    assert_eq!(
-        call(
-            &app,
-            "PUT",
-            "/api/v1/workspaces/alpha/ssh-targets/renamed-host",
-            json!({"host":"127.0.0.1"}),
-            Some(&editor_cookie),
-            Some(ec)
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            "/api/v1/workspaces/alpha/ssh-targets/renamed-host/check",
-            json!({}),
-            Some(&editor_cookie),
-            Some(ec)
-        )
-        .await
-        .0,
-        404
-    );
-    assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"editor-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":format!("cred_{}",new_credential["id"].as_str().unwrap()),"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
-    assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"shared-credential-host","host":"127.0.0.2","user":"fixture","credential_ref":reference,"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!(
-                "/api/v1/workspaces/alpha/credentials/{}/reveal",
-                new_credential["id"].as_str().unwrap()
-            ),
-            json!({}),
+            &format!("/api/v1/workspaces/alpha/credentials/{owner_cred_id}"),
+            json!({"description":"Edited metadata"}),
             Some(&editor_cookie),
             Some(ec)
         )
@@ -1064,13 +1033,28 @@ async fn editor_can_bind_space_credentials_and_update_ssh_connections_directly()
             &app,
             "PUT",
             &format!(
-                "/api/v1/workspaces/alpha/members/{}/applications/{}",
-                s["user"]["subject"].as_str().unwrap(),
-                target["id"].as_str().unwrap()
+                "/api/v1/workspaces/alpha/credentials/{}",
+                new_credential["id"].as_str().unwrap()
             ),
-            json!({"operations":["ssh.exec"]}),
-            Some(&owner_cookie),
-            Some(oc)
+            json!({"description":"Edited own credential"}),
+            Some(&editor_cookie),
+            Some(ec)
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!(
+                "/api/v1/workspaces/alpha/credentials/{}/reveal",
+                new_credential["id"].as_str().unwrap()
+            ),
+            json!({}),
+            Some(&editor_cookie),
+            Some(ec)
         )
         .await
         .0,
@@ -1092,7 +1076,6 @@ async fn editor_can_bind_space_credentials_and_update_ssh_connections_directly()
         .0,
         200
     );
-    assert_eq!(call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"after-owner-rotation","host":"127.0.0.2","user":"fixture","credential_ref":format!("cred_{}",new_credential["id"].as_str().unwrap()),"managed":true}),Some(&editor_cookie),Some(ec)).await.0,201);
 }
 
 #[tokio::test]
@@ -1712,7 +1695,7 @@ async fn failed_ssh_check_preserves_the_jump_diagnostic_in_application_details()
 async fn application_groups_scope_membership_without_changing_access() {
     let auth =
         veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8088", true).unwrap();
-    let (app, _) = app_with_auth(None, auth).await;
+    let (app, store) = app_with_auth(None, auth).await;
     let (code, _, cookie) = call(
         &app,
         "POST",
@@ -1806,17 +1789,39 @@ async fn application_groups_scope_membership_without_changing_access() {
     )
     .await;
     let reference = format!("cred_{}", credential["id"].as_str().unwrap());
-    let (code, target, _) = call(
-        &app,
-        "POST",
-        "/api/v1/workspaces/grouped/ssh-targets",
-        json!({"name":"grouped-host","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":reference,"managed":true}),
-        Some(&cookie),
-        Some(csrf),
-    )
-    .await;
-    assert_eq!(code, 201);
-    let target_id = target["id"].as_str().unwrap().to_string();
+    let grouped_ws = store.get_workspace_by_slug("grouped").await.unwrap();
+    let grouped_app_id = veilway_domain::ConnectorId::new();
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .create_application(
+            &veilway_domain::Application {
+                id: grouped_app_id,
+                workspace_id: grouped_ws.id,
+                name: "grouped-host".into(),
+                type_id: "ssh-tunnel".into(),
+                config_schema_version: 1,
+                config: json!({"host":"127.0.0.1","port":9,"user":"fixture","authentication":"password"}),
+                credential_bindings: std::collections::BTreeMap::from([(
+                    "primary".into(),
+                    reference,
+                )]),
+                network_bindings: Default::default(),
+                operations: vec!["ssh.connect".into()],
+                policy: Default::default(),
+                config_version: 1,
+                connection_state: veilway_domain::ApplicationConnectionState::Draft,
+                legacy_kind: None,
+                owner_user_id: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let target_id = grouped_app_id.to_string();
     let assignment = format!("/api/v1/workspaces/grouped/applications/{target_id}/group");
     assert_eq!(
         call(
@@ -1953,10 +1958,37 @@ async fn credential_status_and_usage_are_owner_scoped() {
     .await;
     let used_id = used["id"].as_str().unwrap().to_string();
     let reference = format!("cred_{used_id}");
-    assert_eq!(
-        call(&app,"POST","/api/v1/workspaces/alpha/ssh-targets",json!({"name":"shared-app","host":"127.0.0.1","port":9,"user":"fixture","credential_ref":reference,"managed":true}),Some(&owner_cookie),Some(oc)).await.0,
-        201
-    );
+    let alpha_ws = store.get_workspace_by_slug("alpha").await.unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .create_application(
+            &veilway_domain::Application {
+                id: veilway_domain::ConnectorId::new(),
+                workspace_id: alpha_ws.id,
+                name: "shared-app".into(),
+                type_id: "http-proxy".into(),
+                config_schema_version: 1,
+                config: json!({"base_url":"https://api.example.test","authentication":"bearer"}),
+                credential_bindings: std::collections::BTreeMap::from([(
+                    "token".into(),
+                    reference,
+                )]),
+                network_bindings: Default::default(),
+                operations: vec!["http.request".into()],
+                policy: Default::default(),
+                config_version: 1,
+                connection_state: veilway_domain::ApplicationConnectionState::Draft,
+                legacy_kind: None,
+                owner_user_id: None,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
     let (_, idle, _) = call(
         &app,
         "POST",

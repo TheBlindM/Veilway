@@ -1,7 +1,6 @@
-//! Committed capability admission using database time and a fixed UTC minute.
-//! Lock order is workspace, selected capability, then its bounded usage row.
+//! Committed capability admission using database time and workspace locks.
 
-use sqlx::{Any, Row, Transaction};
+use sqlx::{Any, Transaction};
 use time::OffsetDateTime;
 use veilway_domain::{CapabilityId, Decision, DomainError, ErrorCode, Principal, WorkspaceId};
 use veilway_policy::{ExecutionContext, ExecutionDenied, Intent, evaluate};
@@ -14,13 +13,11 @@ fn database_error(_: sqlx::Error) -> DomainError {
     DomainError::internal()
 }
 
-/// Also used by capability creation so a new grant cannot race selection.
+/// Acquire write ownership on the workspace row in SQLite before reading.
 pub(crate) async fn lock_workspace(
     tx: &mut Transaction<'_, Any>,
     workspace_id: WorkspaceId,
 ) -> Result<bool, DomainError> {
-    // This must be the first statement on SQLite: acquire write ownership
-    // before reading rather than trying to upgrade a stale read snapshot.
     Ok(sqlx::query(
         "UPDATE workspaces SET quota_observed_epoch = quota_observed_epoch WHERE id = $1",
     )
@@ -82,8 +79,7 @@ async fn committed_denial(
 }
 
 impl DatabaseStore {
-    /// Select the current grant, revalidate it after lock waits, and commit one
-    /// execution before returning an allowed decision. Caller time is unused.
+    /// Select the current grant and revalidate it under database locks and time.
     pub async fn admit_execution(
         &self,
         principal: &Principal,
@@ -112,7 +108,7 @@ impl DatabaseStore {
             .await
             .map_err(unselected)?;
         let rows = sqlx::query(
-            "SELECT id, workspace_id, agent_id, tool_patterns, resource_constraints, rate_limit_per_minute, approval_required, expires_at, created_at, revoked_at
+            "SELECT id, workspace_id, agent_id, tool_patterns, resource_constraints, expires_at, created_at, revoked_at
              FROM capabilities WHERE workspace_id = $1 ORDER BY created_at, id",
         )
         .bind(principal.workspace_id.to_string())
@@ -180,7 +176,7 @@ impl DatabaseStore {
             .map_err(database_error)
             .map_err(selected)?;
         let row = sqlx::query(
-            "SELECT id, workspace_id, agent_id, tool_patterns, resource_constraints, rate_limit_per_minute, approval_required, expires_at, created_at, revoked_at
+            "SELECT id, workspace_id, agent_id, tool_patterns, resource_constraints, expires_at, created_at, revoked_at
              FROM capabilities WHERE id = $1",
         )
         .bind(capability_id.to_string())
@@ -200,60 +196,12 @@ impl DatabaseStore {
                 return committed_denial(tx, error, Some(capability_id)).await;
             }
         };
-        if cap.rate_limit_per_minute.is_some() {
-            sqlx::query("INSERT INTO capability_quota_state (capability_id, window_start_epoch, used) VALUES ($1, 0, 0) ON CONFLICT (capability_id) DO NOTHING")
-                .bind(capability_id.to_string())
-                .execute(&mut *tx).await.map_err(database_error).map_err(selected)?;
-            sqlx::query("UPDATE capability_quota_state SET used = used WHERE capability_id = $1")
-                .bind(capability_id.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)
-                .map_err(selected)?;
-        }
-        // Re-read only after every possible capability/state lock wait. A
-        // selected grant that expires meanwhile is denied without fallback.
         let now = observe_time(&mut tx, principal.workspace_id)
             .await
             .map_err(selected)?;
         let decision = evaluate(principal, intent, context, std::slice::from_ref(&cap), now);
         if !decision.allow {
             return committed_denial(tx, policy_denial(principal, now), Some(capability_id)).await;
-        }
-        if decision.approval_required {
-            return committed_denial(
-                tx,
-                DomainError::new(ErrorCode::ApprovalRequired, "execution requires approval"),
-                Some(capability_id),
-            )
-            .await;
-        }
-        if let Some(limit) = cap.rate_limit_per_minute {
-            let row = sqlx::query("SELECT window_start_epoch, used FROM capability_quota_state WHERE capability_id = $1")
-                .bind(capability_id.to_string())
-                .fetch_one(&mut *tx).await.map_err(database_error).map_err(selected)?;
-            let prior_window: i64 = row.try_get(0).map_err(database_error).map_err(selected)?;
-            let used: i64 = row.try_get(1).map_err(database_error).map_err(selected)?;
-            let window = now.unix_timestamp() / 60 * 60;
-            if prior_window < 0
-                || prior_window % 60 != 0
-                || prior_window > window
-                || u32::try_from(used).is_err()
-            {
-                return Err(selected(DomainError::internal()));
-            }
-            let used = if prior_window == window { used } else { 0 };
-            if used >= i64::from(limit) {
-                return committed_denial(
-                    tx,
-                    DomainError::new(ErrorCode::RateLimited, "capability minute quota exhausted"),
-                    Some(capability_id),
-                )
-                .await;
-            }
-            sqlx::query("UPDATE capability_quota_state SET window_start_epoch = $1, used = $2 WHERE capability_id = $3")
-                .bind(window).bind(used + 1).bind(capability_id.to_string())
-                .execute(&mut *tx).await.map_err(database_error).map_err(selected)?;
         }
         tx.commit()
             .await

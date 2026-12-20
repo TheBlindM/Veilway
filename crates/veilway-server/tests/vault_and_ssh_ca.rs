@@ -289,7 +289,7 @@ async fn build_local_app() -> (Router, Arc<DatabaseStore>) {
         store.clone(),
         store.clone(),
     ));
-    let executor = Arc::new(veilway_mcp::FixedActionExecutor::new(provider.clone()));
+    let executor = Arc::new(veilway_mcp::ApplicationExecutor::new(store.clone()));
     let audit: Arc<dyn veilway_domain::AuditSink> = store.clone();
     let gateway = Arc::new(veilway_mcp::McpGateway::new(
         catalog,
@@ -711,8 +711,8 @@ async fn secret_backends_crud_approle_reauth_and_live_5m_ssh_ca_e2e() {
 
         // Verify zero private keys exist anywhere in SQLite credentials table
         let ws = store.get_workspace_by_slug(&ws_slug).await.unwrap();
-        let (_, revealed) = store
-            .reveal_credential(ws.id, cred_id.parse().unwrap())
+        let revealed = store
+            .resolve_credential_by_id(ws.id, &cred_id)
             .await
             .unwrap()
             .unwrap();

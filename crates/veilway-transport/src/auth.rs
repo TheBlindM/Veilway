@@ -60,8 +60,6 @@ pub fn constant_time_eq_str(provided: &str, expected: &str) -> bool {
 
 /// An Agent principal authorized to enter the MCP surface.
 pub struct McpSessionAuth(pub Principal, pub AgentJwtClaims, pub tokio::time::Instant);
-/// An Agent principal authorized to enter the HTTP proxy surface.
-pub struct ProxySessionAuth(pub Principal);
 
 impl FromRequestParts<AppState> for McpSessionAuth {
     type Rejection = crate::agent_auth::AgentAuthError;
@@ -79,19 +77,6 @@ impl FromRequestParts<AppState> for McpSessionAuth {
                     admitted.expires_at,
                 )
             })
-    }
-}
-
-impl FromRequestParts<AppState> for ProxySessionAuth {
-    type Rejection = crate::agent_auth::AgentAuthError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        authenticate_session(parts, state, SessionScope::ProxyAccess)
-            .await
-            .map(|admitted| Self(admitted.session.principal))
     }
 }
 
@@ -126,13 +111,4 @@ async fn authenticate_session(
             )
         })?;
     Ok(admitted)
-}
-
-/// Generate a new client key (longer, distinct prefix).
-pub fn generate_client_key() -> String {
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
-    format!("vwk_{}", URL_SAFE_NO_PAD.encode(bytes))
 }

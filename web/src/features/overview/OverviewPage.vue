@@ -129,11 +129,11 @@ const latencyTargets = computed(() =>
         app.workspaceEditable &&
         !app.shared &&
         app.policy.enabled &&
-        (app.connection_state === 'connected' || app.console_state?.check_status === 'passed'),
+        app.connection_state === 'connected',
     )
     .map((app) => ({
       id: app.id,
-      version: app.console_state?.version ?? app.config_version,
+      version: app.config_version,
       workspaceSlug: app.workspaceSlug,
     })),
 )
