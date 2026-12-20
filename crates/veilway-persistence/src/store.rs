@@ -199,6 +199,7 @@ pub struct DatabaseStore {
     active_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     connection_changes: tokio::sync::watch::Sender<()>,
     connection_audit_failures: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) live_feed: std::sync::Arc<crate::live_feed::LiveFeedHub>,
     secret_backend_cache: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -212,6 +213,7 @@ impl DatabaseStore {
             active_sessions: Default::default(),
             connection_changes: tokio::sync::watch::channel(()).0,
             connection_audit_failures: Default::default(),
+            live_feed: Default::default(),
             secret_backend_cache: std::sync::OnceLock::new(),
         }
     }
@@ -224,6 +226,7 @@ impl DatabaseStore {
             active_sessions: Default::default(),
             connection_changes: tokio::sync::watch::channel(()).0,
             connection_audit_failures: Default::default(),
+            live_feed: Default::default(),
             secret_backend_cache: std::sync::OnceLock::new(),
         }
     }
@@ -1838,6 +1841,9 @@ impl DatabaseStore {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if let Some(item) = crate::live_feed::project_audit_event(event) {
+            self.live_feed.publish(item);
+        }
         Ok(())
     }
 

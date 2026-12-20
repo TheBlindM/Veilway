@@ -168,6 +168,8 @@ impl DatabaseStore {
         .execute(&self.pool)
         .await
         .map_err(db)?;
+        self.live_feed
+            .remember_session(crate::live_feed::SessionFeedMeta::from_start(input));
         Ok(())
     }
 
@@ -235,6 +237,17 @@ impl DatabaseStore {
         .execute(&self.pool)
         .await
         .map_err(db)?;
+        if let Some(meta) = self.live_feed.find_session_meta(input.id)
+            && let Some(item) = crate::live_feed::project_finished_connection(
+                meta.workspace_id,
+                meta.protocol.as_deref().unwrap_or("tcp"),
+                meta.device_id.as_deref().unwrap_or(""),
+                input,
+                false,
+            )
+        {
+            self.live_feed.publish(item);
+        }
         Ok(())
     }
 

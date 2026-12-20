@@ -9,6 +9,7 @@ mod agent_identity;
 mod audit_context;
 pub mod connection_audit;
 pub mod execution_logs;
+pub mod live_feed;
 pub use audit_context::AuditFilter;
 pub mod applications;
 mod capability_quota;

@@ -33,6 +33,7 @@ use crate::{
     DatabaseStore,
     credential_encryption::Keyring,
     execution_logs::{ExecutionLogPolicy, policy_tx, role_rank},
+    live_feed::{LiveFeedHub, SessionFeedMeta, project_session_activity},
     store::fmt_time,
     workspace_members::member_role_tx,
 };
@@ -140,6 +141,7 @@ pub struct ActivityEmitter {
     tx: Option<mpsc::Sender<SessionActivityEvent>>,
     protocol: Arc<str>,
     shared: Arc<SharedSinkState>,
+    live_sink: Option<(Arc<LiveFeedHub>, Arc<SessionFeedMeta>)>,
 }
 
 impl ActivityEmitter {
@@ -156,6 +158,7 @@ impl ActivityEmitter {
                 degraded: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
             }),
+            live_sink: None,
         }
     }
 
@@ -204,8 +207,16 @@ impl ActivityEmitter {
             protocol: self.protocol.as_ref().to_owned(),
             payload,
         };
+        let maybe_live = self
+            .live_sink
+            .as_ref()
+            .and_then(|(hub, meta)| project_session_activity(meta, &event).map(|item| (hub, item)));
         match tx.try_send(event) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some((hub, item)) = maybe_live {
+                    hub.publish(item);
+                }
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                 if self.shared.mode == BackpressureMode::Strict {
@@ -238,11 +249,18 @@ impl ActivityEmitter {
             protocol: self.protocol.as_ref().to_owned(),
             payload,
         };
+        let maybe_live = self
+            .live_sink
+            .as_ref()
+            .and_then(|(hub, meta)| project_session_activity(meta, &event).map(|item| (hub, item)));
         match tokio::time::timeout(STRICT_WRITE_TIMEOUT, tx.send(event)).await {
             Ok(Ok(())) => {
                 if self.shared.failed.load(Ordering::Acquire) {
                     Err("audit_write_failed")
                 } else {
+                    if let Some((hub, item)) = maybe_live {
+                        hub.publish(item);
+                    }
                     Ok(())
                 }
             }
@@ -327,10 +345,12 @@ impl SessionActivityRecorder {
             degraded: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
+        let meta = Arc::new(store.live_feed.session_meta(workspace_id, session_id));
         let emitter = ActivityEmitter {
             tx: Some(tx),
             protocol: Arc::from(protocol),
             shared: shared.clone(),
+            live_sink: Some((store.live_feed.clone(), meta)),
         };
         let root_dir = store.resolve_recording_dir();
         let retention_days = policy.retention_days;
@@ -1206,6 +1226,51 @@ async fn decrypt_vwrec_file<T: for<'de> Deserialize<'de>>(
         items.push(item);
     }
     Ok(items)
+}
+
+pub(crate) async fn decrypt_vwrec_for_live_feed(
+    store: &DatabaseStore,
+    workspace_id: WorkspaceId,
+    session_id: uuid::Uuid,
+) -> Result<Vec<SessionActivityEvent>, DomainError> {
+    let ring = store.keyring()?;
+    let rows = sqlx::query(
+        "SELECT id, storage_rel_path
+         FROM session_recordings
+         WHERE workspace_id = $1 AND session_id = $2 AND kind = 'activity' AND expires_at > $3
+         ORDER BY started_at ASC, id ASC",
+    )
+    .bind(workspace_id.to_string())
+    .bind(session_id.to_string())
+    .bind(now_epoch())
+    .fetch_all(&store.pool)
+    .await
+    .map_err(db)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root_dir = store.resolve_recording_dir();
+    let mut all_events = Vec::new();
+    for row in rows {
+        let rec_id: uuid::Uuid = row
+            .get::<String, _>("id")
+            .parse()
+            .map_err(|_| DomainError::internal())?;
+        let rel: String = row.get("storage_rel_path");
+        if let Ok(items) = decrypt_vwrec_file::<SessionActivityEvent>(
+            ring,
+            &root_dir,
+            &rel,
+            workspace_id,
+            session_id,
+            rec_id,
+        )
+        .await
+        {
+            all_events.extend(items);
+        }
+    }
+    Ok(all_events)
 }
 
 #[cfg(test)]

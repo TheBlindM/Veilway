@@ -60,6 +60,9 @@ mod mcp_quota;
 #[path = "mcp/revocation.rs"]
 mod mcp_revocation;
 
+#[path = "live_feed/api.rs"]
+mod live_feed_api;
+
 const ADMIN_TOKEN: &str = "test-admin-token";
 
 async fn app() -> (axum::Router, Arc<SqliteStore>) {

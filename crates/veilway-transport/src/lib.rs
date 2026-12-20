@@ -21,6 +21,7 @@ mod connection_lifecycle;
 pub mod device_enrollments;
 pub mod error;
 pub mod execution_logs;
+mod live_feed;
 pub mod local_accounts;
 pub mod mcp_route;
 mod native_connection;
@@ -222,6 +223,16 @@ pub fn build_router_with_shutdown(
         .route(
             "/workspaces/{slug}/connection-sessions",
             get(connection_audit::list),
+        )
+        .route("/live-feed", get(live_feed::snapshot))
+        .route("/live-feed/stream", get(live_feed::stream))
+        .route(
+            "/workspaces/{slug}/live-feed",
+            get(live_feed::workspace_snapshot),
+        )
+        .route(
+            "/workspaces/{slug}/live-feed/stream",
+            get(live_feed::workspace_stream),
         )
         .route(
             "/workspaces/{slug}/connection-sessions/{id}",

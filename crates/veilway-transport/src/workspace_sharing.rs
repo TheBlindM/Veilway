@@ -31,7 +31,10 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
     let path = uri.path();
     let method = r.method().as_str().to_owned();
     let read = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-    if path == "/api/v1/workspaces" || path == "/api/v1/workspace-discovery" {
+    if path == "/api/v1/workspaces"
+        || path == "/api/v1/workspace-discovery"
+        || read && (path == "/api/v1/live-feed" || path == "/api/v1/live-feed/stream")
+    {
         return Ok(());
     }
     if let Some(rest) = path.strip_prefix("/api/v1/workspaces/") {
