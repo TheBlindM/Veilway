@@ -1,6 +1,6 @@
 # ADR-0028 SSH SFTP 通道开关与控制台实时活动流
 
-日期 2026-12-20。状态：已接受并实现。关联决策：[ADR-0022](0022-native-connection-sessions.md)、[ADR-0026](0026-connection-session-audit-and-recording.md)；对照调研见 [Werbot 对比调研](../93-werbot-comparison-research.md)。
+日期 2026-12-20。状态：已接受并实现。关联决策：[ADR-0022](0022-native-connection-sessions.md)、[ADR-0026](0026-connection-session-audit-and-recording.md)。
 
 ## 背景与既有决策边界
 

@@ -1,6 +1,10 @@
 # 工作区独立凭证管理与 Agent 托管登记
 
-日期：2026-10-10。状态：**accepted（已实现；验收见 [56](../56-workspace-credentials-verification.md)）**。
+> **修订说明**：
+> - 未配置 `VEILWAY_MASTER_KEY` 时在数据目录自动生成 `master.key` 私有文件的约定已被 [ADR-0025](0025-keyring-rotation-and-vault-ssh-ca.md) 废止；主密钥强制通过环境变量注入，绝不落盘到数据卷。
+> - Agent 侧凭证创建/列举 MCP 工具、管理员明文查看接口（`/credentials/{id}/reveal`）以及 Infisical 提供方已随 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md) 退役；应用内联凭据扩展见 [ADR-0027](0027-inline-application-credentials.md)。
+
+日期：2026-10-10。状态：**accepted（已实现；后续修订见上文说明）**。
 
 当前网关的 SSH 目标与应用配置将凭据引用作为散装字段内联维护，导致多节点（不同 IP）使用同一账号密钥时重复录入、无法统一轮换，且 Agent 自动化部署应用后生成的密码缺乏受控托管，容易随会话清空而遗忘。
 我们将凭证（Credential）提升为工作区（Workspace）级的一等领域实体，采用协议无关的认证原语（`password`、`keypair`、`token`、`certificate`），支持 1:N 绑定到不同应用与主机，并在 Core 信任域内通过 AES-256-GCM 认证加密持久化。

@@ -1,8 +1,8 @@
 # ADR-0029 开源 v0.1.0 产品边界收束与遗留表面退役
 
-日期 2026-12-20。状态：已接受（随开源 `v0.1.0` 收口实施）。关联决策：[ADR-0021](0021-account-bound-agent-access.md)、[ADR-0022](0022-native-connection-sessions.md)、[ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)、[ADR-0025](0025-keyring-rotation-and-vault-ssh-ca.md)、[ADR-0026](0026-connection-session-audit-and-recording.md)、[ADR-0027](0027-inline-application-credentials.md)、[ADR-0028](0028-ssh-sftp-policy-and-live-activity-feed.md)。
+日期 2026-12-20。状态：已接受（随开源 `v0.1.0` 收口实施）。关联决策：[ADR-0017](0017-browser-device-enrollment.md)、[ADR-0021](0021-account-bound-agent-access.md)、[ADR-0022](0022-native-connection-sessions.md)、[ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)、[ADR-0025](0025-keyring-rotation-and-vault-ssh-ca.md)、[ADR-0026](0026-connection-session-audit-and-recording.md)、[ADR-0027](0027-inline-application-credentials.md)、[ADR-0028](0028-ssh-sftp-policy-and-live-activity-feed.md)。
 
-本决策正式替代 [ADR-0001](0001-fixed-business-actions-for-mcp.md)、[ADR-0004](0004-client-key-lifecycle.md)、[ADR-0008（分钟配额）](0008-capability-minute-quota.md)、[ADR-0009](0009-capability-revocation.md)（保留通用管理审计上下文）、[ADR-0010](0010-authorized-ssh-command-execution.md)、[ADR-0016](0016-no-unified-approval-idempotency.md)，并修订 [ADR-0005](0005-administrator-oidc.md) 与 [ADR-0012](0012-workspace-credentials-and-agent-enrollment.md) 中的早期过渡条款。
+本决策正式替代 [ADR-0001](0001-fixed-business-actions-for-mcp.md)、[ADR-0004](0004-client-key-lifecycle.md)、[ADR-0008](0008-capability-minute-quota.md)、[ADR-0009](0009-capability-revocation.md)（保留通用管理审计上下文）、[ADR-0010](0010-authorized-ssh-command-execution.md)、[ADR-0016](0016-no-unified-approval-idempotency.md)，并修订 [ADR-0005](0005-administrator-oidc.md) 与 [ADR-0012](0012-workspace-credentials-and-agent-enrollment.md) 中的早期过渡条款。
 
 ## 背景
 

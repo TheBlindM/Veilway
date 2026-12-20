@@ -1,10 +1,11 @@
-# ADR-0008：公开 MCP 配置与浏览器设备登记
+# ADR-0017：公开 MCP 配置与浏览器设备登记
 
-> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+> - 设备应用范围继承与按账号配对的后续演进见 [ADR-0020](0020-simpler-application-and-device-flows.md) 与 [ADR-0021](0021-account-bound-agent-access.md)；静态 `bootstrap` 管理员令牌已随 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md) 退役。
+> - PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
 
-日期：2026-10-14。状态：Accepted。来源：[V2.0 需求](../requirements/agent-onboarding-v2-2026-10-13.md)、用户明确开发期不保留旧接入兼容。
+日期：2026-10-14。状态：Accepted。来源：Agent 接入流程 V2.0 需求，开发期不保留旧接入兼容。
 
-此决策替代 ADR-0007 中“管理员先创建 client key、公钥绑定，再用 Bearer 交换”的接入入口。ADR-0007 的 JWT/DPoP 密码学、nonce、防重放、数据库时钟、在线撤销与失败关闭原则继续有效。
+此决策替代 [ADR-0007](0007-agent-jwt-dpop.md) 中“管理员先创建 client key、公钥绑定，再用 Bearer 交换”的接入入口。ADR-0007 的 JWT/DPoP 密码学、nonce、防重放、数据库时钟、在线撤销与失败关闭原则继续有效。
 
 MCP 配置只含公开 Gateway origin、Workspace slug、客户端显示类型及可运行包。客户端本地生成并持久化 P-256 私钥，以同一 sender 发起 Device Enrollment。浏览器中的已认证平台管理员核对申请，明确选择应用后批准；不默认选择全部资源。客户端持有私有配对凭据并证明私钥持有，原子消费申请，创建独立 Installation；服务器不返回长期 client key。公开码与 Installation ID 均不授权。
 

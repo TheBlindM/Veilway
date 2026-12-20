@@ -254,7 +254,7 @@ it('formats long durations, reconciles recording bytes, and strips internal ssh-
               t: 0.1,
               stream: 1,
               data:
-                '\u001b(B\u001b[mLast login: Tue Dec 15 20:50:54 2026 from 114.103.250.201\r\n' +
+                '\u001b(B\u001b[mLast login: Tue Dec 15 20:50:54 2026 from 203.0.113.10\r\n' +
                 'user@debian:~$ stty -echo\r<FRONTEND=noninteractive TERM=xterm-256color /bin/sh\r\n' +
                 '\r\n__VW_BOOT_31dce91233fac4d6__\r\n' +
                 'sudo: a password is required\r\n\r\n__VW_PRB_6484b312f178970f:1__\r\n' +
@@ -288,7 +288,7 @@ it('formats long durations, reconciles recording bytes, and strips internal ssh-
   expect(drawer.textContent).toContain('4.0 KB')
 
   const pre = drawer.querySelector('pre')!
-  expect(pre.textContent).toContain('Last login: Tue Dec 15 20:50:54 2026 from 114.103.250.201')
+  expect(pre.textContent).toContain('Last login: Tue Dec 15 20:50:54 2026 from 203.0.113.10')
   expect(pre.textContent).toContain('[sudo] password for user:')
   expect(pre.textContent).toContain('uid=0(root) gid=0(root)')
   expect(pre.textContent).not.toContain('__VW_BOOT_')

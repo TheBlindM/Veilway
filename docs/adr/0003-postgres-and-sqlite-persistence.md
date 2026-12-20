@@ -1,6 +1,6 @@
 # Share repository behavior across PostgreSQL and SQLite
 
-状态：**superseded（2026-11-21）**，由 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md) 替代。下文仅保留历史决策，双数据库生产部署与迁移要求均已过时。
+> **状态：Superseded by [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)（2026-11-21）** — 控制面存储已统一收敛为嵌入式 SQLite（详见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md) 与 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md)）。下文仅保留历史决策，双数据库生产部署与 PostgreSQL 控制面迁移均已退役。
 
 生产部署采用 PostgreSQL，SQLite 保留为本地开发和便携部署的适配器。控制面使用一个
 `DatabaseStore` 深模块，经 SQLx Any 选择驱动；现有 policy、audit、plugin state ports
@@ -20,6 +20,6 @@ PostgreSQL 使用其原生迁移 advisory lock；SQLite 文件迁移需要显式
 插件 revision 变更须在读取状态前取得安装行锁；历史顺序不能仅由墙上时钟排序决定。
 数据库凭据、session/client key 明文不进入 repository 输出；错误和 Debug 不输出连接 URL。
 
-验收由同一公开仓库契约同时运行于 SQLite 和独立真实 PostgreSQL，另覆盖已有 SQLite schema 升级、
-内存池/外键、并发迁移和 revision 回滚。证据见[数据库验收](../20-postgres-verification.md)。
+验收曾由同一公开仓库契约同时运行于 SQLite 和独立真实 PostgreSQL，另覆盖已有 SQLite schema 升级、
+内存池/外键、并发迁移和 revision 回滚。
 本决定不提供数据搬迁工具、生产 TLS/HA/备份恢复保证，也不解决多实例 PluginHost 的状态协调。

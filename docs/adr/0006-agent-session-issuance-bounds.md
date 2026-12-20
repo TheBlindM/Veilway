@@ -42,10 +42,8 @@ session；新 key 与新 session 在重复迁移后不受影响。升级必须�
 
 ## 验证与未决项
 
-公开 HTTP 红绿、SQLite/真实 PostgreSQL 仓库、服务端启动、fixture 与真实 Rust
-Chromium 证据分别见 [仓库](../31-agent-session-persistence-verification.md)、
-[浏览器](../32-agent-session-web-verification.md)和[传输层](../33-agent-session-transport-verification.md)。
-统一出口按对应检查点的实际记录验收。
+公开 HTTP 红绿、持久化仓库、服务端启动、fixture 与真实 Rust
+Chromium 闭环均已在对应检查点完成分层验收。
 
 当前授权载体仍是可重放的 opaque bearer。JWT/OIDC、OAuth resource discovery、
 DPoP/mTLS、proof/replay、逐工具 scope、业务幂等及在途撤销均保持开放；

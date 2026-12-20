@@ -43,10 +43,7 @@ Agent重新交换。不能通过混合旧新二进制或清空重放状态恢复
 
 ## 验证与残余边界
 
-合同见 [实施计划](../34-agent-jwt-dpop-plan.md)，分层证据见
-[仓库](../35-agent-jwt-dpop-persistence-verification.md)、[密码学与客户端](../36-agent-jwt-dpop-identity-verification.md)、
-[HTTP](../37-agent-jwt-dpop-transport-verification.md)及[Web/启动](../38-agent-jwt-dpop-web-startup-verification.md)。
-统一出口只按任务计划检查点的实际结果记录。
+分层验收已完成持久化仓库、密码学与参考客户端、HTTP 传输层及 Web 启动门禁验证。后续接入入口升级为浏览器设备配对（见 [ADR-0017](0017-browser-device-enrollment.md) 与 [ADR-0021](0021-account-bound-agent-access.md)）。
 
 DPoP不签body/query，不提供业务幂等或exactly-once。泄露完整proof的首次使用竞争、
 私钥/管理员身份失陷、未可靠提交的任意时钟跳变均不在防重放保证之内。

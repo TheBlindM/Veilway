@@ -29,9 +29,9 @@ Workspace，控制台在“我的工作区”之间切换。该模型把“空�
 
 ## 影响
 
-- 取代 [多用户与工作区共享设计](../62-multi-user-workspace-sharing-design.md) 中默认创建个人
+- 取代早期多用户与工作区共享方案中默认创建个人
   Workspace、首位账号接管已有 Workspace 的路径。
-- [团队托管凭证 V1](../72-team-hosted-credentials-v1.md) 的同空间绑定、停用/启停、应用转移规则
+- 早期团队托管凭证方案的同空间绑定、停用/启停、应用转移规则
   需要按“所有者 + 空间共享”模型重新解释；共享关系不能复制秘密。
 - [ADR-0015](0015-workspace-members-and-agent-operation-authority.md) 的成员/角色/执行授权分离
   继续适用于共享空间，不再适用于默认个人作用域。

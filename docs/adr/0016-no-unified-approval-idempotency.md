@@ -1,6 +1,8 @@
 # ADR-0016：不实现统一审批/幂等状态机
 
-日期：2026-10-19。状态：Accepted（用户范围决策，非技术验收）。取代 [原生连接运行说明](../84-native-connection-operations.md) 的“待实现”计划；设计参考保留在 [MCP 设计 §6.3](../05-mcp-design.md)。
+> **状态：Superseded by [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md)** — 命令式 `Capability.approval_required` 与业务动作 MCP 表面已随 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md) 退役；原生协议连接同样不设网关侧逐命令人工审批或请求级幂等状态机。下文仅作第一阶段历史记录保留。
+
+日期：2026-10-19。原始状态：Accepted（用户范围决策，非技术验收）。取代 [原生连接运行说明](../84-native-connection-operations.md) 的早期“待实现”计划；设计参考保留在 [MCP 设计 §6.3](../05-mcp-design.md)。
 
 用户确认 Agent 侧已有自己的操作确认流程，Veilway 不重复实现人工审批；幂等/去重同样不纳入当前产品范围。
 

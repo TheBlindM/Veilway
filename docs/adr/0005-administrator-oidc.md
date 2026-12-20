@@ -1,6 +1,8 @@
 # ADR-0005：管理员 OIDC 与服务端管理会话
 
-> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+> **修订说明**：
+> - 静态单令牌 `bootstrap`（`VEILWAY_ADMIN_TOKEN`）模式已随 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md) 正式退役；当前人类身份认证统一为 `local`（默认多用户本地账户）与 `oidc` 两种模式。
+> - PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前控制面只维护 SQLite；上游 PostgreSQL 原生代理继续保留。
 
 日期：2026-10-09。状态：Accepted（本地协议与浏览器闭环已验收）。对应 D-005、P2-01。
 
@@ -57,4 +59,4 @@ SQLite 与 PostgreSQL 分别验证并发消费和撤销，不把单进程内存�
 真实 IdP 注册、公开 HTTPS/TLS、反代、多节点、外部密钥轮换和运维演练仍需单独部署证据。
 Agent audience/scope/proof/replay 是 P2-02，不因管理员 OIDC 完成而关闭。
 
-实现及故障验收见 [HTTP 验证](../29-admin-oidc-transport-verification.md)、[提供器](../26-oidc-provider-verification.md)、[持久化](../27-admin-identity-store-verification.md)和[浏览器](../28-admin-oidc-web-verification.md)。
+该阶段实现已完成 HTTP 传输层、OIDC 提供器、持久化存储和真实浏览器登录闭环的分层验证。

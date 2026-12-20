@@ -1,6 +1,8 @@
 # ADR-0004：Client key 轮换与派生会话撤销
 
-日期：2026-10-09。状态：Accepted。对应 P2-04、P7-05；不替代生产 OIDC。
+> **状态：Superseded by [ADR-0021](0021-account-bound-agent-access.md), [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md)** — 静态工作区 `client key` 签发、轮换与 `/client-keys*` 接口已被账号绑定的浏览器设备配对（[ADR-0017](0017-browser-device-enrollment.md)、[ADR-0021](0021-account-bound-agent-access.md)）替代，并随 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md) 正式退役。下文仅作第一阶段历史记录保留。
+
+日期：2026-10-09。原始状态：Accepted。对应 P2-04、P7-05；不替代生产 OIDC。
 
 ## 决定
 

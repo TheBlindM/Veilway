@@ -1,7 +1,8 @@
 # ADR-0008：Capability固定分钟调用配额
 
-日期：2026-10-09。状态：Accepted（检查点29已完成本地统一验收，生产吞吐与部署边界仍独立验收）。
-承接 P2-03，实施合同见 [39](../39-capability-quota-plan.md)。
+> **状态：Superseded by [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md)** — 命令式业务 `Capability` 分钟调用配额与 `/capabilities*` 接口已随 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md) 退役；当前原生协议连接由网关并发连接限额与会话时长预算约束（见 [ADR-0022](0022-native-connection-sessions.md)）。下文仅作第一阶段历史记录保留。
+
+日期：2026-10-09。原始状态：Accepted。承接 P2-03。
 
 ## 问题
 

@@ -44,7 +44,7 @@
 
 2026-11-03 确认：默认没有“空间”概念，用户直接拥有个人作用域中的应用、凭证和设备；空间只为共享而存在，只有显式创建的共享空间才有成员、角色、邀请和共享审计。首次初始化和开放注册不再创建默认个人 Workspace，也不再接管已有 Workspace。资源所有权与空间共享分离：同一条应用/凭证可以同时共享到多个共享空间，不复制资源或秘密；共享关系不是归属转移。
 
-设计与迁移任务见 [默认个人作用域与共享空间模型](77-personal-scope-and-shared-spaces.md)、[所有权与共享数据模型](78-ownership-and-sharing-data-model.md) 与 [ADR-0018](adr/0018-personal-scope-and-shared-spaces.md)。这取代 [工作区共享设计](62-multi-user-workspace-sharing-design.md) 中的默认个人 Workspace/接管路径，成员与角色规则继续适用于共享空间。
+设计与迁移任务见 [默认个人作用域与共享空间模型](77-personal-scope-and-shared-spaces.md)、[所有权与共享数据模型](78-ownership-and-sharing-data-model.md) 与 [ADR-0018](adr/0018-personal-scope-and-shared-spaces.md)。这取代早期工作区共享方案中的默认个人 Workspace/接管路径，成员与角色规则继续适用于共享空间。
 
 ## 下一阶段：通用 LLM / MCP / A2A
 

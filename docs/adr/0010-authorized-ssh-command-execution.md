@@ -1,6 +1,8 @@
 # 在已授权 SSH 目标上执行常规命令
 
-日期：2026-10-09。状态：**accepted（设计决策；通用 SSH 命令执行尚未实现）**。
+> **状态：Superseded by [ADR-0022](0022-native-connection-sessions.md), [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md), [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md)** — 网关不提供远程命令执行 MCP 工具或独立 `ssh-targets` 执行接口；SSH 访问统一通过受控原生 `ssh-tunnel` 本地回环隧道交付。下文仅作历史记录保留。
+
+日期：2026-10-09。原始状态：**accepted（设计决策）**。
 
 开发者需要使用 Agent 完成日常开发、排障和部署，现有 `deploy.image.pull` 固定动作不能覆盖这些任务。
 默认 SSH 接入允许 Agent 在已授权目标上执行常规命令，由 Veilway 校验目标授权，并由配置的远端账号实际权限约束操作。

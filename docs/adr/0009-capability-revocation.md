@@ -1,9 +1,8 @@
 # ADR-0009：Capability幂等撤销与目标审计
 
-> PostgreSQL 控制面存储相关段落已过时，见 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md)。当前只维护 SQLite；旧 PostgreSQL 迁移、双库契约和实库验收要求不再适用，上游 PostgreSQL 原生代理继续保留。
+> **状态：Partially Superseded by [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md)** — `Capability` 撤销接口（`/capabilities/{id}/revoke` 与 `/capabilities/{id}/events`）已随 [ADR-0029](0029-open-source-v0-1-native-gateway-boundary.md) 退役；本文定义的通用管理变更审计上下文（`AdminMutationContext` 与 `admin_auth_events`）继续保留。PostgreSQL 控制面存储相关段落已由 [ADR-0023](0023-sqlite-storage-and-proxy-boundary.md) 替代。
 
-日期：2026-10-09。状态：Accepted（检查点30正在实施，尚未完成验收）。
-承接P2-05；切片顺序和后续版本/审批计划见 [43](../43-capability-lifecycle-plan.md)。
+日期：2026-10-09。原始状态：Accepted。承接 P2-05。
 
 ## 问题
 
@@ -64,6 +63,5 @@ SQLite0018 / PostgreSQL0008新增nullable字段和目标审计索引，保留历
 
 首条HTTP合同使用唯一、额度2的proxy grant：先成功调用一次，撤销并重复撤销，
 同一旧session换fresh DPoP proof后应403，上游总调用数仍为1，列表保留撤销时间与原ID。
-随后逐条覆盖MCP缓存动作、两库竞争/锁等待、审计和提交故障、回拨、跨workspace、旧库升级、
-真实浏览器与统一出口。实际分层证据见 [传输层记录](../45-capability-revocation-transport-verification.md)，
+随后逐条覆盖MCP缓存动作、并发锁等待、审计和提交故障、回拨、跨workspace、旧库升级与真实浏览器闭环，
 不以本设计决策代替验收结果。

@@ -3,11 +3,13 @@
 版本：v0.1（2026-09-20）  
 状态：设计稿，供 `/wayfinder` 与 `/to-spec` 收敛
 
+> 当前开源 `v0.1.0` 已将数据面收敛为受控原生协议连接（MySQL、PostgreSQL、Redis、HTTP、SSH），早期命令式业务 MCP 动作与 Discovery 元工具已退役，见 [ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md)。下文保留原始架构演进设计稿。
+
 ## 1. 设计结论
 
 Veilway 的 MCP server 不是“把内部 API 包一层 JSON-RPC”，而是一个面向 agent 的 capability gateway：
 
-本设计吸收了 [同类产品 MCP 工具治理调研](06-mcp-competitor-research.md) 的一手资料，尤其是 Docker/Google 的 profile-toolset 模式，以及 OpenConnector/Composio 的 discovery-first 模式。
+本设计吸收了同类产品 MCP 工具治理调研的一手资料，尤其是 Docker/Google 的 profile-toolset 模式，以及 OpenConnector/Composio 的 discovery-first 模式。
 
 内建应用通过 `applications.list` 和 `applications.describe` 返回已授权的连接来源。原生访问见 [原生连接运行说明](84-native-connection-operations.md)。
 

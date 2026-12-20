@@ -4,7 +4,7 @@
 
 ## 本机 Docker 启动
 
-在 Docker 主机执行 `docker compose up --build -d`，打开 `http://127.0.0.1:8080` 完成首个账号的初始化。Compose 使用单一持久卷保存 SQLite、凭据主密钥、Agent 签名密钥和 SSH 网关主机密钥。通过 `docker compose up -d --force-recreate` 可重建容器并沿用卷。断开的客户端通过新连接恢复访问。
+在 Docker 主机执行 `docker compose up --build -d`，打开 `http://127.0.0.1:8080` 完成首个账号的初始化。Compose 使用单一 `/data` 持久卷保存 SQLite 数据库、Agent 签名密钥和 SSH 网关主机密钥；凭据主密钥仅通过 `VEILWAY_MASTER_KEY` 环境变量注入，绝不落盘到 `/data`（见 [ADR-0025](adr/0025-keyring-rotation-and-vault-ssh-ca.md)）。通过 `docker compose up -d --force-recreate` 可重建容器并沿用卷。断开的客户端通过新连接恢复访问。
 
 网关收到 `SIGTERM` 或 `SIGINT` 后停止接受新连接，结束 MCP SSE 和原生隧道。HTTP、隧道收尾和终态审计共享 5 秒停机预算。接入端会尽力收到 `gateway_shutdown`，健康的 SQLite 可写入对应结束记录。若收尾超过预算，进程会记录告警并退出，缺少结束事件的连接仍显示“结束未记录”。
 
@@ -42,7 +42,7 @@
 
 部署 Agent 可以生成 Caddyfile、配置 Compose 的 origin，并从客户端做证书和连接检查。管理员负责确认实际地址和证书来源，在需要接入的设备上建立根证书信任。
 
-固定 IP 和内网 DNS 名称均在隔离 Docker 网络中实测。独立客户端容器通过可信 HTTPS 登录并完成真实 Agent 配对，经 Caddy WSS 和本地端口查询 MySQL 8.4.11。撤回共享后，活跃连接断开，新连接被拒绝，连接记录显示撤权。缺少私有根证书时客户端拒绝连接。第二台独立机器上的浏览器登录、Agent 配对、WSS 原生连接和撤权断开仍待验收。其他项目的部署做法见 [内网 HTTPS 调研](81-connection-proxy-open-source-research.md#7-内网跨机器-https)。
+固定 IP 和内网 DNS 名称均在隔离 Docker 网络中实测。独立客户端容器通过可信 HTTPS 登录并完成真实 Agent 配对，经 Caddy WSS 和本地端口查询 MySQL 8.4.11。撤回共享后，活跃连接断开，新连接被拒绝，连接记录显示撤权。缺少私有根证书时客户端拒绝连接。第二台独立机器上的浏览器登录、Agent 配对、WSS 原生连接和撤权断开仍待验收。
 
 ## 请求目标与限额
 
@@ -101,9 +101,9 @@ HTTP 请求另外记录配置路由标识、认证方式、上游状态码、完
 
 真实协议测试入口为 [Agent 原生连接 fixture](../tools/agent-dpop-client/test/mysql-tunnel-fixture-live.mjs)。共享 HTTP 验收可执行 `make shared-space-live-check`。按需要单独开启 `VEILWAY_TEST_MYSQL_ROUTES`、`VEILWAY_TEST_MYSQL_JUMPS`、`VEILWAY_TEST_MYSQL_JUMP_BOUNDARIES`、`VEILWAY_TEST_MYSQL_BUDGETS`、`VEILWAY_TEST_HTTP_NATIVE`、`VEILWAY_TEST_HTTP_ROUTED`、`VEILWAY_TEST_NATIVE_SSH` 或 `VEILWAY_TEST_REMOTE_EDGE`。与 `VEILWAY_TEST_NATIVE_SSH=1` 同时设置 `VEILWAY_TEST_LONG_IDLE_SSH=1` 可验证真实 OpenSSH 经 CONNECT 和两跳静默 121 秒后仍能返回结果。设置 `VEILWAY_TEST_SSHD` 为本机 `sshd` 的绝对路径，可在 SSH 验收中加入真实 OpenSSH 服务端。Redis 和 PostgreSQL 分别通过 `VEILWAY_REDIS_BASEDIR` 和 `VEILWAY_POSTGRES_BASEDIR` 指向本地隔离测试二进制。PostgreSQL 双集群回归单独开启 `VEILWAY_TEST_POSTGRES_CUTOVER`。拨号层的解析变化回归可执行 `cargo test -p veilway-connect --locked prepared_route_dials_original_address_after_dns_changes`。
 
-Linux arm64 镜像及 Compose 均已用独立空卷验证首次建号和重建后登录。签名密钥和凭据主密钥在重建前后保持一致。镜像上的真实 HTTP 共享测试验证配对、撤权，以及重建后账号、凭据、应用、共享、设备和连接记录可用。Docker Desktop 可通过 `VEILWAY_TEST_CONTAINER_IMAGE=veilway:local node tools/agent-dpop-client/test/shared-space-live.mjs` 复验。另有 `scripts/container-smoke.sh` 和 `scripts/postgres-container-smoke.sh` 验证镜像、持久卷和 PostgreSQL 存储路径。
+Linux arm64 镜像及 Compose 均已用独立空卷验证首次建号和重建后登录。持久卷中的签名密钥在重建前后保持一致，加密凭据由环境变量注入的 `VEILWAY_MASTER_KEY` 解密（不落盘到 `/data`）。镜像上的真实 HTTP 共享测试验证配对、撤权，以及重建后账号、凭据、应用、共享、设备和连接记录可用。Docker Desktop 可通过 `VEILWAY_TEST_CONTAINER_IMAGE=veilway:local node tools/agent-dpop-client/test/shared-space-live.mjs` 复验。另有 `scripts/container-smoke.sh` 验证镜像与持久卷启动路径。
 
-独立机器实测及完整交付门禁仍待完成。其余结果见 [任务计划](83-connection-proxy-task-plan.md)。
+独立机器实测及完整交付门禁仍待完成。
 
 内建协议重构通过工作区 Rust 所有目标编译检查、前端 118 项单测及生产构建。SQLite 已在现有数据副本上验证迁移，保留应用配置、凭据引用、分组与设备身份。PostgreSQL 已验证空库迁移。
 

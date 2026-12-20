@@ -1,6 +1,6 @@
 # ADR-0015：工作区成员与 Agent 操作授权分别决定
 
-日期：2026-10-14。状态：Accepted；具体首版范围和验证见 [实现记录](../63-workspace-sharing-implementation.md)。依据：[共享工作区方案](../62-multi-user-workspace-sharing-design.md)、[WeKnora 源码调研](../61-weknora-sharing-research.md)。
+日期：2026-10-14。状态：Accepted（后续演进为默认个人作用域与简化共享空间权限，见 [ADR-0018](0018-personal-scope-and-shared-spaces.md) 与 [ADR-0019](0019-simple-shared-space-permissions.md)）。
 
 多人协作首先复用现有 Workspace 及其资源归属，以独立 User/Member/Invitation 表达共享关系；不为同一工作区新增跨工作区 Organization 层。只读/可编辑是成员权限上限，资源创建者身份不能绕过角色降级。设备归属用户与批准人分开；实际 Agent 操作还受用户应用授予、设备范围和现有 Capability/应用策略约束。
 

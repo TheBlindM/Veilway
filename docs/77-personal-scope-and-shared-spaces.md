@@ -7,14 +7,14 @@
 日期：2026-11-03。状态：**产品方向已确认；SS-02 schema/迁移、共享仓库、share API、控制台共享 UI、角色默认 Agent 访问、共享应用的 MCP gateway/真实设备配对执行、空间 Owner/Editor 编辑共享应用（敏感连接除外，含 HTTP 端点负例），以及 Capability 高级表单迁至 Agent 连接页已落地；最终迁移、完整共享链路与浏览器验收待接线**。
 
 本记录调整工作区模型：**默认没有“空间”概念；空间只为共享而存在，是共享空间。**
-它取代 [多用户与工作区共享设计](62-multi-user-workspace-sharing-design.md) 中“注册即创建个人
-Workspace、首位账号接管已有工作区”的默认路径，并补充 [团队托管凭证 V1](72-team-hosted-credentials-v1.md)
-的归属语义。共享空间内部的成员、角色、邀请与执行授权仍沿用原设计。
+它取代早期多用户与工作区共享方案中“注册即创建个人
+Workspace、首位账号接管已有工作区”的默认路径，并补充早期团队托管凭证方案
+的归属语义。共享空间内部的成员、角色、邀请与执行授权仍沿用 [ADR-0015](adr/0015-workspace-members-and-agent-operation-authority.md) 的分离原则。
 
 决策记录：[ADR-0018](adr/0018-personal-scope-and-shared-spaces.md)。
 数据模型（SS-02）：[所有权与共享数据模型](78-ownership-and-sharing-data-model.md)。
-外部参考：[WeKnora 共享空间调研](61-weknora-sharing-research.md)；采用其“来源归属 + share 记录、
-接收方只可撤销/降级”的模式，不采用其默认 Tenant/工作空间。
+外部参考：采用“来源归属 + share 记录、
+接收方只可撤销/降级”的模式，不采用默认 Tenant/工作空间。
 
 ## 1. 产品模型
 

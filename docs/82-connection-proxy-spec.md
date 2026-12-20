@@ -4,7 +4,7 @@
 
 日期：2026-11-18。状态：**已确认，01 已完成**。流程：ask-matt → to-spec → to-tickets。
 
-来源：[架构方案](80-connection-proxy-refactoring-plan.md)、[开源源码与 issue 调研](81-connection-proxy-open-source-research.md)。任务入口：[实施任务计划](83-connection-proxy-task-plan.md)。
+关联决策：[ADR-0022](adr/0022-native-connection-sessions.md)、[ADR-0023](adr/0023-sqlite-storage-and-proxy-boundary.md)。运行说明：[原生连接运行说明](84-native-connection-operations.md)。
 
 用户已确认当前任务拆分、依赖、验收边界与范围，并选择本地 Markdown、AGENTS.md 和默认任务标签。实施采用完全重构、首期仅保留访问元数据、MySQL 首条链路、单网关进程及第三方新版连接器契约后置；不要求兼容旧系统，可以随替换删除过时代码、注释与文档。
 
