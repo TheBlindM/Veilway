@@ -93,7 +93,6 @@ pub(crate) async fn dialer_with_ephemeral(
     }
     let database_url = std::env::var("VEILWAY_DATABASE_URL").ok();
     let vault_url = std::env::var("VEILWAY_VAULT_ADDR").ok();
-    let infisical_url = std::env::var("VEILWAY_INFISICAL_ADDR").ok();
     let configured_backends: Vec<String> = state
         .store
         .list_secret_backends()
@@ -106,7 +105,6 @@ pub(crate) async fn dialer_with_ephemeral(
         Some(state.agent_auth.public_origin()),
         database_url.as_deref(),
         vault_url.as_deref(),
-        infisical_url.as_deref(),
     ]
     .into_iter()
     .flatten()

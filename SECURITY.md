@@ -4,16 +4,16 @@
 
 Please report security vulnerabilities privately using GitHub's Private Vulnerability Reporting tool on this repository rather than opening a public issue.
 
-Include a clear description of the boundary crossed, the deployment mode (`local`, `oidc`, or `bootstrap`), and minimal reproduction steps. You can expect an initial response within a few days.
+Include a clear description of the boundary crossed, the deployment mode (`local` or `oidc`), and minimal reproduction steps. You can expect an initial response within a few days.
 
 ---
 
 Veilway considers the following trusted inputs:
 
 * Contents of the connected SQLite database and its host storage volume.
-* Process environment configuration (`VEILWAY_MASTER_KEY`, `VEILWAY_MASTER_KEY_OLD`, `VEILWAY_AGENT_KEYRING_PATH`, OIDC / Vault / Infisical settings) and private key files whose ownership and `0600` permissions Veilway verifies on startup.
+* Process environment configuration (`VEILWAY_MASTER_KEY`, `VEILWAY_MASTER_KEY_OLD`, `VEILWAY_AGENT_KEYRING_PATH`, OIDC and Vault / OpenBao settings) and private key files whose ownership and `0600` permissions Veilway verifies on startup.
 * Control-plane HTTP requests made by a session previously authenticated as a platform administrator, or by an authenticated resource owner / workspace role acting within its documented scope.
-* Configured secret backends (HashiCorp Vault, OpenBao, Infisical) for secret values, while still validating issued SSH certificates locally before presenting them to targets.
+* Configured secret backends (HashiCorp Vault, OpenBao) for secret values, while still validating issued SSH certificates locally before presenting them to targets.
 * Network infrastructure and the operator-configured addresses, TLS authorities, and pinned SSH host keys of upstream targets, jump hosts, and proxies.
 
 In particular, this does **not** include:

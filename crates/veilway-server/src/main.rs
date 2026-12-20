@@ -114,7 +114,7 @@ async fn run() -> anyhow::Result<()> {
         )?))
     })?;
     let provider: Arc<dyn veilway_credential::CredentialProvider> = Arc::new(
-        veilway_credential::CompositeCredentialProvider::try_from_env()?
+        veilway_credential::CompositeCredentialProvider::new()
             .with_vault_resolver(store.clone())
             .with_secret_backends(secret_backends),
     );

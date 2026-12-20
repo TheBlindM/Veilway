@@ -92,7 +92,10 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
         gateway,
         authorizer,
         audit,
-        proxy_credential: Arc::new(veilway_credential::MockCredentialProvider::new()),
+        proxy_credential: Arc::new(
+            veilway_credential::CompositeCredentialProvider::new()
+                .with_vault_resolver(store.clone()),
+        ),
         admin_auth: agent_identity::local_admin_auth(),
     };
     (state, store)

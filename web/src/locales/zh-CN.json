@@ -146,7 +146,6 @@
   "Allowed path prefix": "允许的路径前缀",
   "Forwarded headers": "转发的请求头",
   "comma-separated, lowercase; authorization/cookie are always stripped": "使用逗号分隔并填写小写；authorization/cookie 始终会被移除",
-  "reads VEILWAY_SECRET__GITHUB": "读取 VEILWAY_SECRET__GITHUB",
   "Injection": "注入方式",
   "Bearer token": "Bearer 令牌",
   "Header": "请求头",

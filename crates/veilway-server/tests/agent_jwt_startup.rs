@@ -111,12 +111,13 @@ async fn agent_http_urls_require_explicit_development_and_literal_loopback_liste
                     (name, value),
                     ("VEILWAY_DEV_MODE", "true"),
                     ("VEILWAY_LISTEN_ADDR", "127.0.0.1:0"),
-                    ("VEILWAY_INFISICAL_CLIENT_ID", "incomplete-fixture"),
+                    ("VEILWAY_VAULT_TOKEN", "incomplete-fixture"),
                 ],
                 &[],
             )
             .await;
-            assert!(error.to_ascii_lowercase().contains("infisical"), "{error}");
+            assert!(error.to_ascii_lowercase().contains("vault"), "{error}");
+            assert!(!error.contains("incomplete-fixture"));
         }
     }
 }

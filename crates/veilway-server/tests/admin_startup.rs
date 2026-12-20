@@ -166,10 +166,11 @@ async fn development_auth_requires_explicit_opt_in_and_loopback_listening() {
             ("VEILWAY_DEV_MODE", "true"),
             ("VEILWAY_LISTEN_ADDR", address),
             // A later, deterministic error proves auth accepted dev mode.
-            ("VEILWAY_INFISICAL_CLIENT_ID", "incomplete-fixture"),
+            ("VEILWAY_VAULT_TOKEN", "incomplete-fixture"),
         ])
         .await;
-        assert!(error.to_ascii_lowercase().contains("infisical"), "{error}");
+        assert!(error.to_ascii_lowercase().contains("vault"), "{error}");
+        assert!(!error.contains("incomplete-fixture"));
         assert!(!logs.contains(DEV_TOKEN));
     }
 }

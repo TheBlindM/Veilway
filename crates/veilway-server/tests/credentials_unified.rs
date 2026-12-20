@@ -344,70 +344,65 @@ async fn credentials_enforce_workspace_and_mcp_boundaries() {
 }
 
 #[tokio::test]
-async fn local_credential_http_executes_upstream_and_never_returns_credential_material() {
+async fn local_credentials_enforce_workspace_scope_and_reject_retired_operations() {
     use veilway_credential::{CredentialProvider, CredentialRef, OutboundRequest};
     let fx = fixture().await;
     let (status, created) = admin_request(
         &fx.app,
         "POST",
         "/api/v1/workspaces/ops/credentials",
-        json!({"name":"http","kind":"token","data":{"secret":"http-secret-canary"}}),
+        json!({"name":"scoped-token","kind":"token","data":{"secret":"http-secret-canary"}}),
     )
     .await;
     assert_eq!(status, 201);
     let provider = veilway_credential::CompositeCredentialProvider::new()
         .with_vault_resolver(fx.store.clone());
     let reference = CredentialRef::new(format!("cred_{}", created["id"].as_str().unwrap()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let upstream = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            axum::Router::new().route(
-                "/",
-                axum::routing::get(|headers: axum::http::HeaderMap| async move {
-                    assert_eq!(headers["authorization"], "Bearer http-secret-canary");
-                    axum::Json(json!({"upstream":"called"}))
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    });
-    let operation = |ws| OutboundRequest {
+    let operation = |ws, op: &str| OutboundRequest {
         workspace_id: ws,
-        operation: "http".into(),
-        target: format!("http://{address}/"),
+        operation: op.into(),
+        target: String::new(),
         params: Default::default(),
     };
-    assert!(
-        provider
-            .execute_with_credential(&reference, operation(None))
-            .await
-            .is_err()
-    );
-    assert!(
-        provider
-            .execute_with_credential(&reference, operation(Some(WorkspaceId::new())))
-            .await
-            .is_err()
-    );
-    let result = provider
-        .execute_with_credential(&reference, operation(Some(fx.ws_id)))
+    let missing_ws = provider
+        .execute_with_credential(&reference, operation(None, "resolve_secret"))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_ws.code, ErrorCode::CapabilityDenied);
+    assert!(!missing_ws.to_string().contains("http-secret-canary"));
+
+    let wrong_ws = provider
+        .execute_with_credential(
+            &reference,
+            operation(Some(WorkspaceId::new()), "resolve_secret"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_ws.code, ErrorCode::ResourceNotFound);
+    assert!(!wrong_ws.to_string().contains("http-secret-canary"));
+
+    let retired_http = provider
+        .execute_with_credential(&reference, operation(Some(fx.ws_id), "http"))
+        .await
+        .unwrap_err();
+    assert_eq!(retired_http.code, ErrorCode::CapabilityDenied);
+    assert!(!retired_http.to_string().contains("http-secret-canary"));
+
+    let bare_ref = provider
+        .execute_with_credential(
+            &CredentialRef::new("github"),
+            operation(Some(fx.ws_id), "resolve_secret"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bare_ref.code, ErrorCode::ValidationFailed);
+
+    let resolved = provider
+        .execute_with_credential(&reference, operation(Some(fx.ws_id), "resolve_secret"))
         .await
         .unwrap();
-    assert_eq!(result.status, 200);
-    assert!(result.body.get("secret").is_none());
-    assert!(!result.body.to_string().contains("http-secret-canary"));
-    use base64::Engine;
-    let body = base64::engine::general_purpose::STANDARD
-        .decode(result.body["body_b64"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({"upstream":"called"})
-    );
-    upstream.abort();
+    assert_eq!(resolved.status, 200);
+    assert_eq!(resolved.body["secret"], "http-secret-canary");
 }
 
 #[tokio::test]

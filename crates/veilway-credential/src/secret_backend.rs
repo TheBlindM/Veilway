@@ -13,7 +13,7 @@
 //!   (key ID, User cert type, public key match, exact single principal, finite <=24h
 //!   expiry, no `force-command`, and optional pinned CA fingerprint verification).
 
-use crate::{SecretBackendStore, http_provider::read_bounded_body};
+use crate::SecretBackendStore;
 use russh::keys::{
     Algorithm, Certificate, HashAlg, PrivateKey, PublicKey,
     ssh_key::{certificate::CertType, rand_core::UnwrapErr},
@@ -658,6 +658,46 @@ fn unavailable(message: &'static str) -> DomainError {
     DomainError::new(ErrorCode::UpstreamUnavailable, message)
 }
 
+/// Read a response incrementally. Calling `Response::bytes()` first would let
+/// an untrusted upstream allocate an arbitrary amount of memory before the
+/// configured response limit is checked.
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DomainError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(DomainError::new(
+            ErrorCode::ValidationFailed,
+            "upstream response exceeds the allowed size",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(
+        response
+            .content_length()
+            .map(|length| length as usize)
+            .unwrap_or(0)
+            .min(max_bytes),
+    );
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        DomainError::new(
+            ErrorCode::UpstreamUnavailable,
+            "failed to read upstream body",
+        )
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DomainError::new(
+                ErrorCode::ValidationFailed,
+                "upstream response exceeds the allowed size",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// Resolves `secret://` references and dynamic `ssh_ca` certificates across
 /// database-configured backends and optional environment-configured `VEILWAY_VAULT_*`.
 #[derive(Default)]
@@ -812,27 +852,76 @@ impl SecretBackendRegistry {
     }
 }
 
+fn read_vault_env(name: &str) -> Result<Option<String>, DomainError> {
+    match std::env::var(name) {
+        Ok(value) => {
+            if value.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(value))
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(DomainError::validation(
+            "Vault environment configuration must be valid UTF-8",
+        )),
+    }
+}
+
 fn env_secret_backend() -> Result<Option<SecretBackend>, DomainError> {
-    let Ok(endpoint) = std::env::var("VEILWAY_VAULT_ADDR") else {
-        return Ok(None);
+    let allow_insecure = match read_vault_env("VEILWAY_VAULT_ALLOW_INSECURE_HTTP")? {
+        None => false,
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => true,
+            "0" | "false" | "no" => false,
+            _ => {
+                return Err(DomainError::validation(
+                    "VEILWAY_VAULT_ALLOW_INSECURE_HTTP must be true or false",
+                ));
+            }
+        },
     };
-    let allow_insecure = std::env::var("VEILWAY_VAULT_ALLOW_INSECURE_HTTP")
-        .ok()
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+    let endpoint = read_vault_env("VEILWAY_VAULT_ADDR")?;
+    let token = read_vault_env("VEILWAY_VAULT_TOKEN")?;
+    let role_id = read_vault_env("VEILWAY_VAULT_ROLE_ID")?;
+    let secret_id = read_vault_env("VEILWAY_VAULT_SECRET_ID")?;
+    let auth_mount = read_vault_env("VEILWAY_VAULT_AUTH_MOUNT")?;
+    let namespace = read_vault_env("VEILWAY_VAULT_NAMESPACE")?;
+
+    if endpoint.is_none()
+        && token.is_none()
+        && role_id.is_none()
+        && secret_id.is_none()
+        && auth_mount.is_none()
+        && namespace.is_none()
+    {
+        return Ok(None);
+    }
+
+    let incomplete = || {
+        DomainError::validation(
+            "Vault address and authentication (VEILWAY_VAULT_TOKEN or VEILWAY_VAULT_ROLE_ID and VEILWAY_VAULT_SECRET_ID) must be configured together",
+        )
+    };
+    let Some(endpoint) = endpoint else {
+        return Err(incomplete());
+    };
     let address = veilway_domain::validate_backend_address(&endpoint, allow_insecure)?;
-    let auth = if let Ok(token) = std::env::var("VEILWAY_VAULT_TOKEN") {
-        VaultAuthConfig::Token { token: Some(token) }
-    } else if let (Ok(role_id), Ok(secret_id)) = (
-        std::env::var("VEILWAY_VAULT_ROLE_ID"),
-        std::env::var("VEILWAY_VAULT_SECRET_ID"),
-    ) {
-        VaultAuthConfig::Approle {
+    let auth = match (token, role_id, secret_id) {
+        (Some(token), None, None) => {
+            if auth_mount.is_some() {
+                return Err(DomainError::validation(
+                    "VEILWAY_VAULT_AUTH_MOUNT requires AppRole authentication",
+                ));
+            }
+            VaultAuthConfig::Token { token: Some(token) }
+        }
+        (None, Some(role_id), Some(secret_id)) => VaultAuthConfig::Approle {
             role_id,
             secret_id: Some(secret_id),
-            mount: std::env::var("VEILWAY_VAULT_AUTH_MOUNT").ok(),
-        }
-    } else {
-        return Ok(None);
+            mount: auth_mount,
+        },
+        _ => return Err(incomplete()),
     };
     auth.validate(true)?;
     let now = time::OffsetDateTime::UNIX_EPOCH;
@@ -841,7 +930,7 @@ fn env_secret_backend() -> Result<Option<SecretBackend>, DomainError> {
         name: "vault".into(),
         backend_type: SecretBackendType::Vault,
         address,
-        namespace: std::env::var("VEILWAY_VAULT_NAMESPACE").ok(),
+        namespace,
         auth,
         ca_cert_pem: None,
         tls_skip_verify: false,

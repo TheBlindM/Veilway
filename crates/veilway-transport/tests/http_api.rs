@@ -136,13 +136,26 @@ async fn app_with_agent_auth(
         executor,
         audit.clone(),
     ));
+    let backend_store: Arc<dyn veilway_credential::SecretBackendStore> = store.clone();
+    let secret_backends = store
+        .get_or_init_secret_backends(|| {
+            Ok(Arc::new(veilway_credential::SecretBackendRegistry::new(
+                Some(backend_store),
+            )?))
+        })
+        .unwrap();
+    let proxy_credential = Arc::new(
+        veilway_credential::CompositeCredentialProvider::new()
+            .with_vault_resolver(store.clone())
+            .with_secret_backends(secret_backends),
+    );
     let state = AppState {
         agent_auth,
         store: store.clone(),
         gateway,
         authorizer,
         audit,
-        proxy_credential: Arc::new(veilway_credential::MockCredentialProvider::new()),
+        proxy_credential,
         admin_auth,
     };
     (

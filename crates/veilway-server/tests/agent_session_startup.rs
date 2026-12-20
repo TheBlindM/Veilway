@@ -111,10 +111,11 @@ async fn http_audience_requires_explicit_development_mode_and_literal_loopback_o
             ("VEILWAY_AGENT_AUDIENCE", audience),
             ("VEILWAY_DEV_MODE", "true"),
             ("VEILWAY_LISTEN_ADDR", address),
-            ("VEILWAY_INFISICAL_CLIENT_ID", "incomplete-fixture"),
+            ("VEILWAY_VAULT_TOKEN", "incomplete-fixture"),
         ])
         .await;
-        assert!(error.to_ascii_lowercase().contains("infisical"), "{error}");
+        assert!(error.to_ascii_lowercase().contains("vault"), "{error}");
+        assert!(!error.contains("incomplete-fixture"));
     }
 }
 

@@ -1,4 +1,5 @@
-//! Provider selection is tested through the real server configuration entry point.
+//! Master-key and Vault / OpenBao secret backend configuration is tested
+//! through the real server configuration entry point.
 #[path = "support/agent_startup.rs"]
 mod agent_startup;
 use std::{process::Stdio, time::Duration};
@@ -36,64 +37,90 @@ async fn startup_error_with_master_key(
 }
 
 #[tokio::test]
-async fn partial_infisical_configuration_cannot_fall_back_to_environment_secrets() {
-    for field in [
-        "ADDR",
-        "CLIENT_ID",
-        "CLIENT_SECRET",
-        "PROJECT_ID",
-        "ENVIRONMENT",
-        "SECRET_PATH",
-        "ALLOW_INSECURE_HTTP",
+async fn partial_vault_configuration_fails_closed_without_exposing_secrets() {
+    for partial in [
+        vec![("VEILWAY_VAULT_ADDR", "https://vault.invalid")],
+        vec![("VEILWAY_VAULT_TOKEN", "vault-secret-canary")],
+        vec![("VEILWAY_VAULT_ROLE_ID", "fixture-role")],
+        vec![("VEILWAY_VAULT_SECRET_ID", "vault-secret-canary")],
+        vec![("VEILWAY_VAULT_AUTH_MOUNT", "approle")],
+        vec![("VEILWAY_VAULT_NAMESPACE", "team-a")],
+        vec![
+            ("VEILWAY_VAULT_ADDR", "https://vault.invalid"),
+            ("VEILWAY_VAULT_ROLE_ID", "fixture-role"),
+        ],
+        vec![
+            ("VEILWAY_VAULT_ADDR", "https://vault.invalid"),
+            ("VEILWAY_VAULT_SECRET_ID", "vault-secret-canary"),
+        ],
+        vec![
+            ("VEILWAY_VAULT_ADDR", "https://vault.invalid"),
+            ("VEILWAY_VAULT_TOKEN", "vault-secret-canary"),
+            ("VEILWAY_VAULT_ROLE_ID", "fixture-role"),
+            ("VEILWAY_VAULT_SECRET_ID", "vault-secret-canary"),
+        ],
     ] {
-        let name = format!("VEILWAY_INFISICAL_{field}");
-        let error = startup_error(&[(&name, "bootstrap-secret-canary")]).await;
+        let error = startup_error(&partial).await;
         assert!(
-            error.to_ascii_lowercase().contains("infisical"),
-            "unexpected startup error: {error}"
+            error.to_ascii_lowercase().contains("vault"),
+            "unexpected startup error for {partial:?}: {error}"
         );
-        assert!(!error.contains("bootstrap-secret-canary"));
+        assert!(!error.contains("vault-secret-canary"));
     }
 }
 
-fn infisical_configuration() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("VEILWAY_INFISICAL_ADDR", "https://infisical.invalid"),
-        ("VEILWAY_INFISICAL_CLIENT_ID", "fixture-machine"),
-        ("VEILWAY_INFISICAL_CLIENT_SECRET", "bootstrap-secret-canary"),
-        ("VEILWAY_INFISICAL_PROJECT_ID", "fixture-project"),
-        ("VEILWAY_INFISICAL_ENVIRONMENT", "production"),
-    ]
-}
-
 #[tokio::test]
-async fn vault_and_infisical_configuration_is_mutually_exclusive() {
-    let mut config = infisical_configuration();
-    config.extend([
+async fn complete_vault_token_and_approle_configurations_are_valid_without_eager_network_calls() {
+    let token_config = [
         ("VEILWAY_VAULT_ADDR", "https://vault.invalid"),
         ("VEILWAY_VAULT_TOKEN", "vault-token-canary"),
-    ]);
-    let error = startup_error(&config).await;
-    assert!(
-        error.contains("mutually exclusive"),
-        "unexpected startup error: {error}"
+        ("VEILWAY_VAULT_NAMESPACE", "ops"),
+    ];
+    assert_eq!(
+        startup_error(&token_config).await.trim(),
+        "Error: invalid socket address"
     );
-    assert!(!error.contains("bootstrap-secret-canary"));
+
+    let approle_config = [
+        ("VEILWAY_VAULT_ADDR", "https://vault.invalid"),
+        ("VEILWAY_VAULT_ROLE_ID", "fixture-role"),
+        ("VEILWAY_VAULT_SECRET_ID", "vault-secret-canary"),
+        ("VEILWAY_VAULT_AUTH_MOUNT", "approle"),
+    ];
+    assert_eq!(
+        startup_error(&approle_config).await.trim(),
+        "Error: invalid socket address"
+    );
+}
+
+#[tokio::test]
+async fn insecure_vault_http_endpoint_requires_explicit_valid_opt_in() {
+    let insecure_without_opt_in = [
+        ("VEILWAY_VAULT_ADDR", "http://vault.invalid"),
+        ("VEILWAY_VAULT_TOKEN", "vault-token-canary"),
+    ];
+    let error = startup_error(&insecure_without_opt_in).await;
+    assert!(error.contains("HTTPS"), "unexpected startup error: {error}");
     assert!(!error.contains("vault-token-canary"));
-}
 
-#[tokio::test]
-async fn complete_infisical_configuration_is_valid_without_eager_network_calls() {
-    let error = startup_error(&infisical_configuration()).await;
-    assert_eq!(error.trim(), "Error: invalid socket address");
-}
+    let invalid_opt_in = [
+        ("VEILWAY_VAULT_ADDR", "http://vault.invalid"),
+        ("VEILWAY_VAULT_TOKEN", "vault-token-canary"),
+        ("VEILWAY_VAULT_ALLOW_INSECURE_HTTP", "tru"),
+    ];
+    let error = startup_error(&invalid_opt_in).await;
+    assert!(error.contains("VEILWAY_VAULT_ALLOW_INSECURE_HTTP"));
+    assert!(!error.contains("vault-token-canary"));
 
-#[tokio::test]
-async fn invalid_infisical_http_opt_in_is_rejected() {
-    let mut config = infisical_configuration();
-    config.push(("VEILWAY_INFISICAL_ALLOW_INSECURE_HTTP", "tru"));
-    let error = startup_error(&config).await;
-    assert!(error.contains("VEILWAY_INFISICAL_ALLOW_INSECURE_HTTP"));
+    let valid_opt_in = [
+        ("VEILWAY_VAULT_ADDR", "http://vault.invalid"),
+        ("VEILWAY_VAULT_TOKEN", "vault-token-canary"),
+        ("VEILWAY_VAULT_ALLOW_INSECURE_HTTP", "true"),
+    ];
+    assert_eq!(
+        startup_error(&valid_opt_in).await.trim(),
+        "Error: invalid socket address"
+    );
 }
 
 #[tokio::test]
