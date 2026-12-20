@@ -12,5 +12,8 @@ dist
 
 .veilway/
 .scratch/
+.pnpm-store/
+.ypi/
+pelican-bicycle.html
 **/master.key
 **/.master-*.tmp
