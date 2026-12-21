@@ -252,7 +252,7 @@ test('real gateway: OIDC authorization, cookie restoration, CSRF mutation, and s
     ).toBe(403)
     await page
       .getByRole('navigation', { name: 'Main navigation' })
-      .getByRole('link', { name: 'Workspaces', exact: true })
+      .getByRole('link', { name: 'Shared spaces', exact: true })
       .click()
     await page.getByRole('button', { name: 'New shared space', exact: true }).click()
     await page.getByRole('textbox', { name: 'Display name' }).fill('OIDC team')

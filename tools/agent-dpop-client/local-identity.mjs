@@ -7,7 +7,7 @@ import {
   randomBytes,
 } from "node:crypto";
 import { constants } from "node:fs";
-import { open, mkdir, lstat, rename, unlink } from "node:fs/promises";
+import { open, mkdir, lstat, rename, rmdir, unlink } from "node:fs/promises";
 import { join, isAbsolute } from "node:path";
 import { homedir } from "node:os";
 import { execFile } from "node:child_process";
@@ -87,30 +87,59 @@ export function identityStore(
     createHash("sha256").update(identity).digest("hex"),
   );
   const path = join(directory, "identity.json");
-  async function ensure() {
+  let ensuring;
+  async function ensureImpl() {
+    let info = await lstat(directory).catch((e) => {
+      if (e.code === "ENOENT") return undefined;
+      throw e;
+    });
     let created = false;
-    try {
-      await mkdir(directory, { mode: 0o700 });
-      created = true;
-    } catch (e) {
-      if (e.code === "ENOENT") {
+    if (!info) {
+      if (process.platform === "win32") {
         await mkdir(root, { recursive: true, mode: 0o700 });
+        const staging = join(root, `.dir-${randomUUID()}`);
+        await mkdir(staging, { mode: 0o700 });
+        try {
+          await windowsAcl(staging, true);
+          await rename(staging, directory);
+          created = true;
+        } catch (e) {
+          await rmdir(staging).catch(() => {});
+          if (!["EEXIST", "EPERM", "EACCES", "ENOTEMPTY"].includes(e.code))
+            throw e;
+        }
+      } else {
         try {
           await mkdir(directory, { mode: 0o700 });
           created = true;
-        } catch (other) {
-          if (other.code !== "EEXIST") throw other;
+        } catch (e) {
+          if (e.code === "ENOENT") {
+            await mkdir(root, { recursive: true, mode: 0o700 });
+            try {
+              await mkdir(directory, { mode: 0o700 });
+              created = true;
+            } catch (other) {
+              if (other.code !== "EEXIST") throw other;
+            }
+          } else if (e.code !== "EEXIST") throw e;
         }
-      } else if (e.code !== "EEXIST") throw e;
+      }
+      info = await lstat(directory);
     }
-    const info = await lstat(directory);
     if (!info.isDirectory() || info.isSymbolicLink()) bad();
-    if (process.platform === "win32") await windowsAcl(directory, created);
-    else if (
+    if (process.platform === "win32") {
+      if (!created) await windowsAcl(directory, false);
+    } else if (
       info.mode & 0o077 ||
       (process.getuid && info.uid !== process.getuid())
     )
       bad();
+  }
+  function ensure() {
+    ensuring ??= ensureImpl().finally(() => {
+      ensuring = undefined;
+    });
+    return ensuring;
   }
   async function read() {
     let handle;

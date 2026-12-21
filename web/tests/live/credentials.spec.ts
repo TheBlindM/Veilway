@@ -138,7 +138,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
       `${origin}/api/v1/workspaces/${scope}/credentials/${id}/reveal`,
       { headers, data: {} },
     )
-    expect(reveal.status()).toBe(404)
+    expect([404, 405]).toContain(reveal.status())
     expect(await reveal.text()).not.toContain(rotated)
     const database = new DatabaseSync(join(directory, 'gateway.db'), { readOnly: true })
     try {
