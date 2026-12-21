@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="128" viewBox="0 0 1200 128"
+     role="img" aria-labelledby="title desc">
+  <title id="title">02 30 秒免克隆上手：无需登录，一条 Docker 命令直拉启动</title>
+  <desc id="desc">Veilway 快速开始章节横幅：官方公开 GHCR 多架构镜像，支持 linux/amd64 与 linux/arm64 免登录直接拉取。</desc>
+
+  <rect width="1200" height="128" rx="18" fill="#FAFAFA"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="126.5" rx="17.25" fill="none" stroke="#E4E4E7" stroke-width="1.5"/>
+  <rect x="24" y="24" width="5" height="80" rx="2.5" fill="#2563EB"/>
+
+  <g transform="translate(46 25)">
+    <rect width="30" height="30" rx="8" fill="#18181B"/>
+    <path d="M5.8 7.7H10.7L13.8 16.9V22.7H10.9L5.8 7.7Z" fill="#FAFAFA"/>
+    <path d="M24.2 7.7H19.3L16.2 16.9V22.7H19.1L24.2 7.7Z" fill="#FAFAFA"/>
+    <path d="M15 7.1L17 10.4L15 13.7L13 10.4Z" fill="#3B82F6"/>
+  </g>
+
+  <text x="88" y="47" fill="#2563EB" font-size="18" font-weight="700"
+        font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">02 // 30-SECOND ZERO-CLONE QUICKSTART</text>
+  <text x="46" y="96" fill="#18181B" font-size="40" font-weight="700"
+        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">无需登录，一条 Docker 命令直拉启动</text>
+
+  <g transform="translate(794 44)">
+    <rect width="370" height="40" rx="20" fill="#0F172A"/>
+    <text x="185" y="26" text-anchor="middle" fill="#93C5FD" font-size="18" font-weight="600"
+          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">ghcr.io/theblindm/veilway:latest</text>
+  </g>
+</svg>

@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="364" viewBox="0 0 1200 364"
+     role="img" aria-labelledby="title desc">
+  <title id="title">传统明文凭据直连与 Veilway 零凭据原生隧道对比</title>
+  <desc id="desc">左侧展示把 .env 数据库密码与 SSH 私钥直接暴露给 AI Agent 的失控风险；右侧展示通过 Veilway 本机回环隧道零改造使用 psql、mysql、redis-cli、curl 与 ssh，而将真实凭据永久封存在网关内部。</desc>
+
+  <rect width="1200" height="364" rx="22" fill="#FAFAFA"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="362.5" rx="21.25" fill="none" stroke="#E4E4E7" stroke-width="1.5"/>
+
+  <!-- Left Card: Before (Raw Secrets in Agent Workspace) -->
+  <g id="before-raw-secrets" transform="translate(36 32)">
+    <rect width="536" height="300" rx="18" fill="#FFFFFF" stroke="#FECDD3" stroke-width="1.5"/>
+    <rect x="24" y="24" width="204" height="34" rx="17" fill="#FFF1F2" stroke="#FECDD3" stroke-width="1"/>
+    <circle cx="43" cy="41" r="5" fill="#E11D48"/>
+    <text x="57" y="47" fill="#BE123C" font-size="18" font-weight="700"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">传统方式 · 明文裸奔</text>
+
+    <text x="24" y="96" fill="#18181B" font-size="27" font-weight="700"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">把密码与私钥直接塞进 Agent</text>
+
+    <g transform="translate(24 124)">
+      <rect width="488" height="46" rx="10" fill="#FFF1F2"/>
+      <text x="16" y="29" fill="#9F1239" font-size="17" font-weight="600"
+            font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">× .env · id_ed25519 · API_TOKEN</text>
+      <text x="472" y="29" text-anchor="end" fill="#BE123C" font-size="17" font-weight="700"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">明文落盘</text>
+    </g>
+
+    <text x="24" y="206" fill="#3F3F46" font-size="20"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">• 遭遇提示词注入或日志外泄，长期凭据立刻失控</text>
+    <text x="24" y="240" fill="#3F3F46" font-size="20"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">• 给了 SSH 就等于同时交出 SFTP 拖库与端口转发</text>
+    <text x="24" y="274" fill="#3F3F46" font-size="20"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">• 人员离职或撤回授权后，已流出的密钥仍需逐台轮换</text>
+  </g>
+
+  <!-- Center Transition Arrow -->
+  <g id="conduit-arrow" transform="translate(584 164)">
+    <rect x="0" y="0" width="32" height="36" rx="10" fill="#18181B"/>
+    <path d="M11 18H21M17 13L22 18L17 23" fill="none" stroke="#60A5FA" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Right Card: After (Veilway Secretless Conduit) -->
+  <g id="after-veilway-conduit" transform="translate(628 32)">
+    <rect width="536" height="300" rx="18" fill="#0F172A" stroke="#1E3A8A" stroke-width="1.5"/>
+    <rect x="24" y="24" width="212" height="34" rx="17" fill="#064E3B" stroke="#059669" stroke-width="1"/>
+    <circle cx="43" cy="41" r="5" fill="#34D399"/>
+    <text x="57" y="47" fill="#A7F3D0" font-size="18" font-weight="700"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">Veilway · 零凭据隧道</text>
+
+    <text x="24" y="96" fill="#FAFAFA" font-size="27" font-weight="700"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">给原生访问权，凭据永不出网关</text>
+
+    <g transform="translate(24 124)">
+      <rect width="488" height="46" rx="10" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+      <text x="16" y="29" fill="#93C5FD" font-size="17" font-weight="600"
+            font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">✓ 127.0.0.1 · psql / mysql / ssh</text>
+      <text x="472" y="29" text-anchor="end" fill="#6EE7B7" font-size="17" font-weight="700"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">零改造直连</text>
+    </g>
+
+    <text x="24" y="206" fill="#E2E8F0" font-size="20"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">• 工作站仅持 P-256 设备身份，密码与 5m 证书封存网关</text>
+    <text x="24" y="240" fill="#E2E8F0" font-size="20"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">• SFTP 与转发默认关闭，撤权 1 秒切断活跃连接</text>
+    <text x="24" y="274" fill="#E2E8F0" font-size="20"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">• 全协议实时活动流 + 仅录下行输出的加密终端回放</text>
+  </g>
+</svg>

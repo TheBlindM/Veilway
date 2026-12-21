@@ -1,0 +1,33 @@
+{
+  "width": 1200,
+  "fps": 24,
+  "duration": 5.0,
+  "colors": 256,
+  "dither": "none",
+  "transparent_color": "#ff00ff",
+  "clip_to_base_alpha": true,
+  "max_size_mb": 2.0,
+  "reveals": [
+    {
+      "id": "dpop-beam",
+      "axis": "x",
+      "start": 0.2,
+      "end": 0.85,
+      "exit": { "start": 4.15, "end": 4.88 }
+    },
+    {
+      "id": "upstream-active-fanout",
+      "axis": "x",
+      "start": 0.78,
+      "end": 1.45,
+      "exit": { "start": 4.15, "end": 4.88 }
+    }
+  ],
+  "layers": [
+    {
+      "id": "vault-seal-pill",
+      "enter": { "start": 0.52, "end": 1.15, "from": [0, 12] },
+      "exit": { "start": 4.15, "end": 4.88, "to": [0, -6] }
+    }
+  ]
+}

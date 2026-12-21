@@ -1,63 +1,59 @@
-[简体中文](README.md) | **English**
+<p align="right">
+  <a href="./README.md">简体中文</a> · <strong>English</strong>
+</p>
 
-# Veilway
+<p align="center">
+  <img src="./assets/readme/en/hero.gif" width="100%" alt="Veilway: Secretless native protocol access gateway for AI agents—connect to PostgreSQL, MySQL, Redis, HTTP, and SSH over local loopback tunnels while keeping every secret sealed behind the gateway.">
+</p>
 
-**Secretless access gateway for AI agents.**
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-18181b.svg" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/TheBlindM/Veilway/actions/workflows/check.yml"><img src="https://github.com/TheBlindM/Veilway/actions/workflows/check.yml/badge.svg" alt="CI Check"></a>
+  <a href="https://github.com/TheBlindM/Veilway/pkgs/container/veilway"><img src="https://img.shields.io/badge/GHCR-ghcr.io%2Ftheblindm%2Fveilway-2563eb.svg" alt="GHCR Package: ghcr.io/theblindm/veilway"></a>
+  <a href="https://github.com/TheBlindM/Veilway/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-059669.svg" alt="Release v0.1.0"></a>
+</p>
 
-> Agents get access. Secrets stay behind.
+**Veilway** sits between coding agents (Claude Code, Codex, Cursor, Windsurf, and any MCP runtime) and your live infrastructure. Agents open cryptographically authenticated local loopback listeners on the workstation and run **unmodified native tools** (`psql`, `mysql`, `redis-cli`, `curl`, `ssh`, and standard language SDKs), while database passwords, API tokens, SSH private keys, and 5-minute dynamic Vault SSH certificates stay **permanently sealed in gateway memory**—never entering model prompts, `.env` files, or local disk.
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-0f172a.svg)](LICENSE)
-[![CI Check](https://github.com/TheBlindM/Veilway/actions/workflows/check.yml/badge.svg)](https://github.com/TheBlindM/Veilway/actions/workflows/check.yml)
-[![Container: ghcr.io/theblindm/veilway](https://img.shields.io/badge/GHCR-ghcr.io%2Ftheblindm%2Fveilway-2563eb.svg)](https://github.com/TheBlindM/Veilway/pkgs/container/veilway)
+<p align="center">
+  <img src="./assets/readme/en/before-after.svg" width="100%" alt="Before vs After: exposing raw .env passwords and SSH keys in an agent workspace versus opening Veilway secretless local loopback tunnels with gateway-side guardrails and passive audit.">
+</p>
 
----
+<p align="center">
+  <img src="./docs/assets/architecture-en.png" width="100%" alt="Veilway How It Works architecture diagram: workstations hold only non-exportable P-256 device keys and short-lived DPoP tunnel proofs while Veilway enforces channel guardrails, injects secrets in memory, and records passive read-only audit streams across five native protocols.">
+</p>
 
-## Why Veilway
+<p align="center">
+  <img src="./assets/readme/en/section-proof.svg" width="100%" alt="01 Live Console and Passive Audit: See Every Native Agent Connection Live">
+</p>
 
-Coding agents such as Claude Code, Codex, Cursor, Windsurf, and custom MCP runtimes are dramatically more useful when they can query real databases, call internal HTTP services, and inspect servers over SSH. Handing raw `.env` database passwords, SSH private keys, or long-lived bearer tokens to an agent workspace, however, exposes those credentials to prompt injection, context exfiltration, and unscoped lateral movement.
+<p align="center">
+  <img src="./docs/assets/overview-live-feed.png" width="100%" alt="Veilway Overview and Live Activity Feed showing real-time Gateway Flow Map and SSE protocol verdicts across enrolled Agent devices.">
+</p>
 
-**Veilway** sits between AI agents and your infrastructure. Agents discover authorized applications over MCP and open authenticated local loopback ports on the developer workstation, using unmodified native tools (`psql`, `mysql`, `redis-cli`, `curl`, `ssh`) and language SDKs. Upstream passwords, API tokens, private keys, and ephemeral Vault/OpenBao SSH certificates remain sealed inside the gateway—never entering model prompts, environment files, or local disk.
+**Real-Time Flow Map & SSE Live Activity Feed** — Observe which enrolled workstations are talking to which upstream services in real time, streaming instant `ok`, `blocked`, and `error` verdicts with per-application latency telemetry.
 
----
+<p align="center">
+  <img src="./docs/assets/application-secretless-policy.png" width="100%" alt="SSH Application Secretless Policy and Channel Guardrails combining inline encrypted secrets or 5-minute Vault SSH CA certificates with default-closed SFTP and forwarding switches.">
+</p>
 
-## How It Works
+**Secretless Bindings & Default-Closed Channel Guardrails** — Bind inline AES-256-GCM credentials or dynamic 5-minute HashiCorp Vault / OpenBao SSH certificates; high-risk channels such as `Allow SFTP file transfer`, port forwarding, and agent forwarding remain independently gated and off by default.
 
-![Veilway Secretless Native Access and Passive Audit Architecture](docs/assets/architecture-en.png)
-*Workstations hold only non-exportable P-256 device keys and short-lived DPoP tunnel proofs, while upstream credentials and ephemeral Vault SSH certificates stay sealed inside the gateway alongside channel guardrails and passive read-only WireObservers.*
+<p align="center">
+  <img src="./docs/assets/session-timeline-replay.png" width="100%" alt="Connection Session Timeline and Output-Only Terminal Replay showing decrypted protocol events alongside an output-only SSH terminal replay player.">
+</p>
 
----
+**Protocol Activity Timeline & Output-Only Terminal Replay** — Inspect SQL statements, redacted Redis commands, HTTP calls, and SSH channel events, and replay interactive SSH output in the browser (or export asciicast v2 `.cast` files). Terminal recordings capture **redacted downlink output only and never record client keystrokes**.
 
-## Product Tour
+<p align="center">
+  <img src="./assets/readme/en/section-quickstart.svg" width="100%" alt="02 30-Second Zero-Clone Quickstart: Pull and Run with One Docker Command">
+</p>
 
-![Veilway Overview and Live Activity Feed](docs/assets/overview-live-feed.png)
-*Real-time Gateway Flow Map and SSE Live Activity Feed tracking enrolled Agent devices across all five native protocols with instant `ok`, `blocked`, and `error` verdicts.*
+Official multi-architecture images (`linux/amd64` and `linux/arm64`) are published publicly at `ghcr.io/theblindm/veilway:latest`—**no registry login and no `git clone` required** (**Node.js 22+** on client workstations).
 
-![SSH Application Secretless Policy and Channel Guardrails](docs/assets/application-secretless-policy.png)
-*Application configuration combining secretless credential bindings (inline encrypted secrets or dynamic 5-minute Vault SSH CA certificates) with default-closed SSH channel switches (`Allow SFTP file transfer`, forwarding controls, and raw byte output policy).*
+### 1. Start the Veilway Gateway
 
-![Connection Session Detail and Output-Only Terminal Replay](docs/assets/session-timeline-replay.png)
-*First-class connection session audit featuring decrypted protocol activity timelines alongside an output-only SSH terminal replay player (with `.cast` asciicast v2 export) that never records client keystrokes.*
-
----
-
-## Key Capabilities
-
-- **Native Protocol Tunnels, Not Wrapper Tools** — First-class native protocol connections for **PostgreSQL**, **MySQL**, **Redis**, **HTTP/1.1**, and **SSH**. Agents and developers run standard `psql`, `mysql`, `redis-cli`, `curl`, SDK drivers, and OpenSSH `ControlMaster` against local loopback listeners. MCP is scoped strictly to catalog discovery (`applications.list`, `applications.describe`) and local tunnel lifecycle (`veilway_tunnel_open`, `veilway_tunnel_list`, `veilway_tunnel_close`).
-- **Secretless Credentials & Ephemeral Vault SSH CA** — Store AES-256-GCM encrypted Inline Application Credentials or reusable workspace Credentials sealed under `VEILWAY_MASTER_KEY` (with zero-downtime `VEILWAY_MASTER_KEY_OLD` rotation), or connect **HashiCorp Vault / OpenBao** Secret Backends for live `secret://` field resolution and zero-private-key 5-minute SSH user certificates (`ssh_ca`). HTTP responses that reflect injected secrets are automatically blocked before reaching the client.
-- **Granular Channel & Route Guardrails** — Default-off SSH `allow_sftp`, fail-closed rejection of unknown SSH subsystems, independent local/remote/Unix-socket/agent/X11 forwarding switches, pinned SSH host keys, multi-hop SSH jump-host route snapshots, and HTTP method/path/header allowlists. For multi-step privileged maintenance on accounts requiring a password, `veilway tty` coordinates a visible local terminal PTY handoff so a human enters `sudo` once out-of-band without exposing the password to the agent.
-- **Real-Time Live Activity Feed & Privacy-First Encrypted Recording** — Stream `ok`, `blocked`, and `error` protocol operations over Server-Sent Events (SSE); inspect structured SQL, Redis, HTTP, and SSH timelines encrypted under domain-separated AES-256-GCM `.vwrec` envelopes; and replay interactive SSH sessions in the browser or export asciicast v2 `.cast` files. Terminal recordings capture **downlink output only** and **never** capture client keystrokes.
-- **Account-Bound Pairing, Personal Scope & Shared Spaces** — Pair each workstation once via browser device approval (`/device`) backed by a non-exportable local P-256 keypair. Work immediately in your Personal Scope and share Applications into team Shared Spaces without duplicating secrets; revoking a share, member, or device cuts off active tunnels within one second. Built-in `local` accounts support TOTP Two-Step Verification, recovery codes, and WebAuthn Passkeys alongside enterprise `oidc`.
-- **Zero External Database Dependencies** — Deploys as a single hardened non-root (`10001:10001`), read-only container (`cap_drop: [ALL]`, `no-new-privileges`) backed by embedded SQLite (WAL mode) and self-hosts its own SHA-256-verified `@veilway/agent` launcher and runtime package.
-
----
-
-## 30-Second Quickstart (Direct Docker Pull)
-
-Official multi-architecture images (`linux/amd64` and `linux/arm64`) are published publicly at `ghcr.io/theblindm/veilway:latest`—**no registry login and no `git clone` required**.
-
-### 1. Generate a master encryption key and start Veilway
-
-**Option A: One-command `docker run` (fastest evaluation)**
+**Option A · Fastest evaluation with `docker run`**
 
 ```sh
 export VEILWAY_MASTER_KEY="$(openssl rand -hex 32)"
@@ -70,7 +66,7 @@ docker run -d --name veilway \
   ghcr.io/theblindm/veilway:latest
 ```
 
-**Option B: Hardened `docker compose up -d` (recommended for persistent self-hosting with read-only rootfs and dropped Linux capabilities)**
+**Option B · Hardened self-hosting with `docker compose up -d` (recommended: read-only rootfs & dropped capabilities)**
 
 ```sh
 mkdir veilway && cd veilway
@@ -82,90 +78,49 @@ chmod 600 .env
 docker compose up -d
 ```
 
-> **Important:** Back up `VEILWAY_MASTER_KEY` in your password manager or secret store alongside snapshots of the `/data` volume (`veilway-data`). Veilway never writes `VEILWAY_MASTER_KEY` to `/data`; without it, encrypted credentials and `.vwrec` recordings cannot be decrypted.
+> **Backup Note:** Veilway never writes `VEILWAY_MASTER_KEY` to `/data`. Store `VEILWAY_MASTER_KEY` in your password manager separately from `veilway-data` volume snapshots; without it, encrypted credentials and `.vwrec` recordings cannot be decrypted.
 
-### 2. Initialize your administrator account and add an Application
+### 2. Connect Your First Agent in Three Steps
 
-1. Open **`http://127.0.0.1:8080`** in your browser and create the initial `local` administrator account.
-2. Go to **Applications → New application**, pick a protocol (`PostgreSQL`, `MySQL`, `Redis`, `HTTP API`, or `SSH`), enter the upstream target and inline credential (or bind a Vault Secret Backend under **Settings**), and click **Save and connect**.
-3. Go to **MCP** (`/agents`), copy the gateway-hosted MCP configuration JSON into your coding agent (requires **Node.js 22+** on the client workstation), and approve the browser pairing prompt on **`/device`**.
+1. Open **`http://127.0.0.1:8080`** in your browser and create the initial local administrator account.
+2. Go to **Applications → New application**, choose `PostgreSQL`, `MySQL`, `Redis`, `HTTP API`, or `SSH`, enter the upstream address and credential, and click **Save and connect**.
+3. Open **MCP** (`/agents`), copy the gateway-generated MCP JSON into your coding agent, and approve the browser pairing prompt on **`/device`**.
 
-### 3. Open native tunnels from the CLI or MCP
-
-Once paired, your agent can open tunnels automatically via `veilway_tunnel_open`, or you can drive the same identity from your terminal:
+Once paired, your agent opens local tunnels on demand via `veilway_tunnel_open`, or you can drive the same workstation identity directly from your terminal:
 
 ```sh
-# Authenticate and pair this workstation via browser approval
-veilway login
-
-# Inspect local installation and registration metadata
-veilway status
-
-# Open an authenticated local loopback tunnel to an authorized Application
-veilway tunnel <application-id>
+veilway login                    # Pair this workstation via browser approval
+veilway status                   # Check device authorization status (no secrets printed)
+veilway tunnel <application-id>  # Open a native authenticated tunnel on 127.0.0.1
 ```
 
-The tunnel prints an ephemeral `client_config_path` (or `ssh_config_path`) protected by `0600` permissions so `psql`, `mysql`, `redis-cli`, `curl`, or `ssh` connects directly over `127.0.0.1` with zero upstream secrets on disk. See the [Veilway Agent Guide](tools/agent-dpop-client/README.md) for per-protocol CLI and SDK examples.
+The tunnel emits a temporary `0600`-protected client configuration path so `psql`, `mysql`, `redis-cli`, `curl`, or `ssh` connects over `127.0.0.1` with zero upstream secrets written to disk. See the **[Veilway Agent Guide](./tools/agent-dpop-client/README.md)** for per-protocol CLI and SDK examples.
+
+<p align="center">
+  <img src="./assets/readme/en/section-capabilities.svg" width="100%" alt="03 Secretless Guardrails: Unmodified Native Tools, Zero Leaked Keys">
+</p>
+
+- **Five Native Protocols, Not Fragile Command Wrappers** — Native protocol proxying for **PostgreSQL**, **MySQL**, **Redis**, **HTTP/1.1**, and **SSH**; MCP is strictly scoped to catalog discovery and local tunnel lifecycle rather than wrapping your client toolchain.
+- **Encrypted Credentials & 5-Minute Ephemeral Vault SSH CA** — Seal inline or reusable credentials under AES-256-GCM, or connect **HashiCorp Vault / OpenBao** for live `secret://` field resolution and zero-private-key 5-minute SSH user certificates (`ssh_ca`); HTTP responses that echo injected secrets are blocked automatically.
+- **Channel Guardrails & Human-Visible Terminal `sudo` Handoff** — Fail-closed rejection of unknown SSH subsystems, default-off SFTP, pinned SSH host keys, multi-hop SSH jump-host route snapshots, and HTTP method/path/header allowlists. When remote maintenance requires a `sudo` password, `veilway tty` opens a visible local terminal so a human enters `sudo` once out-of-band without exposing the password to the agent.
+- **Personal Scope Out of the Box, 1-Second Shared Space Revocation** — Manage personal applications immediately after sign-in and share access into team Shared Spaces without duplicating secrets; revoking a share, member, or device cuts off active tunnels within **one second**.
+- **Strong Account Security & Domain-Separated Encrypted Audit** — Built-in accounts support TOTP Two-Step Verification, recovery codes, and WebAuthn Passkeys; protocol timelines and output-only terminal recordings stream into AES-256-GCM `.vwrec` envelopes.
+
+<p align="center">
+  <img src="./assets/readme/en/section-deploy.svg" width="100%" alt="04 Production and Architecture Docs: Single Hardened Container, LAN to OIDC">
+</p>
+
+Veilway ships as a single non-root (`10001:10001`), read-only container backed by embedded SQLite (WAL mode) and self-hosts its own SHA-256-verified `@veilway/agent` package—requiring zero external database services.
+
+- **Trusted HTTPS & Private LAN Deployment** — DPoP proofs bind `VEILWAY_PUBLIC_ORIGIN`, so cross-machine connections always terminate TLS at a reverse proxy forwarding HTTP and WebSocket upgrades (idle timeout `> 45s`). Private LANs without a public domain can issue certificates via Caddy `tls internal` and distribute the root CA via `NODE_EXTRA_CA_CERTS`; see **[Native Connection Operations & LAN HTTPS Guide](./docs/84-native-connection-operations.md)**.
+- **Enterprise OIDC & Zero-Downtime Key Rotation** — Set `VEILWAY_ADMIN_AUTH_MODE=oidc` to authenticate operators through your enterprise IdP; rotate master encryption keys online via `VEILWAY_MASTER_KEY_OLD` and manage external RSA signing keyrings via `VEILWAY_AGENT_KEYRING_PATH`.
+
+### Further Reading & Community
+
+- **Architecture & Security Specs** · [Domain Glossary `CONTEXT.md`](./CONTEXT.md) · [System Architecture](./docs/03-architecture-design.md) · [MCP Discovery & Tunnel Design](./docs/05-mcp-design.md) · [Native Connection Proxy Spec](./docs/82-connection-proxy-spec.md) · [Threat Model](./docs/25-threat-model.md) · [Architecture Decision Records `docs/adr/`](./docs/adr/)
+- **Operations & Client Guides** · [Private LAN HTTPS & Reverse Proxy Operations](./docs/84-native-connection-operations.md) · [Agent CLI & Five-Protocol Client Examples](./tools/agent-dpop-client/README.md) · [Personal Scope & Shared Spaces](./docs/77-personal-scope-and-shared-spaces.md) · [Account Security, TOTP & Passkeys](./docs/73-account-security-spec.md)
+- **Contributing, Source Builds & Security** · [Contributing & Building from Source `CONTRIBUTING.md`](./CONTRIBUTING.md) · [Security Policy & Vulnerability Reporting `SECURITY.md`](./SECURITY.md)
 
 ---
 
-## Production & Custom Deployment
-
-### HTTPS Reverse Proxy & Private LAN Deployment
-
-Cross-machine agent connections always require trusted HTTPS (including on private LANs) because DPoP proofs bind the exact `VEILWAY_PUBLIC_ORIGIN`. Set `VEILWAY_PUBLIC_ORIGIN=https://veilway.example.com` in `.env` and terminate TLS at a reverse proxy forwarding HTTP and WebSocket upgrades to `127.0.0.1:8080` with an idle timeout above 45 seconds.
-
-For internal networks without a public domain, Caddy can issue certificates from an internal CA for a fixed LAN IP or internal DNS name; distribute the root CA PEM to clients and set `NODE_EXTRA_CA_CERTS=/path/to/veilway-root.crt` in the agent environment. Full step-by-step Caddy configuration is documented in [Native Connection Operations](docs/84-native-connection-operations.md).
-
-### Enterprise OIDC & External Keyring
-
-- **Enterprise OIDC (`VEILWAY_ADMIN_AUTH_MODE=oidc`)** — Authenticate human operators through your identity provider by configuring `VEILWAY_PUBLIC_ORIGIN`, `VEILWAY_OIDC_ISSUER`, `VEILWAY_OIDC_CLIENT_ID`, `VEILWAY_OIDC_CLIENT_SECRET`, and `VEILWAY_OIDC_ADMIN_SUBJECTS_JSON` (JSON array of administrator `sub` claims).
-- **External Agent JWT Keyring (`VEILWAY_AGENT_KEYRING_PATH`)** — By default, the container entrypoint generates and persists an RSA signing keypair under `/data/agent-identity/keyring.json`. Production deployments can mount an external `0600`-protected RSA keyring JSON to manage signing key rotation explicitly.
-- **Zero-Downtime Master Key Rotation (`VEILWAY_MASTER_KEY_OLD`)** — Promote a new 32-byte key to `VEILWAY_MASTER_KEY` while listing previous keys (comma-separated) in `VEILWAY_MASTER_KEY_OLD`; existing credentials and recordings continue to decrypt seamlessly.
-
-### Building from Source
-
-```sh
-# Build a local container image
-docker build -t veilway:local .
-
-# Or build native frontend + Rust release binary directly (Node.js 24+, pnpm 11.22+, Rust 1.95.0)
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
-cargo build --release --locked -p veilway-server
-```
-
----
-
-## Documentation Index
-
-- **Domain & Architecture**
-  - [Domain Context & Glossary (`CONTEXT.md`)](CONTEXT.md)
-  - [System Architecture Design](docs/03-architecture-design.md)
-  - [MCP Discovery & Tunnel Surface Design](docs/05-mcp-design.md)
-  - [Native Connection Proxy Specification](docs/82-connection-proxy-spec.md)
-  - [Threat Model & Trust Boundaries](docs/25-threat-model.md)
-- **Operations, Identity & Governance**
-  - [Native Connection Operations & LAN HTTPS Guide](docs/84-native-connection-operations.md)
-  - [Veilway Agent CLI & Native Client Guide](tools/agent-dpop-client/README.md)
-  - [Personal Scope & Shared Spaces Specification](docs/77-personal-scope-and-shared-spaces.md)
-  - [Account Security, TOTP & Passkeys Specification](docs/73-account-security-spec.md)
-- **Key Architecture Decision Records (`docs/adr/`)**
-  - [ADR-0021: Account-Bound Agent Access](docs/adr/0021-account-bound-agent-access.md)
-  - [ADR-0022: Native Connection Sessions](docs/adr/0022-native-connection-sessions.md)
-  - [ADR-0023: SQLite Storage and Proxy Boundary](docs/adr/0023-sqlite-storage-and-proxy-boundary.md)
-  - [ADR-0024: SSH Route Snapshots](docs/adr/0024-ssh-route-snapshots.md)
-  - [ADR-0025: Keyring Rotation and Vault SSH CA](docs/adr/0025-keyring-rotation-and-vault-ssh-ca.md)
-  - [ADR-0026: Connection Session Audit and Recording](docs/adr/0026-connection-session-audit-and-recording.md)
-  - [ADR-0027: Inline Application Credentials](docs/adr/0027-inline-application-credentials.md)
-  - [ADR-0028: SSH SFTP Policy and Live Activity Feed](docs/adr/0028-ssh-sftp-policy-and-live-activity-feed.md)
-  - [ADR-0029: Open-Source v0.1.0 Native Gateway Boundary](docs/adr/0029-open-source-v0-1-native-gateway-boundary.md)
-- **Community & Security**
-  - [Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md)
-  - [Security Policy (`SECURITY.md`)](SECURITY.md)
-
----
-
-## License
-
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the **[Apache License, Version 2.0](./LICENSE)**.
