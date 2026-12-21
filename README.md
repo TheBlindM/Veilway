@@ -20,6 +20,13 @@
 
 ---
 
+## 工作原理
+
+![Veilway 零凭据原生协议访问与旁路审计架构](docs/assets/architecture-zh.png)
+*客户端仅持有非导出 P-256 设备身份与短期 DPoP 隧道证明；真实上游凭据与 Vault 动态 SSH 证书全程封存在网关内存，配合通道级护栏与只读旁路观察器实现零明文暴露访问。*
+
+---
+
 ## 产品速览
 
 ![Veilway 总览拓扑与实时活动流](docs/assets/overview-live-feed.png)
@@ -30,13 +37,6 @@
 
 ![连接会话活动时间线与仅下行终端录像回放](docs/assets/session-timeline-replay.png)
 *一等公民连接会话审计抽屉，同时支持脱敏协议活动时间线检索与浏览器端 SSH 交互终端回放（支持导出 asciicast v2 `.cast`），且严格仅录制下行输出、绝不采集客户端击键。*
-
----
-
-## 工作原理
-
-![Veilway 零凭据原生协议访问与旁路审计架构](docs/assets/architecture-zh.png)
-*客户端仅持有非导出 P-256 设备身份与短期 DPoP 隧道证明；真实上游凭据与 Vault 动态 SSH 证书全程封存在网关内存，配合通道级护栏与只读旁路观察器实现零明文暴露访问。*
 
 ---
 

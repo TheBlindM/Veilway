@@ -20,6 +20,13 @@ Coding agents such as Claude Code, Codex, Cursor, Windsurf, and custom MCP runti
 
 ---
 
+## How It Works
+
+![Veilway Secretless Native Access and Passive Audit Architecture](docs/assets/architecture-en.png)
+*Workstations hold only non-exportable P-256 device keys and short-lived DPoP tunnel proofs, while upstream credentials and ephemeral Vault SSH certificates stay sealed inside the gateway alongside channel guardrails and passive read-only WireObservers.*
+
+---
+
 ## Product Tour
 
 ![Veilway Overview and Live Activity Feed](docs/assets/overview-live-feed.png)
@@ -30,13 +37,6 @@ Coding agents such as Claude Code, Codex, Cursor, Windsurf, and custom MCP runti
 
 ![Connection Session Detail and Output-Only Terminal Replay](docs/assets/session-timeline-replay.png)
 *First-class connection session audit featuring decrypted protocol activity timelines alongside an output-only SSH terminal replay player (with `.cast` asciicast v2 export) that never records client keystrokes.*
-
----
-
-## How It Works
-
-![Veilway Secretless Native Access and Passive Audit Architecture](docs/assets/architecture-en.png)
-*Workstations hold only non-exportable P-256 device keys and short-lived DPoP tunnel proofs, while upstream credentials and ephemeral Vault SSH certificates stay sealed inside the gateway alongside channel guardrails and passive read-only WireObservers.*
 
 ---
 
