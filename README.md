@@ -1,8 +1,8 @@
-**English** | [简体中文](README.zh-CN.md)
+**简体中文** | [English](README.en.md)
 
 # Veilway
 
-**Secretless access gateway for AI agents.**
+**Secretless access gateway for AI agents — 面向 AI Agent 的零凭据原生协议访问网关。**
 
 > Agents get access. Secrets stay behind.
 
@@ -12,84 +12,50 @@
 
 ---
 
-## Why Veilway
+## 为什么需要 Veilway
 
-Coding agents such as Claude Code, Codex, Cursor, Windsurf, and custom MCP runtimes are dramatically more useful when they can query real databases, call internal HTTP services, and inspect servers over SSH. Handing raw `.env` database passwords, SSH private keys, or long-lived bearer tokens to an agent workspace, however, exposes those credentials to prompt injection, context exfiltration, and unscoped lateral movement.
+当 Claude Code、Codex、Cursor、Windsurf 或自研 MCP Agent 能够直接查询真实数据库、调用内部 HTTP 接口并通过 SSH 排查服务器时，研发与运维效率会迎来质变。然而，如果把 `.env` 数据库密码、SSH 私钥或高权限 API Token 直接交给 Agent 工作区，一旦遭遇提示词注入（Prompt Injection）、上下文外泄或越权调用，长期凭据就会彻底失控。
 
-**Veilway** sits between AI agents and your infrastructure. Agents discover authorized applications over MCP and open authenticated local loopback ports on the developer workstation, using unmodified native tools (`psql`, `mysql`, `redis-cli`, `curl`, `ssh`) and language SDKs. Upstream passwords, API tokens, private keys, and ephemeral Vault/OpenBao SSH certificates remain sealed inside the gateway—never entering model prompts, environment files, or local disk.
-
----
-
-## Product Tour
-
-![Veilway Overview and Live Activity Feed](docs/assets/overview-live-feed.png)
-*Real-time Gateway Flow Map and SSE Live Activity Feed tracking enrolled Agent devices across all five native protocols with instant `ok`, `blocked`, and `error` verdicts.*
-
-![SSH Application Secretless Policy and Channel Guardrails](docs/assets/application-secretless-policy.png)
-*Application configuration combining secretless credential bindings (inline encrypted secrets or dynamic 5-minute Vault SSH CA certificates) with default-closed SSH channel switches (`Allow SFTP file transfer`, forwarding controls, and raw byte output policy).*
-
-![Connection Session Detail and Output-Only Terminal Replay](docs/assets/session-timeline-replay.png)
-*First-class connection session audit featuring decrypted protocol activity timelines alongside an output-only SSH terminal replay player (with `.cast` asciicast v2 export) that never records client keystrokes.*
+**Veilway** 位于 AI Agent 与基础设施之间：Agent 通过 MCP 发现当前账号获准访问的应用，并在本机回环地址打开经密码学鉴权的本地隧道，直接使用未经修改的原生客户端（`psql`、`mysql`、`redis-cli`、`curl`、`ssh`）与各类语言驱动发起请求；而上游密码、API 令牌、SSH 私钥以及由 Vault / OpenBao 动态签发的短期 SSH 证书始终封存在网关内部，绝不进入模型上下文、环境变量或客户端磁盘。
 
 ---
 
-## How It Works
+## 产品速览
 
-```mermaid
-flowchart LR
-  subgraph WS["Agent Workstation"]
-    MCP["Coding Agent (MCP Client)"]
-    CLI["Native Clients (psql, mysql, redis-cli, curl, ssh)"]
-    ADAPTER["@veilway/agent Loopback Tunnel (P-256 Installation + RS256 JWT + ES256 DPoP)"]
-    MCP -->|"Discovery & tunnel lifecycle"| ADAPTER
-    CLI -->|"127.0.0.1 ephemeral port"| ADAPTER
-  end
+![Veilway 总览拓扑与实时活动流](docs/assets/overview-live-feed.png)
+*实时网关数据流拓扑（Gateway Flow Map）与 SSE 实时活动流（Live Activity Feed），统一观测已登记设备在五种原生协议上的连接健康度及 `ok`、`blocked`、`error` 三态判定结果。*
 
-  subgraph GW["Veilway Gateway (Single Container + /data Volume)"]
-    AUTH["DPoP Verification & Live Authorization"]
-    CRED["Credential Injection & Ephemeral Vault / OpenBao SSH CA"]
-    POLICY["Channel & HTTP Guardrails (allow_sftp, forwarding, method/path/secret-echo)"]
-    OBS["Read-Only WireObservers & Output-Only SSH Recorder"]
-    STORE["Embedded SQLite (WAL) + AES-256-GCM .vwrec + SSE LiveFeedHub"]
+![SSH 应用零凭据绑定与通道边界策略](docs/assets/application-secretless-policy.png)
+*应用配置支持零凭据绑定（应用内联凭据或动态 5 分钟 Vault SSH CA 证书）与默认关闭的细粒度 SSH 通道开关（`Allow SFTP file transfer`、端口/套接字/Agent/X11 转发与命令字节透传策略）。*
 
-    AUTH --> POLICY --> CRED --> OBS
-    OBS -.->|"Non-blocking stream"| STORE
-  end
-
-  subgraph UP["Upstream Infrastructure (Direct / SSH Jump Chain / HTTP & SOCKS Proxy)"]
-    PG["PostgreSQL"]
-    MY["MySQL"]
-    RD["Redis"]
-    HTTP["HTTP / Internal APIs"]
-    SSH["SSH Servers"]
-  end
-
-  ADAPTER <-->|"HTTPS / WSS"| AUTH
-  CRED <--> PG
-  CRED <--> MY
-  CRED <--> RD
-  CRED <--> HTTP
-  CRED <--> SSH
-```
+![连接会话活动时间线与仅下行终端录像回放](docs/assets/session-timeline-replay.png)
+*一等公民连接会话审计抽屉，同时支持脱敏协议活动时间线检索与浏览器端 SSH 交互终端回放（支持导出 asciicast v2 `.cast`），且严格仅录制下行输出、绝不采集客户端击键。*
 
 ---
 
-## Key Capabilities
+## 工作原理
 
-- **Native Protocol Tunnels, Not Wrapper Tools** — First-class native protocol connections for **PostgreSQL**, **MySQL**, **Redis**, **HTTP/1.1**, and **SSH**. Agents and developers run standard `psql`, `mysql`, `redis-cli`, `curl`, SDK drivers, and OpenSSH `ControlMaster` against local loopback listeners. MCP is scoped strictly to catalog discovery (`applications.list`, `applications.describe`) and local tunnel lifecycle (`veilway_tunnel_open`, `veilway_tunnel_list`, `veilway_tunnel_close`).
-- **Secretless Credentials & Ephemeral Vault SSH CA** — Store AES-256-GCM encrypted Inline Application Credentials or reusable workspace Credentials sealed under `VEILWAY_MASTER_KEY` (with zero-downtime `VEILWAY_MASTER_KEY_OLD` rotation), or connect **HashiCorp Vault / OpenBao** Secret Backends for live `secret://` field resolution and zero-private-key 5-minute SSH user certificates (`ssh_ca`). HTTP responses that reflect injected secrets are automatically blocked before reaching the client.
-- **Granular Channel & Route Guardrails** — Default-off SSH `allow_sftp`, fail-closed rejection of unknown SSH subsystems, independent local/remote/Unix-socket/agent/X11 forwarding switches, pinned SSH host keys, multi-hop SSH jump-host route snapshots, and HTTP method/path/header allowlists. For multi-step privileged maintenance on accounts requiring a password, `veilway tty` coordinates a visible local terminal PTY handoff so a human enters `sudo` once out-of-band without exposing the password to the agent.
-- **Real-Time Live Activity Feed & Privacy-First Encrypted Recording** — Stream `ok`, `blocked`, and `error` protocol operations over Server-Sent Events (SSE); inspect structured SQL, Redis, HTTP, and SSH timelines encrypted under domain-separated AES-256-GCM `.vwrec` envelopes; and replay interactive SSH sessions in the browser or export asciicast v2 `.cast` files. Terminal recordings capture **downlink output only** and **never** capture client keystrokes.
-- **Account-Bound Pairing, Personal Scope & Shared Spaces** — Pair each workstation once via browser device approval (`/device`) backed by a non-exportable local P-256 keypair. Work immediately in your Personal Scope and share Applications into team Shared Spaces without duplicating secrets; revoking a share, member, or device cuts off active tunnels within one second. Built-in `local` accounts support TOTP Two-Step Verification, recovery codes, and WebAuthn Passkeys alongside enterprise `oidc`.
-- **Zero External Database Dependencies** — Deploys as a single hardened non-root (`10001:10001`), read-only container (`cap_drop: [ALL]`, `no-new-privileges`) backed by embedded SQLite (WAL mode) and self-hosts its own SHA-256-verified `@veilway/agent` launcher and runtime package.
+![Veilway 零凭据原生协议访问与旁路审计架构](docs/assets/architecture-zh.png)
+*客户端仅持有非导出 P-256 设备身份与短期 DPoP 隧道证明；真实上游凭据与 Vault 动态 SSH 证书全程封存在网关内存，配合通道级护栏与只读旁路观察器实现零明文暴露访问。*
 
 ---
 
-## 30-Second Quickstart (Docker Compose)
+## 核心能力
 
-### 1. Generate a master encryption key and start Veilway
+- **原生协议隧道，而非命令包装器** — 原生支持 **PostgreSQL**、**MySQL**、**Redis**、**HTTP/1.1** 与 **SSH** 五大协议。Agent 与开发者可直接使用标准 `psql`、`mysql`、`redis-cli`、`curl`、官方数据库 SDK 及 OpenSSH `ControlMaster` 连接本机回环端口；MCP 表面严格收敛于应用目录发现（`applications.list`、`applications.describe`）与本地隧道生命周期管理（`veilway_tunnel_open`、`veilway_tunnel_list`、`veilway_tunnel_close`）。
+- **零凭据托管与动态 Vault SSH CA** — 支持通过 `VEILWAY_MASTER_KEY`（配合 `VEILWAY_MASTER_KEY_OLD` 实现零停机主密钥轮换）以 AES-256-GCM 加密保存**应用内联凭据**与可复用**凭证**，或接入平台管理员登记的 **HashiCorp Vault / OpenBao** **密钥后端**，按需实时解析 `secret://` 字段引用并在内存生成一次性密钥对签发 5 分钟短期 **动态 SSH 证书凭证**（`ssh_ca`，零长期私钥落盘）。HTTP 响应若意外回显已注入秘密，网关会在返回前自动拦截。
+- **细粒度通道、路由与提权护栏** — SSH 默认关闭 `allow_sftp` 文件传输并对未知子系统采取默认拒绝（fail-closed），提供独立的本地端口、远程端口、Unix 套接字、`ssh-agent`、X11 转发与命令输出字节透传开关；支持固定 SSH 主机指纹、多跳 SSH 跳板路由快照与 HTTP 方法/路径/请求头白名单。面对非免密 `sudo` 多步特权运维，客户端 `veilway tty` 会拉起本机可见终端窗口由人类输入一次 `sudo` 密码并在同一持久远端 PTY 中复用票据，密码全程不经过模型上下文与审计日志。
+- **实时活动流与隐私优先的加密录制** — 控制台通过 SSE 实时推送 `ok`、`blocked`、`error` 协议操作流；连接会话内部操作明细（SQL、预编译语句、脱敏 Redis 命令、脱敏 HTTP 请求、SSH 通道事件）与交互终端录像均使用领域隔离的 AES-256-GCM 子密钥流式写入 `.vwrec` 文件。SSH **终端录制**严格仅采集经凭据遮蔽后的下行输出与窗口尺寸变化，**绝不录制客户端上行原始击键**，支持网页倍速回放与 asciicast v2 `.cast` 导出。
+- **账号绑定配对、个人作用域与共享空间** — 每台工作站基于本机 P-256 密钥对通过浏览器 `/device` 页面完成一次设备登记批准即可长期复用；用户登录后默认在**个人作用域**直接配置个人应用，按需通过**资源共享**将应用共享至一个或多个团队**共享空间**（不复制上游秘密），撤回共享、移除成员或撤销设备会在 1 秒内切断活跃隧道。内建 `local` 账户完整支持 TOTP **两步验证**、恢复代码与 WebAuthn **通行密钥**（Passkey），企业环境可选 `oidc` 模式。
+- **零外部数据库依赖的单容器交付** — 以单一非 root（`10001:10001`）、只读根文件系统（`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`）加固容器交付，内置官方嵌入式 SQLite（WAL 模式）控制面存储，并由网关按 SHA-256 摘要自托管下发 `@veilway/agent` 接入端运行包。
 
-Clone the repository (or download [`compose.yaml`](compose.yaml)) and generate a 32-byte hex `VEILWAY_MASTER_KEY`:
+---
+
+## 30 秒快速体验（Docker Compose）
+
+### 1. 生成主加密密钥并启动网关
+
+克隆仓库（或下载 [`compose.yaml`](compose.yaml)），生成 32 字节十六进制 `VEILWAY_MASTER_KEY` 并启动服务：
 
 ```sh
 git clone https://github.com/TheBlindM/Veilway.git
@@ -101,54 +67,54 @@ chmod 600 .env
 docker compose up -d
 ```
 
-> **Important:** Back up `VEILWAY_MASTER_KEY` in your password manager or secret store alongside snapshots of the `/data` volume (`veilway-data`). Veilway never writes `VEILWAY_MASTER_KEY` to `/data`; without it, encrypted credentials and `.vwrec` recordings cannot be decrypted.
+> **重要提示：** 请务必将 `.env` 中的 `VEILWAY_MASTER_KEY` 与 `/data` 持久卷（`veilway-data`）备份分开妥善保管。Veilway 绝不会把 `VEILWAY_MASTER_KEY` 写入 `/data` 磁盘卷；一旦丢失主密钥，已加密保存的凭据与 `.vwrec` 会话录像将无法解密。
 
-### 2. Initialize your administrator account and add an Application
+### 2. 初始化管理员账号并创建应用
 
-1. Open **`http://127.0.0.1:8080`** in your browser and create the initial `local` administrator account.
-2. Go to **Applications → New application**, pick a protocol (`PostgreSQL`, `MySQL`, `Redis`, `HTTP API`, or `SSH`), enter the upstream target and inline credential (or bind a Vault Secret Backend under **Settings**), and click **Save and connect**.
-3. Go to **MCP** (`/agents`), copy the gateway-hosted MCP configuration JSON into your coding agent (requires **Node.js 22+** on the client workstation), and approve the browser pairing prompt on **`/device`**.
+1. 在浏览器打开 **`http://127.0.0.1:8080`**，创建首个 `local` 管理员账号。
+2. 进入 **Applications → New application**，选择协议类型（`PostgreSQL`、`MySQL`、`Redis`、`HTTP API` 或 `SSH`），填写上游地址与内联凭据（也可先在 **Settings** 登记 Vault / OpenBao 密钥后端），点击 **Save and connect** 完成连接校验。
+3. 打开 **MCP**（`/agents`）页面，复制网关导出的 MCP 配置 JSON 到你的 Coding Agent（客户端机器需安装 **Node.js 22+**），并在浏览器 **`/device`** 页面批准设备配对请求。
 
-### 3. Open native tunnels from the CLI or MCP
+### 3. 通过 CLI 或 MCP 打开原生隧道
 
-Once paired, your agent can open tunnels automatically via `veilway_tunnel_open`, or you can drive the same identity from your terminal:
+完成配对后，Agent 可通过 `veilway_tunnel_open` 自动按需建立本地隧道，你也可以在终端复用同一设备身份手动连接：
 
 ```sh
-# Authenticate and pair this workstation via browser approval
+# 拉起浏览器配对并等待当前账号批准
 veilway login
 
-# Inspect local installation and registration metadata
+# 查看本机已登记的设备身份元数据
 veilway status
 
-# Open an authenticated local loopback tunnel to an authorized Application
+# 为获准访问的应用打开本地回环认证隧道
 veilway tunnel <application-id>
 ```
 
-The tunnel prints an ephemeral `client_config_path` (or `ssh_config_path`) protected by `0600` permissions so `psql`, `mysql`, `redis-cli`, `curl`, or `ssh` connects directly over `127.0.0.1` with zero upstream secrets on disk. See the [Veilway Agent Guide](tools/agent-dpop-client/README.md) for per-protocol CLI and SDK examples.
+隧道启动后会输出权限为 `0600` 的临时客户端配置文件路径（`client_config_path` 或 `ssh_config_path`），直接供 `psql`、`mysql`、`redis-cli`、`curl` 或 `ssh` 访问 `127.0.0.1` 临时端口，本机不落盘任何上游真实凭据。各协议详细命令与驱动示例见 [Veilway Agent 接入端指南](tools/agent-dpop-client/README.md)。
 
 ---
 
-## Production & Custom Deployment
+## 生产环境与自定义部署
 
-### HTTPS Reverse Proxy & Private LAN Deployment
+### 可信 HTTPS 反向代理与无公网域名内网部署
 
-Cross-machine agent connections always require trusted HTTPS (including on private LANs) because DPoP proofs bind the exact `VEILWAY_PUBLIC_ORIGIN`. Set `VEILWAY_PUBLIC_ORIGIN=https://veilway.example.com` in `.env` and terminate TLS at a reverse proxy forwarding HTTP and WebSocket upgrades to `127.0.0.1:8080` with an idle timeout above 45 seconds.
+由于 DPoP 证明严格绑定 `VEILWAY_PUBLIC_ORIGIN`，所有跨机器 Agent 接入（含企业内网/局域网）均须通过受客户端信任的 HTTPS 访问。生产部署时在 `.env` 中设置 `VEILWAY_PUBLIC_ORIGIN=https://veilway.example.com`，由反向代理将 HTTPS 与 WebSocket Upgrade 流量转发至网关回环端口 `127.0.0.1:8080`（空闲超时建议大于 45 秒）。
 
-For internal networks without a public domain, Caddy can issue certificates from an internal CA for a fixed LAN IP or internal DNS name; distribute the root CA PEM to clients and set `NODE_EXTRA_CA_CERTS=/path/to/veilway-root.crt` in the agent environment. Full step-by-step Caddy configuration is documented in [Native Connection Operations](docs/84-native-connection-operations.md).
+在没有公网域名的内网环境中，可使用 Caddy 内置私有 CA（`tls internal`）为固定内网 IP 或内网 DNS 名称签发证书：将 Caddy 根证书导入客户端浏览器信任库，并在 Agent / MCP 启动环境中配置 `NODE_EXTRA_CA_CERTS=/path/to/veilway-root.crt`。完整 Caddyfile 与验证步骤见 [原生连接代理运行说明](docs/84-native-connection-operations.md)。
 
-### Enterprise OIDC & External Keyring
+### 企业 OIDC 与外部签名密钥环
 
-- **Enterprise OIDC (`VEILWAY_ADMIN_AUTH_MODE=oidc`)** — Authenticate human operators through your identity provider by configuring `VEILWAY_PUBLIC_ORIGIN`, `VEILWAY_OIDC_ISSUER`, `VEILWAY_OIDC_CLIENT_ID`, `VEILWAY_OIDC_CLIENT_SECRET`, and `VEILWAY_OIDC_ADMIN_SUBJECTS_JSON` (JSON array of administrator `sub` claims).
-- **External Agent JWT Keyring (`VEILWAY_AGENT_KEYRING_PATH`)** — By default, the container entrypoint generates and persists an RSA signing keypair under `/data/agent-identity/keyring.json`. Production deployments can mount an external `0600`-protected RSA keyring JSON to manage signing key rotation explicitly.
-- **Zero-Downtime Master Key Rotation (`VEILWAY_MASTER_KEY_OLD`)** — Promote a new 32-byte key to `VEILWAY_MASTER_KEY` while listing previous keys (comma-separated) in `VEILWAY_MASTER_KEY_OLD`; existing credentials and recordings continue to decrypt seamlessly.
+- **企业 OIDC 认证（`VEILWAY_ADMIN_AUTH_MODE=oidc`）** — 配置 `VEILWAY_PUBLIC_ORIGIN`、`VEILWAY_OIDC_ISSUER`、`VEILWAY_OIDC_CLIENT_ID`、`VEILWAY_OIDC_CLIENT_SECRET` 以及 `VEILWAY_OIDC_ADMIN_SUBJECTS_JSON`（平台管理员 `sub` 列表 JSON 数组），即可对接企业身份提供商。
+- **外部 Agent JWT 签名密钥环（`VEILWAY_AGENT_KEYRING_PATH`）** — 容器入口脚本默认在 `/data/agent-identity/keyring.json` 自动初始化并持久化 RSA 签名密钥对；生产环境可挂载权限为 `0600` 的外部密钥环 JSON 以自主管理多公钥平滑轮换。
+- **主密钥零停机轮换（`VEILWAY_MASTER_KEY_OLD`）** — 将新生成的 32 字节主密钥设为 `VEILWAY_MASTER_KEY`，并将旧密钥（支持逗号分隔多个历史密钥）填入 `VEILWAY_MASTER_KEY_OLD`，历史凭据与加密录像即可平滑解密过渡。
 
-### Building from Source
+### 从源码构建
 
 ```sh
-# Build a local container image
+# 构建本地容器镜像
 docker build -t veilway:local .
 
-# Or build native frontend + Rust release binary directly (Node.js 24+, pnpm 11.22+, Rust 1.95.0)
+# 或直接在本机编译前端静态产物与 Rust 发行版二进制（需 Node.js 24+、pnpm 11.22+、Rust 1.95.0）
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 cargo build --release --locked -p veilway-server
@@ -156,35 +122,35 @@ cargo build --release --locked -p veilway-server
 
 ---
 
-## Documentation Index
+## 文档导航
 
-- **Domain & Architecture**
-  - [Domain Context & Glossary (`CONTEXT.md`)](CONTEXT.md)
-  - [System Architecture Design](docs/03-architecture-design.md)
-  - [MCP Discovery & Tunnel Surface Design](docs/05-mcp-design.md)
-  - [Native Connection Proxy Specification](docs/82-connection-proxy-spec.md)
-  - [Threat Model & Trust Boundaries](docs/25-threat-model.md)
-- **Operations, Identity & Governance**
-  - [Native Connection Operations & LAN HTTPS Guide](docs/84-native-connection-operations.md)
-  - [Veilway Agent CLI & Native Client Guide](tools/agent-dpop-client/README.md)
-  - [Personal Scope & Shared Spaces Specification](docs/77-personal-scope-and-shared-spaces.md)
-  - [Account Security, TOTP & Passkeys Specification](docs/73-account-security-spec.md)
-- **Key Architecture Decision Records (`docs/adr/`)**
-  - [ADR-0021: Account-Bound Agent Access](docs/adr/0021-account-bound-agent-access.md)
-  - [ADR-0022: Native Connection Sessions](docs/adr/0022-native-connection-sessions.md)
-  - [ADR-0023: SQLite Storage and Proxy Boundary](docs/adr/0023-sqlite-storage-and-proxy-boundary.md)
-  - [ADR-0024: SSH Route Snapshots](docs/adr/0024-ssh-route-snapshots.md)
-  - [ADR-0025: Keyring Rotation and Vault SSH CA](docs/adr/0025-keyring-rotation-and-vault-ssh-ca.md)
-  - [ADR-0026: Connection Session Audit and Recording](docs/adr/0026-connection-session-audit-and-recording.md)
-  - [ADR-0027: Inline Application Credentials](docs/adr/0027-inline-application-credentials.md)
-  - [ADR-0028: SSH SFTP Policy and Live Activity Feed](docs/adr/0028-ssh-sftp-policy-and-live-activity-feed.md)
-  - [ADR-0029: Open-Source v0.1.0 Native Gateway Boundary](docs/adr/0029-open-source-v0-1-native-gateway-boundary.md)
-- **Community & Security**
-  - [Contributing Guide (`CONTRIBUTING.md`)](CONTRIBUTING.md)
-  - [Security Policy (`SECURITY.md`)](SECURITY.md)
+- **领域模型与架构设计**
+  - [领域通用语言词汇表（`CONTEXT.md`）](CONTEXT.md)
+  - [系统架构设计](docs/03-architecture-design.md)
+  - [MCP 目录发现与本地隧道契约设计](docs/05-mcp-design.md)
+  - [原生连接代理技术规范](docs/82-connection-proxy-spec.md)
+  - [威胁模型与信任边界](docs/25-threat-model.md)
+- **运维、身份与空间治理**
+  - [原生连接代理运行说明与内网 HTTPS 部署](docs/84-native-connection-operations.md)
+  - [Veilway Agent CLI 与各协议客户端指南](tools/agent-dpop-client/README.md)
+  - [个人作用域与共享空间规范](docs/77-personal-scope-and-shared-spaces.md)
+  - [本地账户安全、两步验证与通行密钥规范](docs/73-account-security-spec.md)
+- **核心架构决策记录（`docs/adr/`）**
+  - [ADR-0021：账号绑定的 Agent 访问模型](docs/adr/0021-account-bound-agent-access.md)
+  - [ADR-0022：一等有状态原生连接会话](docs/adr/0022-native-connection-sessions.md)
+  - [ADR-0023：嵌入式 SQLite 存储与代理边界](docs/adr/0023-sqlite-storage-and-proxy-boundary.md)
+  - [ADR-0024：SSH 连接路由快照](docs/adr/0024-ssh-route-snapshots.md)
+  - [ADR-0025：主密钥轮换与 Vault 动态 SSH CA](docs/adr/0025-keyring-rotation-and-vault-ssh-ca.md)
+  - [ADR-0026：连接会话协议审计与加密终端录制](docs/adr/0026-connection-session-audit-and-recording.md)
+  - [ADR-0027：应用内联凭据与原地提升](docs/adr/0027-inline-application-credentials.md)
+  - [ADR-0028：SSH SFTP 通道策略与实时活动流](docs/adr/0028-ssh-sftp-policy-and-live-activity-feed.md)
+  - [ADR-0029：开源 v0.1.0 产品边界收束](docs/adr/0029-open-source-v0-1-native-gateway-boundary.md)
+- **社区贡献与安全披露**
+  - [贡献者指南（`CONTRIBUTING.md`）](CONTRIBUTING.md)
+  - [安全策略与漏洞报告（`SECURITY.md`）](SECURITY.md)
 
 ---
 
-## License
+## 开源许可
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+本项目基于 [Apache License 2.0](LICENSE) 许可证开源发布。
