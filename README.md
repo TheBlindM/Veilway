@@ -125,6 +125,7 @@ Veilway 以单一非 root（`10001:10001`）、只读根文件系统容器交付
 - **架构与安全规范** · [领域词汇表 `CONTEXT.md`](./CONTEXT.md) · [系统架构设计](./docs/03-architecture-design.md) · [MCP 发现与隧道设计](./docs/05-mcp-design.md) · [原生连接代理规范](./docs/82-connection-proxy-spec.md) · [威胁模型](./docs/25-threat-model.md) · [架构决策记录 `docs/adr/`](./docs/adr/)
 - **运维与使用指南** · [内网 HTTPS 与反向代理部署](./docs/84-native-connection-operations.md) · [Agent CLI 与五协议客户端示例](./tools/agent-dpop-client/README.md) · [个人作用域与共享空间](./docs/77-personal-scope-and-shared-spaces.md) · [账户两步验证与通行密钥](./docs/73-account-security-spec.md)
 - **贡献、源码构建与安全披露** · [贡献与源码构建指南 `CONTRIBUTING.md`](./CONTRIBUTING.md) · [安全策略与漏洞报告 `SECURITY.md`](./SECURITY.md)
+- **社区与致谢** · 感谢 [LINUX DO](https://linux.do) 开源与技术社区的支持与交流
 
 ---
 

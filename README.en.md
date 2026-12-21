@@ -125,6 +125,7 @@ Veilway ships as a single non-root (`10001:10001`), read-only container backed b
 - **Architecture & Security Specs** · [Domain Glossary `CONTEXT.md`](./CONTEXT.md) · [System Architecture](./docs/03-architecture-design.md) · [MCP Discovery & Tunnel Design](./docs/05-mcp-design.md) · [Native Connection Proxy Spec](./docs/82-connection-proxy-spec.md) · [Threat Model](./docs/25-threat-model.md) · [Architecture Decision Records `docs/adr/`](./docs/adr/)
 - **Operations & Client Guides** · [Private LAN HTTPS & Reverse Proxy Operations](./docs/84-native-connection-operations.md) · [Agent CLI & Five-Protocol Client Examples](./tools/agent-dpop-client/README.md) · [Personal Scope & Shared Spaces](./docs/77-personal-scope-and-shared-spaces.md) · [Account Security, TOTP & Passkeys](./docs/73-account-security-spec.md)
 - **Contributing, Source Builds & Security** · [Contributing & Building from Source `CONTRIBUTING.md`](./CONTRIBUTING.md) · [Security Policy & Vulnerability Reporting `SECURITY.md`](./SECURITY.md)
+- **Community & Acknowledgements** · Thanks to the [LINUX DO](https://linux.do) open-source developer community
 
 ---
 
