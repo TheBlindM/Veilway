@@ -195,10 +195,10 @@ test(
         "-NonInteractive",
         "-Command",
         `
-    $ErrorActionPreference='Stop';$acl=Get-Acl -LiteralPath $env:VEILWAY_TEST_ACL_PATH;
+    $ErrorActionPreference='Stop';$acl=[System.IO.File]::GetAccessControl($env:VEILWAY_TEST_ACL_PATH);
     $sid=New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0');
     $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'Read','Allow');
-    $acl.AddAccessRule($rule);Set-Acl -LiteralPath $env:VEILWAY_TEST_ACL_PATH -AclObject $acl;
+    $acl.AddAccessRule($rule);[System.IO.File]::SetAccessControl($env:VEILWAY_TEST_ACL_PATH,$acl);
   `,
       ],
       {

@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { createServer as httpServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -149,9 +149,13 @@ test('a native connection appears in the built console with metadata only', asyn
     expect(approved.ok()).toBe(true)
     expect((await pairing.done)[0]).toBe(0)
     const tunnel = runAgent(['tunnel', id], agentEnv)
-    const address = /127\.0\.0\.1:(\d+)/
-    await expect.poll(() => tunnel.output()).toMatch(address)
-    const response = await fetch(`http://127.0.0.1:${tunnel.output().match(address)![1]}/`, {
+    const addressPattern = /127\.0\.0\.1:(\d+) \(client config: ([^)]+)\)/
+    await expect.poll(() => tunnel.output()).toMatch(addressPattern)
+    const [, tunnelPort, clientConfigPath] = tunnel.output().match(addressPattern)!
+    const clientConfig = await readFile(clientConfigPath, 'utf8')
+    const authHeader = clientConfig.match(/Authorization:\s*([^\r\n"]+)/)?.[1] ?? ''
+    const response = await fetch(`http://127.0.0.1:${tunnelPort}/`, {
+      headers: authHeader ? { Authorization: authHeader } : {},
       signal: AbortSignal.timeout(5000),
     })
     expect(await response.text()).toBe('fixture response body')
@@ -160,10 +164,10 @@ test('a native connection appears in the built console with metadata only', asyn
 
     await page.goto(`${origin}/activity`)
     await expect(page.getByRole('heading', { name: 'Native connection sessions' })).toBeVisible()
-    const summary = page.locator('summary').filter({ hasText: 'Native HTTP fixture' }).first()
-    await expect(summary).toContainText('Personal')
-    await expect(summary).toContainText('Logging fixture')
-    await summary.click()
+    const row = page.locator('button').filter({ hasText: 'Native HTTP fixture' }).first()
+    await expect(row).toContainText('HTTP')
+    await expect(row).toContainText('Logging fixture')
+    await row.click()
     await expect(page.getByText('Bytes received', { exact: true })).toBeVisible()
     await expect(page.getByText('fixture response body', { exact: true })).toHaveCount(0)
   } finally {

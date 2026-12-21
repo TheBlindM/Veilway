@@ -59,7 +59,9 @@ async function createPtySshHarness(t, { password = "CanarySudoPassword!42", mode
   await writeFile(
     fakeSudo,
     `#!/usr/bin/env python3
-import hashlib, os, subprocess, sys, termios
+import signal, sys
+signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+import hashlib, os, subprocess, termios
 
 state_dir = ${JSON.stringify(stateDir)}
 expected_pw = ${JSON.stringify(password)}
@@ -890,6 +892,7 @@ test(
     viewer.type("\x03");
     const slowRes = await slowRun;
     assert.notEqual(slowRes.exitCode, 0);
+    await delay(120);
 
     // Next sudo command immediately succeeds on the same unlocked PTY!
     let nextOut = "";
@@ -940,7 +943,16 @@ test(
       ttyConfigPath: cfgPath,
     });
     assert.equal(ok, true);
-    const logged = (await readFile(logPath, "utf8")).trim();
+    let logged = "";
+    for (let i = 0; i < 40; i++) {
+      try {
+        logged = (await readFile(logPath, "utf8")).trim();
+        if (logged) break;
+      } catch {
+        // Detached Linux launcher script may still be flushing launched.log.
+      }
+      await delay(50);
+    }
     const wrapperName = process.platform === "darwin" ? "attach.command" : "attach.sh";
     const wrapperPath = join(root, wrapperName);
     assert.ok(logged.includes(wrapperPath));

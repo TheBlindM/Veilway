@@ -44,19 +44,21 @@ export async function windowsAcl(path, create, isDirectory = true) {
   const script = create
     ? `
     $ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User;
-    $acl=Get-Acl -LiteralPath $env:VEILWAY_SECURE_PATH; $acl.SetAccessRuleProtection($true,$false);
-    foreach($rule in @($acl.Access)){[void]$acl.RemoveAccessRuleAll($rule)};
+    $acl=if($env:VEILWAY_SECURE_DIRECTORY -eq '1'){[System.IO.Directory]::GetAccessControl($env:VEILWAY_SECURE_PATH)}else{[System.IO.File]::GetAccessControl($env:VEILWAY_SECURE_PATH)};
+    $acl.SetAccessRuleProtection($true,$false);
+    foreach($rule in @($acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))){[void]$acl.RemoveAccessRuleAll($rule)};
     $inheritance=if($env:VEILWAY_SECURE_DIRECTORY -eq '1'){'ContainerInherit, ObjectInherit'}else{'None'};
     $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl',$inheritance,'None','Allow');
-    $acl.AddAccessRule($rule);$acl.SetOwner($sid);Set-Acl -LiteralPath $env:VEILWAY_SECURE_PATH -AclObject $acl;
+    $acl.AddAccessRule($rule);$acl.SetOwner($sid);
+    if($env:VEILWAY_SECURE_DIRECTORY -eq '1'){[System.IO.Directory]::SetAccessControl($env:VEILWAY_SECURE_PATH,$acl)}else{[System.IO.File]::SetAccessControl($env:VEILWAY_SECURE_PATH,$acl)};
   `
     : `
     $ErrorActionPreference='Stop';$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
-    $item=Get-Item -LiteralPath $env:VEILWAY_SECURE_PATH -Force;
-    if(($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Unsafe identity path'};
-    $acl=Get-Acl -LiteralPath $env:VEILWAY_SECURE_PATH;
+    $attrs=[System.IO.File]::GetAttributes($env:VEILWAY_SECURE_PATH);
+    if(($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Unsafe identity path'};
+    $acl=if($env:VEILWAY_SECURE_DIRECTORY -eq '1'){[System.IO.Directory]::GetAccessControl($env:VEILWAY_SECURE_PATH)}else{[System.IO.File]::GetAccessControl($env:VEILWAY_SECURE_PATH)};
     if($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid -or -not $acl.AreAccessRulesProtected){throw 'Unsafe identity directory'};
-    foreach($rule in $acl.Access){if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $sid){throw 'Unsafe identity directory'}};
+    foreach($rule in $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])){if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -ne $sid){throw 'Unsafe identity directory'}};
   `;
   await execute(
     "powershell.exe",
