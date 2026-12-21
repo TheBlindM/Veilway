@@ -51,15 +51,30 @@
 
 ---
 
-## 30 秒快速体验（Docker Compose）
+## 30 秒快速体验（Docker 镜像直拉）
+
+官方多架构镜像（`linux/amd64` / `linux/arm64`）托管于 `ghcr.io/theblindm/veilway:latest`，**无需登录、无需克隆源码仓库**即可直接拉取启动。
 
 ### 1. 生成主加密密钥并启动网关
 
-克隆仓库（或下载 [`compose.yaml`](compose.yaml)），生成 32 字节十六进制 `VEILWAY_MASTER_KEY` 并启动服务：
+**方式一：单条 `docker run` 直接拉镜像启动（最快尝鲜）**
 
 ```sh
-git clone https://github.com/TheBlindM/Veilway.git
-cd Veilway
+export VEILWAY_MASTER_KEY="$(openssl rand -hex 32)"
+printf '请妥善备份主密钥: %s\n' "$VEILWAY_MASTER_KEY"
+
+docker run -d --name veilway \
+  -p 127.0.0.1:8080:8080 \
+  -e VEILWAY_MASTER_KEY="$VEILWAY_MASTER_KEY" \
+  -v veilway-data:/data \
+  ghcr.io/theblindm/veilway:latest
+```
+
+**方式二：`docker compose up -d` 加固启动（推荐长期自托管，开启只读根文件系统与权限最小化）**
+
+```sh
+mkdir veilway && cd veilway
+curl -fsSLO https://raw.githubusercontent.com/TheBlindM/Veilway/main/compose.yaml
 
 printf 'VEILWAY_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" > .env
 chmod 600 .env
@@ -67,7 +82,7 @@ chmod 600 .env
 docker compose up -d
 ```
 
-> **重要提示：** 请务必将 `.env` 中的 `VEILWAY_MASTER_KEY` 与 `/data` 持久卷（`veilway-data`）备份分开妥善保管。Veilway 绝不会把 `VEILWAY_MASTER_KEY` 写入 `/data` 磁盘卷；一旦丢失主密钥，已加密保存的凭据与 `.vwrec` 会话录像将无法解密。
+> **重要提示：** 请务必将 `VEILWAY_MASTER_KEY` 与 `/data` 持久卷（`veilway-data`）备份分开妥善保管。Veilway 绝不会把 `VEILWAY_MASTER_KEY` 写入 `/data` 磁盘卷；一旦丢失主密钥，已加密保存的凭据与 `.vwrec` 会话录像将无法解密。
 
 ### 2. 初始化管理员账号并创建应用
 

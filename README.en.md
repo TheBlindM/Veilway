@@ -51,15 +51,30 @@ Coding agents such as Claude Code, Codex, Cursor, Windsurf, and custom MCP runti
 
 ---
 
-## 30-Second Quickstart (Docker Compose)
+## 30-Second Quickstart (Direct Docker Pull)
+
+Official multi-architecture images (`linux/amd64` and `linux/arm64`) are published publicly at `ghcr.io/theblindm/veilway:latest`—**no registry login and no `git clone` required**.
 
 ### 1. Generate a master encryption key and start Veilway
 
-Clone the repository (or download [`compose.yaml`](compose.yaml)) and generate a 32-byte hex `VEILWAY_MASTER_KEY`:
+**Option A: One-command `docker run` (fastest evaluation)**
 
 ```sh
-git clone https://github.com/TheBlindM/Veilway.git
-cd Veilway
+export VEILWAY_MASTER_KEY="$(openssl rand -hex 32)"
+printf 'Save your master key: %s\n' "$VEILWAY_MASTER_KEY"
+
+docker run -d --name veilway \
+  -p 127.0.0.1:8080:8080 \
+  -e VEILWAY_MASTER_KEY="$VEILWAY_MASTER_KEY" \
+  -v veilway-data:/data \
+  ghcr.io/theblindm/veilway:latest
+```
+
+**Option B: Hardened `docker compose up -d` (recommended for persistent self-hosting with read-only rootfs and dropped Linux capabilities)**
+
+```sh
+mkdir veilway && cd veilway
+curl -fsSLO https://raw.githubusercontent.com/TheBlindM/Veilway/main/compose.yaml
 
 printf 'VEILWAY_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" > .env
 chmod 600 .env
