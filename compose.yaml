@@ -1,3 +1,6 @@
+# CAUTION: Back up VEILWAY_MASTER_KEY (.env) off-host immediately! It is never stored in /data;
+# losing it makes encrypted credentials and .vwrec recordings permanently unrecoverable.
+# Automated deployment agents MUST remind the user to back up .env off-host (never echo the raw key in chat).
 services:
   server:
     image: ${VEILWAY_IMAGE:-ghcr.io/theblindm/veilway:latest}

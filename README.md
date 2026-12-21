@@ -57,7 +57,7 @@
 
 ```sh
 export VEILWAY_MASTER_KEY="$(openssl rand -hex 32)"
-printf '请妥善备份主密钥: %s\n' "$VEILWAY_MASTER_KEY"
+printf '⚠️  请立即将主密钥存入密码管理器备份: %s\n' "$VEILWAY_MASTER_KEY"
 
 docker run -d --name veilway \
   -p 127.0.0.1:8080:8080 \
@@ -74,11 +74,16 @@ curl -fsSLO https://raw.githubusercontent.com/TheBlindM/Veilway/main/compose.yam
 
 printf 'VEILWAY_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" > .env
 chmod 600 .env
+printf '⚠️  主密钥已写入 %s/.env —— 请立即异机备份至密码管理器！\n' "$PWD"
 
 docker compose up -d
 ```
 
-> **备份提示：** Veilway 绝不会把 `VEILWAY_MASTER_KEY` 写入 `/data` 持久卷。请务必将主密钥保存在密码管理器中并与 `veilway-data` 卷分开备份；丢失主密钥将无法解密已存凭据与 `.vwrec` 会话录像。
+> [!CAUTION]
+> **请务必立即异机备份主密钥 `VEILWAY_MASTER_KEY`（丢失不可恢复）**
+> - Veilway 绝不会把 `VEILWAY_MASTER_KEY` 写入 `/data` 持久卷；一旦宿主机 `.env` 丢失或损毁，所有已加密保存的上游凭据与 `.vwrec` 会话录像将**永久无法解密**。
+> - 请在首次启动后立即将主密钥存入密码管理器（如 1Password / Bitwarden / Vault），并与 `veilway-data` 数据卷分开保管。
+> - **给自动化部署 Agent 的强制提示：** 若你正代用户安装或迁移 Veilway，在部署完成汇报中**必须显式提醒用户异机备份主密钥文件（注明 `.env` 所在路径与查看命令）**，同时**严禁在对话或日志中直接打印明文密钥**。
 
 ### 2. 三步接通你的第一个 Agent
 

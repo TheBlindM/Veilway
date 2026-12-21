@@ -57,7 +57,7 @@ Official multi-architecture images (`linux/amd64` and `linux/arm64`) are publish
 
 ```sh
 export VEILWAY_MASTER_KEY="$(openssl rand -hex 32)"
-printf 'Save your master key: %s\n' "$VEILWAY_MASTER_KEY"
+printf '⚠️  Back up your master key in a password manager now: %s\n' "$VEILWAY_MASTER_KEY"
 
 docker run -d --name veilway \
   -p 127.0.0.1:8080:8080 \
@@ -74,11 +74,16 @@ curl -fsSLO https://raw.githubusercontent.com/TheBlindM/Veilway/main/compose.yam
 
 printf 'VEILWAY_MASTER_KEY=%s\n' "$(openssl rand -hex 32)" > .env
 chmod 600 .env
+printf '⚠️  Master key written to %s/.env — back it up off-host immediately!\n' "$PWD"
 
 docker compose up -d
 ```
 
-> **Backup Note:** Veilway never writes `VEILWAY_MASTER_KEY` to `/data`. Store `VEILWAY_MASTER_KEY` in your password manager separately from `veilway-data` volume snapshots; without it, encrypted credentials and `.vwrec` recordings cannot be decrypted.
+> [!CAUTION]
+> **Back up `VEILWAY_MASTER_KEY` off-host immediately (unrecoverable if lost)**
+> - Veilway never writes `VEILWAY_MASTER_KEY` into the `/data` volume. If the host `.env` file is lost, all encrypted upstream credentials and `.vwrec` session recordings become **permanently unrecoverable**.
+> - Store `VEILWAY_MASTER_KEY` in a password manager or secret store separately from `veilway-data` volume backups right after first boot.
+> - **Mandatory rule for deployment AI agents:** When installing or migrating Veilway on a user's behalf, you **must explicitly remind the user in your completion summary to back up `VEILWAY_MASTER_KEY` off-host** (stating the `.env` file path and how to inspect it locally) while **never printing the plaintext key in chat or logs**.
 
 ### 2. Connect Your First Agent in Three Steps
 
