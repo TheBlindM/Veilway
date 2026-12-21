@@ -9,8 +9,8 @@ describe('open-source README visual assets', () => {
     ['overview-live-feed.png', 2880, 1800],
     ['application-secretless-policy.png', 2880, 1800],
     ['session-timeline-replay.png', 2880, 1800],
-    ['architecture-zh.png', 2880, 1600],
-    ['architecture-en.png', 2880, 1600],
+    ['architecture-zh.png', 2560, 1240],
+    ['architecture-en.png', 2560, 1240],
   ])('ships high-resolution %s (%ix%i)', (filename, expectedW, expectedH) => {
     const assetPath = resolve(import.meta.dirname, '../../../docs/assets', filename)
     const header = readFileSync(assetPath).subarray(0, 24)
