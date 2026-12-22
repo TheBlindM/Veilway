@@ -1038,6 +1038,23 @@ async fn list_installations_aggregates_recent_distinct_runtime_client_types_most
             .await
             .unwrap();
         assert!(matches!(outcome, DpopOutcome::Granted(_)));
+        let principal = veilway_domain::Principal {
+            session_id: req.id,
+            agent_id: initial[0].id,
+            workspace_id: ws.id,
+            run_id: None,
+            session_expires_at: time::OffsetDateTime::now_utc(),
+        };
+        let audit_ctx = store
+            .snapshot_audit_context(&principal, None)
+            .await
+            .unwrap()
+            .expect("audit context snapshot");
+        assert_eq!(
+            audit_ctx.client_type.as_deref(),
+            Some(client_type),
+            "audit snapshot must preserve runtime client_type {client_type} instead of coercing to mcp"
+        );
     }
 
     let updated = store.list_installations(ws.id).await.unwrap();

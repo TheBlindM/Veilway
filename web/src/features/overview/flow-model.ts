@@ -176,7 +176,18 @@ export function buildGatewayFlowModel(input: {
   const deviceMap = new Map<string, FlowDeviceNode>()
   const deviceByName = new Map<string, string>()
 
+  const formatDeviceClients = (inst: Installation): string => {
+    const sources = inst.recent_client_types?.length ? inst.recent_client_types : [inst.client_name]
+    const seen = new Set<string>()
+    for (const raw of sources) {
+      const label = formatClientName(raw) || raw
+      if (label) seen.add(label)
+    }
+    return Array.from(seen).join(' · ')
+  }
+
   for (const inst of activeInstallations) {
+    const resolvedClients = formatDeviceClients(inst)
     const existing = deviceMap.get(inst.id)
     if (existing) {
       if (
@@ -185,12 +196,19 @@ export function buildGatewayFlowModel(input: {
       ) {
         existing.lastSeenAt = inst.last_seen_at
       }
+      if (
+        (!existing.clientLabel || existing.clientLabel === 'MCP') &&
+        resolvedClients &&
+        resolvedClients !== 'MCP'
+      ) {
+        existing.clientLabel = resolvedClients
+      }
       continue
     }
     deviceMap.set(inst.id, {
       id: inst.id,
       label: inst.device_name,
-      clientLabel: formatClientName(inst.client_name) || inst.client_name,
+      clientLabel: resolvedClients,
       registered: true,
       lastSeenAt: inst.last_seen_at,
       trafficCount: 0,
@@ -251,7 +269,18 @@ export function buildGatewayFlowModel(input: {
     rawClient: string | undefined | null,
     tsMs: number,
   ): string | null {
-    if (rawId && deviceMap.has(rawId)) return rawId
+    if (rawId && deviceMap.has(rawId)) {
+      const existing = deviceMap.get(rawId)!
+      const incomingLabel = formatClientName(rawClient)
+      if (
+        (!existing.clientLabel || existing.clientLabel === 'MCP') &&
+        incomingLabel &&
+        incomingLabel !== 'MCP'
+      ) {
+        existing.clientLabel = incomingLabel
+      }
+      return rawId
+    }
     if (!rawId && rawName && deviceByName.has(rawName)) return deviceByName.get(rawName)!
     const key = rawId || (rawName ? `name:${rawName}` : '')
     if (!key) return null

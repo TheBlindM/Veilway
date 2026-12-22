@@ -183,12 +183,24 @@ const hasInvocationFilters = computed(
 
 const clientOptions = computed(() => [
   { value: '', label: t('All clients') },
-  ...['codex', 'workbuddy', 'zcode', 'dsh-desktop', 'claude-code', 'cursor', 'mcp'].map(
-    (value) => ({
-      value,
-      label: clientLabel(value),
-    }),
-  ),
+  ...[
+    'antigravity',
+    'workbuddy',
+    'workbuddy-ai',
+    'codebuddy',
+    'codex',
+    'claude-code',
+    'claude-desktop',
+    'cursor',
+    'windsurf',
+    'veilway-cli',
+    'zcode',
+    'dsh-desktop',
+    'mcp',
+  ].map((value) => ({
+    value,
+    label: clientLabel(value),
+  })),
 ])
 function operationLabel(event: AuditEvent): string {
   return operationNameLabel(event.context?.operation || event.tool_name)

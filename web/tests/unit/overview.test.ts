@@ -930,4 +930,25 @@ describe('OverviewPage', () => {
 
     closeSse()
   })
+
+  it('prefers recent_client_types over legacy enrollment client_name on overview device nodes', () => {
+    const model = buildGatewayFlowModel({
+      installations: [
+        {
+          ...sampleDevices[0],
+          device_name: 'bentelideMac-mini.local',
+          client_name: 'mcp',
+          recent_client_types: ['antigravity', 'workbuddy'],
+        },
+      ],
+      applications: [],
+      latencies: {},
+      sessions: [],
+      events: [],
+      nowMs: 1700003600000,
+    })
+
+    expect(model.devices).toHaveLength(1)
+    expect(model.devices[0].clientLabel).toBe('Antigravity · WorkBuddy')
+  })
 })

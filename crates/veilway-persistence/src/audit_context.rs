@@ -38,19 +38,11 @@ impl DatabaseStore {
             None
         };
         let application_name = application.as_ref().map(|row| row.get::<String, _>("name"));
-        let client = runtime
+        let raw_client = runtime
             .as_ref()
             .map(|r| r.get::<String, _>("client_type"))
             .unwrap_or(record.installation.client_name);
-        let client = match client.to_ascii_lowercase().as_str() {
-            "codex" => "codex",
-            "workbuddy" => "workbuddy",
-            "zcode" => "zcode",
-            "dsh-desktop" | "dsh desktop" => "dsh-desktop",
-            "claude-code" => "claude-code",
-            "cursor" => "cursor",
-            _ => "mcp",
-        };
+        let client = normalize_audit_client_type(&raw_client);
         Ok(Some(AuditContext {
             user_id: row
                 .get::<Option<String>, _>("user_id")
@@ -59,13 +51,57 @@ impl DatabaseStore {
             user_name: row.get("user_name"),
             device_name: Some(record.installation.device_name),
             runtime_session_id: runtime.as_ref().map(|r| r.get("id")),
-            client_type: Some(client.into()),
+            client_type: Some(client),
             application_id: resource.map(|r| r.application_id),
             application_name,
             application_type: application.as_ref().map(|row| row.get("type_id")),
             operation: resource.map(|r| r.operation.clone()),
             connection: None,
         }))
+    }
+}
+
+fn normalize_audit_client_type(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return "mcp".to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "workbuddy ai" | "workbuddy-ai" | "workbuddyai" => return "workbuddy-ai".to_owned(),
+        "workbuddy" | "work-buddy" => return "workbuddy".to_owned(),
+        "codebuddy" | "codebuddy-code" | "codebuddy code" | "cbc" => return "codebuddy".to_owned(),
+        "antigravity" | "google antigravity" | "agy" => return "antigravity".to_owned(),
+        "codex" | "codex-mcp-client" | "openai-codex" | "codex cli" => return "codex".to_owned(),
+        "claude-code" | "claude code" | "claude" => return "claude-code".to_owned(),
+        "claude-desktop" | "claude desktop" => return "claude-desktop".to_owned(),
+        "cursor" | "cursor-vscode" | "cursor-agent" => return "cursor".to_owned(),
+        "windsurf" => return "windsurf".to_owned(),
+        "veilway-cli" | "veilway cli" => return "veilway-cli".to_owned(),
+        "zcode" => return "zcode".to_owned(),
+        "dsh-desktop" | "dsh desktop" => return "dsh-desktop".to_owned(),
+        "mcp" => return "mcp".to_owned(),
+        _ => {}
+    }
+    let mut slug = String::with_capacity(lower.len().min(64));
+    let mut prev_dash = false;
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            slug.push(ch);
+            prev_dash = ch == '-';
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    let cleaned = slug.trim_matches('-');
+    if cleaned.is_empty() {
+        "mcp".to_owned()
+    } else {
+        cleaned.to_owned()
     }
 }
 
