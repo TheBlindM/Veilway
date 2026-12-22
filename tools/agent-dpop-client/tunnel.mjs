@@ -11,6 +11,7 @@ import WebSocket from "ws";
 import { createProof, diagnosticId, gatewayError, gatewayFailure, requestSession, requestWithDpop } from "./client.mjs";
 import { windowsAcl } from "./local-identity.mjs";
 import { createSshTtyBroker } from "./ssh-tty.mjs";
+import { quotePosix } from "./terminal-launch.mjs";
 
 const CLI_ENTRY_PATH = fileURLToPath(new URL("./agent.mjs", import.meta.url));
 
@@ -508,6 +509,7 @@ export async function openTunnel(auth, id, share) {
   });
   const listenerId = randomUUID();
   const port = listener.address().port;
+  const usage = formatTunnelUsage(metadata.protocol, port, identity.config, ttyBroker);
   return {
     describe() {
       return {
@@ -523,6 +525,7 @@ export async function openTunnel(auth, id, share) {
               }),
             }
           : { ...metadata.parameters, client_config_path: identity.config },
+        ...(usage && { usage }),
         ...(lastFailure && { last_failure: lastFailure }),
         ...(metadata.protocol === "http" ? { url: `http://127.0.0.1:${port}` } : {}), active_clients: clients.size, max_clients: MAX_CLIENTS,
       };
@@ -532,6 +535,28 @@ export async function openTunnel(auth, id, share) {
   };
 }
 
+
+function formatTunnelUsage(protocol, port, configPath, ttyBroker) {
+  const quoted = quotePosix(configPath);
+  const dontRead = (paths) => `(Do not read or print ${paths}.)`;
+  if (protocol === "ssh") {
+    const base = `ssh -F ${quoted} -T -p ${port} veilway@127.0.0.1 '<command>'`;
+    const sudoHint = ttyBroker
+      ? ` For interactive password sudo, stage scripts under ~/.veilway-staging/ and run node ${quotePosix(CLI_ENTRY_PATH)} tty exec --tty-config ${quotePosix(ttyBroker.configPath)} -- '<sudo command>'.`
+      : "";
+    const guardPaths = ttyBroker
+      ? `${configPath}, its private key, or ${ttyBroker.configPath}`
+      : `${configPath} or its private key`;
+    return `${base}${sudoHint} ${dontRead(guardPaths)}`;
+  }
+  const commands = {
+    postgres: `PGPASSFILE=${quoted} psql "host=127.0.0.1 port=${port} user=veilway dbname=local sslmode=disable gssencmode=disable" ${dontRead(configPath)}`,
+    mysql: `mysql --defaults-file=${quoted} --protocol=TCP --ssl-mode=DISABLED ${dontRead(configPath)}`,
+    redis: `REDISCLI_AUTH="$(cat ${quoted})" redis-cli -3 -h 127.0.0.1 -p ${port} ${dontRead(configPath)}`,
+    http: `curl --config ${quoted} 'http://127.0.0.1:${port}/<path>' (Keep redirects disabled; do not read or print ${configPath}.)`,
+  };
+  return commands[protocol];
+}
 
 export function manageTunnels(auth) {
   const listeners = new Map();

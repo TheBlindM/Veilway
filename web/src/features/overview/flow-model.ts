@@ -5,6 +5,7 @@ import type {
   Installation,
 } from '../../lib/api'
 import { formatCompactBytes } from '../../lib/format'
+import { clientLabel } from '../../lib/audit-display'
 
 export { formatCompactBytes }
 
@@ -107,19 +108,8 @@ export interface GatewayFlowModel {
 export const MAX_VISIBLE_NODES = 5
 export const HISTOGRAM_BUCKET_COUNT = 24
 
-const CLIENT_LABELS: Record<string, string> = {
-  codex: 'Codex',
-  workbuddy: 'WorkBuddy',
-  zcode: 'Zcode',
-  'dsh-desktop': 'DSH Desktop',
-  'claude-code': 'Claude Code',
-  cursor: 'Cursor',
-  mcp: 'MCP',
-}
-
 export function formatClientName(value?: string | null): string {
-  if (!value) return ''
-  return CLIENT_LABELS[value] || value
+  return clientLabel(value)
 }
 
 function connectionCommandFor(app: ApplicationSummary): string {

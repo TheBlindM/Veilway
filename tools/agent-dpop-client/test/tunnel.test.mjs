@@ -161,3 +161,78 @@ test("tunnel close diagnostics are visible on stderr and list without becoming T
   assert.ok(logs.includes(connectionId));
   assert.doesNotMatch(logs, /fixture-secret|forged log/);
 });
+
+test("open tunnels include protocol-specific secretless usage guidance without exposing temporary secrets", async (t) => {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const installationId = randomUUID();
+  const sessionId = randomUUID();
+  const sshHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+  const apps = new Map([
+    [randomUUID(), { protocol: "postgres", parameters: { password_required: true } }],
+    [randomUUID(), { protocol: "mysql", parameters: { password_required: true } }],
+    [randomUUID(), { protocol: "redis", parameters: { password_required: true } }],
+    [randomUUID(), { protocol: "http", parameters: { authentication: "bearer" } }],
+    [randomUUID(), { protocol: "ssh", parameters: { host_key: sshHostKey } }],
+  ]);
+
+  const server = createServer((request, response) => {
+    request.resume();
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/auth/token") {
+      response.end(JSON.stringify({
+        installation_id: installationId,
+        runtime_session_id: sessionId,
+        token_type: "DPoP",
+        session_token: "fixture.session.token",
+        audience: "fixture",
+      }));
+      return;
+    }
+    const match = /^\/api\/v1\/applications\/([^/]+)\/connection$/.exec(request.url ?? "");
+    if (match && apps.has(match[1])) {
+      const spec = apps.get(match[1]);
+      response.end(JSON.stringify({
+        application_id: match[1],
+        protocol: spec.protocol,
+        source: { kind: "personal" },
+        parameters: spec.parameters,
+      }));
+      return;
+    }
+    response.end("{}");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const tunnels = manageTunnels({
+    context: async () => ({
+      config: { publicOrigin: `http://127.0.0.1:${server.address().port}`, installationId, privateKey },
+    }),
+  });
+  t.after(async () => {
+    await tunnels.closeAll();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  for (const [appId, spec] of apps.entries()) {
+    const opened = await tunnels.open(appId);
+    assert.equal(typeof opened.usage, "string", `${spec.protocol} tunnel must expose usage guidance`);
+    if (spec.protocol === "ssh") {
+      assert.ok(opened.usage.includes(opened.parameters.ssh_config_path));
+      assert.ok(opened.usage.includes(String(opened.port)));
+      assert.ok(opened.usage.includes("tty exec"));
+      assert.match(opened.usage, /do not read or print/i);
+    } else {
+      const configPath = opened.parameters.client_config_path;
+      const rawConfig = await readFile(configPath, "utf8");
+      assert.ok(opened.usage.includes(configPath));
+      if (spec.protocol !== "mysql") {
+        assert.ok(opened.usage.includes(String(opened.port)));
+      }
+      assert.match(opened.usage, /do not read or print/i);
+      const secretMatch = /(?:password=|Bearer |:veilway:)([A-Za-z0-9_-]{20,})/.exec(rawConfig);
+      const extractedSecret = secretMatch ? secretMatch[1] : rawConfig.trim();
+      assert.ok(extractedSecret.length >= 20);
+      assert.ok(!opened.usage.includes(extractedSecret), `${spec.protocol} usage must never leak local secret`);
+    }
+  }
+});

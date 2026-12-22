@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { workspaceState } from '../../app/workspace'
 import { authState } from '../../lib/auth-session'
 import { api, ApiError, type DeviceEnrollment } from '../../lib/api'
+import { clientLabel } from '../../lib/audit-display'
 import { t, formatDateTime } from '../../lib/i18n'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
@@ -139,7 +140,7 @@ watch(
           <dt class="text-muted">{{ t('Device') }}</dt>
           <dd>{{ preview.device_name }}</dd>
           <dt class="text-muted">{{ t('Coding Agent') }}</dt>
-          <dd>{{ preview.client_name }}</dd>
+          <dd>{{ clientLabel(preview.client_name) || preview.client_name }}</dd>
           <dt class="text-muted">{{ t('Key fingerprint') }}</dt>
           <dd class="break-all font-mono text-xs">{{ preview.jkt }}</dd>
           <dt class="text-muted">{{ t('Expires') }}</dt>

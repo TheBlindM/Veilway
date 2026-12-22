@@ -918,3 +918,131 @@ async fn audit_preserves_account_device_and_application_facts_without_command_te
             .contains("never-store-this-command")
     );
 }
+
+#[tokio::test]
+async fn list_installations_aggregates_recent_distinct_runtime_client_types_most_recent_first() {
+    let (store, ws, _target, pool) = fixture_with_pool().await;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    sqlx::query("CREATE TABLE fixture_client_types_clock (epoch_seconds BIGINT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO fixture_client_types_clock VALUES ($1)")
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP VIEW agent_auth_clock")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE VIEW agent_auth_clock AS SELECT epoch_seconds FROM fixture_client_types_clock",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let enrollment = start(&store, ws.clone()).await;
+    store
+        .decide_device_enrollment(&enrollment.id, enrollment.version, true, None, &actor())
+        .await
+        .unwrap();
+    let nonce = match store
+        .poll_device_enrollment(
+            &enrollment.id,
+            &hash_token("private-poll-credential"),
+            &proof(None),
+            &DpopReplayPolicy::default(),
+            &policy(),
+        )
+        .await
+        .unwrap()
+    {
+        DpopOutcome::UseNonce(n) => n.nonce,
+        _ => panic!("nonce required"),
+    };
+    store
+        .poll_device_enrollment(
+            &enrollment.id,
+            &hash_token("private-poll-credential"),
+            &proof(Some(nonce)),
+            &DpopReplayPolicy::default(),
+            &policy(),
+        )
+        .await
+        .unwrap();
+
+    let initial = store.list_installations(ws.id).await.unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(initial[0].recent_client_types.is_empty());
+
+    let record = store.get_installation(initial[0].id).await.unwrap();
+    let issuer = JwtIssuerPolicy::new("https://issuer.test", &policy().audience, 5).unwrap();
+
+    let issue_for_client = |client_type: &str, runtime_id: &str| JwtSessionIssueRequest {
+        runtime: Some(veilway_domain::DeviceRuntimeRequest {
+            id: runtime_id.to_owned(),
+            client_type: client_type.to_owned(),
+        }),
+        id: SessionId::new(),
+        agent_id: initial[0].id,
+        workspace_id: ws.id,
+        run_id: None,
+        audience: policy().audience,
+        scopes: policy().scopes,
+        ttl_minutes: Some(5),
+    };
+
+    let make_proof = |nonce: Option<String>, issued_at: i64| DpopProofReceipt {
+        jkt: "A".repeat(43),
+        jti_hash: hash_token(&uuid::Uuid::new_v4().to_string()),
+        issued_at,
+        nonce,
+    };
+
+    for (offset, client_type) in [
+        (10_i64, "workbuddy"),
+        (20_i64, "antigravity"),
+        (30_i64, "workbuddy"),
+    ] {
+        let runtime_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("UPDATE fixture_client_types_clock SET epoch_seconds=$1")
+            .bind(now + offset)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let req = issue_for_client(client_type, &runtime_id);
+        let session_nonce = match store
+            .issue_dpop_session(
+                record.key_id,
+                &req,
+                &issuer,
+                &make_proof(None, now + offset),
+                &DpopReplayPolicy::default(),
+            )
+            .await
+            .unwrap()
+        {
+            DpopOutcome::UseNonce(n) => n.nonce,
+            _ => panic!("session nonce required"),
+        };
+        let outcome = store
+            .issue_dpop_session(
+                record.key_id,
+                &req,
+                &issuer,
+                &make_proof(Some(session_nonce), now + offset),
+                &DpopReplayPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, DpopOutcome::Granted(_)));
+    }
+
+    let updated = store.list_installations(ws.id).await.unwrap();
+    assert_eq!(
+        updated[0].recent_client_types,
+        vec!["workbuddy".to_owned(), "antigravity".to_owned()]
+    );
+}

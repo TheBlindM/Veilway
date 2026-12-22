@@ -3,10 +3,16 @@ import { t } from './i18n'
 const CLIENT_NAMES: Record<string, string> = {
   codex: 'Codex',
   workbuddy: 'WorkBuddy',
+  'workbuddy-ai': 'WorkBuddy AI',
+  codebuddy: 'CodeBuddy',
+  antigravity: 'Antigravity',
   zcode: 'Zcode',
   'dsh-desktop': 'DSH Desktop',
   'claude-code': 'Claude Code',
+  'claude-desktop': 'Claude Desktop',
   cursor: 'Cursor',
+  windsurf: 'Windsurf',
+  'veilway-cli': 'Veilway CLI',
   mcp: 'MCP',
 }
 

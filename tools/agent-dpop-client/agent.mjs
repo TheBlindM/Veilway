@@ -64,7 +64,7 @@ try {
     throw new Error(
       "Old installation-code configurations are no longer supported. Copy the public configuration from the console.",
     );
-  const settings = publicSettings();
+  const settings = publicSettings(process.env, { mode: command === "connect" ? "mcp" : "cli" });
   const digest = process.env.VEILWAY_RUNNING_AGENT_DIGEST;
   const updates = isRuntimeDigest(digest) ? managedRuntime(settings.origin, digest) : undefined;
   auth = createAuthManager(settings);

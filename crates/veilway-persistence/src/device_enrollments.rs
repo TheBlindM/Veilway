@@ -337,6 +337,7 @@ impl DatabaseStore {
                     workspace_slug: r.enrollment.workspace_slug.clone(),
                     device_name: r.enrollment.device_name.clone(),
                     client_name: r.enrollment.client_name.clone(),
+                    recent_client_types: Vec::new(),
                     jkt: proof.jkt.clone(),
                     public_key_jwk: r.enrollment.public_key_jwk.clone(),
                     status: InstallationStatus::Active,
@@ -444,11 +445,43 @@ impl DatabaseStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        rows.into_iter()
+        let mut installations: Vec<Installation> = rows
+            .into_iter()
             .map(|s| decode::<InstallationRecord>(&s).map(|r| r.installation))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        if !installations.is_empty() {
+            let client_rows = sqlx::query(
+                "SELECT installation_id, client_type, MAX(last_seen_at) AS latest_seen \
+                 FROM agent_runtime_sessions \
+                 WHERE workspace_id = $1 \
+                 GROUP BY installation_id, client_type \
+                 ORDER BY latest_seen DESC, client_type ASC",
+            )
+            .bind(workspace.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            let mut by_installation: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for row in client_rows {
+                let installation_id: String = row.try_get(0).map_err(db)?;
+                let client_type: String = row.try_get(1).map_err(db)?;
+                let entry = by_installation.entry(installation_id).or_default();
+                if entry.len() < MAX_RECENT_CLIENT_TYPES {
+                    entry.push(client_type);
+                }
+            }
+            for inst in &mut installations {
+                if let Some(types) = by_installation.remove(&inst.id.to_string()) {
+                    inst.recent_client_types = types;
+                }
+            }
+        }
+        Ok(installations)
     }
 }
+
+const MAX_RECENT_CLIENT_TYPES: usize = 16;
 
 fn timestamp(epoch: i64) -> Result<String, DomainError> {
     Ok(crate::store::fmt_time(
@@ -659,6 +692,19 @@ impl DatabaseStore {
                 now,
             )
             .await?;
+            r.installation.recent_client_types = sqlx::query_scalar(
+                "SELECT client_type FROM agent_runtime_sessions \
+                 WHERE workspace_id = $1 AND installation_id = $2 \
+                 GROUP BY client_type \
+                 ORDER BY MAX(last_seen_at) DESC, client_type ASC \
+                 LIMIT $3",
+            )
+            .bind(workspace.to_string())
+            .bind(id.to_string())
+            .bind(MAX_RECENT_CLIENT_TYPES as i64)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
             tx.commit().await.map_err(db)?;
             Ok(r.installation)
         }

@@ -682,6 +682,7 @@ export interface Installation {
   workspace_slug: string
   device_name: string
   client_name: string
+  recent_client_types?: string[]
   jkt: string
   status: 'active' | 'revoked'
   approved_by: DeviceApprover

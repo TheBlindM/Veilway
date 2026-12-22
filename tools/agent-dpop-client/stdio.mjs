@@ -46,7 +46,7 @@ export async function runDeviceStdio(auth, updates) {
     {
       name: "veilway_status",
       description:
-        "Check device authorization status. No credentials are returned.",
+        "Check device authorization status and resolved host client_type. No credentials are returned.",
       inputSchema: {
         type: "object",
         properties: {},
@@ -68,13 +68,13 @@ export async function runDeviceStdio(auth, updates) {
   const tunnelTools = [
     {
       name: "veilway_tunnel_open",
-      description: "Open a local loopback listener for an application from applications_list. Pass share_id for a shared source. Use the returned private client configuration path with the native client. For SSH operations requiring an interactive sudo password, keep the tunnel open, stage multi-line scripts under ~/.veilway-staging/ via standard ssh, and run `node <parameters.tty_cli_entry> tty exec --tty-config <parameters.tty_config_path> -- <sudo command>` to prompt once in a local terminal and reuse the elevated TTY across steps.",
+      description: "Open a local loopback listener for an application from applications_list. Pass share_id for a shared source. Follow the returned `usage` command with the native client and never read or print the temporary credential file. For SSH operations requiring an interactive sudo password, keep the tunnel open, stage multi-line scripts under ~/.veilway-staging/ via standard ssh, and run `node <parameters.tty_cli_entry> tty exec --tty-config <parameters.tty_config_path> -- <sudo command>` to prompt once in a local terminal and reuse the elevated TTY across steps.",
       inputSchema: { type: "object", additionalProperties: false, required: ["application_id"],
         properties: { application_id: { type: "string" }, share_id: { type: "string" } } },
     },
     {
       name: "veilway_tunnel_list",
-      description: "List this MCP process's open tunnels, local client counts, and the last connection failure observed for each tunnel, when available.",
+      description: "List this MCP process's open tunnels, protocol usage hints, local client counts, and the last connection failure observed for each tunnel, when available.",
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
     {
@@ -227,6 +227,7 @@ export async function runDeviceStdio(auth, updates) {
           ? m.params.protocolVersion
           : "2025-06-18";
         initialization = { ...m, params: { ...m.params, protocolVersion } };
+        auth.setClientInfo?.(m.params?.clientInfo);
         initialized = true;
         send({
           jsonrpc: "2.0",

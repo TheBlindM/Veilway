@@ -55,6 +55,8 @@ pub struct Installation {
     pub workspace_slug: String,
     pub device_name: String,
     pub client_name: String,
+    #[serde(default)]
+    pub recent_client_types: Vec<String>,
     pub jkt: String,
     pub public_key_jwk: serde_json::Value,
     pub status: InstallationStatus,

@@ -26,7 +26,8 @@
     "tunnel.mjs",
     "ssh-tty.mjs",
     "terminal-launch.mjs",
-    "runtime-update.mjs"
+    "runtime-update.mjs",
+    "host-client.mjs"
   ],
   "dependencies": {
     "ws": "8.22.0"

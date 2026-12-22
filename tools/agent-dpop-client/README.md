@@ -86,8 +86,9 @@ copy the current configuration from the console.
   Set `VEILWAY_OPEN_TERMINAL=0` in headless environments to use the returned manual
   `tty attach` command instead.
 
-`VEILWAY_CLIENT_TYPE` is optional display metadata that the client can set in its
-environment. It defaults to `mcp`. Authorization uses the account and device
+`VEILWAY_CLIENT_TYPE` is optional display metadata that overrides automatic host
+Agent detection (bundle ID, host environment, parent runtime, and MCP `clientInfo`;
+defaults to `mcp` or `veilway-cli`). Authorization uses the account and device
 identity.
 `VEILWAY_STATE_DIR` is an optional absolute directory for isolated test profiles.
 Default storage uses the platform state/config directory and isolates each

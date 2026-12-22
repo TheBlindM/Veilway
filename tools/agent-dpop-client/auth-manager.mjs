@@ -4,8 +4,9 @@ import { publicJwk, requestWithDpop } from "./client.mjs";
 import { identityStore } from "./local-identity.mjs";
 import { openPairingBrowser } from "./browser-login.mjs";
 import { gatewayOrigin, resolveGatewayCa } from "./runtime-update.mjs";
+import { inspectHostParentCommand, resolveHostClient, resolveImmediateHostClient } from "./host-client.mjs";
 
-export function publicSettings(env = process.env) {
+export function publicSettings(env = process.env, { mode = "mcp" } = {}) {
   const origin = gatewayOrigin(env.VEILWAY_URL);
   const ca = resolveGatewayCa(env);
   const userId = env.VEILWAY_USER_ID;
@@ -13,17 +14,37 @@ export function publicSettings(env = process.env) {
   const workspace = userId ? undefined : env.VEILWAY_WORKSPACE;
   if (!userId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(workspace ?? ""))
     throw new Error("Copy the Veilway configuration from the console.");
+  const immediateClientType = resolveImmediateHostClient(env);
   return {
     ...(userId ? { userId } : {}),
     ...(ca ? { ca } : {}),
     origin,
     workspace,
-    clientType: env.VEILWAY_CLIENT_TYPE || "mcp",
+    mode,
+    env,
+    clientType: immediateClientType ?? (mode === "cli" ? "veilway-cli" : "mcp"),
+    immediateClientType,
   };
 }
 export function createAuthManager(settings) {
   const store = identityStore(settings.origin, settings.workspace, undefined, settings.userId);
   let nonceCache = {};
+  let clientInfoName;
+  let parentLookup;
+  const resolveClientType = async () => {
+    if (settings.immediateClientType) return settings.immediateClientType;
+    if (!settings.env && settings.clientType) return settings.clientType;
+    const env = settings.env ?? process.env;
+    const immediate = resolveImmediateHostClient(env);
+    if (immediate) return immediate;
+    parentLookup ??= inspectHostParentCommand();
+    return resolveHostClient({
+      env,
+      parentCommand: await parentLookup,
+      clientInfoName,
+      mode: settings.mode,
+    });
+  };
   const controller = new AbortController();
   const wire = (profile) => ({
     publicOrigin: settings.origin,
@@ -79,8 +100,14 @@ export function createAuthManager(settings) {
     return JSON.parse(result.body.toString("utf8"));
   }
   const manager = {
+    setClientInfo(clientInfo) {
+      if (typeof clientInfo?.name === "string" && clientInfo.name.trim()) {
+        clientInfoName = clientInfo.name.trim();
+      }
+    },
     async status() {
-      return state(await store.snapshot());
+      const client_type = await resolveClientType();
+      return { ...(await state(await store.snapshot())), client_type };
     },
     async login({ force = false, automatic = false } = {}) {
       // Check the server before opening a resumed request: its original display
@@ -119,11 +146,12 @@ export function createAuthManager(settings) {
         if (profile.enrollment) {
           return state(profile);
         }
+        const clientName = await resolveClientType();
         const result = await request(profile, "/api/v1/device-enrollments", {
           workspace: settings.workspace,
           ...(settings.userId ? {user_id:settings.userId} : {}),
           device_name: hostname().slice(0, 128) || "Computer",
-          client_name: settings.clientType,
+          client_name: clientName,
           registration_id: profile.registration_id,
           public_key_jwk: publicJwk(createPrivateKey(profile.private_key)),
           device_code: profile.device_code,
@@ -252,11 +280,12 @@ export function createAuthManager(settings) {
         const profile = await store.snapshot();
         if (profile?.phase !== "active") return undefined;
         if (settings.userId && profile.installation.owner_user_id !== settings.userId) throw new Error("Device belongs to a different account. Run veilway login --force for this account.");
+        const clientType = await resolveClientType();
         return {
           config: {
             ...wire(profile),
             installationId: profile.installation.id,
-            clientType: settings.clientType,
+            clientType,
             ...(settings.userId ? {userId:settings.userId} : {}),
           },
           grant: {},

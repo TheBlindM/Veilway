@@ -9,6 +9,7 @@ import {
 } from '../../app/workspace'
 import { api, ApiError, type Installation, type DeviceRuntimeSession } from '../../lib/api'
 import { authState } from '../../lib/auth-session'
+import { clientLabel } from '../../lib/audit-display'
 import { t, formatDateTime } from '../../lib/i18n'
 import { shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
@@ -319,7 +320,7 @@ async function revoke() {
           </p>
           <ul class="min-h-0 divide-y divide-line overflow-y-auto overscroll-contain pr-1.5">
             <li v-for="run in sessions" :key="run.id" class="py-3 text-xs">
-              <strong>{{ run.client_type }}</strong
+              <strong>{{ clientLabel(run.client_type) || run.client_type }}</strong
               ><span class="float-right tabular-nums text-muted"
                 >{{ t(run.ended_at === null ? 'Last activity' : 'Ended') }}
                 {{ time(run.ended_at || run.last_seen_at) }}</span
