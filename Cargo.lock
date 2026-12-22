@@ -4657,7 +4657,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "veilway-connect"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4677,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-credential"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4699,7 +4699,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "regex",
@@ -4714,7 +4714,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-identity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4734,7 +4734,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4757,7 +4757,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-persistence"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -4783,7 +4783,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -4796,7 +4796,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4837,7 +4837,7 @@ dependencies = [
 
 [[package]]
 name = "veilway-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2 0.5.3",
  "async-trait",

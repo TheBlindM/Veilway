@@ -10,7 +10,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-18181b.svg" alt="License: Apache-2.0"></a>
   <a href="https://github.com/TheBlindM/Veilway/actions/workflows/check.yml"><img src="https://github.com/TheBlindM/Veilway/actions/workflows/check.yml/badge.svg" alt="CI Check"></a>
   <a href="https://github.com/TheBlindM/Veilway/pkgs/container/veilway"><img src="https://img.shields.io/badge/GHCR-ghcr.io%2Ftheblindm%2Fveilway-2563eb.svg" alt="GHCR Package: ghcr.io/theblindm/veilway"></a>
-  <a href="https://github.com/TheBlindM/Veilway/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-059669.svg" alt="Release v0.1.0"></a>
+  <a href="https://github.com/TheBlindM/Veilway/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.1-059669.svg" alt="Release v0.1.1"></a>
 </p>
 
 **Veilway** 位于 Coding Agent（Claude Code、Codex、Cursor、Windsurf 及任意 MCP 客户端）与真实基础设施之间。Agent 在本机回环地址打开经密码学鉴权的本地隧道，直接使用**未经修改的原生工具**（`psql`、`mysql`、`redis-cli`、`curl`、`ssh` 与各语言官方驱动）干活；而数据库密码、API Token、SSH 私钥与动态签发的 5 分钟 Vault SSH 证书**全程封存在网关内存**，绝不进入模型上下文、`.env` 或本机磁盘。

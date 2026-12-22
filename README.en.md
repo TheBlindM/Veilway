@@ -10,7 +10,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-18181b.svg" alt="License: Apache-2.0"></a>
   <a href="https://github.com/TheBlindM/Veilway/actions/workflows/check.yml"><img src="https://github.com/TheBlindM/Veilway/actions/workflows/check.yml/badge.svg" alt="CI Check"></a>
   <a href="https://github.com/TheBlindM/Veilway/pkgs/container/veilway"><img src="https://img.shields.io/badge/GHCR-ghcr.io%2Ftheblindm%2Fveilway-2563eb.svg" alt="GHCR Package: ghcr.io/theblindm/veilway"></a>
-  <a href="https://github.com/TheBlindM/Veilway/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-059669.svg" alt="Release v0.1.0"></a>
+  <a href="https://github.com/TheBlindM/Veilway/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.1-059669.svg" alt="Release v0.1.1"></a>
 </p>
 
 **Veilway** sits between coding agents (Claude Code, Codex, Cursor, Windsurf, and any MCP runtime) and your live infrastructure. Agents open cryptographically authenticated local loopback listeners on the workstation and run **unmodified native tools** (`psql`, `mysql`, `redis-cli`, `curl`, `ssh`, and standard language SDKs), while database passwords, API tokens, SSH private keys, and 5-minute dynamic Vault SSH certificates stay **permanently sealed in gateway memory**—never entering model prompts, `.env` files, or local disk.

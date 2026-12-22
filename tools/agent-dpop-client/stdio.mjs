@@ -235,7 +235,7 @@ export async function runDeviceStdio(auth, updates) {
           result: {
             protocolVersion,
             capabilities: { tools: { listChanged: true }, ...(updates && { logging: {} }) },
-            serverInfo: { name: "Veilway", version: "0.1.0" },
+            serverInfo: { name: "Veilway", version: "0.1.1" },
             instructions: [
               ...(updates
                 ? [
