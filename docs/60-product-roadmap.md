@@ -1,8 +1,8 @@
-# 产品阶段与后续扩展计划
+# 产品阶段与边界演进记录
 
-确认日期：2026-10-14。状态：**用户已确认阶段顺序；后续扩展的具体范围与排期待设计。**
+> 演进说明（2026-12-20）：开源 `v0.1.0` 已将数据面正式收束为五大受控原生协议连接（PostgreSQL、MySQL、Redis、HTTP/API、SSH），MCP 仅承担应用目录发现与本地回环隧道生命周期管理；早期规划的“下一阶段：通用 LLM / MCP / A2A 网关”方向已取消，现行权威产品边界以 [ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md) 为准。
 
-2026-11-02 增补：HTTP/API 应用加入当前阶段，SSH、MySQL、Redis 的主线顺序不变。
+初始确认日期：2026-10-14；边界收束日期：2026-12-20（[ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md)）。
 
 ## 第一版面向个人开发者与小团队
 
@@ -27,16 +27,14 @@
 
 原生连接和空卷启动的验证范围见 [原生连接运行说明](84-native-connection-operations.md)。
 
-## 当前优先级：SSH、MySQL、Redis、HTTP/API
+## 核心数据面范围：五大原生协议（PostgreSQL、MySQL、Redis、HTTP/API、SSH）
 
-当前先把 SSH、MySQL、Redis 与 HTTP/API 应用的接入和日常操作做好，让开发者能配置应用、管理连接凭证与访问权限，让 Agent 完成接入并执行实际任务。
+聚焦 Coding Agent 对开发与运维基础设施的零凭据原生访问，让开发者配置应用、管理连接凭证与访问权限，使 Agent 使用未经修改的原生客户端直连执行任务：
 
-围绕这一主线完善应用配置、连接检测、Agent 接入、操作与结果反馈、错误恢复、授权撤销及凭证轮换。各协议的具体操作范围继续按已有需求和实现合同收敛，计划不等于所有操作已实现。
-
-- SSH：已授权目标上的常规命令执行；交互式终端与文件传输的范围另行确定。
-- MySQL：完善日常数据库使用，按应用绑定账号的权限直通执行 SQL；网关不做读写权限拦截。
-- Redis：完善日常缓存使用，按应用绑定的 ACL 用户直通执行命令；网关不做命令集合或读写权限拦截。
-- HTTP/API：网关按应用配置固定目标地址、允许的方法、路径前缀和请求头，并注入上游认证。
+- **SSH**：原生双侧握手与多通道复用，支持命令执行、交互式终端、基于 `veilway tty` 的人类可见终端 `sudo` 接力、默认关闭的 SFTP 与端口/套接字/Agent/X11 转发通道护栏，以及仅录下行脱敏输出的 `.vwrec` 加密录像（[ADR-0026](adr/0026-connection-session-audit-and-recording.md)、[ADR-0028](adr/0028-ssh-sftp-policy-and-live-activity-feed.md)）。
+- **PostgreSQL / MySQL**：网关代完成上游 TLS 与认证握手后透明转发原生字节流，完整保留事务、预编译语句与大结果集，不做流内 SQL 读写阻断，并支持只读旁路 `WireObserver` 协议活动记录。
+- **Redis**：按应用绑定的 ACL 凭据完成 RESP2/RESP3 握手直通转发，旁路记录脱敏命令摘要。
+- **HTTP/API**：按应用配置固定目标 Origin、允许的方法与路径前缀、请求头过滤、上游认证代填及响应秘密回显拦截（[ADR-0027](adr/0027-inline-application-credentials.md)）。
 
 相关依据见 [原生连接运行说明](84-native-connection-operations.md) 和 [连接代理规格](82-connection-proxy-spec.md)。
 
@@ -46,16 +44,9 @@
 
 设计与迁移任务见 [默认个人作用域与共享空间模型](77-personal-scope-and-shared-spaces.md)、[所有权与共享数据模型](78-ownership-and-sharing-data-model.md) 与 [ADR-0018](adr/0018-personal-scope-and-shared-spaces.md)。这取代早期工作区共享方案中的默认个人 Workspace/接管路径，成员与角色规则继续适用于共享空间。
 
-## 下一阶段：通用 LLM / MCP / A2A
+## 边界收束：取消通用 LLM / A2A 网关方向
 
-通用 LLM、MCP、A2A 网关能力是已确认的下一步计划。当前阶段先完成 SSH、MySQL、Redis 与 HTTP/API 应用的接入和日常操作，再推进这一扩展。
+早期（2026-10）曾考虑在完成基础设施接入后向通用 LLM 模型路由、通用第三方 MCP 聚合与 A2A 通信网关扩展。随开源 `v0.1.0` 边界收束（[ADR-0029](adr/0029-open-source-v0-1-native-gateway-boundary.md)），该通用 LLM / A2A 网关扩展计划已正式取消：
 
-后续设计方向包括模型访问与路由、通用 MCP 服务接入与治理，以及 Agent 间 A2A 通信。具体功能清单、协议支持范围、部署方式和时间安排尚未确定；本记录不自动纳入 Kubernetes 推理路由等更宽范围。
-
-Veilway 已有 MCP 应用工具入口；“下一阶段通用 MCP”指后续扩展到更通用的服务接入和治理，不表示现阶段没有 MCP。
-
-## 对定位分析的影响
-
-当前阶段 Veilway 聚焦 coding agent 的基础设施应用访问；下一阶段将扩展为更通用的 Agent 网关。与 agentgateway 的竞争重合会随通用 LLM/MCP/A2A 能力推进而增加，因此当前资源聚焦是阶段策略，不能解释为长期排除通用网关方向。
-
-本次只记录产品顺序，不启动后续网关实现，也不改变当前功能的验收状态。
+- Veilway 专注做深**面向 Coding Agent 的零凭据原生协议基础设施访问网关**，不介入大模型订阅池化、多厂商 LLM 协议转换或 Agent 间 A2A 路由。
+- 若需通过网关托管大模型或第三方 SaaS 的 HTTP 接口密钥，统一作为标准 `http-tunnel`（HTTP API 应用）接入并复用现有的凭据加密、共享空间、回显拦截与会话审计能力，不单设专用 LLM 网关子系统。
