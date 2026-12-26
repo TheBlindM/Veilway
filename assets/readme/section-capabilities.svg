@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
      width="1200" height="128" viewBox="0 0 1200 128"
      role="img" aria-labelledby="title desc">
-  <title id="title">03 核心安全边界：原生协议零改造，凭据全程不出网关</title>
-  <desc id="desc">Veilway 核心能力章节横幅：覆盖 PostgreSQL、MySQL、Redis、HTTP 与 SSH 五大原生协议与动态 Vault SSH CA。</desc>
+  <title id="title">03 方案对比与核心护栏：专为 AI Agent 打造，而非沉重的传统堡垒机</title>
+  <desc id="desc">正面对比明文 .env、命令式 MCP 包装器、重型企业堡垒机与 Veilway 的安全及体验差异。</desc>
 
   <rect width="1200" height="128" rx="18" fill="#FAFAFA"/>
   <rect x="0.75" y="0.75" width="1198.5" height="126.5" rx="17.25" fill="none" stroke="#E4E4E7" stroke-width="1.5"/>
@@ -16,13 +16,14 @@
   </g>
 
   <text x="88" y="47" fill="#2563EB" font-size="18" font-weight="700"
-        font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">03 // SECRETLESS GUARDRAILS</text>
-  <text x="46" y="96" fill="#18181B" font-size="40" font-weight="700"
-        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">原生协议零改造，凭据全程不出网关</text>
+        font-family="ui-monospace, 'SFMono-Regular', Menlo, 'PingFang SC', monospace">03 // 方案对比与核心安全护栏</text>
+  <text x="46" y="95" fill="#18181B" font-size="36" font-weight="700"
+        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif">专为 AI Agent 打造，而非沉重的传统堡垒机</text>
 
-  <g transform="translate(772 44)">
-    <rect width="392" height="40" rx="20" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
-    <text x="196" y="26" text-anchor="middle" fill="#3F3F46" font-size="18" font-weight="600"
-          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">PG · MySQL · Redis · HTTP · SSH</text>
+  <g transform="translate(832 44)">
+    <rect width="336" height="40" rx="20" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
+    <circle cx="26" cy="20" r="5" fill="#10B981"/>
+    <text x="178" y="26" text-anchor="middle" fill="#3F3F46" font-size="18" font-weight="600"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">sudo 弹窗 · 禁 SFTP · 1 秒撤权</text>
   </g>
 </svg>

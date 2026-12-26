@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
      width="1200" height="128" viewBox="0 0 1200 128"
      role="img" aria-labelledby="title desc">
-  <title id="title">03 Secretless Guardrails: Unmodified Native Tools, Zero Leaked Keys</title>
-  <desc id="desc">Veilway capabilities section banner: native PostgreSQL, MySQL, Redis, HTTP, and SSH tunnels with ephemeral Vault SSH CA certificates.</desc>
+  <title id="title">03 Why Veilway and Agent Guardrails: Built for Non-Deterministic Agents, Not Just Humans</title>
+  <desc id="desc">Compare Veilway against raw .env files, rigid MCP wrappers, and heavy enterprise PAMs.</desc>
 
   <rect width="1200" height="128" rx="18" fill="#FAFAFA"/>
   <rect x="0.75" y="0.75" width="1198.5" height="126.5" rx="17.25" fill="none" stroke="#E4E4E7" stroke-width="1.5"/>
@@ -16,13 +16,14 @@
   </g>
 
   <text x="88" y="47" fill="#2563EB" font-size="18" font-weight="700"
-        font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">03 // SECRETLESS GUARDRAILS</text>
-  <text x="46" y="95" fill="#18181B" font-size="36" font-weight="700"
-        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Unmodified Native Tools, Zero Leaked Keys</text>
+        font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">03 // WHY VEILWAY &amp; AGENT GUARDRAILS</text>
+  <text x="46" y="95" fill="#18181B" font-size="35" font-weight="700"
+        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Built for AI Agents, Not Human PAMs</text>
 
-  <g transform="translate(772 44)">
-    <rect width="392" height="40" rx="20" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
-    <text x="196" y="26" text-anchor="middle" fill="#3F3F46" font-size="18" font-weight="600"
-          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">PG · MySQL · Redis · HTTP · SSH</text>
+  <g transform="translate(832 44)">
+    <rect width="336" height="40" rx="20" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
+    <circle cx="24" cy="20" r="5" fill="#10B981"/>
+    <text x="178" y="26" text-anchor="middle" fill="#3F3F46" font-size="18" font-weight="600"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">sudo TTY · SFTP Off · 1s Revoke</text>
   </g>
 </svg>

@@ -1,255 +1,88 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="440" viewBox="0 0 1200 440"
+     width="1200" height="340" viewBox="0 0 1200 340"
      role="img" aria-labelledby="title desc">
-  <title id="title">Veilway: Secretless Native Protocol Access Gateway for AI Agents</title>
-  <desc id="desc">Let AI agents connect to PostgreSQL, MySQL, Redis, HTTP, and SSH over authenticated local loopback tunnels using unmodified native tools while keeping passwords, private keys, and Vault SSH certificates sealed inside the gateway.</desc>
+  <title id="title">Veilway — Let AI query your databases and servers without ever seeing a password</title>
+  <desc id="desc">Claude Code, Codex, and Cursor run real psql, mysql, redis-cli, curl, and ssh while Veilway keeps every password and SSH key locked inside the gateway.</desc>
 
   <defs>
-    <linearGradient id="hero-bg" x1="0" y1="0" x2="1200" y2="440" gradientUnits="userSpaceOnUse">
+    <linearGradient id="hero-bg" x1="0" y1="0" x2="1200" y2="340" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#090D16"/>
-      <stop offset="55%" stop-color="#0C1322"/>
+      <stop offset="60%" stop-color="#0D1526"/>
       <stop offset="100%" stop-color="#090E1A"/>
     </linearGradient>
-    <radialGradient id="vault-halo" cx="865" cy="220" r="195" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.20"/>
-      <stop offset="65%" stop-color="#1D4ED8" stop-opacity="0.05"/>
-      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="vault-card-bg" x1="772" y1="82" x2="958" y2="358" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#111B30"/>
-      <stop offset="100%" stop-color="#0B1220"/>
-    </linearGradient>
-    <linearGradient id="conduit-accent" x1="50" y1="254" x2="486" y2="254" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3B82F6"/>
-      <stop offset="65%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#10B981"/>
-    </linearGradient>
-    <linearGradient id="fanout-grad" x1="958" y1="220" x2="1010" y2="220" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60A5FA"/>
+    <linearGradient id="link-grad" x1="726" y1="170" x2="1000" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
       <stop offset="100%" stop-color="#34D399"/>
     </linearGradient>
   </defs>
 
-  <rect width="1200" height="440" rx="26" fill="url(#hero-bg)"/>
-  <circle cx="865" cy="220" r="195" fill="url(#vault-halo)"/>
-  <rect x="1" y="1" width="1198" height="438" rx="25" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <rect width="1200" height="340" rx="24" fill="url(#hero-bg)"/>
+  <rect x="1" y="1" width="1198" height="338" rx="23" fill="none" stroke="#1E293B" stroke-width="2"/>
 
-  <!-- Left Column -->
+  <!-- Left: Plain-Language Promise -->
   <g id="title-block">
-    <g transform="translate(50 42)">
-      <rect width="34" height="34" rx="9" fill="#172033" stroke="#334155" stroke-width="1"/>
-      <path d="M6.6 8.7H12.1L15.6 19.1V25.7H12.3L6.6 8.7Z" fill="#FAFAFA"/>
-      <path d="M27.4 8.7H21.9L18.4 19.1V25.7H21.7L27.4 8.7Z" fill="#FAFAFA"/>
-      <path d="M17 8.1L19.3 11.8L17 15.5L14.7 11.8Z" fill="#3B82F6"/>
-      <text x="48" y="23" fill="#60A5FA" font-size="18" font-weight="700"
-            font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">SECRETLESS NATIVE GATEWAY</text>
+    <g transform="translate(52 42)">
+      <rect width="32" height="32" rx="8" fill="#172033" stroke="#334155" stroke-width="1"/>
+      <path d="M6.2 8.2H11.4L14.7 18V24.2H11.6L6.2 8.2Z" fill="#FAFAFA"/>
+      <path d="M25.8 8.2H20.6L17.3 18V24.2H20.4L25.8 8.2Z" fill="#FAFAFA"/>
+      <path d="M16 7.6L18.2 11.1L16 14.6L13.8 11.1Z" fill="#3B82F6"/>
+      <text x="44" y="22" fill="#60A5FA" font-size="18" font-weight="700"
+            font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">VEILWAY · OPEN SOURCE</text>
     </g>
 
-    <text x="50" y="142" fill="#FAFAFA" font-size="64" font-weight="800"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Veilway</text>
-    <g transform="translate(298 106)">
-      <rect width="156" height="32" rx="16" fill="#172033" stroke="#334155" stroke-width="1"/>
-      <text x="78" y="22" text-anchor="middle" fill="#94A3B8" font-size="16" font-weight="600"
-            font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">v0.1 · Apache-2.0</text>
-    </g>
+    <text x="52" y="138" fill="#FAFAFA" font-size="40" font-weight="800"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Let AI use your DBs &amp; servers</text>
+    <text x="52" y="188" fill="#93C5FD" font-size="40" font-weight="800"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">without seeing a password.</text>
 
-    <text x="50" y="198" fill="#F8FAFC" font-size="27" font-weight="700"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Give AI agents live native access.</text>
-    <text x="50" y="238" fill="#93C5FD" font-size="27" font-weight="700"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Keep every secret behind the gateway.</text>
-
-    <rect x="50" y="254" width="446" height="3.5" rx="1.75" fill="url(#conduit-accent)"/>
-
-    <text x="50" y="294" fill="#94A3B8" font-size="18"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Unmodified psql · mysql · redis-cli · curl · ssh</text>
-    <text x="50" y="326" fill="#94A3B8" font-size="18"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Single container · 5m Vault SSH CA · Encrypted replay</text>
-
-    <g transform="translate(50 356)">
-      <rect width="212" height="38" rx="19" fill="#064E3B" stroke="#059669" stroke-width="1"/>
-      <circle cx="22" cy="19" r="5" fill="#34D399"/>
-      <text x="115" y="25" text-anchor="middle" fill="#A7F3D0" font-size="17" font-weight="700"
-            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Zero local secrets</text>
-    </g>
-    <g transform="translate(272 356)">
-      <rect width="234" height="38" rx="19" fill="#172033" stroke="#334155" stroke-width="1"/>
-      <text x="117" y="25" text-anchor="middle" fill="#CBD5E1" font-size="17" font-weight="600"
-            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">1s revoke · SFTP guard</text>
-    </g>
+    <text x="52" y="242" fill="#CBD5E1" font-size="20"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Claude Code, Cursor &amp; Codex run real psql, mysql, curl &amp; ssh.</text>
+    <text x="52" y="276" fill="#94A3B8" font-size="19.5"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Zero secrets in .env or prompts · Single Docker container</text>
   </g>
 
-  <line x1="526" y1="44" x2="526" y2="396" stroke="#1E293B" stroke-width="1.5"/>
+  <!-- Right: Minimal 3-Step Visual -->
+  <g id="simple-flow" transform="translate(684 46)">
+    <!-- Step 1: AI Agent -->
+    <rect x="0" y="54" width="134" height="140" rx="16" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+    <text x="67" y="92" text-anchor="middle" fill="#F8FAFC" font-size="20" font-weight="700"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">AI Agent</text>
+    <text x="67" y="120" text-anchor="middle" fill="#93C5FD" font-size="18" font-weight="600"
+          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">psql · ssh</text>
+    <rect x="15" y="142" width="104" height="30" rx="15" fill="#4C0519" stroke="#E11D48" stroke-width="1"/>
+    <text x="67" y="163" text-anchor="middle" fill="#FDA4AF" font-size="16.5" font-weight="700"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">0 secrets</text>
 
-  <!-- Right Column -->
-  <g id="conduit-topology">
-    <line x1="698" y1="220" x2="772" y2="220" stroke="#263449" stroke-width="2.5"/>
-    <path d="M 958 179 C 984 179, 984 84, 1010 84" fill="none" stroke="#263449" stroke-width="2"/>
-    <path d="M 958 179 C 984 179, 984 152, 1010 152" fill="none" stroke="#263449" stroke-width="2"/>
-    <line x1="958" y1="220" x2="1010" y2="220" stroke="#263449" stroke-width="2"/>
-    <path d="M 958 261 C 984 261, 984 288, 1010 288" fill="none" stroke="#263449" stroke-width="2"/>
-    <path d="M 958 261 C 984 261, 984 356, 1010 356" fill="none" stroke="#263449" stroke-width="2"/>
+    <!-- Link 1 -->
+    <line x1="134" y1="124" x2="168" y2="124" stroke="#38BDF8" stroke-width="3" stroke-linecap="round"/>
 
-    <g transform="translate(546 130)">
-      <rect width="152" height="180" rx="16" fill="#111827" stroke="#334155" stroke-width="1.5"/>
-      <text x="76" y="34" text-anchor="middle" fill="#F8FAFC" font-size="18.5" font-weight="700"
-            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Workstation</text>
-      <rect x="14" y="47" width="124" height="27" rx="13.5" fill="#4C0519" stroke="#E11D48" stroke-width="1"/>
-      <text x="76" y="66" text-anchor="middle" fill="#FDA4AF" font-size="15" font-weight="700"
-            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">× Zero secrets</text>
+    <!-- Step 2: Veilway Vault -->
+    <rect x="168" y="30" width="144" height="188" rx="18" fill="#0A221D" stroke="#10B981" stroke-width="1.8"/>
+    <circle cx="240" cy="72" r="18" fill="#064E3B" stroke="#34D399" stroke-width="1.5"/>
+    <rect x="233" y="71" width="14" height="11" rx="2.5" fill="none" stroke="#6EE7B7" stroke-width="2"/>
+    <path d="M236 71V67.5C236 65.3 237.8 63.5 240 63.5C242.2 63.5 244 65.3 244 67.5V71"
+          fill="none" stroke="#6EE7B7" stroke-width="2" stroke-linecap="round"/>
+    <text x="240" y="118" text-anchor="middle" fill="#FAFAFA" font-size="21" font-weight="800"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Veilway</text>
+    <text x="240" y="148" text-anchor="middle" fill="#A7F3D0" font-size="17.5" font-weight="600"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Holds keys</text>
+    <text x="240" y="174" text-anchor="middle" fill="#6EE7B7" font-size="17.5" font-weight="600"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Audits live</text>
 
-      <rect x="12" y="88" width="128" height="76" rx="10" fill="#0B0F19" stroke="#1E293B" stroke-width="1"/>
-      <text x="76" y="118" text-anchor="middle" fill="#CBD5E1" font-size="15" font-weight="600"
-            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Claude · Codex</text>
-      <text x="76" y="146" text-anchor="middle" fill="#60A5FA" font-size="15" font-weight="600"
-            font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">127.0.0.1 loop</text>
-    </g>
-    <circle cx="698" cy="220" r="5" fill="#1E293B" stroke="#60A5FA" stroke-width="2"/>
+    <!-- Link 2 -->
+    <line x1="312" y1="124" x2="346" y2="124" stroke="url(#link-grad)" stroke-width="3" stroke-linecap="round"/>
 
-    <!-- Node 2: Flat Architectural Veilway Gateway Card -->
-    <g id="veilway-gateway-card" transform="translate(772 82)">
-      <rect width="186" height="276" rx="18" fill="url(#vault-card-bg)" stroke="#2563EB" stroke-width="1.6"/>
-      <rect x="4" y="4" width="178" height="268" rx="14" fill="none" stroke="#1E293B" stroke-width="1"/>
-
-      <g transform="translate(15 16)">
-        <rect width="26" height="26" rx="7" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
-        <path d="M5.1 6.7H9.3L12 14.6V19.6H9.5L5.1 6.7Z" fill="#FAFAFA"/>
-        <path d="M20.9 6.7H16.7L14 14.6V19.6H16.5L20.9 6.7Z" fill="#FAFAFA"/>
-        <path d="M13 6.2L14.8 9L13 11.8L11.2 9Z" fill="#60A5FA"/>
-        <text x="34" y="19" fill="#FAFAFA" font-size="17" font-weight="700"
-              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Veilway Core</text>
-      </g>
-      <line x1="16" y1="54" x2="170" y2="54" stroke="#1E293B" stroke-width="1"/>
-
-      <g transform="translate(14 68)">
-        <rect width="158" height="54" rx="11" fill="#131F36" stroke="#263A5E" stroke-width="1"/>
-        <path d="M21 18L28 21V27C28 31.2 25 34.8 21 36C17 34.8 14 31.2 14 27V21L21 18Z"
-              fill="none" stroke="#60A5FA" stroke-width="1.7" stroke-linejoin="round"/>
-        <text x="37" y="24" fill="#F8FAFC" font-size="14.5" font-weight="700"
-              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Channel Guard</text>
-        <text x="37" y="42" fill="#94A3B8" font-size="12.5"
-              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">SFTP off by default</text>
-      </g>
-
-      <g transform="translate(14 132)">
-        <rect width="158" height="54" rx="11" fill="#072922" stroke="#059669" stroke-width="1.2"/>
-        <rect x="15" y="25" width="12" height="10" rx="2.5" fill="none" stroke="#34D399" stroke-width="1.7"/>
-        <path d="M17.5 25V21.5C17.5 19.6 19.1 18 21 18C22.9 18 24.5 19.6 24.5 21.5V25"
-              fill="none" stroke="#34D399" stroke-width="1.7" stroke-linecap="round"/>
-        <text x="37" y="24" fill="#ECFDF5" font-size="14.5" font-weight="700"
-              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Secret Injection</text>
-        <text x="37" y="42" fill="#6EE7B7" font-size="12.5" font-weight="600"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">RAM · 5m SSH CA</text>
-      </g>
-
-      <g transform="translate(14 196)">
-        <rect width="158" height="54" rx="11" fill="#131F36" stroke="#263A5E" stroke-width="1"/>
-        <path d="M13 27C15.2 22.5 18 20.5 21 20.5C24 20.5 26.8 22.5 29 27C26.8 31.5 24 33.5 21 33.5C18 33.5 15.2 31.5 13 27Z"
-              fill="none" stroke="#93C5FD" stroke-width="1.6"/>
-        <circle cx="21" cy="27" r="2.5" fill="#93C5FD"/>
-        <text x="37" y="24" fill="#F8FAFC" font-size="14.5" font-weight="700"
-              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Passive Audit</text>
-        <text x="37" y="42" fill="#94A3B8" font-size="12.5"
-              font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Output-only replay</text>
-      </g>
-    </g>
-
-    <circle cx="772" cy="220" r="5" fill="#0F172A" stroke="#3B82F6" stroke-width="2"/>
-    <circle cx="958" cy="179" r="4.5" fill="#0F172A" stroke="#3B82F6" stroke-width="2"/>
-    <circle cx="958" cy="220" r="4.5" fill="#0F172A" stroke="#3B82F6" stroke-width="2"/>
-    <circle cx="958" cy="261" r="4.5" fill="#0F172A" stroke="#3B82F6" stroke-width="2"/>
-
-    <g id="protocol-cards-resting">
-      <g transform="translate(1010 59)">
-        <rect width="150" height="50" rx="12" fill="#111827" stroke="#1E293B" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#475569"/>
-        <text x="36" y="31" fill="#CBD5E1" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">PostgreSQL</text>
-      </g>
-      <g transform="translate(1010 127)">
-        <rect width="150" height="50" rx="12" fill="#111827" stroke="#1E293B" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#475569"/>
-        <text x="36" y="31" fill="#CBD5E1" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">MySQL</text>
-      </g>
-      <g transform="translate(1010 195)">
-        <rect width="150" height="50" rx="12" fill="#111827" stroke="#1E293B" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#475569"/>
-        <text x="36" y="31" fill="#CBD5E1" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">Redis</text>
-      </g>
-      <g transform="translate(1010 263)">
-        <rect width="150" height="50" rx="12" fill="#111827" stroke="#1E293B" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#475569"/>
-        <text x="36" y="31" fill="#CBD5E1" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">HTTP / API</text>
-      </g>
-      <g transform="translate(1010 331)">
-        <rect width="150" height="50" rx="12" fill="#111827" stroke="#1E293B" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#475569"/>
-        <text x="36" y="31" fill="#CBD5E1" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">SSH · 5m CA</text>
-      </g>
-    </g>
-
-    <g id="dpop-beam">
-      <line x1="698" y1="220" x2="772" y2="220" stroke="#38BDF8" stroke-width="3.8" stroke-linecap="round"/>
-      <circle cx="698" cy="220" r="5" fill="#38BDF8"/>
-      <circle cx="772" cy="220" r="5" fill="#60A5FA" stroke="#E0F2FE" stroke-width="1.5"/>
-      <g transform="translate(703 181)">
-        <rect width="64" height="26" rx="13" fill="#172554" stroke="#3B82F6" stroke-width="1"/>
-        <text x="32" y="18" text-anchor="middle" fill="#BFDBFE" font-size="15" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">DPoP</text>
-      </g>
-    </g>
-
-    <g id="vault-seal-pill" transform="translate(755 36)">
-      <rect width="220" height="33" rx="16.5" fill="#064E3B" stroke="#10B981" stroke-width="1.2"/>
-      <circle cx="19" cy="16.5" r="4.5" fill="#34D399"/>
-      <text x="118" y="22.5" text-anchor="middle" fill="#A7F3D0" font-size="15" font-weight="700"
-            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Secrets sealed in RAM</text>
-    </g>
-
-    <g id="upstream-active-fanout">
-      <path d="M 958 179 C 984 179, 984 84, 1010 84" fill="none" stroke="url(#fanout-grad)" stroke-width="2.8" stroke-linecap="round"/>
-      <path d="M 958 179 C 984 179, 984 152, 1010 152" fill="none" stroke="url(#fanout-grad)" stroke-width="2.8" stroke-linecap="round"/>
-      <line x1="958" y1="220" x2="1010" y2="220" stroke="url(#fanout-grad)" stroke-width="2.8" stroke-linecap="round"/>
-      <path d="M 958 261 C 984 261, 984 288, 1010 288" fill="none" stroke="url(#fanout-grad)" stroke-width="2.8" stroke-linecap="round"/>
-      <path d="M 958 261 C 984 261, 984 356, 1010 356" fill="none" stroke="url(#fanout-grad)" stroke-width="2.8" stroke-linecap="round"/>
-
-      <circle cx="958" cy="179" r="4.5" fill="#60A5FA"/>
-      <circle cx="958" cy="220" r="4.5" fill="#60A5FA"/>
-      <circle cx="958" cy="261" r="4.5" fill="#60A5FA"/>
-
-      <g transform="translate(1010 59)">
-        <rect width="150" height="50" rx="12" fill="#172033" stroke="#3B82F6" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#34D399"/>
-        <text x="36" y="31" fill="#FAFAFA" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">PostgreSQL</text>
-      </g>
-      <g transform="translate(1010 127)">
-        <rect width="150" height="50" rx="12" fill="#172033" stroke="#3B82F6" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#34D399"/>
-        <text x="36" y="31" fill="#FAFAFA" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">MySQL</text>
-      </g>
-      <g transform="translate(1010 195)">
-        <rect width="150" height="50" rx="12" fill="#172033" stroke="#3B82F6" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#34D399"/>
-        <text x="36" y="31" fill="#FAFAFA" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">Redis</text>
-      </g>
-      <g transform="translate(1010 263)">
-        <rect width="150" height="50" rx="12" fill="#172033" stroke="#3B82F6" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#34D399"/>
-        <text x="36" y="31" fill="#FAFAFA" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">HTTP / API</text>
-      </g>
-      <g transform="translate(1010 331)">
-        <rect width="150" height="50" rx="12" fill="#064E3B" stroke="#10B981" stroke-width="1.5"/>
-        <circle cx="21" cy="25" r="5" fill="#34D399"/>
-        <text x="36" y="31" fill="#FAFAFA" font-size="18" font-weight="700"
-              font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">SSH · 5m CA</text>
-      </g>
-    </g>
+    <!-- Step 3: Targets -->
+    <rect x="346" y="30" width="130" height="188" rx="16" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+    <text x="411" y="68" text-anchor="middle" fill="#FAFAFA" font-size="18.5" font-weight="700"
+          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">Postgres</text>
+    <text x="411" y="100" text-anchor="middle" fill="#FAFAFA" font-size="18.5" font-weight="700"
+          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">MySQL</text>
+    <text x="411" y="132" text-anchor="middle" fill="#FAFAFA" font-size="18.5" font-weight="700"
+          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">Redis</text>
+    <text x="411" y="164" text-anchor="middle" fill="#FAFAFA" font-size="18.5" font-weight="700"
+          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">HTTP API</text>
+    <text x="411" y="196" text-anchor="middle" fill="#6EE7B7" font-size="18.5" font-weight="700"
+          font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">SSH</text>
   </g>
 </svg>

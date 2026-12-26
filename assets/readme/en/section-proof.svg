@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
      width="1200" height="128" viewBox="0 0 1200 128"
      role="img" aria-labelledby="title desc">
-  <title id="title">01 Live Console and Passive Audit: See Every Native Agent Connection Live</title>
-  <desc id="desc">Veilway section banner: real-time Gateway Flow Map, SSH channel guardrails, and output-only encrypted terminal replay.</desc>
+  <title id="title">01 Live Console and Zero-Leak Onboarding: Watch Every Query Live and Import Local SSH in One Prompt</title>
+  <desc id="desc">Real Veilway console proof: live Gateway Flow Map, blind SSH batch import from OpenSSH, T-Shell, Tabby, FinalShell, and WindTerm, default-off SFTP guardrails, and output-only terminal replay.</desc>
 
   <rect width="1200" height="128" rx="18" fill="#FAFAFA"/>
   <rect x="0.75" y="0.75" width="1198.5" height="126.5" rx="17.25" fill="none" stroke="#E4E4E7" stroke-width="1.5"/>
@@ -16,14 +16,14 @@
   </g>
 
   <text x="88" y="47" fill="#2563EB" font-size="18" font-weight="700"
-        font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">01 // LIVE CONSOLE &amp; PASSIVE AUDIT</text>
-  <text x="46" y="95" fill="#18181B" font-size="37" font-weight="700"
-        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">See Every Native Agent Connection Live</text>
+        font-family="ui-monospace, 'SFMono-Regular', Menlo, monospace">01 // LIVE CONSOLE &amp; ZERO-LEAK ONBOARDING</text>
+  <text x="46" y="95" fill="#18181B" font-size="35" font-weight="700"
+        font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Live Stream &amp; 1-Prompt SSH Import</text>
 
-  <g transform="translate(796 44)">
-    <rect width="368" height="40" rx="20" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
-    <circle cx="30" cy="20" r="5" fill="#10B981"/>
-    <text x="194" y="26" text-anchor="middle" fill="#3F3F46" font-size="17.5" font-weight="600"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Flow Map · SFTP Guard · Replay</text>
+  <g transform="translate(816 44)">
+    <rect width="352" height="40" rx="20" fill="#F4F4F5" stroke="#E4E4E7" stroke-width="1"/>
+    <circle cx="24" cy="20" r="5" fill="#10B981"/>
+    <text x="186" y="26" text-anchor="middle" fill="#3F3F46" font-size="18" font-weight="600"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">Flow Map · SSH Import · Replay</text>
   </g>
 </svg>
