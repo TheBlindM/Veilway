@@ -10,6 +10,7 @@ mod audit_context;
 pub mod connection_audit;
 pub mod execution_logs;
 pub mod live_feed;
+pub mod onboarding;
 pub use audit_context::AuditFilter;
 pub mod applications;
 mod capability_quota;

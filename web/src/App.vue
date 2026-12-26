@@ -10,8 +10,10 @@ import CommandPalette from './components/domain/CommandPalette.vue'
 import ConsoleNavigation from './components/domain/ConsoleNavigation.vue'
 import LocaleSwitcher from './components/base/LocaleSwitcher.vue'
 import { authState, signOut as endSession } from './lib/auth-session'
+import { api, type OnboardingBatchSummary } from './lib/api'
 import { useTheme } from './lib/theme'
 import { refreshWorkspaces, clearWorkspaces } from './app/workspace'
+import { onBeforeUnmount, onMounted } from 'vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -61,16 +63,44 @@ const navigation = computed(
     ] as const,
 )
 const currentSection = computed(() => {
-  const path = route.path === '/device' ? '/devices' : route.path
+  const path =
+    route.path === '/device'
+      ? '/devices'
+      : route.path.startsWith('/onboard/')
+        ? '/applications'
+        : route.path
   return navigation.value
     .flatMap((group) => [...group.links])
     .find((link) => path === link.to || path.startsWith(link.to + '/'))
+})
+const pendingBatches = ref<OnboardingBatchSummary[]>([])
+async function refreshPendingOnboarding() {
+  if (!authState.authenticated || authState.mode !== 'local') {
+    pendingBatches.value = []
+    return
+  }
+  try {
+    pendingBatches.value = await api.listPendingOnboardingBatches()
+  } catch {
+    pendingBatches.value = []
+  }
+}
+onMounted(() => {
+  window.addEventListener('veilway:onboarding-updated', refreshPendingOnboarding)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('veilway:onboarding-updated', refreshPendingOnboarding)
 })
 watch(
   () => [authState.authenticated, authState.user?.subject] as const,
   ([value]) => {
     clearWorkspaces()
-    if (value) void refreshWorkspaces()
+    if (value) {
+      void refreshWorkspaces()
+      void refreshPendingOnboarding()
+    } else {
+      pendingBatches.value = []
+    }
   },
   { immediate: true },
 )
@@ -78,6 +108,9 @@ watch(
   () => route.fullPath,
   () => {
     navigationOpen.value = false
+    if (authState.authenticated && !route.path.startsWith('/onboard/')) {
+      void refreshPendingOnboarding()
+    }
   },
 )
 async function signOut() {
@@ -219,6 +252,29 @@ async function signOut() {
         tabindex="-1"
         class="min-h-0 min-w-0 flex-1 overflow-y-auto outline-none"
       >
+        <div
+          v-if="!isLogin && pendingBatches.length && !route.path.startsWith('/onboard/')"
+          class="border-b border-line bg-surface-1 px-6 py-2.5 text-xs"
+        >
+          <div class="mx-auto flex max-w-[1308px] flex-wrap items-center justify-between gap-3">
+            <span class="inline-flex items-center gap-2 font-medium text-ink">
+              <span class="size-2 shrink-0 rounded-full bg-ok" aria-hidden="true" />
+              {{
+                t('Pending SSH onboarding batch from {device} ({count} hosts)', {
+                  device: pendingBatches[0]!.device_name,
+                  count: pendingBatches[0]!.item_count,
+                })
+              }}
+            </span>
+            <RouterLink
+              :to="`/onboard/${pendingBatches[0]!.id}`"
+              class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-2 px-2.5 py-1 font-semibold text-ink transition hover:border-line-strong"
+            >
+              {{ t('Review & confirm') }}
+              <BaseIcon name="arrow" :size="13" />
+            </RouterLink>
+          </div>
+        </div>
         <p
           v-if="!route.matched.length"
           role="status"

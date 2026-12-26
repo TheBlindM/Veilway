@@ -633,6 +633,18 @@ pub async fn create_application(
     application
         .validate_against_type(&definition, &kinds, !body.save_as_draft)
         .map_err(fail)?;
+    if !body.save_as_draft
+        && application.type_id == "ssh-tunnel"
+        && application.config["host_key_sha256"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    {
+        return Err(fail(DomainError::validation(
+            "$.host_key_sha256 is required",
+        )));
+    }
     // An explicit network binding supplied by the administrator must match the
     // configured target; it cannot point somewhere the configuration does not.
     for (alias, binding) in &body.network_bindings {

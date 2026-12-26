@@ -30,7 +30,7 @@ live-browser-check:
 	pnpm --dir web test:e2e:live
 
 agent-client-check:
-	VEILWAY_OPEN_BROWSER=0 node --test tools/agent-dpop-client/test/client.test.mjs tools/agent-dpop-client/test/host-client.test.mjs tools/agent-dpop-client/test/stdio.test.mjs tools/agent-dpop-client/test/login.test.mjs tools/agent-dpop-client/test/recovery.test.mjs tools/agent-dpop-client/test/cancellation.test.mjs tools/agent-dpop-client/test/long-call.test.mjs tools/agent-dpop-client/test/browser-login.test.mjs tools/agent-dpop-client/test/tunnel.test.mjs tools/agent-dpop-client/test/runtime-update.test.mjs tools/agent-dpop-client/test/ssh-tty.test.mjs
+	VEILWAY_OPEN_BROWSER=0 node --test tools/agent-dpop-client/test/client.test.mjs tools/agent-dpop-client/test/host-client.test.mjs tools/agent-dpop-client/test/stdio.test.mjs tools/agent-dpop-client/test/login.test.mjs tools/agent-dpop-client/test/recovery.test.mjs tools/agent-dpop-client/test/cancellation.test.mjs tools/agent-dpop-client/test/long-call.test.mjs tools/agent-dpop-client/test/browser-login.test.mjs tools/agent-dpop-client/test/tunnel.test.mjs tools/agent-dpop-client/test/runtime-update.test.mjs tools/agent-dpop-client/test/ssh-tty.test.mjs tools/agent-dpop-client/test/onboard.test.mjs
 
 agent-live-check:
 	cargo build -p veilway-server --locked

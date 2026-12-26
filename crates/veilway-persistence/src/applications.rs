@@ -430,7 +430,7 @@ async fn update_application_tx(
 }
 
 impl DatabaseStore {
-    async fn application_transaction(
+    pub(crate) async fn application_transaction(
         &self,
         workspace: WorkspaceId,
     ) -> Result<Transaction<'_, Any>, DomainError> {

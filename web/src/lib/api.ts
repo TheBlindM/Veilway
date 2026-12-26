@@ -1294,6 +1294,161 @@ export const api = {
     ),
   testResolveSecretRef: (reference: string) =>
     request<SecretRefTestResult>('POST', '/api/v1/secret-backends/test-resolve', { reference }),
+  listPendingOnboardingBatches: () =>
+    request<OnboardingBatchSummary[]>('GET', '/api/v1/onboarding/batches'),
+  getOnboardingBatch: (id: string) =>
+    request<OnboardingBatchDetailResponse>(
+      'GET',
+      `/api/v1/onboarding/batches/${encodeURIComponent(id)}`,
+    ),
+  commitOnboardingBatch: (id: string, body: CommitOnboardingBatchRequest) =>
+    request<OnboardingBatchRecord>(
+      'POST',
+      `/api/v1/onboarding/batches/${encodeURIComponent(id)}/commit`,
+      body,
+    ),
+  discardOnboardingBatch: (id: string) =>
+    request<OnboardingBatchRecord>(
+      'POST',
+      `/api/v1/onboarding/batches/${encodeURIComponent(id)}/discard`,
+      {},
+    ),
+}
+
+export type OnboardingBatchStatus = 'pending' | 'committing' | 'committed' | 'discarded' | 'expired'
+
+export type OnboardingRouteWarning = 'loopback_proxy' | 'unsupported_proxy_command'
+
+export interface OnboardingBatchSummary {
+  id: string
+  workspace_id: string
+  user_id: string
+  installation_id: string
+  device_name: string
+  client_type: string
+  status: OnboardingBatchStatus
+  item_count: number
+  created_at: number
+  expires_at: number
+}
+
+export interface OnboardingStagedCredentialSummary {
+  cred_tag: string
+  kind: 'password' | 'keypair'
+  suggested_name?: string
+  source_named: boolean
+  is_default_ssh_key: boolean
+  label?: string
+  has_secret: boolean
+  needs_passphrase: boolean
+}
+
+export interface OnboardingStagedProxy {
+  url: string
+  cred_tag?: string
+}
+
+export interface OnboardingStagedJumpHop {
+  host: string
+  port: number
+  user: string
+  authentication: 'password' | 'private_key'
+  cred_tag?: string
+  known_host_fingerprints?: string[]
+}
+
+export interface OnboardingStagedItem {
+  item_id: string
+  source: string
+  source_name: string
+  source_group?: string
+  suggested_name: string
+  suggested_group?: string
+  description?: string
+  host: string
+  port: number
+  user: string
+  authentication: 'password' | 'private_key'
+  cred_tag?: string
+  auth_inferred?: string
+  known_host_fingerprints?: string[]
+  proxy?: OnboardingStagedProxy
+  jump_hosts?: OnboardingStagedJumpHop[]
+  route_warnings?: OnboardingRouteWarning[]
+  proxy_command_hint?: string
+}
+
+export interface OnboardingExistingMatch {
+  application_id: string
+  application_name: string
+}
+
+export interface OnboardingItemOutcome {
+  item_id: string
+  name: string
+  action: 'created_active' | 'created_draft' | 'updated_active' | 'updated_draft' | 'skipped'
+  application_id?: string
+  host_key_status?: 'verified_known_hosts' | 'tofu_pinned' | 'mismatch_blocked' | 'discovery_failed'
+  observed_fingerprint?: string
+  expected_fingerprints?: string[]
+  error_stage?: string
+  message?: string
+}
+
+export interface OnboardingBatchRecord {
+  id: string
+  workspace_id: string
+  user_id: string
+  installation_id: string
+  device_name: string
+  client_type: string
+  status: OnboardingBatchStatus
+  items: OnboardingStagedItem[]
+  credentials: OnboardingStagedCredentialSummary[]
+  outcomes: OnboardingItemOutcome[]
+  created_at: number
+  expires_at: number
+  decided_at: number | null
+}
+
+export interface OnboardingBatchDetailResponse {
+  batch: OnboardingBatchRecord
+  personal_workspace_slug: string
+  existing_conflicts: Record<string, OnboardingExistingMatch>
+  groups: ApplicationGroupSummary[]
+  reusable_credentials: CredentialSummary[]
+}
+
+export type OnboardingManualCredentialData =
+  | { type: 'password'; username?: string; password: string }
+  | { type: 'keypair'; private_key: string; passphrase?: string; public_key?: string }
+
+export interface CommitCredentialOverride {
+  name?: string
+  force_reusable?: boolean
+  passphrase?: string
+  manual_data?: OnboardingManualCredentialData
+}
+
+export interface CommitOnboardingItemInput {
+  item_id: string
+  decision: 'import' | 'skip' | 'update_existing'
+  name?: string
+  group_name?: string
+  host?: string
+  port?: number
+  user?: string
+  authentication?: 'password' | 'private_key'
+  credential_mode?: 'staged' | 'existing' | 'manual'
+  cred_tag?: string
+  existing_credential_ref?: string
+  manual_credential?: OnboardingManualCredentialData
+  proxy_url?: string
+}
+
+export interface CommitOnboardingBatchRequest {
+  items: CommitOnboardingItemInput[]
+  credentials?: Record<string, CommitCredentialOverride>
 }
 
 export interface LiveFeedStreamOptions {

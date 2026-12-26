@@ -79,3 +79,7 @@ define_id!(
     SecretBackendId,
     "Unique identifier of a configured Secret Backend."
 );
+define_id!(
+    OnboardingBatchId,
+    "Unique identifier of a staged SSH Onboarding Batch."
+);

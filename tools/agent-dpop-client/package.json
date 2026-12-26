@@ -27,7 +27,9 @@
     "ssh-tty.mjs",
     "terminal-launch.mjs",
     "runtime-update.mjs",
-    "host-client.mjs"
+    "host-client.mjs",
+    "ssh-scanners.mjs",
+    "onboard.mjs"
   ],
   "dependencies": {
     "ws": "8.22.0"

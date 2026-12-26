@@ -27,6 +27,7 @@ pub mod local_accounts;
 pub mod mcp_route;
 mod native_connection;
 mod native_routing;
+pub mod onboarding;
 pub mod secret_backends;
 mod shutdown;
 pub mod state;
@@ -327,6 +328,13 @@ pub fn build_router_with_shutdown(
             "/account",
             axum::routing::delete(account_security::delete_account),
         )
+        .route("/onboarding/batches", get(onboarding::list_pending))
+        .route("/onboarding/batches/{id}", get(onboarding::get_detail))
+        .route("/onboarding/batches/{id}/commit", post(onboarding::commit))
+        .route(
+            "/onboarding/batches/{id}/discard",
+            post(onboarding::discard),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             connection_lifecycle::notify_control_commit,
@@ -343,6 +351,11 @@ pub fn build_router_with_shutdown(
         .route(
             "/runtime-sessions/{id}/end",
             post(device_enrollments::end_runtime),
+        )
+        .route("/device-onboarding/batches", post(onboarding::stage_batch))
+        .route(
+            "/device-onboarding/batches/{id}",
+            get(onboarding::poll_batch),
         )
         .route("/auth/setup", post(local_accounts::setup))
         .route("/auth/sign-in", post(local_accounts::sign_in))

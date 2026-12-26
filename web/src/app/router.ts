@@ -71,6 +71,12 @@ const router = createRouter({
       component: () => import('../features/devices/DeviceApprovalPage.vue'),
     },
     {
+      path: '/onboard/:id',
+      name: 'onboarding-confirm',
+      component: () => import('../features/onboarding/OnboardingConfirmPage.vue'),
+      props: true,
+    },
+    {
       path: '/activity',
       name: 'activity',
       component: () => import('../features/usage/ActivityPage.vue'),

@@ -88,9 +88,12 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
         }
         return Err(permission_denied());
     }
-    if path.starts_with("/api/v1/device-enrollments/") {
+    if path.starts_with("/api/v1/device-enrollments/")
+        || path == "/api/v1/onboarding/batches"
+        || path.starts_with("/api/v1/onboarding/batches/")
+    {
         return Ok(());
-    } // repository checks actual enrollment scope
+    } // repository checks actual enrollment / personal-account batch scope
     let account = s.store.local_user(user).await?;
     let application_types = read
         && (path == "/api/v1/application-types" || path.starts_with("/api/v1/application-types/"));

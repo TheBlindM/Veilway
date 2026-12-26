@@ -3,6 +3,9 @@
 import { createSessionClient, gatewayFailure } from "./client.mjs";
 import { isTunnelId, manageTunnels } from "./tunnel.mjs";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const CLI_ENTRY_PATH = fileURLToPath(new URL("./agent.mjs", import.meta.url));
 
 const LIMIT = 64 * 1024;
 const MCP_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -243,6 +246,7 @@ export async function runDeviceStdio(auth, updates) {
                   ]
                 : []),
               "For SSH tunnels where sudo requires a password: keep the tunnel open, stage multi-line configs or scripts under ~/.veilway-staging/ (0700 dir, 0600 files) via non-interactive ssh, then invoke `node <parameters.tty_cli_entry> tty exec --tty-config <parameters.tty_config_path> -- <single-line sudo command>` so the user enters their sudo password once in a visible local terminal and subsequent sudo steps reuse that persistent TTY ticket. Run `tty revoke` (or close the tunnel) when privileged operations finish.",
+              "To onboard local SSH servers (OpenSSH, T-Shell, Tabby, FinalShell, WindTerm) without exposing secrets to LLM context: call `veilway_status` for `cli_entry`, run `node <cli_entry> onboard scan` to inspect redacted topology and handles, filter/name selected handles (never include host/port/user/route fields), and run `node <cli_entry> onboard stage --input <json-path>` for human browser confirmation.",
             ].join(" "),
           },
         });
@@ -330,7 +334,7 @@ export async function runDeviceStdio(auth, updates) {
         send({
           jsonrpc: "2.0",
           id: m.id,
-          result: { content: [{ type: "text", text: JSON.stringify({ ...status, ...(update && { update }) }) }] },
+          result: { content: [{ type: "text", text: JSON.stringify({ ...status, cli_entry: CLI_ENTRY_PATH, ...(update && { update }) }) }] },
         });
         return;
       }

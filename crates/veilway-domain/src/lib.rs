@@ -12,6 +12,7 @@ pub mod connection;
 pub mod credential;
 pub mod error;
 pub mod ids;
+pub mod onboarding;
 pub mod principal;
 pub mod recording;
 pub mod secret_backend;
@@ -54,8 +55,10 @@ pub use credential::{
 pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{
     AgentId, ApplicationGroupId, ApplicationShareId, CapabilityId, ClientKeyId, ConnectorId,
-    CredentialId, InvocationId, SecretBackendId, SessionId, ToolContractId, UserId, WorkspaceId,
+    CredentialId, InvocationId, OnboardingBatchId, SecretBackendId, SessionId, ToolContractId,
+    UserId, WorkspaceId,
 };
+pub use onboarding::*;
 pub use principal::Principal;
 pub use recording::{
     BackpressureMode, DEFAULT_MAX_SUMMARY_BYTES, MAX_MAX_SUMMARY_BYTES, MIN_MAX_SUMMARY_BYTES,

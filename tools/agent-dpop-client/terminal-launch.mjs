@@ -37,11 +37,18 @@ export function formatManualAttachCommand({
   return `${quotePosix(nodePath)} ${quotePosix(cliEntryPath)} tty attach --tty-config ${quotePosix(ttyConfigPath)}`;
 }
 
-async function writePosixAttachWrapper(directory, name, nodePath, cliEntryPath, ttyConfigPath) {
+async function writePosixAttachWrapper(
+  directory,
+  name,
+  nodePath,
+  cliEntryPath,
+  subcommandTokens,
+  targetConfigPath,
+) {
   const scriptPath = join(directory, name);
   const body = [
     "#!/bin/sh",
-    `exec ${quotePosix(nodePath)} ${quotePosix(cliEntryPath)} tty attach --tty-config ${quotePosix(ttyConfigPath)}`,
+    `exec ${quotePosix(nodePath)} ${quotePosix(cliEntryPath)} ${subcommandTokens.join(" ")} ${quotePosix(targetConfigPath)}`,
     "",
   ].join("\n");
   await writeFile(scriptPath, body, { mode: 0o700 });
@@ -124,13 +131,19 @@ export async function openTerminalWindow({
   nodePath = process.execPath,
   cliEntryPath,
   ttyConfigPath,
+  subcommand = ["tty", "attach", "--tty-config"],
+  configPath,
 }) {
+  const targetConfigPath = configPath ?? ttyConfigPath;
   if (process.env.VEILWAY_OPEN_TERMINAL === "0") return false;
   if (
     !isSafePath(directory) ||
     !isSafePath(nodePath) ||
     !isSafePath(cliEntryPath) ||
-    !isSafePath(ttyConfigPath)
+    !isSafePath(targetConfigPath) ||
+    !Array.isArray(subcommand) ||
+    subcommand.length === 0 ||
+    subcommand.some((s) => typeof s !== "string" || !/^[a-z0-9-]+$/i.test(s))
   ) {
     return false;
   }
@@ -143,7 +156,8 @@ export async function openTerminalWindow({
         "attach.command",
         nodePath,
         cliEntryPath,
-        ttyConfigPath,
+        subcommand,
+        targetConfigPath,
       );
       await execute("open", [scriptPath], {
         timeout: 4000,
@@ -159,7 +173,8 @@ export async function openTerminalWindow({
         "attach.sh",
         nodePath,
         cliEntryPath,
-        ttyConfigPath,
+        subcommand,
+        targetConfigPath,
       );
       const candidates = [
         ["x-terminal-emulator", ["-e", scriptPath]],
@@ -185,7 +200,7 @@ export async function openTerminalWindow({
           "-NoProfile",
           "-NonInteractive",
           "-Command",
-          "$ErrorActionPreference='Stop'; Start-Process -FilePath $env:VEILWAY_TTY_NODE -ArgumentList @($env:VEILWAY_TTY_ENTRY, 'tty', 'attach', '--tty-config', $env:VEILWAY_TTY_CONFIG)",
+          "$ErrorActionPreference='Stop'; $argsList = @($env:VEILWAY_TTY_ENTRY) + ($env:VEILWAY_TTY_SUBCMD -split ' ') + @($env:VEILWAY_TTY_CONFIG); Start-Process -FilePath $env:VEILWAY_TTY_NODE -ArgumentList $argsList",
         ],
         {
           windowsHide: true,
@@ -195,7 +210,8 @@ export async function openTerminalWindow({
             ...process.env,
             VEILWAY_TTY_NODE: nodePath,
             VEILWAY_TTY_ENTRY: cliEntryPath,
-            VEILWAY_TTY_CONFIG: ttyConfigPath,
+            VEILWAY_TTY_SUBCMD: subcommand.join(" "),
+            VEILWAY_TTY_CONFIG: targetConfigPath,
           },
         },
       );

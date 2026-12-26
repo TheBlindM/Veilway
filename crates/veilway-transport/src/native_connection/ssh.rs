@@ -61,7 +61,7 @@ pub(crate) fn declaration() -> ApplicationType {
         .expect("built-in schema");
     schema.insert(
         "required".into(),
-        serde_json::json!(["host", "port", "user", "host_key_sha256"]),
+        serde_json::json!(["host", "port", "user"]),
     );
     let properties = schema["properties"]
         .as_object_mut()

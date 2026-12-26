@@ -4,7 +4,9 @@ import { runDeviceStdio } from "./stdio.mjs";
 import { gatewayFailure } from "./client.mjs";
 import { isRuntimeDigest, managedRuntime } from "./runtime-update.mjs";
 import { TtySessionError, runTtyAttach, runTtyExec, runTtyRevoke } from "./ssh-tty.mjs";
+import { OnboardError, runOnboardScan, runOnboardStage, runOnboardUnlockAttach } from "./onboard.mjs";
 import { quotePosix } from "./terminal-launch.mjs";
+import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
 function parseTtyArguments(args) {
@@ -50,6 +52,83 @@ try {
       const { exitCode } = await runTtyExec(parsed.configPath, parsed.commandText);
       process.exitCode = exitCode;
     }
+  } else if (command === "onboard") {
+    const sub = args.shift();
+    if (sub === "attach-unlock") {
+      if (args[0] !== "--unlock-config" || !args[1] || args.length !== 2) {
+        throw new OnboardError("USAGE", "Use onboard attach-unlock --unlock-config <path>.");
+      }
+      await runOnboardUnlockAttach(args[1]);
+    } else if (sub === "scan") {
+      if (args.some((a) => a !== "--json")) {
+        throw new OnboardError("USAGE", "Use veilway onboard scan [--json].");
+      }
+      const settings = publicSettings(process.env, { mode: "cli" });
+      process.stdout.write(JSON.stringify(await runOnboardScan(settings), null, 2) + "\n");
+    } else if (sub === "stage") {
+      let all = false,
+        noWait = false,
+        noUnlock = false,
+        inputPath,
+        inlineJson,
+        useStdin = false;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--all") all = true;
+        else if (a === "--no-wait") noWait = true;
+        else if (a === "--no-unlock") noUnlock = true;
+        else if (a === "--stdin") useStdin = true;
+        else if (a === "--input" && args[i + 1]) inputPath = args[++i];
+        else if (a === "--json" && args[i + 1]) inlineJson = args[++i];
+        else {
+          throw new OnboardError(
+            "USAGE",
+            "Use veilway onboard stage (--all | --input <file> | --json <json> | --stdin) [--no-wait] [--no-unlock].",
+          );
+        }
+      }
+      if (!all && !inputPath && !inlineJson && !useStdin) {
+        throw new OnboardError(
+          "USAGE",
+          "Specify --all, --input <file>, --json <json>, or --stdin for veilway onboard stage.",
+        );
+      }
+      let selectionInput;
+      if (!all) {
+        const rawText = inputPath
+          ? await readFile(inputPath, "utf8")
+          : inlineJson
+            ? inlineJson
+            : await new Promise((resolve, reject) => {
+                const chunks = [];
+                process.stdin.on("data", (c) => chunks.push(c));
+                process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+                process.stdin.on("error", reject);
+              });
+        try {
+          selectionInput = JSON.parse(rawText);
+        } catch {
+          throw new OnboardError("INVALID_JSON", "Stage selection input is not valid JSON.");
+        }
+      }
+      const settings = publicSettings(process.env, { mode: "cli" });
+      auth = createAuthManager(settings);
+      const outcome = await runOnboardStage(auth, settings, {
+        all,
+        noWait,
+        noUnlock,
+        selectionInput,
+      });
+      process.stdout.write(JSON.stringify(outcome, null, 2) + "\n");
+      if (outcome.status === "discarded" || outcome.status === "expired") {
+        process.exitCode = 1;
+      }
+    } else {
+      throw new OnboardError(
+        "USAGE",
+        "Use veilway onboard scan or veilway onboard stage (--all | --input <file> | --json <json> | --stdin) [--no-wait] [--no-unlock].",
+      );
+    }
   } else {
   if (
     !["connect", "login", "status", "devices", "logout", "tunnel"].includes(command) ||
@@ -58,7 +137,7 @@ try {
       : args.some((a) => a !== "--force") || (args.length && command !== "login"))
   )
     throw new Error(
-      "Use connect, login [--force], status, devices, logout, tunnel <application-id> [--share <share-id>], or tty <attach|exec|revoke> --tty-config <path>. Use the launcher for update and rollback.",
+      "Use connect, login [--force], status, devices, logout, tunnel <application-id> [--share <share-id>], tty <attach|exec|revoke> --tty-config <path>, or onboard <scan|stage>. Use the launcher for update and rollback.",
     );
   if (process.env.VEILWAY_CONNECTION_CONFIG)
     throw new Error(
@@ -94,11 +173,11 @@ try {
   }
 } catch (error) {
   // Filesystem/HTTP errors may contain protected paths or remote material.
-  if (error instanceof TtySessionError) {
+  if (error instanceof TtySessionError || error instanceof OnboardError) {
     process.stderr.write(error.message + "\n");
     process.exitCode = error.exitCode || 1;
   } else {
-    const failure = process.argv[2] === "tunnel" ? gatewayFailure(error) : undefined;
+    const failure = ["tunnel", "onboard"].includes(process.argv[2]) ? gatewayFailure(error) : undefined;
     process.stderr.write(
       failure ? failure.message + "\n" :
         error?.message?.startsWith("VEILWAY_") ||
