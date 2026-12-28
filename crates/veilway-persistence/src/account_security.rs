@@ -681,6 +681,7 @@ impl DatabaseStore {
         if !password_hash.starts_with("$argon2id$") || password_hash.len() > 512 {
             return Err(DomainError::validation("Invalid password hash"));
         }
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_security_row(&mut tx, user).await?;
         let rows = sqlx::query("UPDATE local_users SET password_hash = $1 WHERE id = $2")

@@ -550,6 +550,7 @@ impl DatabaseStore {
         workspace: WorkspaceId,
         actor: UserId,
     ) -> Result<ApplicationShare, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         // Lock the application for the duration of the share transaction.
         let changed = sqlx::query("UPDATE applications SET id = id WHERE id = $1")
@@ -662,6 +663,7 @@ impl DatabaseStore {
         share: ApplicationShareId,
         actor: UserId,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let row = sqlx::query(
             "SELECT id, application_id, workspace_id, shared_by_user_id, created_at, updated_at
@@ -697,6 +699,8 @@ impl DatabaseStore {
             .map_err(db)?;
         record_share_event(&mut tx, &share, actor, false).await?;
         tx.commit().await.map_err(db)?;
+        self.revocations.unshare(share.id);
+        drop(_writer);
         Ok(())
     }
 
@@ -723,6 +727,7 @@ impl DatabaseStore {
         name: &str,
     ) -> Result<ApplicationGroupSummary, DomainError> {
         let name = validate_application_group_name(name)?;
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         // Check first for a clear conflict; the UNIQUE constraint remains the
         // race-proof guard and maps to the same conflict.
@@ -762,6 +767,7 @@ impl DatabaseStore {
         name: &str,
     ) -> Result<ApplicationGroupSummary, DomainError> {
         let name = validate_application_group_name(name)?;
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let existing: Option<String> = sqlx::query_scalar(
             "SELECT id FROM application_groups WHERE workspace_id = $1 AND id = $2",
@@ -804,6 +810,7 @@ impl DatabaseStore {
         workspace: WorkspaceId,
         id: ApplicationGroupId,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let existing: Option<String> = sqlx::query_scalar(
             "SELECT id FROM application_groups WHERE workspace_id = $1 AND id = $2",
@@ -841,6 +848,7 @@ impl DatabaseStore {
         application_id: ConnectorId,
         group_id: Option<ApplicationGroupId>,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         get_application_tx(&mut tx, workspace, application_id)
             .await?
@@ -928,6 +936,7 @@ impl DatabaseStore {
         if application.owner_user_id.is_none() {
             application.owner_user_id = created_by.or(application.created_by);
         }
+        let _writer = self.writer.lock().await;
         let mut tx = self
             .application_transaction(application.workspace_id)
             .await?;
@@ -1006,6 +1015,7 @@ impl DatabaseStore {
         expected_config_version: Option<u64>,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<Application, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self
             .application_transaction(application.workspace_id)
             .await?;
@@ -1086,7 +1096,21 @@ impl DatabaseStore {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
         tx.commit().await.map_err(db)?;
+        self.notify_policy_revocation(
+            updated.id,
+            updated.policy.enabled,
+            configuration_changed || (current.policy.enabled && current.policy != updated.policy),
+        );
+        drop(_writer);
         Ok(updated)
+    }
+
+    fn notify_policy_revocation(&self, id: ConnectorId, enabled: bool, active_change: bool) {
+        if !enabled {
+            self.revocations.disable(id);
+        } else if active_change {
+            self.revocations.changed(id);
+        }
     }
 
     pub async fn set_application_policy(
@@ -1096,18 +1120,23 @@ impl DatabaseStore {
         policy: &ApplicationPolicy,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let mut application = get_application_tx(&mut tx, workspace, id)
             .await?
             .ok_or_else(|| DomainError::not_found("application not found"))?;
         policy.validate_for_type(&application.type_id)?;
+        let previous = application.policy.clone();
         application.policy = policy.clone();
         application.updated_at = time::OffsetDateTime::now_utc();
         update_application_tx(&mut tx, &application).await?;
         if let Some(event) = audit {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.notify_policy_revocation(id, policy.enabled, previous.enabled && &previous != policy);
+        drop(_writer);
+        Ok(())
     }
 
     pub async fn set_application_connection_state(
@@ -1137,6 +1166,7 @@ impl DatabaseStore {
         expected_credentials: Option<&BTreeMap<String, String>>,
         state: ApplicationConnectionState,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let mut application = get_application_tx(&mut tx, workspace, id)
             .await?
@@ -1170,6 +1200,7 @@ impl DatabaseStore {
         id: ConnectorId,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         get_application_tx(&mut tx, workspace, id)
             .await?
@@ -1208,7 +1239,10 @@ impl DatabaseStore {
         if let Some(event) = audit {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.revocations.removed(id);
+        drop(_writer);
+        Ok(())
     }
 
     /// Bound credential kinds for validation. Only local workspace
@@ -1250,8 +1284,7 @@ impl DatabaseStore {
         workspace: WorkspaceId,
         reference: &str,
     ) -> Result<Option<(CredentialKind, Option<ConnectorId>)>, DomainError> {
-        let clean = reference.strip_prefix("cred_").unwrap_or(reference);
-        let Ok(id) = clean.parse::<CredentialId>() else {
+        let Some(id) = crate::revocations::parse_local_credential_ref(reference) else {
             return Ok(None);
         };
         let row = sqlx::query(
@@ -1630,11 +1663,8 @@ async fn credential_versions_tx(
     use sha2::{Digest, Sha256};
     let mut versions = BTreeMap::new();
     for (alias, reference) in bindings {
-        let id: CredentialId = reference
-            .strip_prefix("cred_")
-            .unwrap_or(reference)
-            .parse()
-            .map_err(|_| DomainError::validation("invalid bound credential"))?;
+        let id = crate::revocations::parse_local_credential_ref(reference)
+            .ok_or_else(|| DomainError::validation("invalid bound credential"))?;
         let row: Option<(String, String, i64, i64)> = sqlx::query_as(
                 "SELECT encrypted_payload, nonce, enabled, revision FROM credentials WHERE workspace_id=$1 AND id=$2",
             )

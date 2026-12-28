@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { once } from "node:events";
-import { createServer } from "node:http";
-import { connect } from "node:net";
+import http, { createServer } from "node:http";
+import { Socket, connect } from "node:net";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
@@ -235,4 +235,64 @@ test("open tunnels include protocol-specific secretless usage guidance without e
       assert.ok(!opened.usage.includes(extractedSecret), `${spec.protocol} usage must never leak local secret`);
     }
   }
+});
+
+test("revocation closes the local TCP socket before emitting stderr diagnostics or signing runtime-end HTTP requests", async (t) => {
+  const connectionId = randomUUID();
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on("headers", (headers) => headers.push(`Veilway-Connection-Id: ${connectionId}`));
+  let serverWs;
+  const { stderr, listener } = await fixture(t, (request, socket, head) => {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      serverWs = ws;
+      ws.send(Buffer.concat([Buffer.of(0), Buffer.from("ready")]));
+    });
+  });
+
+  const events = [];
+  const origDestroy = Socket.prototype.destroy;
+  t.mock.method(Socket.prototype, "destroy", function (...args) {
+    if (this.localPort === listener.port && !events.includes("local_socket_destroy")) {
+      events.push("local_socket_destroy");
+    }
+    return origDestroy.apply(this, args);
+  });
+  const origStderr = stderr.mock.original;
+  stderr.mock.mockImplementation((chunk, ...rest) => {
+    if (String(chunk).includes("Application access revoked")) {
+      events.push("stderr_diagnostic");
+    }
+    return true;
+  });
+  void origStderr;
+  const origRequest = http.request;
+  let endResolve;
+  const endReceived = new Promise((resolve) => { endResolve = resolve; });
+  t.mock.method(http, "request", function (...args) {
+    const req = origRequest.apply(this, args);
+    if (typeof req.path === "string" && req.path.endsWith("/end")) {
+      events.push("runtime_end_request");
+      req.once("response", () => endResolve());
+    }
+    return req;
+  });
+
+  const peer = connect(listener.port, listener.host);
+  const firstChunk = await once(peer, "data", { signal: AbortSignal.timeout(4000) });
+  assert.equal(firstChunk[0].toString("utf8"), "ready");
+
+  const peerClosed = once(peer, "close", { signal: AbortSignal.timeout(4000) });
+  // Even after upstream EOF ([1]) on a half-open local socket, a 1011 revocation
+  // must destroy the local socket immediately before diagnostics or /end signing.
+  serverWs.send(Buffer.of(1));
+  await once(peer, "end", { signal: AbortSignal.timeout(4000) });
+  serverWs.close(1011, "access_revoked");
+  await peerClosed;
+  await endReceived;
+
+  assert.deepEqual(events, [
+    "local_socket_destroy",
+    "stderr_diagnostic",
+    "runtime_end_request",
+  ]);
 });

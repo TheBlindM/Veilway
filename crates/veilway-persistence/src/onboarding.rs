@@ -102,6 +102,7 @@ impl DatabaseStore {
             ));
         }
 
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace_id).await?;
         self.purge_expired_onboarding_tx(&mut tx, now_ts).await?;
 
@@ -463,6 +464,7 @@ impl DatabaseStore {
     ) -> Result<OnboardingBatchRecord, DomainError> {
         let now_ts = time::OffsetDateTime::now_utc().unix_timestamp();
         let outcomes_json = serde_json::to_string(outcomes).map_err(|_| DomainError::internal())?;
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace_id).await?;
 
         sqlx::query("DELETE FROM onboarding_batch_secrets WHERE batch_id = $1")

@@ -242,7 +242,6 @@ async function relay(client, config, id, share, signal, identity, reportFailure)
   let waitingForDrain = false;
   let closeGrace;
   client.off("close", endSession);
-  ws.once("close", endSession);
   if (sshPublicKey && result.connectionId && result.sshRenewal && issued.expiresAt) {
     renewSshAuthorization(sessionConfig, result, url, issued.expiresAt, (updated) => { session = updated; });
   }
@@ -275,13 +274,16 @@ async function relay(client, config, id, share, signal, identity, reportFailure)
   });
   ws.on("error", () => ws.terminate());
   ws.once("close", (status, reason) => {
-    if (!signal.aborted) {
-      const failure = closeFailure(status, reason.toString("utf8"), result.connectionId, downstreamEof);
-      if (failure) reportFailure(failure);
-    }
-    if (downstreamEof) client.end();
+    // Tear down the local socket before formatting diagnostics or signing
+    // a DPoP runtime-end request; destroy even half-open streams on failure.
+    const failure = !signal.aborted
+      ? closeFailure(status, reason.toString("utf8"), result.connectionId, downstreamEof)
+      : undefined;
+    if (downstreamEof && !failure) client.end();
     else client.destroy();
+    if (failure) reportFailure(failure);
   });
+  ws.once("close", endSession);
   ws.on("message", (message, binary) => {
     if (!binary || downstreamEof) return kill();
     if (message.length === 1 && message[0] === 1) {

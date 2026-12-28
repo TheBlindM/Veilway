@@ -100,40 +100,47 @@ impl<'a> ConnectionAccess<'a> {
             .unwrap_or(Some("access_recheck_timeout"))
     }
 
-    async fn recheck(&self, grant: &ConnectionGrant) -> Option<&'static str> {
-        let store = &self.state.store;
-        let current = match store
-            .get_application(self.app.workspace_id, self.app.id)
-            .await
-        {
-            Ok(Some(current)) => current,
-            Ok(None) => return Some("application_removed"),
-            Err(_) => return Some("access_recheck_failed"),
-        };
+    fn application_change(&self, current: &Application) -> Option<&'static str> {
         if !current.policy.enabled {
             return Some("application_disabled");
         }
-        if current.config_version != self.app.config_version
+        (current.workspace_id != self.app.workspace_id
+            || current.config_version != self.app.config_version
             || current.type_id != self.app.type_id
             || current.owner_user_id != self.app.owner_user_id
-            || current.policy != self.app.policy
-        {
-            return Some("application_changed");
-        }
-        match store
+            || current.policy != self.app.policy)
+            .then_some("application_changed")
+    }
+
+    async fn recheck(&self, grant: &ConnectionGrant) -> Option<&'static str> {
+        let store = &self.state.store;
+        // Admission loads the application and bindings in its own transaction;
+        // only a denied recheck needs a separate lookup to classify why.
+        let authorized = match store
             .authorize_native_connection(&grant.principal, self.app.id, self.share)
             .await
         {
-            Ok(authorized) if authorized.application.config_version == self.app.config_version => {}
-            Ok(_) => return Some("application_changed"),
+            Ok(authorized) => authorized,
             Err(error) => {
-                return Some(match error.code {
+                let reason = match store
+                    .get_application(self.app.workspace_id, self.app.id)
+                    .await
+                {
+                    Ok(Some(current)) => self.application_change(&current),
+                    Ok(None) => Some("application_removed"),
+                    Err(_) => Some("access_recheck_failed"),
+                };
+                return reason.or(Some(match error.code {
                     ErrorCode::InstallationExpired => "device_expired",
                     ErrorCode::InstallationRevoked => "device_revoked",
                     ErrorCode::CapabilityDenied => "access_revoked",
                     _ => "access_recheck_failed",
-                });
+                }));
             }
+        };
+        let current = authorized.application;
+        if let Some(reason) = self.application_change(&current) {
+            return Some(reason);
         }
         match store
             .revalidate_existing_session(

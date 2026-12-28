@@ -399,11 +399,17 @@ pub(crate) async fn open(
     if shutdown.is_draining() {
         return Err(fail(draining_error()));
     }
+    // Subscribe before admission so a commit during the upgrade cannot be missed.
+    let mut watch = state
+        .store
+        .watch_native_revocation(id, principal.agent_id, query.share);
     let access = state
         .store
         .authorize_native_connection(&principal, id, query.share)
         .await
         .map_err(fail)?;
+    watch.bind_authorized(&access);
+    let revoked = watch.into_receiver();
     if !matches(&access.application) {
         return Err(fail(DomainError::capability_denied(
             "Native connection application is unavailable",
@@ -473,6 +479,7 @@ pub(crate) async fn open(
                 shutdown,
                 tracked,
                 NativeSession {
+                    revoked,
                     principal,
                     claims,
                     admission: access,
@@ -502,6 +509,7 @@ pub(crate) async fn open(
 }
 
 struct NativeSession {
+    revoked: tokio::sync::oneshot::Receiver<&'static str>,
     principal: Principal,
     claims: AgentJwtClaims,
     admission: AuthorizedConnection,
@@ -541,6 +549,7 @@ async fn run(
     session: NativeSession,
 ) {
     let NativeSession {
+        revoked,
         principal,
         claims,
         admission,
@@ -992,7 +1001,12 @@ async fn run(
             drained,
         ));
         tokio::select! {
+            biased;
             _ = shutdown.requested() => "gateway_shutdown",
+            Ok(reason) = revoked => reason,
+            reason = access.wait_for_invalidation(changes) => reason,
+            _ = tokio::time::sleep_until(started + limits.lifetime.unwrap_or_default()), if limits.lifetime.is_some() => "session_lifetime_reached",
+            _ = activity.expired(limits.idle.unwrap_or_default()), if limits.idle.is_some() => "idle_timeout",
             reason = protocol_session => {
                 // Flush native bytes without waiting for the client to close its WebSocket.
                 tokio::select! {
@@ -1009,19 +1023,40 @@ async fn run(
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => "heartbeat_timeout",
                 Err(_) => "transport_error",
             },
-            reason = access.wait_for_invalidation(changes) => reason,
-            _ = tokio::time::sleep_until(started + limits.lifetime.unwrap_or_default()), if limits.lifetime.is_some() => "session_lifetime_reached",
-            _ = activity.expired(limits.idle.unwrap_or_default()), if limits.idle.is_some() => "idle_timeout",
         }
     };
     drop(renewal);
     drop(grants);
-    if let Some(closed) = ssh_closed {
-        let _ = tokio::time::timeout(Duration::from_secs(4), closed).await;
+    // A revoked SSH client must not wait for remote channel teardown or
+    // recording flush. Keep its budget slot until the cleanup deadline.
+    let urgent = ssh_closed.is_some()
+        && matches!(
+            reason,
+            "access_revoked"
+                | "device_revoked"
+                | "session_revoked"
+                | "application_disabled"
+                | "application_removed"
+                | "application_changed"
+                | "credentials_changed"
+                | "credentials_unavailable"
+        );
+    let cleanup = async move {
+        if let Some(closed) = ssh_closed {
+            let _ = tokio::time::timeout(Duration::from_secs(4), closed).await;
+        }
+        drop(permit);
+    };
+    let disconnect = async move {
+        close_tunnel(&mut socket, reason).await;
+        drop(socket);
+    };
+    if urgent {
+        tokio::join!(disconnect, cleanup);
+    } else {
+        cleanup.await;
+        disconnect.await;
     }
-    drop(permit);
-    close_tunnel(&mut socket, reason).await;
-    drop(socket);
 
     let activity_stats = activity_recorder.finish().await;
     let ssh_term_count = ssh_totals.terminal_recordings.load(Ordering::Relaxed);
