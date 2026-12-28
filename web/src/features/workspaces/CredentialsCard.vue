@@ -8,7 +8,7 @@ import {
   type CredentialKind,
   type CredentialUsage,
 } from '../../lib/api'
-import { canEditScope, ownsScope, personalWorkspace, workspaceState } from '../../app/workspace'
+import { canEditScope, ownsScope, workspaceState } from '../../app/workspace'
 import { authState } from '../../lib/auth-session'
 import { principalLabel, shortId } from '../../lib/principal'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
@@ -20,7 +20,6 @@ import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import ApplicationIcon from '../applications/ApplicationIcon.vue'
 import CredentialEditorModal from './CredentialEditorModal.vue'
-import TotpCodeButton from './TotpCodeButton.vue'
 
 const props = withDefaults(
   defineProps<{ slug: string; referenceRevision?: number; heading?: boolean }>(),
@@ -74,34 +73,16 @@ let statusVersion = 0
 let deleteVersion = 0
 let usageVersion = 0
 
-const kindOrder: CredentialKind[] = [
-  'password',
-  'keypair',
-  'token',
-  'access_key',
-  'totp',
-  'certificate',
-  'ssh_ca',
-]
+const kindOrder: CredentialKind[] = ['password', 'keypair', 'token', 'certificate', 'ssh_ca']
 
-const visibleCredentials = computed(() =>
-  credentials.value.filter(
-    (cred) =>
-      cred.kind !== 'totp' ||
-      (authState.mode === 'local' &&
-        !!authState.user?.id &&
-        props.slug === personalWorkspace.value?.slug &&
-        cred.material_owner_id === authState.user.id),
-  ),
-)
 const availableKinds = computed(() => {
-  const present = new Set(visibleCredentials.value.map((cred) => cred.kind))
+  const present = new Set(credentials.value.map((cred) => cred.kind))
   return kindOrder.filter((kind) => present.has(kind))
 })
 
 const filteredCredentials = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
-  return visibleCredentials.value.filter((cred) => {
+  return credentials.value.filter((cred) => {
     if (kindFilter.value !== 'all' && cred.kind !== kindFilter.value) return false
     if (!q) return true
     return (
@@ -368,10 +349,6 @@ function kindLabel(kind: CredentialKind): string {
       return t('Keypair')
     case 'token':
       return t('Token')
-    case 'access_key':
-      return t('Access key')
-    case 'totp':
-      return t('Dynamic code (TOTP)')
     case 'certificate':
       return t('Certificate')
     case 'ssh_ca':
@@ -384,11 +361,9 @@ function kindIcon(kind: CredentialKind): 'lock' | 'key' | 'terminal' | 'shield' 
     case 'password':
       return 'lock'
     case 'keypair':
-    case 'access_key':
       return 'key'
     case 'token':
       return 'terminal'
-    case 'totp':
     case 'certificate':
     case 'ssh_ca':
       return 'shield'
@@ -421,7 +396,7 @@ defineExpose({
   reload: load,
   loading,
   loadError,
-  credentialCount: computed(() => visibleCredentials.value.length),
+  credentialCount: computed(() => credentials.value.length),
 })
 </script>
 
@@ -435,7 +410,7 @@ defineExpose({
     </BaseFeedback>
 
     <!-- Toolbar for standalone page when multiple credentials exist -->
-    <div v-if="!heading && visibleCredentials.length > 1" class="catalog-toolbar">
+    <div v-if="!heading && credentials.length > 1" class="catalog-toolbar">
       <div class="catalog-search relative min-w-0">
         <BaseIcon
           name="search"
@@ -464,7 +439,7 @@ defineExpose({
           @click="kindFilter = 'all'"
         >
           <span>{{ t('All') }}</span>
-          <span class="segmented-count">{{ visibleCredentials.length }}</span>
+          <span class="segmented-count">{{ credentials.length }}</span>
         </button>
         <button
           v-for="kind in availableKinds"
@@ -498,7 +473,7 @@ defineExpose({
       >
         <h2 class="section-title">{{ t('Credentials') }}</h2>
         <BaseButton
-          v-if="canEditWorkspace && (visibleCredentials.length || loadError)"
+          v-if="canEditWorkspace && (credentials.length || loadError)"
           size="sm"
           @click="openCreateModal"
         >
@@ -517,7 +492,7 @@ defineExpose({
       </div>
 
       <EmptyState
-        v-else-if="!visibleCredentials.length && !loadError"
+        v-else-if="!credentials.length && !loadError"
         class="!rounded-none !border-0 !py-10"
         icon="key"
         :title="t('No credentials')"
@@ -533,7 +508,7 @@ defineExpose({
       </EmptyState>
 
       <EmptyState
-        v-else-if="visibleCredentials.length && !filteredCredentials.length"
+        v-else-if="credentials.length && !filteredCredentials.length"
         class="!rounded-none !border-0 !py-10"
         icon="search"
         :title="t('No matching credentials')"
@@ -616,11 +591,6 @@ defineExpose({
           <div
             class="flex shrink-0 flex-wrap items-center gap-1.5 pl-12.5 sm:pl-12.5 lg:justify-end lg:pl-0"
           >
-            <TotpCodeButton
-              v-if="cred.kind === 'totp' && cred.enabled"
-              :slug="slug"
-              :credential="cred"
-            />
             <button
               type="button"
               class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors duration-150"
@@ -872,12 +842,6 @@ defineExpose({
 }
 .credential-kind-icon[data-kind='token'] {
   --kind-color: #7c3aed;
-}
-.credential-kind-icon[data-kind='access_key'] {
-  --kind-color: var(--color-accent);
-}
-.credential-kind-icon[data-kind='totp'] {
-  --kind-color: #0d9488;
 }
 .credential-kind-icon[data-kind='certificate'] {
   --kind-color: #2563eb;

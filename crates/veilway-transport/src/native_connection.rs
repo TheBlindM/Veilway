@@ -3,16 +3,13 @@
 mod cancellation;
 mod client_auth;
 mod http;
-pub(crate) use http::connect_https;
 mod observers;
-mod operation_guard;
 mod postgres;
 pub(crate) use cancellation::CancelRegistry;
 mod mysql;
 mod redis;
 mod relay;
 mod renewal;
-mod sql_activity;
 pub(crate) use renewal::{RenewalRegistry, renew};
 pub(crate) mod ssh;
 mod tcp;
@@ -123,15 +120,11 @@ pub(crate) fn matches(app: &Application) -> bool {
 }
 
 pub(crate) fn declaration_for(type_id: &str) -> Option<ApplicationType> {
-    let mut def = match type_id {
-        HTTP_TYPE => http_declaration(),
-        ssh::TYPE => ssh::declaration(),
-        _ => tcp::for_type(type_id)?.declaration(),
-    };
-    def.config_schema["properties"]["access_policy"] = AccessPolicy::schema(type_id);
-    def.config_schema["properties"]["permission_template"] =
-        veilway_domain::permission_template::Binding::schema();
-    Some(def)
+    match type_id {
+        HTTP_TYPE => Some(http_declaration()),
+        ssh::TYPE => Some(ssh::declaration()),
+        _ => tcp::for_type(type_id).map(|protocol| protocol.declaration()),
+    }
 }
 
 pub(crate) fn require_personal_scope(
@@ -288,51 +281,6 @@ fn protocol_failure(error: io::Error, message: &'static str) -> DomainError {
     DomainError::new(ErrorCode::UpstreamUnavailable, phase)
 }
 
-pub(crate) async fn sql_catalog(
-    state: &AppState,
-    app: &Application,
-    policy: &MysqlReadPolicy,
-) -> Result<(Vec<MysqlTable>, String), DomainError> {
-    static CATALOG: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let _slot = CATALOG
-        .try_acquire()
-        .map_err(|_| DomainError::new(ErrorCode::RateLimited, "Too many SQL catalog checks"))?;
-    let target = target(app)?;
-    if !matches!(app.type_id.as_str(), mysql::TYPE | postgres::TYPE)
-        || !target.tls
-        || target.database.as_ref() != Some(&policy.database)
-    {
-        return Err(DomainError::validation(
-            "Select a database and enable TLS first",
-        ));
-    }
-    policy.validate()?;
-    tokio::time::timeout(
-        ConnectionLimits::for_application(app).authentication,
-        async {
-            let dialer = native_routing::dialer(state, app.workspace_id).await?;
-            let upstream = tcp::Upstream {
-                state,
-                application: app,
-                target: &target,
-                dialer: &dialer,
-            };
-            if app.type_id == mysql::TYPE {
-                mysql::catalog(upstream, policy).await
-            } else {
-                postgres::catalog(upstream, policy).await
-            }
-        },
-    )
-    .await
-    .map_err(|_| {
-        DomainError::new(
-            ErrorCode::UpstreamUnavailable,
-            "SQL catalog check timed out",
-        )
-    })?
-}
-
 pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), DomainError> {
     if app.type_id == ssh::TYPE {
         return ssh::check(state, app).await;
@@ -341,44 +289,8 @@ pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), Dom
     let limits = ConnectionLimits::for_application(app);
     tokio::time::timeout(limits.authentication, async {
         let dialer = native_routing::dialer(state, app.workspace_id).await?;
-        if let Some(AccessPolicy::Redis(policy)) = app.access_policy()? {
-            return redis::strict_check(
-                tcp::Upstream {
-                    state,
-                    application: app,
-                    target: &target,
-                    dialer: &dialer,
-                },
-                &policy,
-            )
-            .await;
-        }
         if is_http(app) {
             let mut material = state.resolved_application_secrets(app).await?;
-            if let Some(AccessPolicy::Http(policy)) = app.access_policy()? {
-                for route in &policy.routes {
-                    let method = route
-                        .method
-                        .parse()
-                        .map_err(|_| DomainError::validation("Invalid HTTP method"))?;
-                    let uri = route
-                        .path
-                        .parse()
-                        .map_err(|_| DomainError::validation("Invalid HTTP route"))?;
-                    http::RequestPlan::build(
-                        app,
-                        &target.endpoint,
-                        &method,
-                        &uri,
-                        &HeaderMap::new(),
-                        material.get("primary").cloned(),
-                    )?;
-                }
-                // A configured operation may be stateful. Verify transport without invoking it.
-                return http::connect(app, &target, &dialer, material.remove("tls_client"))
-                    .await
-                    .map(drop);
-            }
             let method =
                 http::AllowedMethods::parse(app.config["allowed_methods"].as_str())?.probe_method();
             let uri = app.config["allowed_path_prefix"]
@@ -425,25 +337,6 @@ pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), Dom
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConnectionQuery {
     pub(crate) share: Option<ApplicationShareId>,
-    pub(crate) asset: Option<uuid::Uuid>,
-}
-
-fn agent_ssh_profile(
-    state: &AppState,
-    access: &AuthorizedConnection,
-) -> Result<SshProfile, DomainError> {
-    let profile = SshProfile::parse(&access.application.config)?;
-    if profile.is_menu()
-        || (profile.is_interactive()
-            && (!matches!(state.admin_auth, crate::admin_auth::AdminAuth::Local(_))
-                || !matches!(access.source, ConnectionSource::Personal { .. })
-                || access.application.owner_user_id != Some(access.user_id)))
-    {
-        return Err(DomainError::capability_denied(
-            "SSH application is unavailable",
-        ));
-    }
-    Ok(profile)
 }
 
 pub(crate) async fn describe(
@@ -465,43 +358,19 @@ pub(crate) async fn describe(
             "Native connection application is unavailable",
         )));
     }
-    let asset = crate::jump_assets::select(&state, &access, query.asset, false)
-        .await
-        .map_err(fail)?;
     state
         .store
         .application_credential_versions(&access.application)
         .await
         .map_err(fail)?;
-    let (protocol, mut parameters) =
-        if let Some(adapter) = tcp::for_type(&access.application.type_id) {
-            (adapter.name(), adapter.parameters())
-        } else if access.application.type_id == ssh::TYPE {
-            let key = host_key.ok_or_else(|| fail(unavailable()))?;
-            let profile = agent_ssh_profile(&state, &access).map_err(fail)?;
-            let mut params = key.parameters();
-            if profile.is_interactive() || profile.ssh_reuse {
-                params["interactive_auth"] = json!(profile.policy);
-                params["interactive_timeout_seconds"] = json!(profile.timeout_seconds);
-                params["exec_only"] = json!(profile.is_direct() || profile.is_inventory());
-                if profile.is_inventory() {
-                    params["asset_required"] = json!(asset.is_none());
-                    if let Some(row) = asset {
-                        params["asset"] = crate::jump_assets::public_row(&row);
-                    }
-                }
-                params["ssh_reuse"] = json!(profile.ssh_reuse);
-            }
-            ("ssh", params)
-        } else {
-            ("http", json!({"tls":"disabled","authentication":"bearer"}))
-        };
-    if let Some(policy) = access.application.access_policy().map_err(fail)? {
-        if matches!(&policy, veilway_domain::AccessPolicy::Ssh(p) if p.exec=="controlled") {
-            parameters["exec_only"] = json!(false);
-        }
-        parameters["access_summary"] = policy.summary(access.application.config_version);
-    }
+    let (protocol, parameters) = if let Some(adapter) = tcp::for_type(&access.application.type_id) {
+        (adapter.name(), adapter.parameters())
+    } else if access.application.type_id == ssh::TYPE {
+        let key = host_key.ok_or_else(|| fail(unavailable()))?;
+        ("ssh", key.parameters())
+    } else {
+        ("http", json!({"tls":"disabled","authentication":"bearer"}))
+    };
     Ok(axum::Json(json!({
         "application_id": id,
         "source": access.source,
@@ -514,7 +383,6 @@ pub(crate) async fn describe(
 pub(crate) async fn open(
     State(state): State<AppState>,
     Extension(budget): Extension<ConnectionBudget>,
-    Extension(challenges): Extension<crate::ssh_challenges::Registry>,
     (Extension(cancellations), Extension(renewals), Extension(shutdown)): (
         Extension<CancelRegistry>,
         Extension<RenewalRegistry>,
@@ -531,10 +399,6 @@ pub(crate) async fn open(
     if shutdown.is_draining() {
         return Err(fail(draining_error()));
     }
-    // Subscribe before admission so a commit during the upgrade cannot be missed.
-    let revoked = state
-        .store
-        .watch_native_revocation(id, principal.agent_id, query.share);
     let access = state
         .store
         .authorize_native_connection(&principal, id, query.share)
@@ -545,9 +409,6 @@ pub(crate) async fn open(
             "Native connection application is unavailable",
         )));
     }
-    let asset = crate::jump_assets::select(&state, &access, query.asset, true)
-        .await
-        .map_err(fail)?;
     let versions = state
         .store
         .application_credential_versions(&access.application)
@@ -555,15 +416,11 @@ pub(crate) async fn open(
         .map_err(fail)?;
     let target = target(&access.application).map_err(fail)?;
     let limits = ConnectionLimits::for_application(&access.application);
-    let mut interactive = false;
     let adapter = match access.application.type_id.as_str() {
         HTTP_TYPE => {
             Adapter::Http(client_auth::ClientVerifier::from_upgrade(&headers).map_err(fail)?)
         }
         ssh::TYPE => {
-            interactive = agent_ssh_profile(&state, &access)
-                .map_err(fail)?
-                .is_interactive();
             let host_key = host_key.ok_or_else(|| fail(unavailable()))?.0;
             let mut values = headers.get_all(ssh::IDENTITY_HEADER).iter();
             let identity = values
@@ -616,11 +473,9 @@ pub(crate) async fn open(
                 shutdown,
                 tracked,
                 NativeSession {
-                    revoked,
                     principal,
                     claims,
                     admission: access,
-                    asset,
                     target,
                     expires_at,
                     limits,
@@ -629,7 +484,6 @@ pub(crate) async fn open(
                     credential_versions: versions,
                     cancellations,
                     renewals,
-                    challenges: interactive.then_some(challenges),
                     adapter,
                     connection_id,
                 },
@@ -639,11 +493,6 @@ pub(crate) async fn open(
         "veilway-connection-id",
         HeaderValue::from_str(&connection_id.to_string()).expect("UUID is a valid header value"),
     );
-    if interactive {
-        response
-            .headers_mut()
-            .insert("veilway-ssh-interactive", HeaderValue::from_static("1"));
-    }
     if renewable {
         response
             .headers_mut()
@@ -653,11 +502,9 @@ pub(crate) async fn open(
 }
 
 struct NativeSession {
-    revoked: tokio::sync::oneshot::Receiver<&'static str>,
     principal: Principal,
     claims: AgentJwtClaims,
     admission: AuthorizedConnection,
-    asset: Option<std::sync::Arc<veilway_persistence::JumpAsset>>,
     target: Target,
     expires_at: tokio::time::Instant,
     limits: ConnectionLimits,
@@ -666,7 +513,6 @@ struct NativeSession {
     credential_versions: std::collections::BTreeMap<String, String>,
     cancellations: CancelRegistry,
     renewals: RenewalRegistry,
-    challenges: Option<crate::ssh_challenges::Registry>,
     adapter: Adapter,
     connection_id: uuid::Uuid,
 }
@@ -695,11 +541,9 @@ async fn run(
     session: NativeSession,
 ) {
     let NativeSession {
-        revoked,
         principal,
         claims,
         admission,
-        asset,
         target,
         expires_at,
         limits,
@@ -708,7 +552,6 @@ async fn run(
         credential_versions,
         cancellations,
         renewals,
-        challenges,
         adapter,
         connection_id: session,
     } = session;
@@ -760,7 +603,6 @@ async fn run(
         budget_scope: None,
         established: None,
         http_request: None,
-        jumpserver_asset: asset.as_deref().map(crate::jump_assets::audit),
     });
     let started_at = time::OffsetDateTime::now_utc();
     let active_guard = state.store.track_active_session(session);
@@ -815,20 +657,11 @@ async fn run(
                 application: app.id,
                 config_version: app.config_version,
                 share,
-                asset: asset.clone(),
                 grants: grant_updates,
             },
         )
     });
-    let access = ConnectionAccess::new(
-        &state,
-        &grants,
-        &app,
-        &source,
-        &credential_versions,
-        asset.as_deref(),
-    );
-    let mut ssh_end = ssh::SessionEnd::default();
+    let access = ConnectionAccess::new(&state, &grants, &app, &source, &credential_versions);
     let ssh_totals_for_session = ssh_totals.clone();
     let mut established = false;
     let client_eof = AtomicBool::new(false);
@@ -844,7 +677,6 @@ async fn run(
         let app_ref = &app;
         let target_ref = &target;
         let principal_ref = &principal;
-        let audit_context = &context;
         let source_ref = &source;
         let credential_versions_ref = &credential_versions;
         let access_ref = &access;
@@ -852,58 +684,19 @@ async fn run(
         let budget_ref = &budget;
         let client_eof_ref = &client_eof;
         let log_policy_ref = &log_policy;
-        let ssh_end_ref = &mut ssh_end;
         let established_ref = &mut established;
         let permit_ref = &mut permit;
         let budget_scope_ref = &mut budget_scope;
-        let asset_ref = asset.as_deref();
         let protocol_session = async move {
             if let Some(reason) = access_ref.invalidated().await {
                 return reason;
             }
             let mut client = client;
-            let policy = match app_ref.access_policy() {
-                Ok(policy) => policy,
-                Err(_) => return "invalid_access_policy",
-            };
-            let guard = if policy.is_some() {
-                match operation_guard::Guard::create(
-                    access_ref,
-                    session,
-                    workspace_id,
-                    budget_ref,
-                    activity_emitter.clone(),
-                )
-                .await
-                {
-                    Ok(guard) => Some(guard),
-                    Err(reason) => return reason,
-                }
-            } else {
-                None
-            };
             let adapter = match adapter {
                 Adapter::Ssh(admission) => {
-                    let selected = match asset_ref
-                        .map(|row| crate::jump_assets::target(app_ref, row))
-                        .transpose()
-                    {
-                        Ok(selected) => selected,
-                        Err(_) => return "access_revoked",
-                    };
-                    let ssh_app = selected.as_ref().unwrap_or(app_ref);
-                    let login = match challenges
-                        .as_ref()
-                        .map(|r| r.native(session, user_id, ssh_app, principal_ref, audit_context))
-                        .transpose()
-                    {
-                        Ok(login) => login,
-                        Err(_) => return "ssh_interaction_limit",
-                    };
-                    let responder = login.as_ref().map(|l| l.responder(state_ref, access_ref));
-                    let serving = ssh::serve(
+                    return ssh::serve(
                         client,
-                        ssh_app,
+                        app_ref,
                         state_ref,
                         admission,
                         workspace_id,
@@ -911,48 +704,18 @@ async fn run(
                         log_policy_ref.clone(),
                         activity_emitter.clone(),
                         ssh_totals_for_session,
-                        guard,
-                        ssh_end_ref,
                         deadline,
                         ssh_cleanup.expect("SSH cleanup sender"),
-                        responder
-                            .as_ref()
-                            .map(|r| r as &dyn veilway_connect::SshChallengeResponder),
                         async {
                             if let Some(reason) = access_ref.invalidated().await {
                                 return Err(reason);
                             }
-                            let audit_deadline = if let Some(login) = &login {
-                                if !login.commit(state_ref).await {
-                                    return Err("ssh_interaction_cancelled");
-                                }
-                                tokio::time::Instant::now() + limits.authentication
-                            } else {
-                                deadline
-                            };
-                            record_established(state_ref, session, audit_deadline).await?;
-                            if let Some(asset) = asset_ref {
-                                crate::jump_assets::record_use(state_ref, app_ref, user_id, asset)
-                                    .await;
-                                if let Some(reason) = access_ref.invalidated().await {
-                                    return Err(reason);
-                                }
-                            }
-                            if let Some(login) = &login {
-                                login.success();
-                            }
+                            record_established(state_ref, session, deadline).await?;
                             *established_ref = true;
                             Ok(())
                         },
-                    );
-                    return match &login {
-                        None => serving.await,
-                        Some(login) => tokio::select! {
-                            biased;
-                            _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
-                            reason = serving => reason,
-                        },
-                    };
+                    )
+                    .await;
                 }
                 adapter => adapter,
             };
@@ -960,55 +723,12 @@ async fn run(
                 Adapter::Tcp(adapter, verifier) => (adapter, verifier),
                 Adapter::Ssh(_) => unreachable!("SSH is handled above"),
                 Adapter::Http(verifier) => {
-                    let routes = match &policy {
-                        Some(AccessPolicy::Http(routes)) => Some(routes),
-                        None => None,
-                        _ => return "invalid_access_policy",
-                    };
                     let http_emitter = activity_emitter.clone();
                     let service = hyper::service::service_fn(
                         |request: hyper::Request<hyper::body::Incoming>| {
                             let http_emitter = http_emitter.clone();
                             let verifier = verifier.clone();
-                            let guarded = guard.clone();
                             async move {
-                                if let Some(mut guard) = guarded {
-                                    let response = if !verifier.matches_http(request.headers()) {
-                                        // There is no authorized operation here. Never persist
-                                        // any part of the untrusted request or login material.
-                                        let recorded = http_emitter.emit_async(
-                                            veilway_domain::SessionActivityPayload::HttpRequest {
-                                                method: "HTTP".into(),
-                                                path: "[unauthenticated]".into(),
-                                                route_id: "none".into(),
-                                                authentication: "local".into(),
-                                                status: Some(401),
-                                                outcome: "client_auth_failed".into(),
-                                                bytes_in: 0,
-                                                bytes_out: 0,
-                                                latency_ms: 0,
-                                            }
-                                        ).await;
-                                        axum::response::IntoResponse::into_response(
-                                            if recorded.is_ok() {
-                                                axum::http::StatusCode::UNAUTHORIZED
-                                            } else {
-                                                axum::http::StatusCode::SERVICE_UNAVAILABLE
-                                            },
-                                        )
-                                    } else if let Some(routes) = routes {
-                                        http::handle(
-                                            request, state_ref, app_ref, target_ref, routes,
-                                            &mut guard,
-                                        )
-                                        .await
-                                    } else {
-                                        axum::response::IntoResponse::into_response(
-                                            axum::http::StatusCode::FORBIDDEN,
-                                        )
-                                    };
-                                    return Ok::<_, std::convert::Infallible>(response);
-                                }
                                 let request_id = InvocationId::new();
                                 let mut request_audit = http::RequestAudit::start(
                                     http_emitter.clone(),
@@ -1137,98 +857,6 @@ async fn run(
                     };
                 }
             };
-            // The restricted protocol owns both streams. It never hands a
-            // partially parsed packet to the transparent relay, even on error.
-            if let Some(mut guard) = guard {
-                enum Strict {
-                    Mysql(Box<mysql::StrictMysql>),
-                    Postgres(Box<postgres::StrictPostgres>),
-                    Redis(Box<redis::StrictRedis>),
-                }
-                let authentication = tokio::time::timeout_at(deadline, async {
-                    let dialer = native_routing::dialer(state_ref, app_ref.workspace_id).await?;
-                    let startup = tcp::Startup {
-                        upstream: tcp::Upstream {
-                            state: state_ref,
-                            application: app_ref,
-                            target: target_ref,
-                            dialer: &dialer,
-                        },
-                        principal: principal_ref,
-                        verifier: &verifier,
-                        share,
-                        cancellations: cancellations_ref,
-                        budget: budget_ref,
-                        user_id,
-                        maximum: limits.maximum,
-                        relay_permit: permit_ref,
-                        rejected_scope: budget_scope_ref,
-                    };
-                    match &policy {
-                        Some(AccessPolicy::Sql(p)) if app_ref.type_id == mysql::TYPE => {
-                            mysql::strict_login(&mut client, startup, p, guard.fingerprint())
-                                .await
-                                .map(Box::new)
-                                .map(Strict::Mysql)
-                        }
-                        Some(AccessPolicy::Sql(p)) if app_ref.type_id == postgres::TYPE => {
-                            postgres::strict_login(&mut client, startup, p, guard.fingerprint())
-                                .await
-                                .map(Box::new)
-                                .map(Strict::Postgres)
-                        }
-                        Some(AccessPolicy::Redis(p)) => {
-                            redis::strict_login(&mut client, startup, p)
-                                .await
-                                .map(Box::new)
-                                .map(Strict::Redis)
-                        }
-                        _ => Err(DomainError::internal()),
-                    }
-                })
-                .await;
-                let strict = match authentication {
-                    Ok(Ok(strict)) => strict,
-                    Ok(Err(error)) => {
-                        if error.code == ErrorCode::Conflict {
-                            let _ = state_ref
-                                .store
-                                .invalidate_catalog(app_ref, guard.fingerprint())
-                                .await;
-                        }
-                        return "policy_check_failed";
-                    }
-                    Err(_) => return "authentication_timeout",
-                };
-                if let Some(reason) = access_ref.invalidated().await {
-                    return reason;
-                }
-                if let Err(reason) = record_established(state_ref, session, deadline).await {
-                    return reason;
-                }
-                *established_ref = true;
-                let reason = match (strict, &policy) {
-                    (Strict::Mysql(s), Some(AccessPolicy::Sql(p))) => {
-                        s.serve(&mut client, &mut guard, p).await
-                    }
-                    (Strict::Postgres(s), _) => s.serve(&mut client, &mut guard).await,
-                    (Strict::Redis(s), _) => s.serve(&mut client, &mut guard).await,
-                    _ => return "invalid_access_policy",
-                };
-                if matches!(
-                    reason,
-                    "mysql_catalog_changed" | "postgres_catalog_changed" | "sql_catalog_changed"
-                ) {
-                    let _ = state_ref
-                        .store
-                        .invalidate_catalog(app_ref, guard.fingerprint())
-                        .await;
-                }
-                if matches!(reason, "audit_write_failed" | "audit_write_timeout") {
-                    tracing::warn!(connection_session_id=%session,failures=state_ref.store.record_connection_audit_failure(),"Guarded operation audit unavailable");
-                }
-                return reason;
-            }
             let authentication = tokio::time::timeout_at(deadline, async {
                 if state_ref
                     .store
@@ -1364,12 +992,7 @@ async fn run(
             drained,
         ));
         tokio::select! {
-            biased;
             _ = shutdown.requested() => "gateway_shutdown",
-            Ok(reason) = revoked => reason,
-            reason = access.wait_for_invalidation(changes) => reason,
-            _ = tokio::time::sleep_until(started + limits.lifetime.unwrap_or_default()), if limits.lifetime.is_some() => "session_lifetime_reached",
-            _ = activity.expired(limits.idle.unwrap_or_default()), if limits.idle.is_some() => "idle_timeout",
             reason = protocol_session => {
                 // Flush native bytes without waiting for the client to close its WebSocket.
                 tokio::select! {
@@ -1386,40 +1009,19 @@ async fn run(
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => "heartbeat_timeout",
                 Err(_) => "transport_error",
             },
+            reason = access.wait_for_invalidation(changes) => reason,
+            _ = tokio::time::sleep_until(started + limits.lifetime.unwrap_or_default()), if limits.lifetime.is_some() => "session_lifetime_reached",
+            _ = activity.expired(limits.idle.unwrap_or_default()), if limits.idle.is_some() => "idle_timeout",
         }
     };
-    let reason = ssh_end.resolve(reason);
     drop(renewal);
     drop(grants);
-    // A revoked SSH client must not wait for remote channel teardown or
-    // recording flush. Keep its budget slot until the cleanup deadline.
-    let urgent = ssh_closed.is_some()
-        && matches!(
-            reason,
-            "access_revoked"
-                | "device_revoked"
-                | "session_revoked"
-                | "application_disabled"
-                | "application_removed"
-                | "application_changed"
-                | "credentials_changed"
-        );
-    let cleanup = async move {
-        if let Some(closed) = ssh_closed {
-            let _ = tokio::time::timeout(Duration::from_secs(4), closed).await;
-        }
-        drop(permit);
-    };
-    let disconnect = async move {
-        close_tunnel(&mut socket, reason).await;
-        drop(socket);
-    };
-    if urgent {
-        tokio::join!(disconnect, cleanup);
-    } else {
-        cleanup.await;
-        disconnect.await;
+    if let Some(closed) = ssh_closed {
+        let _ = tokio::time::timeout(Duration::from_secs(4), closed).await;
     }
+    drop(permit);
+    close_tunnel(&mut socket, reason).await;
+    drop(socket);
 
     let activity_stats = activity_recorder.finish().await;
     let ssh_term_count = ssh_totals.terminal_recordings.load(Ordering::Relaxed);

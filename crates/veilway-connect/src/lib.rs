@@ -4,14 +4,9 @@
 
 mod address_policy;
 mod ssh_forwarding;
-mod ssh_interaction;
 pub use address_policy::ConnectionAddressPolicy;
 use ssh_forwarding::ForwardedChannels;
 pub use ssh_forwarding::{SshForwardedChannel, SshForwardedKind};
-pub use ssh_interaction::{
-    SshAnswer, SshChallenge, SshChallengeResponder, SshInteraction, SshInteractionError,
-    SshLoginError, SshPrompt,
-};
 
 use base64::Engine;
 use russh::{
@@ -544,7 +539,7 @@ fn format_ssh_auth_failure(
             ));
         }
         if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
-            message.push_str(". Interactive SSH authentication is disabled for this connection");
+            message.push_str(". Veilway does not support interactive SSH authentication");
         }
         message
     } else if !methods.is_empty() && !remaining_methods.contains(&attempted) {
@@ -567,30 +562,8 @@ pub struct SshConnection {
     _abort: StreamAbort,
 }
 
-// Keep a partially authenticated handle private until the login policy passes.
-struct PendingSshLogin {
-    connection: SshConnection,
-    method: SshAuthentication,
-    result: client::AuthResult,
-}
-
-impl PendingSshLogin {
-    fn without_interaction(self) -> Result<SshConnection, DomainError> {
-        match self.result {
-            client::AuthResult::Success => Ok(self.connection),
-            client::AuthResult::Failure {
-                remaining_methods,
-                partial_success,
-            } => Err(unavailable(format_ssh_auth_failure(
-                self.method,
-                &remaining_methods,
-                partial_success,
-            ))
-            .at_connection_stage(ConnectionStage::Authentication)),
-        }
-    }
-
-    async fn authenticate_primary(
+impl SshConnection {
+    async fn establish(
         handshake: impl Future<Output = Result<PinnedSession, DomainError>>,
         pin: &str,
         user: &str,
@@ -629,7 +602,7 @@ impl PendingSshLogin {
             None
         };
         let (handle, abort, disconnected, forwarded) = handshake.await?;
-        let mut connection = SshConnection {
+        let mut connection = Self {
             handle: Some(handle),
             redaction_values,
             disconnected,
@@ -670,15 +643,20 @@ impl PendingSshLogin {
             handle.authenticate_password(user, secret).await
         }
         .map_err(|_| unavailable("SSH authentication failed"))?;
-        Ok(Self {
-            connection,
-            method: authentication,
-            result: auth,
-        })
+        if let client::AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } = auth
+        {
+            return Err(unavailable(format_ssh_auth_failure(
+                authentication,
+                &remaining_methods,
+                partial_success,
+            )));
+        }
+        Ok(connection)
     }
-}
 
-impl SshConnection {
     pub async fn open_session(&self) -> Result<russh::Channel<client::Msg>, DomainError> {
         self.handle
             .as_ref()
@@ -1241,7 +1219,7 @@ impl ConnectionDialer {
         validate_host_key_pin(pin)?;
         validate_ssh_user(user)?;
         tokio::time::timeout(Duration::from_secs(30), async {
-            self.begin_ssh(
+            self.establish_ssh(
                 target,
                 route,
                 pin,
@@ -1250,8 +1228,7 @@ impl ConnectionDialer {
                 secret,
                 SshConnectionMode::Control,
             )
-            .await?
-            .without_interaction()
+            .await
         })
         .await
         .map_err(|_| {
@@ -1271,7 +1248,7 @@ impl ConnectionDialer {
         authentication: SshAuthentication,
         secret: &str,
     ) -> Result<SshConnection, DomainError> {
-        self.begin_ssh(
+        self.establish_ssh(
             target,
             route,
             pin,
@@ -1280,46 +1257,11 @@ impl ConnectionDialer {
             secret,
             SshConnectionMode::Tunnel,
         )
-        .await?
-        .without_interaction()
-    }
-
-    /// Authenticate the final SSH target with a connection-scoped responder.
-    /// Routes and the primary method share the initial timeout. Any subsequent
-    /// keyboard-interactive exchange has its own deadline. Dropping this future
-    /// cancels the exchange and closes the whole route.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn connect_ssh_with_interaction(
-        &self,
-        target: &NetworkEndpoint,
-        route: &ConnectionRoute,
-        pin: &str,
-        user: &str,
-        authentication: SshAuthentication,
-        secret: &str,
-        interaction: SshInteraction<'_>,
-    ) -> Result<SshConnection, SshLoginError> {
-        // Only the route and initial authentication use the network budget.
-        let primary = self.begin_ssh(
-            target,
-            route,
-            pin,
-            user,
-            authentication,
-            secret,
-            SshConnectionMode::Tunnel,
-        );
-        let login = tokio::time::timeout(interaction.connect_timeout, primary)
-            .await
-            .map_err(|_| {
-                unavailable("SSH connection route timed out")
-                    .at_connection_stage(ConnectionStage::Timeout)
-            })??;
-        login.finish(user, interaction).await
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn begin_ssh(
+    async fn establish_ssh(
         &self,
         target: &NetworkEndpoint,
         route: &ConnectionRoute,
@@ -1328,16 +1270,15 @@ impl ConnectionDialer {
         authentication: SshAuthentication,
         secret: &str,
         mode: SshConnectionMode,
-    ) -> Result<PendingSshLogin, DomainError> {
+    ) -> Result<SshConnection, DomainError> {
         let plan = self.prepare(target, route).await?;
-        // Keep nested jump handshakes off the caller's task stack.
-        Box::pin(PendingSshLogin::authenticate_primary(
+        SshConnection::establish(
             connect_pinned_with_retry(|| self.connect_inner(&plan, mode), pin, mode),
             pin,
             user,
             authentication,
             secret,
-        ))
+        )
         .await
         .map_err(|error| error.at_connection_stage(ConnectionStage::Authentication))
     }
@@ -1477,7 +1418,7 @@ impl ConnectionDialer {
                         .at_connection_stage(ConnectionStage::Authentication)
                         .at_ssh_jump(index + 1)
                 })?;
-            let session = PendingSshLogin::authenticate_primary(
+            let session = SshConnection::establish(
                 connect_pinned_with_retry(open_stream, &hop.host_key_sha256, mode),
                 &hop.host_key_sha256,
                 &hop.user,
@@ -1485,7 +1426,6 @@ impl ConnectionDialer {
                 &secret,
             )
             .await
-            .and_then(PendingSshLogin::without_interaction)
             .map_err(|error| {
                 error
                     .at_connection_stage(ConnectionStage::Authentication)
@@ -1763,7 +1703,7 @@ mod tests {
         let methods = MethodSet::from(&[MethodKind::None, MethodKind::KeyboardInteractive][..]);
         assert_eq!(
             format_ssh_auth_failure(SshAuthentication::Certificate, &methods, true),
-            "SSH publickey authentication partially succeeded; server advertised additional methods: keyboard-interactive. Interactive SSH authentication is disabled for this connection"
+            "SSH publickey authentication partially succeeded; server advertised additional methods: keyboard-interactive. Veilway does not support interactive SSH authentication"
         );
         let methods = MethodSet::from(&[MethodKind::PublicKey][..]);
         assert_eq!(

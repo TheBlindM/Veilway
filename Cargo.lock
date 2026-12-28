@@ -4667,7 +4667,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
  "veilway-credential",
@@ -4703,7 +4702,6 @@ name = "veilway-domain"
 version = "0.1.1"
 dependencies = [
  "async-trait",
- "data-encoding",
  "regex",
  "serde",
  "serde_json",
@@ -4712,7 +4710,6 @@ dependencies = [
  "time",
  "url",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -4861,8 +4858,6 @@ dependencies = [
  "p256 0.13.2",
  "postgres-protocol",
  "rand 0.8.8",
- "rcgen",
- "reqwest",
  "rsa 0.9.10",
  "russh",
  "rustls",
@@ -4879,7 +4874,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
- "tokio-tungstenite",
  "tower",
  "tower-http",
  "tower-util",

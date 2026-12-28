@@ -551,32 +551,6 @@ async fn secret_backends_crud_approle_reauth_and_live_5m_ssh_ca_e2e() {
         );
         assert_eq!(vault_state.lock().unwrap().login_count, 1);
 
-        // Signing credentials resolve only the secret field, with a fresh read per use.
-        let registry = store
-            .get_or_init_secret_backends::<veilway_credential::SecretBackendRegistry>(|| {
-                panic!("fixture must initialize the secret backend registry")
-            })
-            .unwrap();
-        let before = vault_state.lock().unwrap().kv_read_count;
-        for _ in 0..2 {
-            let id = "41d1938c-52fc-4eb6-a940-1fb71103545a";
-            let resolved = registry
-                .resolve_credential_fields(veilway_domain::CredentialData::AccessKey {
-                    id: id.into(),
-                    secret: "secret://vault-prod/secret/prod/db#password".into(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                resolved,
-                veilway_domain::CredentialData::AccessKey {
-                    id: id.into(),
-                    secret: "vault-live-password-secret-canary".into(),
-                }
-            );
-        }
-        assert_eq!(vault_state.lock().unwrap().kv_read_count, before + 2);
-
         // Whole-segment allowed_paths boundary: secret/prod must reject secret/prod-evil
         let (status, rejected_path, _, _) = call_http(
             &app,
@@ -649,7 +623,6 @@ async fn secret_backends_crud_approle_reauth_and_live_5m_ssh_ca_e2e() {
                 "name": "prod-cert-bastion",
                 "type_id": "ssh-tunnel",
                 "config": {
-                    "access_policy": { "kind": "transparent" },
                     "host": network.target.host,
                     "port": network.target.port,
                     "user": "deploy",
@@ -758,7 +731,6 @@ async fn secret_backends_crud_approle_reauth_and_live_5m_ssh_ca_e2e() {
                 "name": "ssrf-against-vault",
                 "type_id": "ssh-tunnel",
                 "config": {
-                    "access_policy": { "kind": "transparent" },
                     "host": "127.0.0.1",
                     "port": vault_port,
                     "user": "deploy",

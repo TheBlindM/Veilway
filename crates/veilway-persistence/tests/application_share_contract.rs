@@ -49,128 +49,6 @@ async fn member(pool: &sqlx::AnyPool, workspace: WorkspaceId, user: UserId, role
 }
 
 #[tokio::test]
-async fn interactive_ssh_requires_private_scope_in_both_edit_and_share_transactions() {
-    let store = DatabaseStore::with_master_key(
-        connect_and_migrate("sqlite::memory:").await.unwrap(),
-        MasterKey::from_bytes([41; 32]),
-    );
-    let owner = store
-        .initialize_local_user("owner", "Owner", "$argon2id$fixture")
-        .await
-        .unwrap();
-    let personal = store
-        .get_workspace_by_slug(&format!("ws-{}", owner.id))
-        .await
-        .unwrap();
-    let team = Workspace {
-        id: WorkspaceId::new(),
-        slug: "team".into(),
-        display_name: "Team".into(),
-        created_at: OffsetDateTime::now_utc(),
-    };
-    store.create_user_workspace(&team, owner.id).await.unwrap();
-    let mut ssh = application(personal.id, owner.id);
-    ssh.type_id = "ssh-tunnel".into();
-    ssh.operations = vec!["ssh.connect".into()];
-    ssh.config = serde_json::json!({"user":"alice", "authentication":"password"});
-    store
-        .create_application(&ssh, Some(owner.id), None)
-        .await
-        .unwrap();
-    let share = store
-        .create_application_share(ssh.id, team.id, owner.id)
-        .await
-        .unwrap();
-    ssh.config["interactive_auth"] = serde_json::json!("if_requested");
-    let denied = store
-        .update_application(&ssh, Some(1), None)
-        .await
-        .unwrap_err();
-    assert_eq!(denied.code, ErrorCode::CapabilityDenied);
-    store
-        .delete_application_share(ssh.id, team.id, share.id, owner.id)
-        .await
-        .unwrap();
-    let mut saved = store.update_application(&ssh, Some(1), None).await.unwrap();
-    assert_eq!(saved.config_version, 2);
-    let denied = store
-        .create_application_share(saved.id, team.id, owner.id)
-        .await
-        .unwrap_err();
-    assert_eq!(denied.code, ErrorCode::CapabilityDenied);
-    assert!(
-        store
-            .list_application_shares(saved.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    let mut other = saved.clone();
-    other.id = ConnectorId::new();
-    other.workspace_id = team.id;
-    assert_eq!(
-        store
-            .create_application(&other, Some(owner.id), None)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::CapabilityDenied
-    );
-    let mut imported = saved.clone();
-    imported.name = "Imported SSH".into();
-    imported.id = ConnectorId::new();
-    imported.legacy_kind = Some("ssh".into());
-    imported
-        .credential_bindings
-        .insert("primary".into(), "provider:external".into());
-    assert!(
-        store
-            .create_application(&imported, Some(owner.id), None)
-            .await
-            .is_err()
-    );
-
-    // A stale form must not erase the interaction policy or reclassify a menu.
-    saved.config["profile"] = serde_json::json!("jumpserver");
-    saved.config["jumpserver"] = serde_json::json!({"mode":"menu"});
-    let mut menu = store
-        .update_application(&saved, Some(2), None)
-        .await
-        .unwrap();
-    assert!(store.update_application(&ssh, Some(3), None).await.is_err());
-    menu.config = serde_json::json!({"user":"alice"});
-    assert!(
-        store
-            .update_application(&menu, Some(3), None)
-            .await
-            .is_err()
-    );
-
-    // Both writers use the same transaction guard even though share creation
-    // locks the destination workspace and editing locks the source workspace.
-    let mut raced = ssh.clone();
-    raced.id = ConnectorId::new();
-    raced.name = "Parallel SSH".into();
-    raced.config["interactive_auth"] = serde_json::json!("off");
-    store
-        .create_application(&raced, Some(owner.id), None)
-        .await
-        .unwrap();
-    raced.config["interactive_auth"] = serde_json::json!("require_input");
-    let (share, update) = tokio::join!(
-        store.create_application_share(raced.id, team.id, owner.id),
-        store.update_application(&raced, Some(1), None)
-    );
-    match (share, update) {
-        (Ok(_), Err(error)) | (Err(error), Ok(_)) => {
-            assert_eq!(error.code, ErrorCode::CapabilityDenied)
-        }
-        _ => panic!("exactly one of sharing or enabling interaction must succeed"),
-    }
-}
-
-#[tokio::test]
 async fn renaming_an_application_keeps_its_connection_check_but_rebinding_does_not() {
     let store = DatabaseStore::with_master_key(
         connect_and_migrate("sqlite::memory:").await.unwrap(),
@@ -332,26 +210,14 @@ async fn application_shares_are_owner_controlled_and_space_scoped() {
         .create_application_share(application.id, target.id, owner.id)
         .await
         .unwrap();
-    let device = AgentId::new();
-    let mut shared = store.watch_native_revocation(application.id, device, Some(share.id));
-    let mut personal = store.watch_native_revocation(application.id, device, None);
     let denied = store
         .delete_application_share(application.id, target.id, share.id, outsider.id)
         .await;
     assert!(denied.is_err(), "unrelated users cannot remove a share");
-    assert_eq!(
-        shared.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    );
     store
         .delete_application_share(application.id, target.id, share.id, owner.id)
         .await
         .unwrap();
-    assert_eq!(shared.try_recv().unwrap(), "access_revoked");
-    assert_eq!(
-        personal.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    );
 }
 
 #[tokio::test]

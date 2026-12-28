@@ -161,7 +161,6 @@ where
     U: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     let strict = emitter.filter(|e| e.is_enabled() && e.mode() == BackpressureMode::Strict);
-    let stream = emitter.and_then(ActivityEmitter::server_stream);
     let single_chunk = strict.is_some();
     let mut c2s = Half::new();
     let mut s2c = Half::new();
@@ -174,7 +173,6 @@ where
             break Err(RelayError::AuditWriteFailed);
         }
 
-        let mut captured = 0;
         let step = poll_fn(|cx| {
             let mut c_pin = Pin::new(&mut *client);
             let mut u_pin = Pin::new(&mut *upstream);
@@ -191,18 +189,9 @@ where
             }
 
             if s2c.state != HalfState::Done {
-                match s2c.poll_step(
-                    cx,
-                    u_pin.as_mut(),
-                    c_pin.as_mut(),
-                    single_chunk || stream.is_some(),
-                    |b| {
-                        if stream.is_some() {
-                            captured = b.len();
-                        }
-                        observer.on_server_bytes(b)
-                    },
-                ) {
+                match s2c.poll_step(cx, u_pin.as_mut(), c_pin.as_mut(), single_chunk, |b| {
+                    observer.on_server_bytes(b)
+                }) {
                     Poll::Ready(Ok(yielded)) => yielded_for_backpressure |= yielded,
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     Poll::Pending => {}
@@ -211,7 +200,7 @@ where
 
             if c2s.state == HalfState::Done && s2c.state == HalfState::Done {
                 Poll::Ready(Ok(true))
-            } else if yielded_for_backpressure || captured > 0 {
+            } else if yielded_for_backpressure {
                 Poll::Ready(Ok(false))
             } else {
                 Poll::Pending
@@ -219,17 +208,6 @@ where
         })
         .await;
 
-        // Archive the post-authentication server leg once per read,
-        // even when the write to the client would block.
-        if captured > 0
-            && let Some(stream) = &stream
-            && stream
-                .record_server_bytes(&s2c.buf[..captured])
-                .await
-                .is_err()
-        {
-            break Err(RelayError::AuditWriteFailed);
-        }
         match step {
             Ok(true) => break Ok(()),
             Ok(false) => continue,
@@ -297,88 +275,5 @@ mod tests {
         assert!(obs.finished);
         assert_eq!(obs.c2s, b"SELECT 1;");
         assert_eq!(obs.s2c, b"OK_ROWS");
-    }
-    #[tokio::test]
-    async fn transparent_recording_preserves_server_bytes_under_partial_writes() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use veilway_domain::{AgentId, ConnectorId, RecordingKind, UserId, WorkspaceId};
-        use veilway_persistence::{
-            DatabaseStore, Keyring, MasterKey, connect_and_migrate,
-            connection_audit::StartConnectionSession, execution_logs::ExecutionLogPolicy,
-            session_recording::SessionActivityRecorder,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let store = DatabaseStore::with_keyring(
-            connect_and_migrate("sqlite::memory:").await.unwrap(),
-            Keyring::from_single(MasterKey::generate_ephemeral()),
-        )
-        .with_recording_dir(dir.path().to_owned());
-        let session = uuid::Uuid::new_v4();
-        let ws = WorkspaceId::new();
-        let owner = UserId::new();
-        store
-            .start_connection_session(&StartConnectionSession {
-                id: session,
-                workspace_id: ws,
-                user_id: Some(owner),
-                resource_owner_user_id: owner,
-                device_id: AgentId::new(),
-                application_id: ConnectorId::new(),
-                protocol: "redis".into(),
-                source_kind: "personal",
-                config_version: 1,
-                context: serde_json::from_str("{}").unwrap(),
-                started_at: time::OffsetDateTime::now_utc(),
-            })
-            .await
-            .unwrap();
-        let recorder = SessionActivityRecorder::start(
-            store.clone(),
-            ws,
-            session,
-            "redis",
-            &ExecutionLogPolicy {
-                record_protocol_content: true,
-                ..Default::default()
-            },
-        );
-        let emitter = recorder.emitter();
-        let (mut client, mut down) = tokio::io::duplex(137);
-        let (mut up, mut server) = tokio::io::duplex(BUF_SIZE * 2);
-        let relay = tokio::spawn(async move {
-            copy_bidirectional_observed(&mut down, &mut up, &mut NoopObserver, Some(&emitter)).await
-        });
-        let data: Vec<u8> = (0..=255).cycle().take(50000).collect();
-        client.write_all(b"client request").await.unwrap();
-        client.shutdown().await.unwrap();
-        let mut received = Vec::new();
-        let ((), _) = tokio::join!(
-            async {
-                let mut req = Vec::new();
-                server.read_to_end(&mut req).await.unwrap();
-                assert_eq!(req, b"client request");
-                server.write_all(&data).await.unwrap();
-                server.shutdown().await.unwrap();
-            },
-            client.read_to_end(&mut received)
-        );
-        relay.await.unwrap().unwrap();
-        assert_eq!(received, data);
-        let stats = recorder.finish().await;
-        assert_eq!(stats.dropped_events, 0);
-        let files = store.list_session_recordings(ws, session).await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].kind, RecordingKind::Content);
-        assert_eq!(files[0].channel_label.as_deref(), Some("server"));
-        let page = store
-            .read_session_content(ws, session, None, files[0].id, 0)
-            .await
-            .unwrap();
-        let raw: Vec<u8> = page
-            .chunks
-            .into_iter()
-            .flat_map(|chunk| STANDARD.decode(chunk.data).unwrap())
-            .collect();
-        assert_eq!(raw, data);
     }
 }

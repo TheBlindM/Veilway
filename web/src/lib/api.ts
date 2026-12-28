@@ -181,7 +181,6 @@ export interface AuditContext {
 }
 
 export interface NativeConnectionAuditContext {
-  jumpserver_asset?: Pick<JumpAsset, 'id' | 'name' | 'account' | 'asset_id'>
   id: string
   config_version: number
   resource_owner_user_id: string
@@ -200,8 +199,6 @@ export interface ExecutionLogPolicy {
   max_body_bytes: number
   minimum_role: 'owner' | 'editor' | 'member'
   record_protocol_activity?: boolean
-  record_protocol_content?: boolean
-  recording_quota_mib?: number
   record_terminal_output?: boolean
   backpressure_mode?: 'best_effort' | 'strict'
   max_summary_bytes?: number
@@ -215,7 +212,7 @@ export interface ExecutionLogContent {
 export interface SessionRecordingSummary {
   id: string
   session_id: string
-  kind: 'activity' | 'terminal' | 'content'
+  kind: 'activity' | 'terminal'
   channel_label?: string | null
   format: string
   size_bytes: number
@@ -226,7 +223,6 @@ export interface SessionRecordingSummary {
   expires_at: number
 }
 export type SessionActivityPayload =
-  | { kind: 'protocol_operation'; operation: string; summary: string; truncated: boolean }
   | {
       kind: 'mysql_query'
       sql: string
@@ -349,59 +345,13 @@ export type SessionActivityPayload =
   | { kind: 'ssh_forwarding'; direction: string; destination: string; outcome?: string | null }
   | { kind: 'observer_degraded'; reason: string }
 
-export interface ActivityContent {
-  cursor?: number
-  id: string
-  chunks: number
-  bytes?: number
-}
-
-export interface ContentChunk {
-  id: string
-  index: number
-  stream: string
-  elapsed_ms: number
-  data: string
-}
-
-export type DenialDetail = {
-  source: 'application' | 'template' | 'override' | 'both' | 'review' | 'ai' | 'gateway' | 'unknown'
-  template_name?: string
-  template_version?: number
-  builtin: boolean
-  resource?:
-    | { kind: 'column'; table: string; name: string }
-    | { kind: 'database' | 'schema' | 'table'; name: string }
-    | { kind: 'catalog' }
-}
-
 export type SessionActivityEvent = {
-  content?: ActivityContent
   seq: number
   occurred_at_ms: number
   protocol: string
-  audit?: {
-    review?: { decision: string; ai?: string; reviewer?: string; group?: string; id?: string }
-    operation_id: string
-    operation: string
-    outcome: string
-    denial?: string
-    denial_detail?: DenialDetail
-    rows: number
-    bytes: number
-    latency_ms: number
-  }
 } & SessionActivityPayload
 
 export interface SessionActivitiesPage {
-  review_summary?: {
-    commands: number
-    denied: number
-    approved: number
-    escalated: number
-    ai_denied: number
-    unavailable: number
-  }
   session_id: string
   total: number
   offset: number
@@ -509,139 +459,6 @@ export interface NetworkEndpoint {
 
 export type SshAuthentication = 'password' | 'private_key' | 'certificate'
 
-export interface SshChallenge {
-  id: string
-  purpose: 'connection' | 'check' | 'menu'
-  application_id: string
-  application_name: string
-  connection_id: string
-  device_id?: string
-  device_name?: string
-  agent?: string
-  host: string
-  port: number
-  user: string
-  host_key_sha256: string
-  asset_id?: string
-  asset_name?: string
-  account?: string
-  status: 'waiting' | 'submitting' | 'succeeded' | 'failed' | 'cancelled'
-  round: number
-  expires_at: number
-  name?: string
-  instructions?: string
-  prompts?: Array<{ text: string; echo: boolean }>
-  confirm_totp?: boolean
-}
-
-export interface JumpAssetInput {
-  asset_id: string
-  account: string
-  name: string
-  address: string
-  group: string
-}
-
-export interface JumpAsset extends JumpAssetInput {
-  id: string
-  org_name?: string
-  node_paths?: string[]
-  agent_allowed: boolean
-  favorite: boolean
-  last_used_at?: number | null
-  synced?: boolean
-  unavailable?: boolean
-}
-
-export interface JumpOrganization {
-  id: string
-  name: string
-}
-
-export interface JumpSyncSchedule {
-  id: string
-  base_url: string
-  organization: JumpOrganization
-  credential_id: string
-  credential_name: string
-  interval_minutes: number
-  last_synced_at: number
-  next_run_at: number
-  last_error?: string | null
-  paused: boolean
-}
-
-export interface JumpSyncState {
-  connected: boolean
-  base_url?: string
-  organization?: JumpOrganization
-  auto_refresh?: boolean
-  last_synced_at?: number
-  refresh_due?: boolean
-  schedule?: JumpSyncSchedule | null
-}
-
-export type JumpSyncSite =
-  | { base_url: string; ca_pem?: string; auto_refresh: boolean; allow_insecure_http?: never }
-  | { base_url: string; ca_pem?: never; auto_refresh: false; allow_insecure_http: true }
-
-export type JumpSyncKind = 'password' | 'token' | 'access_key'
-export type TotpMode = 'manual' | 'confirm' | 'auto'
-type JumpSyncTotp = { mode: Exclude<TotpMode, 'manual'>; credential_id: string }
-
-export type JumpSyncAction =
-  | (JumpSyncSite & { action: 'login'; password: string; totp?: JumpSyncTotp })
-  | (JumpSyncSite & { action: 'token'; token: string })
-  | {
-      action: 'access_key'
-      base_url: string
-      ca_pem?: string
-      allow_insecure_http?: true
-      access_key_id: string
-      access_key_secret: string
-    }
-  | (JumpSyncSite & {
-      action: 'credential'
-      totp?: JumpSyncTotp
-      credential_id: string
-      kind: JumpSyncKind
-      interval_minutes?: number
-      replace_schedule_id?: string
-      allow_insecure_schedule?: true
-    })
-  | { action: 'run_scheduled' | 'unschedule'; schedule_id: string }
-  | { action: 'verify'; challenge_id: string; method: string; code: string }
-  | { action: 'confirm_totp'; challenge_id: string }
-  | { action: 'send_code'; challenge_id: string; method: string }
-  | { action: 'approval'; challenge_id: string }
-  | { action: 'select_organization'; challenge_id: string; organization_id: string }
-  | { action: 'refresh' | 'disconnect' }
-
-export type JumpSyncResponse =
-  | { status: 'mfa'; challenge_id: string; methods: string[]; confirm_totp?: boolean }
-  | { status: 'approval'; challenge_id: string }
-  | { status: 'organization'; challenge_id: string; organizations: JumpOrganization[] }
-  | {
-      status: 'synced'
-      organization?: JumpOrganization
-      upstream_total?: number
-      added: number
-      updated: number
-      unavailable: number
-      skipped: number
-      total: number
-    }
-  | { status: 'disconnected' }
-
-export type JumpAssetChange = { agent_allowed: boolean } | { favorite: boolean } | { group: string }
-
-export interface SshCheck {
-  check_id: string
-  status: 'pending' | 'succeeded' | 'failed' | 'cancelled'
-  challenge_id?: string
-  message?: string
-}
-
 export interface ConnectionRoute {
   proxy: {
     url: string
@@ -670,91 +487,6 @@ export interface ApplicationPolicy {
   max_duration_seconds: number
 }
 
-export interface SqlTableAccess {
-  name: string
-  columns: string[]
-}
-
-export interface SqlReadPolicy {
-  kind: 'mysql_query_only' | 'postgres_query_only'
-  database: string
-  tables: SqlTableAccess[]
-  allow_catalog: boolean
-  limits: { rows: number; response_bytes: number; timeout_ms: number }
-}
-
-export interface RedisReadPolicy {
-  kind: 'redis_query_only'
-  database: number
-  key_prefixes: string[]
-  commands: string[]
-  limits: SqlReadPolicy['limits']
-}
-
-export interface HttpRoutePolicy {
-  kind: 'http_routes'
-  routes: { method: string; path: string; query: string[]; body_fields: string[] }[]
-}
-
-export interface SshAccessPolicy {
-  kind: 'ssh_restricted'
-  exec: 'fixed' | 'disabled' | 'any' | 'controlled'
-  controlled?: {
-    template: string
-    services: string[]
-    deny: string[]
-    approve: string[]
-    ai: boolean
-  }
-  commands: string[]
-  allow_shell: boolean
-  allow_pty: boolean
-}
-
-export type RestrictedPolicy = SqlReadPolicy | RedisReadPolicy | HttpRoutePolicy | SshAccessPolicy
-
-export interface OperationReview {
-  reusable?: boolean
-  id: string
-  session: string
-  device: string
-  application: string
-  revision: number
-  target: string
-  command: string
-  group: string
-  ai: string
-  expires_at: number
-}
-export interface OperationAudit {
-  denial_detail?: DenialDetail
-  id: string
-  session_id: string
-  sequence: number
-  runtime_session_id: string | null
-  application_id: string
-  application_name: string
-  user_id: string | null
-  user_name: string | null
-  device_id: string
-  client_type: string | null
-  template_id?: string
-  template_version?: number
-  review?: { decision: string; group?: string; reviewer?: string; ai?: string; id?: string }
-  policy_revision: number
-  protocol?: string
-  operation: string
-  statement_kind?: string | null
-  decision: 'allow' | 'deny'
-  reason: string
-  outcome: string
-  delivery_interrupted: boolean
-  rows: number | null
-  bytes: number | null
-  latency_ms: number | null
-  occurred_at: string
-}
-
 export type ConnectionSource =
   | { kind: 'personal'; workspace_id: string }
   | {
@@ -766,9 +498,6 @@ export type ConnectionSource =
     }
 
 export interface ApplicationSummary {
-  access_policy_kind?: RestrictedPolicy['kind'] | 'transparent' | 'invalid'
-  interactive_auth?: 'if_requested' | 'require_input'
-  jumpserver_mode?: 'direct' | 'menu' | 'inventory'
   connection_sources?: ConnectionSource[]
   id: string
   name: string
@@ -984,14 +713,7 @@ export interface DeviceRuntimeSession {
   ended_at: number | null
 }
 
-export type CredentialKind =
-  'password' | 'keypair' | 'token' | 'access_key' | 'totp' | 'certificate' | 'ssh_ca'
-
-export interface TotpCode {
-  code: string
-  expires_at: number
-  period: number
-}
+export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca'
 
 export type SecretBackendType = 'vault' | 'openbao'
 
@@ -1099,18 +821,6 @@ export type CredentialData =
       secret: string
     }
   | {
-      type: 'access_key'
-      id: string
-      secret: string
-    }
-  | {
-      type: 'totp'
-      secret: string
-      algorithm: 'SHA1' | 'SHA256' | 'SHA512'
-      digits: 6 | 8
-      period: number
-    }
-  | {
       type: 'certificate'
       client_cert: string
       private_key: string
@@ -1179,65 +889,7 @@ async function request<T>(
   return (await res.json()) as T
 }
 
-const challenges = '/api/v1/account/ssh-challenges'
-const sshApplicationPath = (slug: string, id: string) =>
-  `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}`
-
 export const api = {
-  listSshChallenges: () => request<{ challenges: SshChallenge[] }>('GET', challenges),
-  getSshChallenge: (id: string) =>
-    request<SshChallenge>('GET', `${challenges}/${encodeURIComponent(id)}`),
-  answerSshChallenge: (id: string, round: number, answers: string[]) =>
-    request<void>('POST', `${challenges}/${encodeURIComponent(id)}/answer`, { round, answers }),
-  confirmSshTotp: (id: string, round: number) =>
-    request<void>('POST', `${challenges}/${encodeURIComponent(id)}/answer`, {
-      round,
-      confirm_totp: true,
-    }),
-  rejectSshChallenge: (id: string) =>
-    request<void>('POST', `${challenges}/${encodeURIComponent(id)}/reject`, {}),
-  startSshCheck: (slug: string, id: string) =>
-    request<SshCheck>('POST', `${sshApplicationPath(slug, id)}/ssh-checks`, {}),
-  getSshCheck: (slug: string, id: string, checkId: string, signal: AbortSignal) =>
-    request<SshCheck>(
-      'GET',
-      `${sshApplicationPath(slug, id)}/ssh-checks/${encodeURIComponent(checkId)}`,
-      undefined,
-      signal,
-    ),
-  cancelSshCheck: (slug: string, id: string, checkId: string) =>
-    request<SshCheck>(
-      'DELETE',
-      `${sshApplicationPath(slug, id)}/ssh-checks/${encodeURIComponent(checkId)}`,
-    ),
-  startSshMenu: (slug: string, id: string, asset?: string) =>
-    request<{ connection_id: string }>('POST', `${sshApplicationPath(slug, id)}/ssh-menu`, {
-      asset,
-    }),
-  listJumpAssets: (slug: string, id: string) =>
-    request<{ assets: JumpAsset[]; sync?: JumpSyncState }>(
-      'GET',
-      `${sshApplicationPath(slug, id)}/assets`,
-    ),
-  syncJumpAssets: (
-    slug: string,
-    id: string,
-    version: number,
-    action: JumpSyncAction,
-    signal: AbortSignal,
-  ) =>
-    request<JumpSyncResponse>(
-      'POST',
-      `${sshApplicationPath(slug, id)}/assets/sync`,
-      { ...action, config_version: version },
-      signal,
-    ),
-  addJumpAssets: (slug: string, id: string, assets: JumpAssetInput[]) =>
-    request<void>('POST', `${sshApplicationPath(slug, id)}/assets`, { assets }),
-  updateJumpAssets: (slug: string, id: string, ids: string[], change: JumpAssetChange) =>
-    request<void>('PATCH', `${sshApplicationPath(slug, id)}/assets`, { ids, ...change }),
-  removeJumpAssets: (slug: string, id: string, ids: string[]) =>
-    request<void>('DELETE', `${sshApplicationPath(slug, id)}/assets`, { ids }),
   transferWorkspaceOwnership: (
     slug: string,
     target: string,
@@ -1249,33 +901,6 @@ export const api = {
       owner_version: ownerVersion,
       target_version: targetVersion,
     }),
-  permissionTemplates: (slug: string) =>
-    request<import('./permissions').Catalog>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/permission-templates`,
-    ),
-  changePermissions: (slug: string, body: unknown) =>
-    request<{ id?: string }>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/permission-templates`,
-      body,
-    ),
-  listOperationReviews: (slug: string) =>
-    request<OperationReview[]>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/operation-reviews`,
-    ),
-  decideOperationReview: (slug: string, id: string, decision: 'once' | 'ten_minutes' | 'reject') =>
-    request<{ accepted: boolean }>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/operation-reviews/${encodeURIComponent(id)}`,
-      { decision },
-    ),
-  listOperationAudits: (slug: string, filter: Record<string, string | number>) =>
-    request<OperationAudit[]>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/operation-audits?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))}`,
-    ),
   listConnectionSessions: (slug: string, filter: Record<string, string | number>) =>
     request<ConnectionAuditRecord[]>(
       'GET',
@@ -1294,19 +919,6 @@ export const api = {
     request<SessionActivitiesPage>(
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(id)}/activities?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))}`,
-    ),
-  getActivityContent: (
-    slug: string,
-    session: string,
-    id: string,
-    cursor: number,
-    signal: AbortSignal,
-  ) =>
-    request<{ chunks: ContentChunk[]; next: number | null }>(
-      'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(session)}/content/${encodeURIComponent(id)}?cursor=${cursor}`,
-      undefined,
-      signal,
     ),
   getTerminalRecording: (slug: string, sessionId: string, recordingId: string) =>
     request<TerminalRecordingPayload>(
@@ -1419,12 +1031,6 @@ export const api = {
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/ssh-host-key`,
       endpoint,
     ),
-  getSqlCatalog: (slug: string, id: string, expected_config_version: number) =>
-    request<{ tables: SqlTableAccess[] }>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/access-policy/catalog`,
-      { expected_config_version },
-    ),
   getApplication: (slug: string, id: string) =>
     request<ApplicationDetail>(
       'GET',
@@ -1525,13 +1131,6 @@ export const api = {
     request<void>(
       'DELETE',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}`,
-    ),
-  credentialTotp: (slug: string, id: string, signal: AbortSignal) =>
-    request<TotpCode>(
-      'POST',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/totp`,
-      undefined,
-      signal,
     ),
   credentialUsage: (slug: string, id: string) =>
     request<CredentialUsage>(

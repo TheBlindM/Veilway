@@ -11,10 +11,6 @@ use zeroize::Zeroizing;
 
 use super::upstream::Target;
 
-mod strict;
-mod wire;
-pub(super) use strict::{StrictRedis, strict_check, strict_login};
-
 const COMMAND_LINE_MAX: usize = 128;
 const HANDSHAKE_ARG_MAX: usize = 4096;
 

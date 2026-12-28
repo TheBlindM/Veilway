@@ -437,7 +437,6 @@ pub async fn end_runtime(
     auth: crate::auth::McpSessionAuth,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let _gate = state.store.operation_barrier().write_owned().await;
     state
         .store
         .end_runtime_session(&id, &auth.0)

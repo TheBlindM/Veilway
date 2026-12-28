@@ -6,8 +6,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { randomUUID } from "node:crypto";
-import { notifySshVerification } from "../browser-login.mjs";
 
 async function until(check) {
   const deadline = Date.now() + 5000;
@@ -126,35 +124,6 @@ async function fixture(t) {
     },
   };
 }
-
-test(
-  "SSH browser launch uses only a trusted origin and valid connection UUIDs, with bounded tabs",
-  { skip: process.platform !== "darwin" && process.platform !== "linux" },
-  async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "veilway-ssh-browser-"));
-    const log = join(root, "opened");
-    await writeFile(join(root, process.platform === "darwin" ? "open" : "xdg-open"),
-      '#!/bin/sh\nprintf "%s\\n" "$@" >> "$VEILWAY_TEST_BROWSER_LOG"\n', { mode: 0o700 });
-    const env = process.env;
-    process.env = { ...env, PATH: root, VEILWAY_OPEN_BROWSER: "1", VEILWAY_TEST_BROWSER_LOG: log };
-    t.after(async () => {
-      process.env = env;
-      await rm(root, { recursive: true, force: true });
-    });
-    const stderr = t.mock.method(process.stderr, "write", () => true);
-    const id = randomUUID();
-    const origin = "https://gateway.test";
-    notifySshVerification(origin, id + "&next=https://invalid.test");
-    notifySshVerification("https://invalid.test@other.test", id);
-    notifySshVerification("http://insecure.test", id);
-    notifySshVerification("not-a-url", id);
-    notifySshVerification(origin, id);
-    notifySshVerification(origin, randomUUID());
-    await until(async () => Boolean(await readFile(log, "utf8").catch(() => "")));
-    assert.equal(await readFile(log, "utf8"), `${origin}/ssh-verification#connection=${id}\n`);
-    assert.equal(stderr.mock.calls.length, 2);
-  },
-);
 
 test(
   "first MCP startup opens the matching pairing page once across concurrent windows without blocking initialize",

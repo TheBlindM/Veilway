@@ -261,16 +261,13 @@ test('real gateway: OIDC authorization, cookie restoration, CSRF mutation, and s
         response.url() === `${origin}/api/v1/workspaces` && response.request().method() === 'POST',
     )
     await page.getByRole('button', { name: 'Create', exact: true }).click()
-    const response = await created
-    expect(response.status()).toBe(201)
-    const { slug } = await response.json()
-    await expect(page).toHaveURL(origin + '/workspaces/' + slug)
-    await expect(page.getByRole('heading', { name: 'OIDC team', level: 1 })).toBeVisible()
+    expect((await created).status()).toBe(201)
+    await expect(page.getByRole('link', { name: /OIDC team/ })).toBeVisible()
     await page.reload()
     await expect(
       page.getByRole('complementary').getByText('Live administrator', { exact: true }),
     ).toBeVisible()
-    await expect(page.getByRole('heading', { name: 'OIDC team', level: 1 })).toBeVisible()
+    await expect(page.getByRole('link', { name: /OIDC team/ })).toBeVisible()
     const stored = await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }))
     expect(stored).not.toContain(self.csrf_token)
     for (const secret of privateTokens) expect(stored.includes(secret)).toBe(false)

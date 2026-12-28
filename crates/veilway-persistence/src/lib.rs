@@ -16,9 +16,6 @@ pub mod applications;
 mod capability_quota;
 pub mod credential_encryption;
 mod migration_lock;
-pub mod operation_audit;
-mod revocations;
-pub use migration_lock::lock_gateway;
 pub mod secret_backends;
 pub mod session_recording;
 pub mod store;
@@ -26,12 +23,6 @@ mod workspace_authority;
 pub mod workspace_members;
 
 pub use admin_auth::{AdminAuthEvent, AdminLogin, AdminMutationContext, AdminSession};
-pub use applications::jump_assets::schedule::{
-    JumpSyncCredential, JumpSyncPlan, JumpSyncSchedule, JumpSyncWrite,
-};
-pub use applications::jump_assets::{
-    JumpAsset, JumpAssetChange, JumpAssetInput, JumpAssetSyncResult,
-};
 pub use credential_encryption::{Keyring, MASTER_KEY_ENV, MASTER_KEY_OLD_ENV, MasterKey};
 pub use store::DatabaseStore;
 /// Compatibility name for existing local deployments and integration tests.
@@ -129,7 +120,7 @@ pub async fn connect_and_migrate(url: &str) -> Result<Pool<Any>, DomainError> {
                     .execute(&mut *connection)
                     .await?;
                 if !memory {
-                    sqlx::query("PRAGMA synchronous = FULL")
+                    sqlx::query("PRAGMA synchronous = NORMAL")
                         .execute(&mut *connection)
                         .await?;
                 }

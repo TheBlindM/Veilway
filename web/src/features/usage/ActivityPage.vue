@@ -35,9 +35,6 @@ import StatusTag from '../../components/base/StatusTag.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 import ExecutionContent from './ExecutionContent.vue'
 import ConnectionSessions from './ConnectionSessions.vue'
-import OperationReviews from './OperationReviews.vue'
-import OperationAudits from './OperationAudits.vue'
-import ConnectionSessionDetailModal from './ConnectionSessionDetailModal.vue'
 
 const INVOCATION_PAGE_SIZE = 50
 const CONFIGURATION_PAGE_SIZE = 20
@@ -45,6 +42,7 @@ const CONFIGURATION_PAGE_SIZE = 20
 type ScopedAuditEvent = WithScope<AuditEvent>
 type ScopedConfigurationEvent = WithScope<ConfigurationEvent>
 
+const streamView = ref<'all' | 'executions' | 'connections' | 'changes'>('all')
 const invocations = ref<ScopedAuditEvent[]>([])
 const changes = ref<ScopedConfigurationEvent[]>([])
 const invocationsTotal = ref(0)
@@ -62,19 +60,6 @@ const {
   hasTargetScopes,
   scopeOptions,
 } = useObservabilityScope(() => t('Personal activity'))
-const streamView = ref<'all' | 'executions' | 'operations' | 'connections' | 'changes'>(
-  initialQuery?.stream === 'operations' ? 'operations' : 'all',
-)
-const operations = ref<InstanceType<typeof OperationAudits>>()
-const operationSession = ref<{ slug: string; id: string } | null>(null)
-const auditScopes = computed(() =>
-  targetWorkspaces.value.map((workspace) => ({
-    slug: workspace.slug,
-    label: isAllScopes.value
-      ? workspaceScopeLabel(workspace, targetWorkspaces.value, personalWorkspace.value?.slug)
-      : undefined,
-  })),
-)
 const initialApplicationQuery =
   typeof initialQuery?.application === 'string' ? initialQuery.application : ''
 let pendingInitialApplication = initialApplicationQuery
@@ -239,7 +224,6 @@ const executionFields = computed(() => {
   const event = selectedEvent.value
   if (!event) return []
   const httpRequest = event.context?.connection?.http_request
-  const asset = event.context?.connection?.jumpserver_asset
   return [
     {
       label: 'User',
@@ -263,10 +247,6 @@ const executionFields = computed(() => {
     { label: 'Latency', value: formatDuration(event.latency_ms) },
     { label: 'Input size', value: formatBytes(event.bytes_in) },
     { label: 'Output size', value: formatBytes(event.bytes_out) },
-    { label: 'Asset name', value: asset?.name },
-    { label: 'Asset account', value: asset?.account },
-    { label: 'Asset UUID', value: asset?.asset_id },
-    { label: 'Asset record ID', value: asset?.id },
     { label: 'HTTP status', value: httpRequest?.status },
     { label: 'Configured route', value: httpRequest?.route_id },
     { label: 'Authentication', value: httpRequest?.authentication },
@@ -614,15 +594,10 @@ function changeConfigurationPage(next: number) {
 }
 
 const logsLoading = computed(
-  () =>
-    invocationsLoading.value ||
-    changesLoading.value ||
-    !!connectionSessions.value?.loading ||
-    !!operations.value?.loading,
+  () => invocationsLoading.value || changesLoading.value || !!connectionSessions.value?.loading,
 )
 
 function refresh() {
-  void operations.value?.load()
   void connectionSessions.value?.load()
   void loadInvocations()
   void loadChanges()
@@ -644,7 +619,6 @@ watch(
   scopeKey,
   () => {
     selectedEvent.value = null
-    operationSession.value = null
     page.value = 1
     changesPage.value = 1
     clearInvocationFilters()
@@ -694,7 +668,6 @@ onBeforeUnmount(() => {
             v-for="tab in [
               { id: 'all', label: 'All streams' },
               { id: 'executions', label: 'Agent execution logs' },
-              { id: 'operations', label: 'Operation audit' },
               { id: 'connections', label: 'Native connection sessions' },
               { id: 'changes', label: 'Configuration and connection logs' },
             ] as const"
@@ -729,7 +702,6 @@ onBeforeUnmount(() => {
         </BaseButton>
       </template>
     </BasePageHeader>
-    <OperationReviews v-if="hasTargetScopes" :slugs="targetWorkspaces.map((w) => w.slug)" />
 
     <BaseFeedback v-if="workspaceState.error && !hasTargetScopes" tone="danger">
       {{ t(workspaceState.error) }}
@@ -899,22 +871,6 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <OperationAudits
-        v-if="streamView === 'all' || streamView === 'operations'"
-        ref="operations"
-        :key="scopeKey"
-        :hide-empty="streamView === 'all'"
-        :scopes="auditScopes"
-        :initial-application="initialApplicationQuery"
-        @inspect="(slug, id) => (operationSession = { slug, id })"
-      />
-      <ConnectionSessionDetailModal
-        v-if="operationSession"
-        :open="true"
-        :scope="operationSession.slug"
-        :session-id="operationSession.id"
-        @update:open="operationSession = null"
-      />
       <div v-show="streamView === 'all' || streamView === 'connections'">
         <ConnectionSessions
           ref="connectionSessions"

@@ -8,7 +8,7 @@
 //!   `veilway:recording:v1:<workspace_id>:<session_id>:<recording_id>:<seq>`
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -25,8 +25,8 @@ use tokio::{
     task::JoinHandle,
 };
 use veilway_domain::{
-    ActivityAudit, BackpressureMode, DomainError, RecordingKind, SessionActivityEvent,
-    SessionActivityPayload, SessionRecordingSummary, TerminalFrame, UserId, WorkspaceId,
+    BackpressureMode, DomainError, RecordingKind, SessionActivityEvent, SessionActivityPayload,
+    SessionRecordingSummary, TerminalFrame, UserId, WorkspaceId,
 };
 
 use crate::{
@@ -37,13 +37,6 @@ use crate::{
     store::fmt_time,
     workspace_members::member_role_tx,
 };
-
-mod content;
-mod quota;
-mod writer;
-pub use content::{ContentChunk, ContentPage};
-use content::{ContentScope, ContentSender};
-use writer::Writer;
 
 const CHANNEL_CAPACITY: usize = 256;
 const STRICT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -134,42 +127,21 @@ pub struct RecordingFinishStats {
 }
 
 struct SharedSinkState {
-    quota_bytes: u64,
     mode: BackpressureMode,
     max_summary_bytes: usize,
     seq: AtomicU64,
     dropped: AtomicU64,
     degraded: AtomicBool,
     failed: AtomicBool,
-    server_stream: AtomicBool,
-    content_offset: AtomicU64,
 }
 
 /// Cloneable non-blocking/async emitter handed to protocol observers, HTTP, and SSH handlers.
 #[derive(Clone)]
 pub struct ActivityEmitter {
     tx: Option<mpsc::Sender<SessionActivityEvent>>,
-    content_tx: Option<ContentSender>,
-    scope: Option<Arc<ContentScope>>,
     protocol: Arc<str>,
     shared: Arc<SharedSinkState>,
     live_sink: Option<(Arc<LiveFeedHub>, Arc<SessionFeedMeta>)>,
-}
-
-impl SharedSinkState {
-    fn new(policy: &ExecutionLogPolicy) -> Arc<Self> {
-        Arc::new(Self {
-            mode: policy.backpressure_mode,
-            max_summary_bytes: policy.max_summary_bytes,
-            quota_bytes: u64::from(policy.recording_quota_mib) * 1024 * 1024,
-            seq: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-            degraded: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            server_stream: AtomicBool::new(false),
-            content_offset: AtomicU64::new(0),
-        })
-    }
 }
 
 impl ActivityEmitter {
@@ -177,10 +149,15 @@ impl ActivityEmitter {
     pub fn disabled(protocol: impl Into<Arc<str>>) -> Self {
         Self {
             tx: None,
-            content_tx: None,
-            scope: None,
             protocol: protocol.into(),
-            shared: SharedSinkState::new(&ExecutionLogPolicy::default()),
+            shared: Arc::new(SharedSinkState {
+                mode: BackpressureMode::BestEffort,
+                max_summary_bytes: veilway_domain::DEFAULT_MAX_SUMMARY_BYTES,
+                seq: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+                degraded: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            }),
             live_sink: None,
         }
     }
@@ -220,25 +197,14 @@ impl ActivityEmitter {
     /// Synchronous emission for hot-path `WireObserver` hooks.
     /// When `Strict` backpressure is active, callers should pair this with `wait_strict_capacity()`.
     pub fn emit_sync(&self, payload: SessionActivityPayload) {
-        self.emit_with_audit_sync(payload, None)
-    }
-
-    pub fn emit_with_audit_sync(
-        &self,
-        payload: SessionActivityPayload,
-        audit: Option<ActivityAudit>,
-    ) {
         let Some(tx) = &self.tx else {
             return;
         };
-        self.flush_content_sync();
         let seq = self.shared.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let event = SessionActivityEvent {
             seq,
             occurred_at_ms: now_millis(),
             protocol: self.protocol.as_ref().to_owned(),
-            audit,
-            content: self.content_summary(),
             payload,
         };
         let maybe_live = self
@@ -266,20 +232,11 @@ impl ActivityEmitter {
 
     /// Async emission for HTTP and SSH handlers: enforces `Strict` backpressure or `BestEffort` drop.
     pub async fn emit_async(&self, payload: SessionActivityPayload) -> Result<(), &'static str> {
-        self.emit_with_audit(payload, None).await
-    }
-
-    pub async fn emit_with_audit(
-        &self,
-        payload: SessionActivityPayload,
-        audit: Option<ActivityAudit>,
-    ) -> Result<(), &'static str> {
         let Some(tx) = &self.tx else {
             return Ok(());
         };
-        self.flush_content().await?;
         if self.shared.mode == BackpressureMode::BestEffort {
-            self.emit_with_audit_sync(payload, audit);
+            self.emit_sync(payload);
             return Ok(());
         }
         if self.shared.failed.load(Ordering::Acquire) {
@@ -290,8 +247,6 @@ impl ActivityEmitter {
             seq,
             occurred_at_ms: now_millis(),
             protocol: self.protocol.as_ref().to_owned(),
-            audit,
-            content: self.content_summary(),
             payload,
         };
         let maybe_live = self
@@ -382,49 +337,40 @@ impl SessionActivityRecorder {
             return Self::disabled(protocol);
         };
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let shared = SharedSinkState::new(policy);
+        let shared = Arc::new(SharedSinkState {
+            mode: policy.backpressure_mode,
+            max_summary_bytes: policy.max_summary_bytes,
+            seq: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            degraded: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        });
         let meta = Arc::new(store.live_feed.session_meta(workspace_id, session_id));
-        let (content_tx, content_rx) = if policy.record_protocol_content {
-            let (tx, rx) = mpsc::channel(64);
-            let id = uuid::Uuid::new_v4();
-            (Some(ContentSender { tx, id }), Some((id, rx)))
-        } else {
-            (None, None)
-        };
         let emitter = ActivityEmitter {
             tx: Some(tx),
-            content_tx,
-            scope: None,
             protocol: Arc::from(protocol),
             shared: shared.clone(),
             live_sink: Some((store.live_feed.clone(), meta)),
         };
-        let writer = Writer::new(
-            store,
-            keyring,
-            workspace_id,
-            session_id,
-            policy,
-            shared.clone(),
-        );
+        let root_dir = store.resolve_recording_dir();
+        let retention_days = policy.retention_days;
         let channel_label = protocol.to_owned();
+        let worker_shared = shared.clone();
         let worker = tokio::spawn(async move {
-            let events = writer.run(
-                uuid::Uuid::new_v4(),
+            run_encrypted_writer(
+                store,
+                keyring,
+                root_dir,
+                workspace_id,
+                session_id,
                 RecordingKind::Activity,
                 Some(channel_label),
+                ACTIVITY_FORMAT,
+                retention_days,
+                worker_shared,
                 rx,
-            );
-            let Some((id, rx)) = content_rx else {
-                return events.await;
-            };
-            let content = writer.run(id, RecordingKind::Content, None, rx);
-            let (mut events, content) = tokio::join!(events, content);
-            events.size_bytes += content.size_bytes;
-            events.write_failed |= content.write_failed;
-            events.recording_id = events.recording_id.or(content.recording_id);
-            events.expires_at = events.expires_at.or(content.expires_at);
-            events
+            )
+            .await
         });
         Self {
             emitter,
@@ -441,7 +387,6 @@ impl SessionActivityRecorder {
         // Drop our sender clone so the background writer drains and terminates once
         // all protocol emitters are dropped.
         self.emitter.tx = None;
-        self.emitter.content_tx = None;
         let Some(worker) = self.worker.take() else {
             return RecordingFinishStats {
                 dropped_events: self.shared.dropped.load(Ordering::Relaxed),
@@ -496,24 +441,33 @@ impl TerminalStreamRecorder {
         let keyring = store.keyring().cloned().ok()?;
         let recording_id = uuid::Uuid::new_v4();
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let shared = SharedSinkState::new(policy);
-        let writer = Writer::new(
-            store,
-            keyring,
-            workspace_id,
-            session_id,
-            policy,
-            shared.clone(),
-        );
+        let shared = Arc::new(SharedSinkState {
+            mode: policy.backpressure_mode,
+            max_summary_bytes: policy.max_summary_bytes,
+            seq: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            degraded: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        });
+        let root_dir = store.resolve_recording_dir();
+        let retention_days = policy.retention_days;
+        let worker_shared = shared.clone();
         let worker = tokio::spawn(async move {
-            writer
-                .run(
-                    recording_id,
-                    RecordingKind::Terminal,
-                    Some(channel_label),
-                    rx,
-                )
-                .await
+            run_encrypted_writer_with_id(
+                store,
+                keyring,
+                root_dir,
+                workspace_id,
+                session_id,
+                recording_id,
+                RecordingKind::Terminal,
+                Some(channel_label),
+                TERMINAL_FORMAT,
+                retention_days,
+                worker_shared,
+                rx,
+            )
+            .await
         });
         let recorder = Self {
             recording_id,
@@ -672,11 +626,249 @@ fn decode_utf8_with_carry(carry: &mut Vec<u8>, input: &[u8]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_encrypted_writer<T: Serialize>(
+    store: DatabaseStore,
+    keyring: Keyring,
+    root_dir: PathBuf,
+    workspace_id: WorkspaceId,
+    session_id: uuid::Uuid,
+    kind: RecordingKind,
+    channel_label: Option<String>,
+    format: &'static str,
+    retention_days: u32,
+    shared: Arc<SharedSinkState>,
+    rx: mpsc::Receiver<T>,
+) -> RecordingFinishStats {
+    run_encrypted_writer_with_id(
+        store,
+        keyring,
+        root_dir,
+        workspace_id,
+        session_id,
+        uuid::Uuid::new_v4(),
+        kind,
+        channel_label,
+        format,
+        retention_days,
+        shared,
+        rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_encrypted_writer_with_id<T: Serialize>(
+    store: DatabaseStore,
+    keyring: Keyring,
+    root_dir: PathBuf,
+    workspace_id: WorkspaceId,
+    session_id: uuid::Uuid,
+    recording_id: uuid::Uuid,
+    kind: RecordingKind,
+    channel_label: Option<String>,
+    format: &'static str,
+    retention_days: u32,
+    shared: Arc<SharedSinkState>,
+    mut rx: mpsc::Receiver<T>,
+) -> RecordingFinishStats {
+    let started_instant = tokio::time::Instant::now();
+    let started_at = fmt_time(&time::OffsetDateTime::now_utc());
+    let expires_at = now_epoch() + i64::from(retention_days) * 86400;
+    let rel_path = format!("{session_id}/{recording_id}.vwrec");
+    let full_path = root_dir.join(&rel_path);
+    let key_fp = keyring.primary().fingerprint().to_owned();
+
+    let mut file: Option<tokio::fs::File> = None;
+    let mut seq: u64 = 0;
+    let mut size_bytes: u64 = 0;
+    let mut write_failed = false;
+
+    while let Some(item) = rx.recv().await {
+        if size_bytes >= MAX_RECORDING_FILE_BYTES {
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            if shared.mode == BackpressureMode::Strict {
+                shared.failed.store(true, Ordering::Release);
+                write_failed = true;
+                break;
+            }
+            continue;
+        }
+        let Ok(plain) = serde_json::to_vec(&item) else {
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        if file.is_none() {
+            if let Some(parent) = full_path.parent()
+                && ensure_secure_dir(parent).await.is_err()
+            {
+                shared.failed.store(true, Ordering::Release);
+                write_failed = true;
+                break;
+            }
+            match open_secure_append_file(&full_path).await {
+                Ok(opened) => {
+                    if let Err(err) = insert_recording_row(
+                        &store,
+                        recording_id,
+                        session_id,
+                        workspace_id,
+                        kind,
+                        channel_label.as_deref(),
+                        format,
+                        &rel_path,
+                        &key_fp,
+                        &started_at,
+                        expires_at,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%session_id, %recording_id, error = %err.message, "Failed to insert session recording index row");
+                        let _ = tokio::fs::remove_file(&full_path).await;
+                        shared.failed.store(true, Ordering::Release);
+                        write_failed = true;
+                        break;
+                    }
+                    file = Some(opened);
+                }
+                Err(_) => {
+                    shared.failed.store(true, Ordering::Release);
+                    write_failed = true;
+                    break;
+                }
+            }
+        }
+        seq += 1;
+        let aad = chunk_aad(workspace_id, session_id, recording_id, seq);
+        let Ok((kid, n, c)) = keyring.encrypt_recording_chunk(&plain, aad.as_bytes()) else {
+            shared.failed.store(true, Ordering::Release);
+            write_failed = true;
+            break;
+        };
+        let Ok(mut line) = serde_json::to_vec(&EncryptedChunkLine {
+            v: 1,
+            kid,
+            seq,
+            n,
+            c,
+        }) else {
+            shared.failed.store(true, Ordering::Release);
+            write_failed = true;
+            break;
+        };
+        line.push(b'\n');
+        if let Some(opened) = file.as_mut()
+            && opened.write_all(&line).await.is_err()
+        {
+            shared.failed.store(true, Ordering::Release);
+            write_failed = true;
+            break;
+        }
+        size_bytes += line.len() as u64;
+    }
+
+    if let Some(mut opened) = file {
+        if opened.flush().await.is_err() {
+            write_failed = true;
+        }
+        drop(opened);
+        let ended_at = fmt_time(&time::OffsetDateTime::now_utc());
+        let duration_ms = started_instant.elapsed().as_millis() as u64;
+        let _ = update_recording_row(
+            &store,
+            recording_id,
+            size_bytes,
+            seq,
+            duration_ms,
+            &ended_at,
+        )
+        .await;
+        return RecordingFinishStats {
+            recording_id: Some(recording_id),
+            item_count: seq,
+            dropped_events: shared.dropped.load(Ordering::Relaxed),
+            size_bytes,
+            degraded: shared.degraded.load(Ordering::Acquire),
+            expires_at: Some(expires_at),
+            write_failed,
+        };
+    }
+
+    RecordingFinishStats {
+        recording_id: None,
+        item_count: 0,
+        dropped_events: shared.dropped.load(Ordering::Relaxed),
+        size_bytes: 0,
+        degraded: shared.degraded.load(Ordering::Acquire),
+        expires_at: None,
+        write_failed,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_recording_row(
+    store: &DatabaseStore,
+    id: uuid::Uuid,
+    session_id: uuid::Uuid,
+    workspace_id: WorkspaceId,
+    kind: RecordingKind,
+    channel_label: Option<&str>,
+    format: &str,
+    storage_rel_path: &str,
+    key_fingerprint: &str,
+    started_at: &str,
+    expires_at: i64,
+) -> Result<(), DomainError> {
+    sqlx::query(
+        "INSERT INTO session_recordings (
+            id, session_id, workspace_id, kind, channel_label, format,
+            storage_rel_path, key_fingerprint, size_bytes, item_count, duration_ms,
+            started_at, ended_at, expires_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,0,0,$9,NULL,$10)",
+    )
+    .bind(id.to_string())
+    .bind(session_id.to_string())
+    .bind(workspace_id.to_string())
+    .bind(kind.as_str())
+    .bind(channel_label)
+    .bind(format)
+    .bind(storage_rel_path)
+    .bind(key_fingerprint)
+    .bind(started_at)
+    .bind(expires_at)
+    .execute(&store.pool)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn update_recording_row(
+    store: &DatabaseStore,
+    id: uuid::Uuid,
+    size_bytes: u64,
+    item_count: u64,
+    duration_ms: u64,
+    ended_at: &str,
+) -> Result<(), DomainError> {
+    sqlx::query(
+        "UPDATE session_recordings
+         SET size_bytes = $2, item_count = $3, duration_ms = $4, ended_at = $5
+         WHERE id = $1",
+    )
+    .bind(id.to_string())
+    .bind(size_bytes as i64)
+    .bind(item_count as i64)
+    .bind(duration_ms as i64)
+    .bind(ended_at)
+    .execute(&store.pool)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 /// Paginated structured session activity response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionActivitiesPage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_summary: Option<ReviewSummary>,
     pub session_id: uuid::Uuid,
     pub total: usize,
     pub offset: usize,
@@ -685,35 +877,6 @@ pub struct SessionActivitiesPage {
     pub events: Vec<SessionActivityEvent>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct ReviewSummary {
-    pub commands: usize,
-    pub denied: usize,
-    pub approved: usize,
-    pub escalated: usize,
-    pub ai_denied: usize,
-    pub unavailable: usize,
-}
-impl ReviewSummary {
-    fn from_events(events: &[SessionActivityEvent]) -> Option<Self> {
-        let mut s = Self::default();
-        for audit in events.iter().filter_map(|e| e.audit.as_ref()) {
-            let Some(review) = &audit.review else {
-                continue;
-            };
-            s.commands += 1;
-            s.denied += usize::from(audit.denial.is_some());
-            s.approved += usize::from(audit.denial.is_none() && review.get("reviewer").is_some());
-            match review["ai"].as_str() {
-                Some("medium") => s.escalated += 1,
-                Some("high") => s.ai_denied += 1,
-                Some("unavailable") => s.unavailable += 1,
-                _ => {}
-            }
-        }
-        (s.commands > 0).then_some(s)
-    }
-}
 /// Decrypted SSH terminal recording frames response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalRecordingPayload {
@@ -800,7 +963,6 @@ impl DatabaseStore {
         let limit = limit.clamp(1, 500);
         if rows.is_empty() {
             return Ok(SessionActivitiesPage {
-                review_summary: None,
                 session_id,
                 total: 0,
                 offset,
@@ -828,23 +990,9 @@ impl DatabaseStore {
             all_events.extend(items);
         }
 
-        let review_summary = ReviewSummary::from_events(&all_events);
         let total = all_events.len();
-        let mut events: Vec<_> = all_events.into_iter().skip(offset).take(limit).collect();
-        let ids = events
-            .iter()
-            .filter_map(|e| e.audit.as_ref())
-            .filter(|a| a.denial.is_some())
-            .map(|a| a.operation_id.to_string())
-            .collect();
-        let mut details = self
-            .denial_details(workspace_id, ids, Some(&events))
-            .await?;
-        for audit in events.iter_mut().filter_map(|e| e.audit.as_mut()) {
-            audit.denial_detail = details.remove(&audit.operation_id.to_string());
-        }
+        let events = all_events.into_iter().skip(offset).take(limit).collect();
         Ok(SessionActivitiesPage {
-            review_summary,
             session_id,
             total,
             offset,
@@ -979,16 +1127,10 @@ impl DatabaseStore {
             let rel: String = row.get("storage_rel_path");
             if let Ok(rel_path) = validate_rel_path(&rel) {
                 let full_path = root_dir.join(rel_path);
-                if let Err(error) = tokio::fs::remove_file(&full_path).await
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    continue;
-                }
+                let _ = tokio::fs::remove_file(&full_path).await;
                 if let Some(parent) = full_path.parent() {
                     let _ = tokio::fs::remove_dir(parent).await;
                 }
-            } else {
-                continue;
             }
             let affected = sqlx::query("DELETE FROM session_recordings WHERE id = $1")
                 .bind(&id)

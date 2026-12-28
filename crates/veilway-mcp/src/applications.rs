@@ -33,7 +33,7 @@ pub fn application_contracts() -> Vec<ToolContract> {
         title: "List authorized applications".into(),
         description: "Find applications available to this account. Use the application ID, owner and connection source to distinguish applications with the same name. Pass --share with the selected shared source ID when opening a connection.".into(),
         input_schema: json!({"type":"object","additionalProperties":false}),
-        output_schema: json!({"type":"object","required":["applications"],"properties":{"applications":{"type":"array","items":{"type":"object","required":["id","name","type_id","operations"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type_id":{"type":"string"},"access_summary":{"type":"object"},"operations":{"type":"array","items":{"type":"string"}},"connection_sources":connection_sources,"jumpserver_mode":{"type":"string","enum":["direct","inventory"]},"owner_user_id":{"type":"string"},"owner_display_name":{"type":"string"}}}}}}),
+        output_schema: json!({"type":"object","required":["applications"],"properties":{"applications":{"type":"array","items":{"type":"object","required":["id","name","type_id","operations"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"type_id":{"type":"string"},"operations":{"type":"array","items":{"type":"string"}},"connection_sources":connection_sources,"owner_user_id":{"type":"string"},"owner_display_name":{"type":"string"}}}}}}),
         risk: Risk::Read,
         side_effect: SideEffect::None,
         idempotency: Idempotency::NaturallyIdempotent,
@@ -54,7 +54,7 @@ pub fn application_contracts() -> Vec<ToolContract> {
         title: "Describe an authorized application".into(),
         description: "Describe the authorized connection sources for one application. Configuration and credentials are never returned.".into(),
         input_schema: json!({"type":"object","required":["application_id"],"additionalProperties":false,"properties":{"application_id":{"type":"string","minLength":1,"maxLength":64}}}),
-        output_schema: json!({"type":"object","required":["application_id","config_version","operations"],"properties":{"application_id":{"type":"string"},"type_id":{"type":"string"},"config_version":{"type":"integer"},"connection_sources":connection_sources,"jumpserver_mode":{"type":"string","enum":["direct","inventory"]},"access_summary":{"type":"object"},"operations":{"type":"array","items":{"type":"object","required":["operation","title","input_schema","output_schema"],"properties":{"operation":{"type":"string"},"action":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"input_schema":{},"output_schema":{},"risk":{"type":"string"},"timeout_ms":{"type":"integer"}}}}}}),
+        output_schema: json!({"type":"object","required":["application_id","config_version","operations"],"properties":{"application_id":{"type":"string"},"type_id":{"type":"string"},"config_version":{"type":"integer"},"connection_sources":connection_sources,"operations":{"type":"array","items":{"type":"object","required":["operation","title","input_schema","output_schema"],"properties":{"operation":{"type":"string"},"action":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"input_schema":{},"output_schema":{},"risk":{"type":"string"},"timeout_ms":{"type":"integer"}}}}}}),
         risk: Risk::Read,
         side_effect: SideEffect::None,
         idempotency: Idempotency::NaturallyIdempotent,
@@ -92,12 +92,6 @@ impl ApplicationExecutor {
                 "connection_sources": app.connection_sources,
                 "owner_user_id": app.owner_user_id
             });
-            if let Some(summary)=app.access_summary {
-                entry["access_summary"]=summary;
-            }
-            if let Some(mode) = app.jumpserver_mode {
-                entry["jumpserver_mode"] = json!(mode);
-            }
             if let Some(display_name) = app.owner_display_name {
                 entry["owner_display_name"] = json!(display_name);
             }
@@ -115,20 +109,13 @@ impl ApplicationExecutor {
         let app = apps.into_iter().find(|app| app.id == id).ok_or_else(|| {
             DomainError::capability_denied("application is unavailable or not authorized")
         })?;
-        let mut entry = json!({
+        Ok(json!({
             "application_id": id,
             "type_id": app.type_id,
             "config_version": app.config_version.unwrap_or(1),
             "connection_sources": app.connection_sources,
             "operations": []
-        });
-        if let Some(mode) = app.jumpserver_mode {
-            entry["jumpserver_mode"] = json!(mode);
-        }
-        if let Some(summary) = app.access_summary {
-            entry["access_summary"] = summary;
-        }
-        Ok(entry)
+        }))
     }
 }
 

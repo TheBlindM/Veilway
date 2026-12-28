@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { enforcedKind, policyName, isReadOnly } from '../../lib/access-policy'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   canEditScope,
@@ -38,7 +37,6 @@ import EmptyState from '../../components/base/EmptyState.vue'
 import LatencyMeter from '../../components/base/LatencyMeter.vue'
 import ApplicationIcon from './ApplicationIcon.vue'
 import ApplicationRouteSummary from './ApplicationRouteSummary.vue'
-import SshCheckDialog from '../ssh/SshCheckDialog.vue'
 import ApplicationModal from './ApplicationModal.vue'
 import ApplicationOverview from './ApplicationOverview.vue'
 import NewApplicationModal from './NewApplicationModal.vue'
@@ -52,8 +50,6 @@ import {
   type ApplicationTemplate,
 } from '../../lib/application-copy'
 
-const SshMenuDialog = defineAsyncComponent(() => import('../ssh/SshMenuDialog.vue'))
-const menuApp = ref<ApplicationSummary>()
 const props = defineProps<{ embedded?: boolean; workspace?: Workspace }>()
 const scopeSlug = ref('')
 const currentWorkspace = computed(() => {
@@ -221,8 +217,6 @@ const {
   editing: applicationEditing,
   busyId: applicationBusyId,
   checkingId: applicationCheckingId,
-  pending,
-  cancelCheck,
   setCatalog,
   setDirectory,
   loadDetails,
@@ -578,35 +572,11 @@ const moveOptions = computed(() => [
 ])
 const canMove = computed(() => !moveNewGroupOpen.value || moveNewGroup.value.trim().length > 0)
 
-function enforced(app: ApplicationSummary) {
-  return !!app.access_policy_kind && app.access_policy_kind === enforcedKind(app.type_id)
-}
-function accessStatus(app: ApplicationSummary) {
-  const active = activeAccessPolicy(app)
-  const kind = enforcedKind(app.type_id)
-  if (!kind) return ''
-  if (app.access_policy_kind === 'transparent') return t(policyName(kind, true))
-  if (isReadOnly(kind)) return t(active ? 'Read-only enforced' : 'Read-only inactive')
-  return t(active ? 'Policy enforced' : 'Policy inactive')
-}
 function connectionCommand(app: ApplicationSummary) {
-  if (app.jumpserver_mode && app.jumpserver_mode !== 'direct') return ''
-  if (app.access_policy_kind === 'invalid' || (enforced(app) && !activeAccessPolicy(app))) return ''
   const source = app.connection_sources?.[0]
   if (!source) return ''
   const args = source.kind === 'shared' ? ` --share ${source.share_id}` : ''
   return `veilway tunnel ${app.id}${args}`
-}
-
-function activeAccessPolicy(app: ApplicationSummary) {
-  if (!app.policy.enabled || connectionState(app) !== 'connected') return false
-  const detail = appDetails.value[app.id]
-  if (!detail) return app.connection_state === 'connected'
-  return (
-    detail.connection_state.state === 'connected' &&
-    detail.connection_state.checked_config_version === detail.config_version &&
-    (app.config_version == null || detail.config_version === app.config_version)
-  )
 }
 
 async function copyConnectionCommand(app: ApplicationSummary) {
@@ -711,7 +681,6 @@ function inspectLogs(row: ApplicationRow) {
     query: {
       ...(currentWorkspace.value ? { scope: currentWorkspace.value.slug } : {}),
       application: row.id,
-      ...(enforced(row.summary) ? { stream: 'operations' } : {}),
     },
   })
 }
@@ -786,7 +755,6 @@ watch(
     actionError.value = ''
     clearFilters()
     notice.value = ''
-    menuApp.value = undefined
     resetApplications()
     consumeCreatedSignal()
     void load()
@@ -1101,23 +1069,9 @@ function consumeCreatedSignal(): boolean {
       <template v-if="createdApplication">
         <strong>{{ createdApplication.name }}</strong> ·
       </template>
-      {{
-        createdApplication?.jumpserver_mode && createdApplication.connection_state === 'connected'
-          ? t('JumpServer login succeeded. Asset access is checked when you connect.')
-          : typeof notice === 'string'
-            ? notice
-            : notice.text
-      }}
+      {{ typeof notice === 'string' ? notice : notice.text }}
       <template v-if="createdApplication" #actions>
         <div class="flex flex-wrap gap-2">
-          <BaseButton
-            v-if="createdApplication.jumpserver_mode === 'inventory'"
-            size="sm"
-            variant="secondary"
-            @click="router.push({ name: 'jump-assets', params: { id: createdApplication.id } })"
-          >
-            <BaseIcon name="layers" :size="15" />{{ t('Manage assets') }}
-          </BaseButton>
           <BaseButton
             v-if="connectionCommand(createdApplication)"
             size="sm"
@@ -1523,34 +1477,8 @@ function consumeCreatedSignal(): boolean {
                 }}</component>
                 <div class="application-meta">
                   <span>{{
-                    row.summary.jumpserver_mode
-                      ? 'JumpServer'
-                      : t(applicationType(row.summary)?.display_name || row.summary.type_id)
+                    t(applicationType(row.summary)?.display_name || row.summary.type_id)
                   }}</span>
-                  <template v-if="enforced(row.summary)">
-                    <span aria-hidden="true">·</span>
-                    <span :class="activeAccessPolicy(row.summary) ? 'text-ok' : 'text-warn'">
-                      {{ accessStatus(row.summary) }}
-                      <template v-if="row.summary.config_version"
-                        >v{{ row.summary.config_version }}</template
-                      >
-                    </span>
-                  </template>
-                  <template
-                    v-else-if="
-                      enforcedKind(row.summary.type_id) &&
-                      row.summary.access_policy_kind === 'transparent'
-                    "
-                  >
-                    <span aria-hidden="true">·</span>
-                    <span class="text-warn">{{ accessStatus(row.summary) }}</span>
-                  </template>
-                  <span
-                    v-else-if="row.summary.access_policy_kind === 'invalid'"
-                    class="text-danger"
-                  >
-                    {{ t('Access policy needs verification') }}
-                  </span>
                   <template v-if="row.summary.shared && row.summary.owner_display_name">
                     <span aria-hidden="true">·</span>
                     <span>{{ row.summary.owner_display_name }}</span>
@@ -1691,35 +1619,7 @@ function consumeCreatedSignal(): boolean {
               }}
             </span>
             <div class="application-row-actions">
-              <template
-                v-if="
-                  row.summary.jumpserver_mode === 'inventory' &&
-                  !inSharedSpace &&
-                  authState.mode === 'local' &&
-                  ownsApplication(row)
-                "
-              >
-                <BaseButton
-                  size="sm"
-                  variant="secondary"
-                  @click="router.push({ name: 'jump-assets', params: { id: row.id } })"
-                >
-                  <BaseIcon name="layers" :size="15" />{{ t('Manage assets') }}
-                </BaseButton>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  :aria-label="t('Open terminal')"
-                  :title="t('Open terminal')"
-                  :disabled="
-                    !row.summary.policy.enabled || connectionState(row.summary) !== 'connected'
-                  "
-                  @click="menuApp = row.summary"
-                >
-                  <BaseIcon name="terminal" :size="17" />
-                </BaseButton>
-              </template>
-              <template v-else-if="hasAbnormalRecoveryAction(row)">
+              <template v-if="hasAbnormalRecoveryAction(row)">
                 <BaseButton
                   size="sm"
                   variant="secondary"
@@ -1759,23 +1659,8 @@ function consumeCreatedSignal(): boolean {
                 </BaseButton>
               </template>
               <template v-else>
-                <BaseButton
-                  v-if="
-                    row.summary.jumpserver_mode === 'menu' &&
-                    authState.mode === 'local' &&
-                    ownsApplication(row)
-                  "
-                  size="sm"
-                  variant="secondary"
-                  :disabled="
-                    !row.summary.policy.enabled || connectionState(row.summary) !== 'connected'
-                  "
-                  @click="menuApp = row.summary"
-                >
-                  <BaseIcon name="terminal" :size="15" />{{ t('Open terminal') }}
-                </BaseButton>
                 <div
-                  v-else-if="connectionCommand(row.summary)"
+                  v-if="connectionCommand(row.summary)"
                   class="catalog-command-group"
                   :class="{
                     'is-muted': isUnreachable(row),
@@ -1875,11 +1760,7 @@ function consumeCreatedSignal(): boolean {
                       ><BaseIcon name="copy" :size="15" />{{ t('Duplicate') }}</BaseButton
                     >
                     <BaseButton
-                      v-if="
-                        ownsApplication(row) &&
-                        !row.summary.interactive_auth &&
-                        !row.summary.jumpserver_mode
-                      "
+                      v-if="ownsApplication(row)"
                       size="sm"
                       variant="ghost"
                       class="justify-start"
@@ -1986,13 +1867,6 @@ function consumeCreatedSignal(): boolean {
       :group-name="newApplicationGroup?.name"
       @changed="load"
       @saved="newApplicationSaved"
-    />
-    <SshCheckDialog :pending="pending" @cancel="cancelCheck" />
-    <SshMenuDialog
-      v-if="menuApp && currentWorkspace"
-      :application="menuApp"
-      :workspace-slug="currentWorkspace.slug"
-      @close="menuApp = undefined"
     />
     <ApplicationShareModal
       v-if="currentWorkspace && shareRow"

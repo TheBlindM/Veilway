@@ -230,7 +230,7 @@ fn validate_slug(slug: &str) -> Result<(), DomainError> {
 // Credential DTOs and Handlers
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct CreateCredentialRequest {
     pub name: String,
     pub kind: CredentialKind,
@@ -239,7 +239,7 @@ pub struct CreateCredentialRequest {
     pub data: serde_json::Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct UpdateCredentialRequest {
     #[serde(default)]
     pub name: Option<String>,
@@ -299,12 +299,6 @@ pub async fn create_credential(
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
 
-    if body.kind == CredentialKind::Totp && context.issuer != "veilway:local" {
-        return Err(ApiError::new(
-            DomainError::capability_denied("TOTP credentials require a personal workspace"),
-            &request_id,
-        ));
-    }
     let mut data_val = body.data;
     if let Some(obj) = data_val.as_object_mut()
         && !obj.contains_key("type")
@@ -358,17 +352,6 @@ pub async fn create_credential(
     ))
 }
 
-fn visible_credential(
-    summary: &CredentialSummary,
-    actor: &Option<Extension<crate::workspace_sharing::HumanActor>>,
-) -> bool {
-    summary.bound_application_id.is_none()
-        && (summary.kind != CredentialKind::Totp
-            || actor
-                .as_ref()
-                .is_some_and(|Extension(user)| summary.material_owner_id == Some(user.0)))
-}
-
 pub async fn list_credentials(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -387,7 +370,6 @@ pub async fn list_credentials(
         .list_credentials(ws.id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
-    list.retain(|summary| visible_credential(summary, &actor));
     // A read-only member only needs the credentials their visible
     // applications already bind. Unreferenced credential names remain
     // owner/editor metadata instead of workspace-wide disclosure.
@@ -479,7 +461,7 @@ pub async fn get_credential(
         .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?
-        .filter(|summary| visible_credential(summary, &actor))
+        .filter(|summary| summary.bound_application_id.is_none())
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
@@ -507,7 +489,6 @@ pub async fn credential_usage(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, String)>,
     headers: HeaderMap,
-    actor: Option<Extension<crate::workspace_sharing::HumanActor>>,
 ) -> Result<Json<CredentialUsage>, ApiError> {
     let request_id = request_id_from(&headers);
     let ws = state
@@ -526,7 +507,7 @@ pub async fn credential_usage(
         .get_credential_summary(ws.id, cred_id)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?
-        .filter(|summary| visible_credential(summary, &actor))
+        .filter(|summary| summary.bound_application_id.is_none())
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("credential not found"), &request_id)
         })?;
@@ -560,10 +541,7 @@ async fn set_credential_status(
     })?;
     // Local sessions always carry a user id; OIDC identities are
     // platform administrators without a workspace membership row.
-    let actor = (context.issuer == "veilway:local")
-        .then(|| context.subject.parse::<UserId>())
-        .transpose()
-        .map_err(|_| ApiError::new(DomainError::internal(), &request_id))?;
+    let actor = context.subject.parse::<UserId>().ok();
     state
         .store
         .set_credential_enabled(ws.id, cred_id, actor, enabled)

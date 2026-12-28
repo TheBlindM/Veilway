@@ -78,10 +78,7 @@ async function loadExisting() {
     const ids = new Set(included.map((app) => app.id))
     applications.value = owned.filter(
       (app) =>
-        !app.interactive_auth &&
-        !app.jumpserver_mode &&
-        !ids.has(app.id) &&
-        (!app.owner_user_id || app.owner_user_id === authState.user?.subject),
+        !ids.has(app.id) && (!app.owner_user_id || app.owner_user_id === authState.user?.subject),
     )
   } catch (cause) {
     if (version === generation)

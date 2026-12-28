@@ -28,11 +28,6 @@ import {
   failedCheckDiagnostic,
   type ConnectionDiagnostic,
 } from '../../lib/connection-diagnostic'
-import { authState } from '../../lib/auth-session'
-import { sshDraft, sshConfig, sshProfileFields } from '../ssh/profile'
-import SshProfileFields from '../ssh/SshProfileFields.vue'
-import SshCheckDialog from '../ssh/SshCheckDialog.vue'
-import { useSshCheck } from '../ssh/useSshCheck'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseInput from '../../components/base/BaseInput.vue'
@@ -43,19 +38,6 @@ import BaseSwitch from '../../components/base/BaseSwitch.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import ApplicationConfigFields from './ApplicationConfigFields.vue'
-import ApplicationAccessPolicy from './ApplicationAccessPolicy.vue'
-import { preparePolicy } from './policy-submission'
-import { policyImpact } from '../../lib/access-impact'
-import {
-  accessDraft,
-  enforcedKind,
-  isSql,
-  isReadOnly,
-  policyName,
-  restrictedPolicy,
-  hasSqlRules,
-  sshChannelKeys,
-} from '../../lib/access-policy'
 import InlineCredentialField from './InlineCredentialField.vue'
 import type { ApplicationSaveOutcome } from './useApplications'
 import { parseHttpBaseUrl, formatHttpBaseUrl } from '../../lib/http-base-url'
@@ -85,7 +67,6 @@ type FormTab = 'general' | 'routing' | 'capabilities' | 'advanced'
 const props = defineProps<{
   workspace: Workspace
   type: ApplicationTypeView
-  jumpServer?: boolean
   editing?: ApplicationDetail | null
   prefill?: ApplicationTemplate | null
   actionsTarget?: HTMLElement | null
@@ -179,64 +160,6 @@ const isHttp = computed(() => props.type.type_id === 'http-tunnel')
 const isPlainHttp = computed(() => isHttp.value && /^http:\/\//i.test(httpUrl.value.trim()))
 const isMysql = computed(() => props.type.type_id === 'mysql-tunnel')
 const isSsh = computed(() => props.type.type_id === 'ssh-tunnel')
-const { pending, cancelCheck, checkConnection } = useSshCheck()
-const sshSettings = ref(sshDraft())
-const isJumpServer = computed(
-  () =>
-    isSsh.value &&
-    (props.jumpServer || (props.editing ?? props.prefill)?.config.profile === 'jumpserver'),
-)
-const policyEditor = ref<InstanceType<typeof ApplicationAccessPolicy>>()
-const access = ref(accessDraft())
-const policySource = computed(() => persisted.value ?? props.editing ?? props.prefill)
-const policyKind = computed(() => enforcedKind(props.type.type_id))
-const menuOnly = computed(() => isJumpServer.value && sshSettings.value.mode === 'menu')
-const policyLocked = computed(() => {
-  const saved = policySource.value?.config?.access_policy as { kind?: string } | undefined
-  return saved !== undefined && saved?.kind !== 'transparent'
-})
-const hasAccessPolicy = computed(
-  () =>
-    !!policyKind.value &&
-    (!menuOnly.value || policyLocked.value) &&
-    (!!schema.value?.properties?.access_policy ||
-      policySource.value?.config?.access_policy !== undefined),
-)
-const restricted = computed(() => hasAccessPolicy.value && access.value.kind === policyKind.value)
-const restrictedSql = computed(() => restricted.value && isSql(access.value.kind))
-const chooseTables = computed(() => restrictedSql.value && !hasSqlRules(access.value))
-const unrestrictedSsh = computed(
-  () =>
-    isSsh.value &&
-    (access.value.kind === 'transparent' ||
-      (access.value.kind === 'ssh_restricted' &&
-        !['fixed', 'controlled'].includes(access.value.ssh.exec) &&
-        (access.value.ssh.exec === 'any' || access.value.ssh.shell))),
-)
-const confirmCommands = computed(() => {
-  const saved = persisted.value ?? props.editing
-  if (access.value.kind === 'transparent')
-    return !saved && (isReadOnly(policyKind.value) || isSsh.value)
-  if (!unrestrictedSsh.value) return false
-  const previous = saved?.config?.access_policy as
-    { exec?: string; allow_shell?: boolean } | undefined
-  return (
-    (access.value.ssh.shell && (!previous?.allow_shell || previous.exec === 'controlled')) ||
-    (access.value.ssh.exec === 'any' && previous?.exec !== 'any')
-  )
-})
-const accessLabel = computed(() =>
-  policyKind.value && access.value.kind !== 'unsupported'
-    ? policyName(policyKind.value, access.value.kind === 'transparent')
-    : 'Unknown policy',
-)
-const canConfigureInteraction = computed(
-  () =>
-    isSsh.value &&
-    authState.mode === 'local' &&
-    props.workspace.id === personalWorkspace.value?.id &&
-    !!schema.value?.properties?.interactive_auth,
-)
 const maxDurationLimit = computed(() => (isSsh.value ? 28_800 : 120))
 
 /**
@@ -274,7 +197,6 @@ const defaultPort = computed(() => schema.value?.properties?.port?.default)
 const formRequiredFields = computed(() => {
   const fields = new Set(requiredFields.value)
   if (typeof defaultPort.value === 'number') fields.delete('port')
-  if (restrictedSql.value) fields.add('database')
   return fields
 })
 const orderedFields = computed(() => {
@@ -284,13 +206,7 @@ const orderedFields = computed(() => {
     ...order.filter((name) => Object.hasOwn(fields, name)),
     ...Object.keys(fields).filter((name) => !order.includes(name)),
   ]
-  return names.map((name) => ({
-    name,
-    field:
-      isJumpServer.value && name === 'user'
-        ? { ...fields[name], title: 'JumpServer username' }
-        : fields[name],
-  }))
+  return names.map((name) => ({ name, field: fields[name] }))
 })
 /** Route slots are driven by the connection-method editor, not by hand. */
 const ROUTE_SLOT = /^route_(proxy|proxy_ca|jump_\d+)$/
@@ -301,20 +217,6 @@ const routeSupport = computed(
     routeSlots.value.some((slot) => ROUTE_SLOT.test(slot.alias)),
 )
 function showConfigField(name: string): boolean {
-  if (name === 'access_policy' || name === 'permission_template') return false
-  if (
-    access.value.kind === 'ssh_restricted' &&
-    ['fixed', 'controlled'].includes(access.value.ssh.exec) &&
-    sshChannelKeys.includes(name)
-  )
-    return false
-  if (isSsh.value && sshProfileFields.has(name)) return false
-  if (
-    isJumpServer.value &&
-    (name.startsWith('allow_') ||
-      (name === 'stream_exec_output' && sshSettings.value.mode === 'menu'))
-  )
-    return false
   if (name === 'tls_ca_pem') return !isPlainHttp.value && draft.tls !== false
   if (isMysql.value && name === 'rsa_public_key_pem') return draft.tls === false
   return true
@@ -330,18 +232,11 @@ const genericFields = computed(() =>
   ),
 )
 const genericSlots = computed(() =>
-  routeSlots.value
-    .filter(
-      (slot) =>
-        !(isSsh.value && slot.alias === 'totp') &&
-        !(routeSupport.value && ROUTE_SLOT.test(slot.alias)) &&
-        !(isPlainHttp.value && slot.alias === 'tls_client'),
-    )
-    .map((slot) =>
-      isJumpServer.value && slot.alias === 'primary'
-        ? { ...slot, accepted_kinds: ['password', 'keypair'] }
-        : slot,
-    ),
+  routeSlots.value.filter(
+    (slot) =>
+      !(routeSupport.value && ROUTE_SLOT.test(slot.alias)) &&
+      !(isPlainHttp.value && slot.alias === 'tls_client'),
+  ),
 )
 
 function fieldBucket(
@@ -419,29 +314,6 @@ const canReuseSsh = computed(
 const routeMode = ref('direct')
 const route = ref<ConnectionRoute>({ proxy: null, jump_hosts: [] })
 const portValue = computed(() => draft.port || defaultPort.value)
-const impact = computed(() => {
-  const saved = persisted.value ?? props.editing
-  if (!restricted.value || !saved?.config) return
-  let next
-  let target
-  try {
-    next = restrictedPolicy(access.value, String(draft.database || ''), isJumpServer.value)
-    target = isHttp.value
-      ? parseHttpBaseUrl(httpUrl.value)
-      : { ...draft, host: String(draft.host || '').trim(), port: Number(portValue.value) }
-  } catch {
-    // Incomplete edits do not have a valid diff. Submit reports validation errors.
-    return undefined
-  }
-  return policyImpact(saved.config, target, next)
-})
-watch([() => access.value.kind, () => access.value.ssh.exec, () => access.value.ssh.shell], () => {
-  access.value.confirmed = false
-  if (errorTab.value === 'capabilities') {
-    errorTab.value = null
-    error.value = ''
-  }
-})
 const routeTarget = computed(() => {
   if (isHttp.value) {
     try {
@@ -506,9 +378,7 @@ const formTabs = computed(() => {
       modified: routeMode.value !== 'direct',
     })
   }
-  if (hasAccessPolicy.value) {
-    tabs.push({ id: 'capabilities', label: t('Access policy') })
-  } else if (capabilityFields.value.length) {
+  if (capabilityFields.value.length) {
     tabs.push({
       id: 'capabilities',
       label: t(isSsh.value ? 'Forwarding & output' : 'Access limits'),
@@ -654,16 +524,6 @@ watch(
   },
   { flush: 'sync' },
 )
-// Automatic approval belongs to the selected JumpServer endpoint and login.
-watch(
-  [sshHost, portValue, () => draft.user],
-  () => {
-    if (initializing || !isJumpServer.value) return
-    sshSettings.value.totpMode = 'manual'
-    sshSettings.value.totpCredentialId = ''
-  },
-  { flush: 'sync' },
-)
 
 const jumpEndpoints = new WeakMap<object, string>()
 const jumpKeys = new WeakMap<object, number>()
@@ -760,10 +620,7 @@ const submitLabel = computed(() => {
   if (discoveringHostKey.value) return 'Getting host key fingerprint…'
   if (checkingConnection.value) return 'Checking connection…'
   if (busy.value) return 'Saving…'
-  if (chooseTables.value) return 'Save and choose tables'
-  return persisted.value && savedOutcome.value === 'check-failed'
-    ? 'Save and retry connection'
-    : 'Save and connect'
+  return persisted.value ? 'Save and retry connection' : 'Save and connect'
 })
 const routeModeOptions = computed(() => [
   { value: 'direct', label: t('Direct') },
@@ -1271,8 +1128,6 @@ function applyEditing(editing: ApplicationTemplate) {
     // Stored references are `cred_<uuid>` while the select lists credential
     // ids; normalizing here keeps an already-bound slot visibly selected.
     credentialRefs[alias] = binding.credential_ref.replace(/^cred_/, '')
-    if (alias === 'totp' && isJumpServer.value)
-      sshSettings.value.totpCredentialId = credentialRefs[alias]
   }
   for (const slot of genericSlots.value) {
     inlineSlots[slot.alias] = createInlineSlotState(
@@ -1287,19 +1142,12 @@ function applyEditing(editing: ApplicationTemplate) {
   saveAsDraft.value = false
 }
 function initialize() {
-  cancelCheck()
   formGeneration++
-  sshSettings.value = sshDraft((props.editing ?? props.prefill)?.config, isJumpServer.value)
   initializing = true
   nameEdited.value = false
   sshImportOpen.value = false
   name.value = ''
   clearDraftState()
-  access.value = accessDraft(
-    policyKind.value,
-    (props.editing ?? props.prefill)?.config,
-    isJumpServer.value,
-  )
   if (props.editing) {
     applyEditing(props.editing)
     const { connection_state, config_version } = props.editing
@@ -1311,13 +1159,9 @@ function initialize() {
       connectionIssue.value = failedCheckDiagnostic(connection_state)
       issueFromSavedCheck.value = true
     }
-  } else if (props.prefill) {
-    applyEditing(props.prefill)
-    sshSettings.value.totpMode = 'manual'
-    sshSettings.value.totpCredentialId = ''
-  } else {
+  } else if (props.prefill) applyEditing(props.prefill)
+  else {
     applyDefaults()
-    if (isJumpServer.value) draft.port = '2222'
     for (const slot of genericSlots.value) {
       inlineSlots[slot.alias] = createInlineSlotState(slot, slotContext(slot), null)
     }
@@ -1350,7 +1194,6 @@ watch(
     [
       props.workspace.slug,
       props.type.type_id,
-      props.jumpServer,
       props.type.declaration.config_schema_version,
       props.editing,
       props.prefill,
@@ -1535,24 +1378,13 @@ async function submit(asDraft = false) {
       Object.assign(draft, { ...address, port: String(address.port) })
     }
     config = buildConfig()
-    if (canConfigureInteraction.value) {
-      Object.assign(
-        config,
-        sshConfig(sshSettings.value, isJumpServer.value, String(config.user ?? '')),
-      )
-    } else if (isJumpServer.value || (isSsh.value && sshSettings.value.policy !== 'off')) {
-      throw new Error(t('SSH verification requires a local account.'))
-    }
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : t('Invalid configuration.')
-    await failOnTab(isHttp.value || isSsh.value ? 'general' : activeTab.value, message)
+    await failOnTab(isHttp.value ? 'general' : activeTab.value, message)
     return
   }
   const bindings: Record<string, string> = {}
   const inlineCredentials: Record<string, InlineCredentialData> = { ...routeInlineCredentials }
-  if (isJumpServer.value && sshSettings.value.totpMode !== 'manual') {
-    bindings.totp = `cred_${sshSettings.value.totpCredentialId}`
-  }
   let primaryResolvedKind: string | undefined
   for (const slot of genericSlots.value) {
     if (
@@ -1649,31 +1481,11 @@ async function submit(asDraft = false) {
     }
   }
   const policy: ApplicationPolicy = {
-    enabled: enabled.value && !chooseTables.value && !(restricted.value && asDraft),
+    enabled: enabled.value,
     max_duration_seconds: Math.min(
       maxDurationLimit.value,
       Math.max(1, Number(maxDuration.value) || 30),
     ),
-  }
-  if (hasAccessPolicy.value && policyKind.value) {
-    const submission = preparePolicy({
-      draft: access.value,
-      kind: policyKind.value,
-      config,
-      saved: persisted.value ?? props.editing,
-      locked: policyLocked.value,
-      menuOnly: menuOnly.value,
-      jumpServer: isJumpServer.value,
-      confirmCommands: confirmCommands.value,
-      editing: !!props.editing,
-      impact: impact.value,
-    })
-    if ('tab' in submission) {
-      await failOnTab(submission.tab, submission.message, submission.focus)
-      return
-    }
-    if (!submission.confirmations.every((message) => window.confirm(message))) return
-    Object.assign(config, submission.fields)
   }
   const version = formGeneration
   const slug = props.workspace.slug
@@ -1745,20 +1557,12 @@ async function submit(asDraft = false) {
         credential_bindings: bindings,
         ...(hasInlinePayload ? { inline_credentials: inlineCredentials } : {}),
         policy,
-        save_as_draft: saveAsDraft.value || chooseTables.value,
+        save_as_draft: saveAsDraft.value,
       })
     }
     if (version !== formGeneration) return
     persisted.value = saved
     if (saved.credential_bindings) syncSavedInlineBindings(saved)
-    if (chooseTables.value && !saveAsDraft.value) {
-      savedOutcome.value = 'draft'
-      activeTab.value = 'capabilities'
-      emit('changed')
-      await nextTick()
-      if (version === formGeneration) await policyEditor.value?.loadCatalog()
-      return
-    }
     const outcome: ApplicationSaveOutcome = saveAsDraft.value ? 'draft' : 'connected'
     savedOutcome.value = saveAsDraft.value ? 'draft' : 'check-failed'
     if (
@@ -1768,12 +1572,7 @@ async function submit(asDraft = false) {
     ) {
       checkingConnection.value = true
       try {
-        const checked = await checkConnection(
-          slug,
-          saved.id,
-          saved.config ?? config,
-          saved.config_version,
-        )
+        const checked = await api.checkApplication(slug, saved.id)
         if (version !== formGeneration) return
         const check = checked.connection_state
         if (check?.state !== 'connected' || check.checked_config_version !== saved.config_version) {
@@ -1879,7 +1678,7 @@ async function submit(asDraft = false) {
             }
           "
         >
-          <template v-if="isSsh && !isJumpServer" #label-action>
+          <template v-if="isSsh" #label-action>
             <button
               type="button"
               class="text-xs font-medium text-accent transition-colors hover:underline"
@@ -1910,30 +1709,6 @@ async function submit(asDraft = false) {
           @field="(key, value) => (draft[key] = value)"
           @json="(key, value) => (jsonFields[key] = value)"
         />
-
-        <div
-          v-if="hasAccessPolicy"
-          class="flex flex-wrap items-center justify-between gap-2 border-y border-line py-3"
-        >
-          <div>
-            <p class="text-sm font-semibold" :class="restricted ? 'text-ink' : 'text-warn'">
-              {{ t(accessLabel) }}
-            </p>
-            <p v-if="unrestrictedSsh" class="mt-1 text-xs text-warn">
-              {{ t('Agents can use the full permissions of the remote account.') }}
-            </p>
-            <p v-if="chooseTables" class="mt-1 text-xs text-muted">
-              {{
-                t(
-                  'Save a disabled draft first, then choose the tables and columns Agents can read.',
-                )
-              }}
-            </p>
-          </div>
-          <BaseButton size="sm" variant="secondary" @click="activeTab = 'capabilities'">
-            {{ t('Review access policy') }}
-          </BaseButton>
-        </div>
 
         <BaseFeedback v-if="credentialsError" tone="danger" :diagnostic="credentialsError">
           <template #actions>
@@ -1970,13 +1745,6 @@ async function submit(asDraft = false) {
           />
         </div>
 
-        <SshProfileFields
-          v-if="canConfigureInteraction"
-          v-model="sshSettings"
-          :workspace="workspace.slug"
-          :jump-server="isJumpServer"
-          :locked="!!(editing || persisted)"
-        />
         <p v-if="credentialNotice" role="status" class="text-xs text-ok">
           {{ credentialNotice }}
         </p>
@@ -2141,7 +1909,7 @@ async function submit(asDraft = false) {
 
       <!-- Tab 3: Protocol Capabilities (SSH forwarding & output / HTTP access limits) -->
       <div
-        v-if="capabilityFields.length || hasAccessPolicy"
+        v-if="capabilityFields.length"
         v-show="activeTab === 'capabilities'"
         :id="panelId('capabilities')"
         role="tabpanel"
@@ -2149,25 +1917,7 @@ async function submit(asDraft = false) {
         :hidden="activeTab !== 'capabilities'"
         class="form-tab-panel grid content-start gap-4"
       >
-        <ApplicationAccessPolicy
-          v-if="hasAccessPolicy && policyKind"
-          :kind="policyKind"
-          :confirm-commands="confirmCommands"
-          :jump="isJumpServer"
-          :plain-http="isPlainHttp"
-          ref="policyEditor"
-          v-model="access"
-          :slug="workspace.slug"
-          :saved="persisted ?? editing"
-          :impact="impact"
-          :database="String(draft.database || '')"
-          :host="String(draft.host || '').trim()"
-          :port="Number(portValue)"
-          :tls="draft.tls !== false"
-          :locked="policyLocked"
-        />
         <ApplicationConfigFields
-          v-if="capabilityFields.length"
           :fields="capabilityFields"
           :draft="draft"
           :json-fields="jsonFields"
@@ -2371,7 +2121,6 @@ async function submit(asDraft = false) {
       }}</BaseButton>
     </div>
   </BaseModal>
-  <SshCheckDialog :pending="pending" @cancel="cancelCheck" />
   <CredentialEditorModal
     v-if="credentialSlot"
     v-model="credentialEditorOpen"

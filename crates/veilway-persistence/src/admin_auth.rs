@@ -231,19 +231,6 @@ impl DatabaseStore {
             .filter(|record| record.expires_at > now()))
     }
 
-    /// Recheck a previously authenticated browser without keeping a cookie or
-    /// its digest in long-lived SSH tasks. This never establishes an identity.
-    pub async fn local_session_active(
-        &self,
-        session_id: &str,
-        user: veilway_domain::UserId,
-    ) -> Result<bool, DomainError> {
-        let active = sqlx::query("SELECT 1 FROM admin_sessions WHERE id = $1 AND issuer = 'veilway:local' AND subject = $2 AND revoked_at IS NULL AND expires_at > $3")
-            .bind(session_id).bind(user.to_string()).bind(now())
-            .fetch_optional(&self.pool).await.map_err(db_err)?;
-        Ok(active.is_some() && self.local_user(user).await?.active)
-    }
-
     pub async fn revoke_admin_session(&self, token_hash: &str) -> Result<(), DomainError> {
         hash(token_hash)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;

@@ -114,15 +114,6 @@ async function choose(id: string) {
       error.value = t('Could not load this SSH configuration.')
       return
     }
-    if (
-      (detail.config.interactive_auth ?? 'off') !== 'off' ||
-      (detail.config.profile ?? 'standard') !== 'standard'
-    ) {
-      error.value = t(
-        'Choose an enabled SSH application with a current successful connection check.',
-      )
-      return
-    }
     selected.value = detail
   } catch {
     if (request === generation)

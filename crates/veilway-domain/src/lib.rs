@@ -4,28 +4,19 @@
 //! the core invariants (deny-by-default, no-secret-in-contracts) stay
 //! testable in isolation.
 
-pub mod access_policy;
 pub mod agent_identity;
 pub mod application;
 pub mod audit;
 pub mod capability;
 pub mod connection;
-pub mod controlled_shell;
 pub mod credential;
-pub mod denial;
 pub mod error;
 pub mod ids;
-pub use access_policy::{
-    AccessPolicy, HttpRoute, HttpRoutePolicy, RedisReadPolicy, SshAccessPolicy,
-};
-pub mod mysql_access;
-pub use mysql_access::{MysqlLimits, MysqlReadPolicy, MysqlTable};
 pub mod onboarding;
 pub mod principal;
 pub mod recording;
 pub mod secret_backend;
 pub mod session;
-mod ssh_profile;
 pub mod tool_contract;
 
 pub use agent_identity::{
@@ -49,17 +40,17 @@ pub use application::{
 };
 pub use audit::{
     AuditContext, AuditEvent, AuditResource, AuditSink, AuditStatus, ConnectionAuditContext,
-    HttpRequestAudit, JumpAssetAudit,
+    HttpRequestAudit,
 };
 pub use capability::{Capability, Decision, ExecutionDenied, tool_pattern_matches};
 pub use connection::{
     ConnectionProxy, ConnectionRoute, NetworkEndpoint, ParsedProxy, ProxyProtocol,
-    SshAuthentication, SshInteractionPolicy, SshJumpHost, validate_credential_reference,
-    validate_host_key_pin, validate_ssh_user,
+    SshAuthentication, SshJumpHost, validate_credential_reference, validate_host_key_pin,
+    validate_ssh_user,
 };
 pub use credential::{
     Credential, CredentialData, CredentialKind, CredentialSummary, CredentialUsage,
-    CredentialUsageApplication, validate_access_key, validate_credential_name,
+    CredentialUsageApplication, validate_credential_name,
 };
 pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{
@@ -70,9 +61,9 @@ pub use ids::{
 pub use onboarding::*;
 pub use principal::Principal;
 pub use recording::{
-    ActivityAudit, ActivityContent, BackpressureMode, DEFAULT_MAX_SUMMARY_BYTES,
-    MAX_MAX_SUMMARY_BYTES, MIN_MAX_SUMMARY_BYTES, RecordingKind, SessionActivityEvent,
-    SessionActivityPayload, SessionRecordingSummary, TerminalFrame,
+    BackpressureMode, DEFAULT_MAX_SUMMARY_BYTES, MAX_MAX_SUMMARY_BYTES, MIN_MAX_SUMMARY_BYTES,
+    RecordingKind, SessionActivityEvent, SessionActivityPayload, SessionRecordingSummary,
+    TerminalFrame,
 };
 pub use secret_backend::{
     SECRET_REFERENCE_SCHEME, SecretBackend, SecretBackendSummary, SecretBackendType, SecretRef,
@@ -84,7 +75,6 @@ pub use session::{
     SessionRequirement, SessionScope, SessionStatus, ValidatedSession, hash_token,
     validate_session_audience, validate_session_scopes,
 };
-pub use ssh_profile::{SshProfile, TotpMode};
 pub use tool_contract::{
     ContractStatus, Idempotency, ImplementationProvenance, Risk, SideEffect, ToolContract,
 };
@@ -112,4 +102,3 @@ pub use device_enrollment::*;
 
 pub mod workspace_member;
 pub use workspace_member::*;
-pub mod permission_template;

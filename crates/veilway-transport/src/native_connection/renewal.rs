@@ -27,7 +27,6 @@ pub(super) struct RenewableSshConnection {
     pub application: ConnectorId,
     pub config_version: u64,
     pub share: Option<ApplicationShareId>,
-    pub asset: Option<Arc<veilway_persistence::JumpAsset>>,
     pub grants: watch::Sender<ConnectionGrant>,
 }
 
@@ -116,11 +115,6 @@ pub(crate) async fn renew(
         )));
     }
 
-    if let Some(asset) = entry.asset.as_deref()
-        && !crate::jump_assets::still_granted(&state, application, access.user_id, asset).await
-    {
-        return Err(unavailable());
-    }
     let mut accepted = false;
     entry.grants.send_if_modified(|active| {
         let now = Instant::now();

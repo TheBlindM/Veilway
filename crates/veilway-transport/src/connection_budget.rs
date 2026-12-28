@@ -55,15 +55,6 @@ struct Usage {
 pub(crate) struct ConnectionBudget {
     data: Arc<Mutex<Usage>>,
     postgres_startup: Arc<Mutex<Usage>>,
-    commands: Arc<Mutex<CommandWindow>>,
-}
-
-#[derive(Default)]
-struct CommandWindow {
-    started: Option<Instant>,
-    devices: HashMap<AgentId, u32>,
-    applications: HashMap<ConnectorId, u32>,
-    total: u32,
 }
 
 pub(crate) struct Permit {
@@ -74,34 +65,6 @@ pub(crate) struct Permit {
 }
 
 impl ConnectionBudget {
-    /// A one-second fixed window bounds both audit and protocol work.
-    /// Count rejected commands too. Stop the offending connection at the cap.
-    pub(crate) fn admit_command(&self, device: AgentId, app: ConnectorId) -> bool {
-        let mut usage = self
-            .commands
-            .lock()
-            .unwrap_or_else(|guard| guard.into_inner());
-        if usage
-            .started
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-        {
-            *usage = CommandWindow {
-                started: Some(Instant::now()),
-                ..Default::default()
-            };
-        }
-        if usage.total >= 2048
-            || usage.devices.get(&device).copied().unwrap_or_default() >= 256
-            || usage.applications.get(&app).copied().unwrap_or_default() >= 512
-        {
-            return false;
-        }
-        usage.total += 1;
-        *usage.devices.entry(device).or_default() += 1;
-        *usage.applications.entry(app).or_default() += 1;
-        true
-    }
-
     pub(crate) fn acquire(
         &self,
         user: UserId,

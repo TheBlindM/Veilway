@@ -36,21 +36,7 @@ const emit = defineEmits<{
   changed: []
 }>()
 
-const catalog = ref<ApplicationTypeView[]>([])
-type Choice = ApplicationTypeView & { jumpServer?: boolean }
-const types = computed<Choice[]>(() =>
-  catalog.value.flatMap((type) =>
-    type.type_id === 'ssh-tunnel' &&
-    type.declaration.config_schema.properties?.interactive_auth &&
-    type.declaration.config_schema.properties.jumpserver?.properties?.mode?.enum?.includes(
-      'inventory',
-    ) &&
-    authState.mode === 'local' &&
-    personalWorkspace.value?.id === currentWorkspace.value?.id
-      ? [type, { ...type, jumpServer: true, display_name: 'JumpServer' }]
-      : [type],
-  ),
-)
+const types = ref<ApplicationTypeView[]>([])
 const loading = ref(false)
 const error = ref('')
 const selectedKey = ref('')
@@ -58,8 +44,8 @@ const id = useId()
 const tablist = ref<HTMLElement>()
 let generation = 0
 
-function typeKey(type: Choice): string {
-  return type.jumpServer ? 'jumpserver' : type.type_id
+function typeKey(type: ApplicationTypeView): string {
+  return type.type_id
 }
 function typeLabel(type: ApplicationTypeView): string {
   return t(type.display_name)
@@ -131,7 +117,7 @@ function onTabKeydown(event: KeyboardEvent) {
 
 async function load() {
   if (!currentWorkspace.value) {
-    catalog.value = []
+    types.value = []
     return
   }
   const version = ++generation
@@ -140,13 +126,13 @@ async function load() {
   try {
     const list = await api.listApplicationTypes()
     if (version !== generation) return
-    catalog.value = list
-    if (!types.value.some((type) => typeKey(type) === selectedKey.value)) {
+    types.value = list
+    if (!list.some((type) => typeKey(type) === selectedKey.value)) {
       selectedKey.value = list[0] ? typeKey(list[0]) : ''
     }
   } catch (cause) {
     if (version !== generation) return
-    catalog.value = []
+    types.value = []
     selectedKey.value = ''
     error.value = cause instanceof ApiError ? cause.message : t('Failed to load application types.')
   } finally {
@@ -159,7 +145,7 @@ watch(
   (slug) => {
     generation++
     selectedKey.value = ''
-    catalog.value = []
+    types.value = []
     loading.value = false
     error.value = ''
     if (slug) void load()
@@ -251,7 +237,6 @@ watch(
           :actions-target="actionsTarget"
           :workspace="currentWorkspace"
           :type="selectedType"
-          :jump-server="selectedType.jumpServer"
           @changed="emit('changed')"
           @saved="(outcome, applicationId) => emit('saved', outcome, applicationId)"
           @cancel="emit('cancel')"

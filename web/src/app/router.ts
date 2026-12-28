@@ -46,20 +46,9 @@ const router = createRouter({
       component: () => import('../features/applications/NewApplicationPage.vue'),
     },
     {
-      path: '/applications/:id/assets',
-      name: 'jump-assets',
-      component: () => import('../features/ssh/JumpAssetsPage.vue'),
-      props: true,
-    },
-    {
       path: '/workspaces',
       name: 'workspaces',
       component: () => import('../features/workspaces/WorkspaceListPage.vue'),
-    },
-    {
-      path: '/permission-templates',
-      name: 'permission-templates',
-      component: () => import('../features/permissions/TemplatesPage.vue'),
     },
     {
       path: '/credentials',
@@ -75,11 +64,6 @@ const router = createRouter({
       path: '/devices',
       name: 'devices',
       component: () => import('../features/devices/DevicesPage.vue'),
-    },
-    {
-      path: '/ssh-verification',
-      name: 'ssh-verification',
-      component: () => import('../features/ssh/SshVerificationPage.vue'),
     },
     {
       path: '/device',

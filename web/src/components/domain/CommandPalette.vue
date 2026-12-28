@@ -82,19 +82,6 @@ const allActions = computed<CommandAction[]>(() => {
   const actions: CommandAction[] = []
 
   for (const app of cachedApps.value) {
-    if (app.jumpserver_mode === 'inventory') {
-      actions.push({
-        id: `assets:${app.id}`,
-        hint: 'JumpServer',
-        label: `${t('Manage assets')} · ${app.name}`,
-        icon: 'layers',
-        run: async () => {
-          await router.push({ name: 'jump-assets', params: { id: app.id } })
-        },
-      })
-      continue
-    }
-    if (app.jumpserver_mode === 'menu') continue
     const cmd = tunnelCommand(app)
     actions.push({
       id: `tunnel:${app.id}`,
@@ -114,14 +101,8 @@ const allActions = computed<CommandAction[]>(() => {
     { to: '/applications', label: t('Applications'), icon: 'grid' },
     { to: '/workspaces', label: t('Shared spaces'), icon: 'layers' },
     { to: '/credentials', label: t('Credentials'), icon: 'key' },
-    ...(authState.mode === 'local'
-      ? [{ to: '/permission-templates', label: t('Permission templates'), icon: 'shield' } as const]
-      : []),
     { to: '/agents', label: 'MCP', icon: 'terminal' },
     { to: '/devices', label: t('Devices'), icon: 'shield' },
-    ...(authState.mode === 'local'
-      ? [{ to: '/ssh-verification', label: t('SSH verification'), icon: 'lock' as const }]
-      : []),
     { to: '/device', label: t('Enter a pairing code'), icon: 'key' },
     { to: '/activity', label: t('Logs'), icon: 'activity' },
     ...(props.isAdmin ? [{ to: '/users', label: t('Users'), icon: 'users' as const }] : []),

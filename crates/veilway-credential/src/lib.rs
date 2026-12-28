@@ -177,12 +177,7 @@ impl CredentialProvider for CompositeCredentialProvider {
             };
 
             #[cfg(feature = "http")]
-            let data = if let Some(registry) = &self.secret_backends
-                && !matches!(
-                    raw_data,
-                    veilway_domain::CredentialData::AccessKey { .. }
-                        | veilway_domain::CredentialData::Totp { .. }
-                ) {
+            let data = if let Some(registry) = &self.secret_backends {
                 registry.resolve_credential_fields(raw_data).await?
             } else {
                 raw_data
@@ -216,16 +211,6 @@ impl CredentialProvider for CompositeCredentialProvider {
                     }
                 }
                 veilway_domain::CredentialData::Token { secret } => secret.clone(),
-                veilway_domain::CredentialData::AccessKey { .. } => {
-                    return Err(DomainError::capability_denied(
-                        "Access keys are reserved for JumpServer asset synchronization",
-                    ));
-                }
-                veilway_domain::CredentialData::Totp { .. } => {
-                    return Err(DomainError::capability_denied(
-                        "TOTP credentials cannot be exported",
-                    ));
-                }
                 veilway_domain::CredentialData::Certificate {
                     client_cert,
                     private_key,
@@ -383,46 +368,6 @@ mod tests {
             } else {
                 Ok(None)
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn general_route_broker_cannot_export_access_keys_or_totp_seeds() {
-        let workspace_id = WorkspaceId::new();
-        for data in [
-            CredentialData::AccessKey {
-                id: "41d1938c-52fc-4eb6-a940-1fb71103545a".into(),
-                secret: "jms-secret-canary".into(),
-            },
-            CredentialData::Totp {
-                secret: "JBSWY3DPEHPK3PXP".into(),
-                algorithm: "SHA1".into(),
-                digits: 6,
-                period: 30,
-            },
-        ] {
-            let provider = CompositeCredentialProvider::new().with_vault_resolver(Arc::new(
-                InMemoryResolver {
-                    workspace_id,
-                    id: "jms".into(),
-                    data,
-                },
-            ));
-            let error = provider
-                .execute_with_credential(
-                    &CredentialRef::new("cred_jms"),
-                    OutboundRequest {
-                        workspace_id: Some(workspace_id),
-                        operation: "resolve_secret".into(),
-                        target: String::new(),
-                        params: BTreeMap::new(),
-                    },
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, ErrorCode::CapabilityDenied);
-            assert!(!error.message.contains("jms-secret-canary"));
-            assert!(!error.message.contains("JBSWY3DPEHPK3PXP"));
         }
     }
 

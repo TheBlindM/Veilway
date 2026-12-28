@@ -1,8 +1,8 @@
 //! Control-plane authentication, separate from Agent Session authorization.
 use axum::{
     Json,
-    extract::{FromRequestParts, RawQuery, Request, State},
-    http::{HeaderMap, StatusCode, request::Parts},
+    extract::{RawQuery, Request, State},
+    http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -10,54 +10,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use uuid::Uuid;
-use veilway_domain::{DomainError, UserId};
-use veilway_persistence::AdminMutationContext;
+use veilway_domain::DomainError;
 
 use crate::{
     AppState,
     auth::constant_time_eq_str,
     error::{ApiError, request_id_from},
-    workspace_sharing::HumanActor,
 };
-
-/// Verified local session metadata inserted only by the management guard.
-pub(crate) struct LocalBrowser {
-    pub(crate) user: UserId,
-    pub(crate) session: String,
-    pub(crate) context: AdminMutationContext,
-}
-
-impl FromRequestParts<AppState> for LocalBrowser {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, Self::Rejection> {
-        let context = parts
-            .extensions
-            .get::<AdminMutationContext>()
-            .cloned()
-            .ok_or_else(|| ApiError::new(DomainError::internal(), Uuid::new_v4().to_string()))?;
-        let denied = || {
-            ApiError::new(
-                DomainError::capability_denied("Local browser session required"),
-                &context.request_id,
-            )
-        };
-        let user = parts.extensions.get::<HumanActor>().ok_or_else(denied)?.0;
-        let session = context.session_id.clone().ok_or_else(denied)?;
-        Ok(Self {
-            user,
-            session,
-            context,
-        })
-    }
-}
-
-impl LocalBrowser {
-    pub(crate) fn error(&self, error: DomainError) -> ApiError {
-        ApiError::new(error, &self.context.request_id)
-    }
-}
 
 #[derive(Clone)]
 pub enum AdminAuth {

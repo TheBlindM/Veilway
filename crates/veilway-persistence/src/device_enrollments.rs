@@ -670,7 +670,6 @@ impl DatabaseStore {
         id: AgentId,
         actor: &AdminMutationContext,
     ) -> Result<Installation, DomainError> {
-        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         crate::capability_quota::lock_workspace(&mut tx, workspace).await?;
@@ -710,9 +709,7 @@ impl DatabaseStore {
             Ok(r.installation)
         }
         .await;
-        let installation = crate::agent_identity::finish_observed_transaction(tx, outcome).await?;
-        self.revocations.revoke(id);
-        Ok(installation)
+        crate::agent_identity::finish_observed_transaction(tx, outcome).await
     }
 }
 

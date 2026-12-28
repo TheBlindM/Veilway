@@ -21,10 +21,7 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     time::Instant,
 };
-use veilway_connect::{
-    SshChallengeResponder, SshConnection, SshInteraction, SshInteractionError, SshLoginError,
-    SshOutputFilter,
-};
+use veilway_connect::{SshConnection, SshOutputFilter};
 use veilway_domain::*;
 use zeroize::Zeroizing;
 
@@ -37,11 +34,7 @@ use veilway_persistence::{
     session_recording::{ActivityEmitter, TerminalStreamRecorder},
 };
 
-mod access;
-mod activity;
-mod controlled;
 mod forwarding;
-use activity::Forward;
 use forwarding::{
     Destination, DirectOpen, Forwarding, Listener, ListenerRequest, Policy, SessionForwards,
 };
@@ -81,19 +74,6 @@ pub(crate) fn declaration() -> ApplicationType {
         ("user".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":64,"title":"SSH user"})),
         ("host_key_sha256".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":128,"title":"SSH host key SHA256 fingerprint"})),
         ("authentication".into(), serde_json::json!({"type":"string","enum":["password","private_key","certificate"],"default":"private_key","title":"SSH authentication"})),
-        ("profile".into(), serde_json::json!({"type":"string","enum":["standard","jumpserver"],"default":"standard"})),
-        ("interactive_auth".into(), serde_json::json!({"type":"string","enum":["off","if_requested","require_input"]})),
-        ("totp_mode".into(), serde_json::json!({"type":"string","enum":["manual","confirm","auto"]})),
-        ("interactive_timeout_seconds".into(), serde_json::json!({"type":"integer","minimum":15,"maximum":300,"default":120})),
-        ("ssh_reuse".into(), serde_json::json!({"type":"boolean","default":false})),
-        ("jumpserver".into(), serde_json::json!({
-            "type": "object", "additionalProperties": false, "required": ["mode"],
-            "properties": {
-                "mode": {"type":"string","enum":["direct","menu","inventory"]},
-                "asset_id": {"type":"string","minLength":36,"maxLength":36},
-                "account": {"type":"string","minLength":1,"maxLength":64}
-            }
-        })),
         ("max_output_bytes".into(), serde_json::json!({"type":"integer","minimum":1024,"maximum":65536,"default":65536,"title":"Maximum bytes per command output stream"})),
         ("stream_exec_output".into(), serde_json::json!({"type":"boolean","default":false,"title":"Pass through SSH command output as bytes"})),
         ("allow_tcp_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow local SSH port forwarding"})),
@@ -114,46 +94,20 @@ pub(crate) fn declaration() -> ApplicationType {
         CredentialKind::SshCa,
     ];
     selected.credential_slots[0].display_name = Some("SSH login credential".into());
-    selected.credential_slots.push(ApplicationCredentialSlot {
-        alias: "totp".into(),
-        accepted_kinds: vec![CredentialKind::Totp],
-        required: false,
-        display_name: Some("TOTP credential".into()),
-        description: None,
-    });
     selected
 }
 
-pub(crate) async fn connect(
+async fn connect(
     state: &AppState,
     app: &Application,
     for_tunnel: bool,
-    responder: Option<&dyn SshChallengeResponder>,
 ) -> Result<SshConnection, DomainError> {
-    let deadline = Instant::now() + ConnectionLimits::for_application(app).authentication;
-    login(
-        state,
-        app,
-        &SshProfile::parse(&app.config)?,
-        for_tunnel,
-        responder,
-        deadline,
-    )
-    .await
-    .map_err(Into::into)
-}
-
-async fn login(
-    state: &AppState,
-    app: &Application,
-    profile: &SshProfile,
-    for_tunnel: bool,
-    responder: Option<&dyn SshChallengeResponder>,
-    deadline: Instant,
-) -> Result<SshConnection, SshLoginError> {
-    if profile.is_interactive() && responder.is_none() {
-        return Err(SshInteractionError::InputRequired.into());
-    }
+    let field = |key| {
+        app.config[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| DomainError::validation("SSH destination configuration is incomplete"))
+    };
     let hop = app
         .network_bindings
         .get("database")
@@ -163,54 +117,12 @@ async fn login(
         port: hop.port,
     };
     let route = native_routing::route(app)?;
-    let auth = profile.authentication;
-    let user = profile.login_user();
-    let pin = app.config["host_key_sha256"]
+    let auth: SshAuthentication = app.config["authentication"]
         .as_str()
-        .ok_or_else(|| DomainError::validation("SSH destination configuration is incomplete"))?;
-    let (secret, dialer) = tokio::time::timeout_at(deadline, async {
-        let secret = resolve_credential(state, app, auth, user).await?;
-        let dialer = native_routing::dialer(state, app.workspace_id).await?;
-        Ok::<_, DomainError>((secret, dialer))
-    })
-    .await
-    .map_err(|_| timeout())??;
-
-    if let Some(responder) = responder.filter(|_| profile.is_interactive()) {
-        // Only the final host may ask questions. Route setup and the first
-        // authentication still use the remainder of the original budget.
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|v| !v.is_zero())
-            .ok_or_else(timeout)?;
-        let options = SshInteraction::new(profile.policy, responder)
-            .with_timeouts(remaining, Duration::from_secs(profile.timeout_seconds))?;
-        return dialer
-            .connect_ssh_with_interaction(&address, &route, pin, user, auth, &secret, options)
-            .await;
-    }
-    tokio::time::timeout_at(deadline, async {
-        if for_tunnel {
-            dialer
-                .connect_ssh_for_tunnel(&address, &route, pin, user, auth, &secret)
-                .await
-        } else {
-            dialer
-                .connect_ssh(&address, &route, pin, user, auth, &secret)
-                .await
-        }
-    })
-    .await
-    .map_err(|_| timeout())?
-    .map_err(Into::into)
-}
-
-async fn resolve_credential(
-    state: &AppState,
-    app: &Application,
-    auth: SshAuthentication,
-    user: &str,
-) -> Result<Zeroizing<String>, DomainError> {
+        .unwrap_or("private_key")
+        .parse()?;
+    let pin = field("host_key_sha256")?;
+    let user = field("user")?;
     let secret = match (
         auth,
         state
@@ -289,34 +201,26 @@ async fn resolve_credential(
             ));
         }
     };
-    Ok(secret)
+    let dialer = native_routing::dialer(state, app.workspace_id).await?;
+    if for_tunnel {
+        dialer
+            .connect_ssh_for_tunnel(&address, &route, pin, user, auth, &secret)
+            .await
+    } else {
+        dialer
+            .connect_ssh(&address, &route, pin, user, auth, &secret)
+            .await
+    }
 }
 
 pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), DomainError> {
-    if SshProfile::parse(&app.config)?.is_interactive() {
-        return Err(DomainError::validation(
-            "Use the interactive SSH check in the console",
-        ));
-    }
-    connect(state, app, false, None).await?;
+    tokio::time::timeout(
+        ConnectionLimits::for_application(app).authentication,
+        connect(state, app, false),
+    )
+    .await
+    .map_err(|_| timeout())??;
     Ok(())
-}
-
-fn login_failure_reason(error: SshLoginError) -> &'static str {
-    use SshInteractionError::*;
-    match error {
-        SshLoginError::Connection(e) => super::upstream_failure_reason(&e, "ssh_upstream_failed"),
-        SshLoginError::Interaction(error) => match error {
-            Cancelled => "ssh_interaction_cancelled",
-            Timeout => "ssh_interaction_timeout",
-            InputRequired => "ssh_interaction_required",
-            ChallengeLimit => "ssh_interaction_limit",
-            InvalidAnswers => "ssh_interaction_invalid",
-            Rejected => "ssh_interaction_rejected",
-            UnsupportedMethod => "ssh_interaction_unsupported",
-            Disconnected => "ssh_interaction_disconnected",
-        },
-    }
 }
 
 fn timeout() -> DomainError {
@@ -443,7 +347,6 @@ pub(super) fn parse_identity(value: &str) -> Option<PublicKey> {
 }
 
 struct Downstream {
-    rules: Option<access::Rules>,
     identity: PublicKey,
     authenticated: Option<oneshot::Sender<()>>,
     open_sessions: mpsc::Sender<OpenSession>,
@@ -470,22 +373,6 @@ const MAX_SESSION_CHANNELS: usize = 32;
 const CHANNEL_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Downstream {
-    // Accepted opens are checked immediately before performing the upstream
-    // operation, after the target has authenticated. No permit crosses a queue.
-    async fn forwarding_enabled(
-        &self,
-        enabled: bool,
-        detail: Forward,
-    ) -> Result<bool, russh::Error> {
-        if let Some(rules) = &self.rules
-            && (!enabled || matches!(rules.policy.exec.as_str(), "fixed" | "controlled"))
-        {
-            rules.forward(false, detail).await?;
-            return Ok(false);
-        }
-        Ok(enabled)
-    }
-
     async fn request_result(&self, channel: russh::ChannelId) -> bool {
         let Some(requests) = self.channels.get(&channel) else {
             return false;
@@ -512,31 +399,14 @@ impl Downstream {
 
     async fn listener_request(&self, listener: Listener, listen: bool) -> Option<Listener> {
         let (reply, result) = oneshot::channel();
-        if let Err(error) = self.listeners.try_send(ListenerRequest {
-            listener,
-            listen,
-            reply,
-        }) {
-            if let Some(rules) = &self.rules {
-                rules.refused(
-                    Forward::listener(&error.into_inner().listener, listen),
-                    "resource_shortage",
-                );
-            }
-            return None;
-        }
+        self.listeners
+            .try_send(ListenerRequest {
+                listener,
+                listen,
+                reply,
+            })
+            .ok()?;
         result.await.ok().flatten()
-    }
-
-    fn queue_direct(&self, open: DirectOpen) {
-        if let Err(error) = self.direct.try_send(open)
-            && let Some(rules) = &self.rules
-        {
-            rules.refused(
-                Forward::direct(&error.into_inner().destination),
-                "resource_shortage",
-            );
-        }
     }
 
     fn authenticate(&self, user: &str, key: &PublicKey) -> server::Auth {
@@ -631,11 +501,8 @@ impl server::Handler for Downstream {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if self
-            .forwarding_enabled(self.forwarding.local_tcp, Forward::tcp("local", host, port))
-            .await?
-        {
-            self.queue_direct(DirectOpen {
+        if self.forwarding.local_tcp {
+            let _ = self.direct.try_send(DirectOpen {
                 channel,
                 destination: Destination::Tcp {
                     host: host.into(),
@@ -668,14 +535,8 @@ impl server::Handler for Downstream {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if self
-            .forwarding_enabled(
-                self.forwarding.streamlocal,
-                Forward::new("streamlocal", path),
-            )
-            .await?
-        {
-            self.queue_direct(DirectOpen {
+        if self.forwarding.streamlocal {
+            let _ = self.direct.try_send(DirectOpen {
                 channel,
                 destination: Destination::Streamlocal(path.into()),
                 reply,
@@ -703,13 +564,7 @@ impl server::Handler for Downstream {
         port: &mut u32,
         _: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        if !self
-            .forwarding_enabled(
-                self.forwarding.remote_tcp,
-                Forward::tcp("remote", address, *port),
-            )
-            .await?
-        {
+        if !self.forwarding.remote_tcp {
             let (addr, _) = super::observers::truncate_utf8_summary(address.as_bytes(), 256, false);
             let _ = self
                 .emitter
@@ -737,12 +592,7 @@ impl server::Handler for Downstream {
         port: u32,
         _: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        Ok(self
-            .forwarding_enabled(
-                self.forwarding.remote_tcp,
-                Forward::tcp("cancel_remote", address, port),
-            )
-            .await?
+        Ok(self.forwarding.remote_tcp
             && self
                 .listener_request(Listener::Tcp(address.into(), port), false)
                 .await
@@ -754,13 +604,7 @@ impl server::Handler for Downstream {
         path: &str,
         _: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        if !self
-            .forwarding_enabled(
-                self.forwarding.streamlocal,
-                Forward::new("remote_streamlocal", path),
-            )
-            .await?
-        {
+        if !self.forwarding.streamlocal {
             let (dest, _) = super::observers::truncate_utf8_summary(path.as_bytes(), 256, false);
             let _ = self
                 .emitter
@@ -783,12 +627,7 @@ impl server::Handler for Downstream {
         path: &str,
         _: &mut server::Session,
     ) -> Result<bool, Self::Error> {
-        Ok(self
-            .forwarding_enabled(
-                self.forwarding.streamlocal,
-                Forward::new("cancel_remote_streamlocal", path),
-            )
-            .await?
+        Ok(self.forwarding.streamlocal
             && self
                 .listener_request(Listener::Streamlocal(path.into()), false)
                 .await
@@ -1065,7 +904,6 @@ impl Drop for ChannelAuditFinalizer {
 
 #[derive(Clone)]
 struct ChannelAuditContext {
-    rules: Option<access::Rules>,
     store: Option<DatabaseStore>,
     workspace_id: WorkspaceId,
     session_id: uuid::Uuid,
@@ -1079,7 +917,6 @@ impl ChannelAuditContext {
     #[cfg(test)]
     fn disabled() -> Self {
         Self {
-            rules: None,
             store: None,
             workspace_id: WorkspaceId::new(),
             session_id: uuid::Uuid::nil(),
@@ -1087,45 +924,6 @@ impl ChannelAuditContext {
             emitter: ActivityEmitter::disabled("ssh"),
             totals: Arc::new(SshRecordingTotals::default()),
             channel_seq: 1,
-        }
-    }
-}
-
-// The HTTP/WebSocket bridge, the SSH server and its listener task can all
-// observe peer shutdown first. Keep completed channel results outside their
-// racing futures so a clean disconnect cannot mask an output limit or denial.
-#[derive(Default)]
-pub(super) struct SessionEnd {
-    outcome: Option<&'static str>,
-    rejected: Option<&'static str>,
-    accepted: bool,
-}
-
-impl SessionEnd {
-    fn completed(&mut self, reason: &'static str) {
-        match reason {
-            "ssh_policy_denied"
-            | "ssh_sftp_disabled"
-            | "ssh_subsystem_disabled"
-            | "ssh_exec_only" => {
-                self.rejected = Some(reason);
-            }
-            "client_closed" => self.accepted = true,
-            other => {
-                self.accepted = true;
-                self.outcome = Some(other);
-            }
-        }
-    }
-
-    pub(super) fn resolve(&self, reason: &'static str) -> &'static str {
-        if reason != "client_closed" {
-            return reason;
-        }
-        if self.accepted {
-            self.outcome.unwrap_or(reason)
-        } else {
-            self.rejected.unwrap_or(reason)
         }
     }
 }
@@ -1141,33 +939,10 @@ pub(super) async fn serve(
     log_policy: ExecutionLogPolicy,
     emitter: ActivityEmitter,
     totals: Arc<SshRecordingTotals>,
-    guard: Option<super::operation_guard::Guard>,
-    end: &mut SessionEnd,
     deadline: Instant,
     cleanup: oneshot::Sender<()>,
-    responder: Option<&dyn SshChallengeResponder>,
     record_established: impl Future<Output = Result<(), &'static str>>,
 ) -> &'static str {
-    let profile = match SshProfile::parse(&application.config) {
-        Ok(p) if !p.is_menu() && !p.is_inventory() => p,
-        _ => return "access_revoked",
-    };
-    let rules = match (guard, application.access_policy()) {
-        (Some(guard), Ok(Some(AccessPolicy::Ssh(policy)))) => Some(access::Rules {
-            guard,
-            policy: Arc::new(policy),
-            unguarded: emitter.clone(),
-        }),
-        (None, Ok(None)) => None,
-        _ => return "invalid_access_policy",
-    };
-    // In restricted mode the guard emits each request once, including denial
-    // and cancellation. Keep the legacy observer only for transparent sessions.
-    let emitter = if rules.is_some() {
-        ActivityEmitter::disabled("ssh")
-    } else {
-        emitter
-    };
     let cleanup = Arc::new(CleanupSignal(Some(cleanup)));
     let (authenticated, auth_result) = oneshot::channel();
     let (open_sessions, mut incoming) = mpsc::channel(MAX_SESSION_CHANNELS);
@@ -1180,7 +955,6 @@ pub(super) async fn serve(
             admission.host_key.config,
             client,
             Downstream {
-                rules: rules.clone(),
                 identity: admission.identity,
                 authenticated: Some(authenticated),
                 open_sessions,
@@ -1199,49 +973,69 @@ pub(super) async fn serve(
         Err(_) => return "authentication_timeout",
     };
     let frontend = server.handle();
-    let connect_target = async {
-        tokio::time::timeout_at(deadline, auth_result)
+    let mut deadline_reason = "authentication_timeout";
+    let connect_target = tokio::time::timeout_at(deadline, async {
+        auth_result.await.map_err(|_| "ssh_authentication_failed")?;
+        deadline_reason = "upstream_timeout";
+        let connection = connect(state, application, true)
             .await
-            .map_err(|_| "authentication_timeout")?
-            .map_err(|_| "ssh_authentication_failed")?;
-        let connection = login(state, application, &profile, true, responder, deadline)
-            .await
-            .map_err(login_failure_reason)?;
-        // The caller rechecks access and supplies a fresh deadline for the
-        // establishment record when interaction has consumed the first one.
+            .map_err(|error| super::upstream_failure_reason(&error, "ssh_upstream_failed"))?;
+        deadline_reason = "audit_write_failed";
         record_established.await?;
         Ok::<_, &'static str>(Arc::new(connection))
-    };
+    });
     let connection = tokio::select! {
         biased;
-        _ = &mut server => return "client_closed",
         result = connect_target => match result {
-            Ok(opened) => opened,
-            Err(reason) => return reason,
+            Ok(Ok(opened)) => opened,
+            Ok(Err(reason)) => return reason,
+            Err(_) => return deadline_reason,
         },
+        _ = &mut server => return "client_closed",
     };
 
     let Some(mut target_opens) = connection.receive_forwarded_channels(MAX_SESSION_CHANNELS) else {
         return "ssh_upstream_failed";
     };
     let forwards = Forwarding::default();
-    let control = forwards.control(&connection, listener_requests, rules.as_ref());
+    let control = forwards.control(&connection, listener_requests);
     tokio::pin!(control);
     let forward_limit = Semaphore::new(MAX_SESSION_CHANNELS);
     let mut channels = FuturesUnordered::new();
     let mut direct_channels = FuturesUnordered::new();
     let mut reverse_channels = FuturesUnordered::new();
     let channel_counter = AtomicU32::new(0);
+    let mut outcome = "client_closed";
+    let mut rejected_subsystem_reason: Option<&'static str> = None;
+    let mut non_rejected_channels: u32 = 0;
     loop {
         tokio::select! {
             biased;
             Some(reason) = channels.next() => {
                 match reason {
                     "upstream_transport_error" | "audit_write_failed" => return reason,
-                    other => end.completed(other),
+                    "ssh_sftp_disabled" | "ssh_subsystem_disabled" => {
+                        rejected_subsystem_reason = Some(reason);
+                    }
+                    "client_closed" => {
+                        non_rejected_channels = non_rejected_channels.saturating_add(1);
+                    }
+                    "closed" => {
+                        non_rejected_channels = non_rejected_channels.saturating_add(1);
+                        outcome = "closed";
+                    }
+                    reason => outcome = reason,
                 }
             }
-            _ = &mut server => return "client_closed",
+            _ = &mut server => {
+                if non_rejected_channels == 0
+                    && outcome == "client_closed"
+                    && let Some(rejected) = rejected_subsystem_reason
+                {
+                    return rejected;
+                }
+                return outcome;
+            }
             _ = connection.wait_for_disconnect() => return "upstream_transport_error",
             reason = &mut control => return reason,
             Some(()) = direct_channels.next() => {}
@@ -1249,7 +1043,6 @@ pub(super) async fn serve(
             Some(open) = incoming.recv() => {
                 let channel_seq = channel_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 let audit_ctx = ChannelAuditContext {
-                    rules:rules.clone(),
                     store: Some((*state.store).clone()),
                     workspace_id,
                     session_id,
@@ -1262,20 +1055,16 @@ pub(super) async fn serve(
             }
             Some(open) = direct_opens.recv() => {
                 if let Ok(permit) = forward_limit.try_acquire() {
-                    if rules.is_none() {
-                        let (direction, destination) = match &open.destination {
-                            Destination::Tcp { host, port, .. } => ("local", format!("{host}:{port}")),
-                            Destination::Streamlocal(path) => ("streamlocal", path.clone()),
-                        };
-                        emitter.emit_sync(SessionActivityPayload::SshForwarding {
-                            direction: direction.into(),
-                            destination,
-                            outcome: None,
-                        });
-                    }
-                    direct_channels.push(forwarding::serve_direct(&connection, open, permit, rules.as_ref()));
-                } else if let Some(rules) = &rules {
-                    rules.refused(Forward::direct(&open.destination), "resource_shortage");
+                    let (direction, destination) = match &open.destination {
+                        Destination::Tcp { host, port, .. } => ("local", format!("{host}:{port}")),
+                        Destination::Streamlocal(path) => ("streamlocal", path.clone()),
+                    };
+                    emitter.emit_sync(SessionActivityPayload::SshForwarding {
+                        direction: direction.into(),
+                        destination,
+                        outcome: None,
+                    });
+                    direct_channels.push(forwarding::serve_direct(&connection, open, permit));
                 }
             }
             Some(open) = target_opens.recv() => {
@@ -1285,9 +1074,7 @@ pub(super) async fn serve(
                         destination: "forwarded_channel".into(),
                         outcome: None,
                     });
-                    reverse_channels.push(forwards.serve_reverse(&frontend, open, permit, rules.as_ref()));
-                } else if let Some(rules) = &rules {
-                    rules.refused(Forward::reverse(&open.kind), "resource_shortage");
+                    reverse_channels.push(forwards.serve_reverse(&frontend, open, permit));
                 }
             }
         }
@@ -1303,23 +1090,6 @@ async fn serve_session(
     forwarding: SessionForwards,
     audit: ChannelAuditContext,
 ) -> &'static str {
-    if let Some(rules) = audit
-        .rules
-        .as_ref()
-        .filter(|r| r.policy.exec == "controlled")
-        .cloned()
-    {
-        return controlled::serve(
-            application,
-            frontend,
-            open,
-            connection,
-            cleanup,
-            audit,
-            rules,
-        )
-        .await;
-    }
     let OpenSession {
         channel,
         mut requests,
@@ -1382,7 +1152,6 @@ enum Program {
 
 #[derive(Default)]
 struct SessionStart {
-    ticket: Option<access::Ticket>,
     program: Program,
     exec_deadline: Option<Instant>,
     pty: bool,
@@ -1390,7 +1159,6 @@ struct SessionStart {
     cols: u32,
     rows: u32,
     exec_command: Option<(String, bool)>,
-    full_command: Option<Zeroizing<Vec<u8>>>,
     subsystem_name: Option<String>,
     pending_output: VecDeque<ChannelMsg>,
     pending_bytes: usize,
@@ -1456,68 +1224,11 @@ async fn start_session(
     channel_started: Instant,
 ) -> Result<SessionStart, &'static str> {
     let max_summary_bytes = audit.emitter.max_summary_bytes();
-    let exec_only = upstream.forwarding.exec_only();
     let reader = upstream.reader.as_mut().ok_or("ssh_channel_open_failed")?;
     let writer = upstream.writer.as_ref().ok_or("ssh_channel_open_failed")?;
     let mut start = SessionStart::default();
     loop {
-        let mut message = input.wait().await;
-        let mut approval = None;
-        if let (Some(rules), Some(msg)) = (&audit.rules, &mut message) {
-            let channel = activity::Channel {
-                connection: &upstream.connection,
-                id: audit.channel_seq,
-                pty: start.pty,
-                term: &start.term,
-                cols: start.cols,
-                rows: start.rows,
-            };
-            match rules.review(msg, &upstream.forwarding, channel).await? {
-                access::Review::Allow(granted) => approval = Some(granted),
-                access::Review::Skip => {}
-                access::Review::Reject => {
-                    let retry = matches!(
-                        msg,
-                        ChannelMsg::SetEnv { .. }
-                            | ChannelMsg::RequestX11 { .. }
-                            | ChannelMsg::AgentForward { .. }
-                    );
-                    match msg {
-                        ChannelMsg::Exec { .. } if !start.pty => {
-                            let _ = frontend.channel_failure(id).await;
-                        }
-                        ChannelMsg::Data { .. }
-                        | ChannelMsg::ExtendedData { .. }
-                        | ChannelMsg::Signal { .. } => {}
-                        _ => {
-                            let reply = requests.recv().await.ok_or("client_closed")?;
-                            let _ = reply.send(false);
-                        }
-                    }
-                    if retry {
-                        continue;
-                    }
-                    return Err("ssh_policy_denied");
-                }
-            }
-        }
-        let (program, sent) = match message {
-            Some(ChannelMsg::RequestPty { .. } | ChannelMsg::RequestShell { .. }) if exec_only => {
-                let reply = access::bounded(&approval, requests.recv())
-                    .await?
-                    .ok_or("client_closed")?;
-                let _ = reply.send(false);
-                return Err("ssh_exec_only");
-            }
-            // Some OpenSSH clients send locale variables before exec. Reject
-            // the variable without converting the connection to a shell.
-            Some(ChannelMsg::SetEnv { .. }) if exec_only => {
-                let reply = access::bounded(&approval, requests.recv())
-                    .await?
-                    .ok_or("client_closed")?;
-                let _ = reply.send(false);
-                continue;
-            }
+        let (program, sent) = match input.wait().await {
             Some(ChannelMsg::RequestPty {
                 term,
                 col_width,
@@ -1527,7 +1238,7 @@ async fn start_session(
                 mut terminal_modes,
                 ..
             }) => {
-                let Some(reply) = access::bounded(&approval, requests.recv()).await? else {
+                let Some(reply) = requests.recv().await else {
                     return Err("client_closed");
                 };
                 if start.pty {
@@ -1537,9 +1248,8 @@ async fn start_session(
                 // The russh server supplies padded TTY_OP_END entries, and
                 // the client encoder adds its own single terminator.
                 terminal_modes.retain(|(mode, _)| *mode != russh::Pty::TTY_OP_END);
-                if access::bounded(
-                    &approval,
-                    writer.request_pty(
+                if writer
+                    .request_pty(
                         true,
                         &term,
                         col_width,
@@ -1547,24 +1257,13 @@ async fn start_session(
                         pix_width,
                         pix_height,
                         &terminal_modes,
-                    ),
-                )
-                .await?
-                .is_err()
+                    )
+                    .await
+                    .is_err()
                 {
                     return Err("ssh_pty_failed");
                 }
-                let ticket = approval.take().map(access::Authorization::release);
                 start.pty = request_accepted(reader, &mut start).await?;
-                if let Some(ticket) = ticket {
-                    ticket
-                        .finish(if start.pty {
-                            "success"
-                        } else {
-                            "upstream_denied"
-                        })
-                        .await?;
-                }
                 if start.pty {
                     start.term = term;
                     start.cols = col_width;
@@ -1595,7 +1294,7 @@ async fn start_session(
                 variable_value,
                 ..
             }) => {
-                let Some(reply) = access::bounded(&approval, requests.recv()).await? else {
+                let Some(reply) = requests.recv().await else {
                     return Err("client_closed");
                 };
                 writer
@@ -1607,25 +1306,14 @@ async fn start_session(
                 continue;
             }
             Some(ChannelMsg::AgentForward { .. }) => {
-                let reply = access::bounded(&approval, requests.recv())
-                    .await?
-                    .ok_or("client_closed")?;
+                let reply = requests.recv().await.ok_or("client_closed")?;
                 let mut accepted = false;
                 if upstream.forwarding.agent_available() {
-                    access::bounded(&approval, writer.agent_forward(true))
-                        .await?
+                    writer
+                        .agent_forward(true)
+                        .await
                         .map_err(|_| "ssh_input_error")?;
-                    let ticket = approval.take().map(access::Authorization::release);
                     accepted = request_accepted(reader, &mut start).await?;
-                    if let Some(ticket) = ticket {
-                        ticket
-                            .finish(if accepted {
-                                "success"
-                            } else {
-                                "upstream_denied"
-                            })
-                            .await?;
-                    }
                     if accepted {
                         upstream.forwarding.enable_agent();
                     }
@@ -1649,34 +1337,20 @@ async fn start_session(
                 x11_screen_number,
                 ..
             }) => {
-                let reply = access::bounded(&approval, requests.recv())
-                    .await?
-                    .ok_or("client_closed")?;
+                let reply = requests.recv().await.ok_or("client_closed")?;
                 let mut accepted = false;
                 if upstream.forwarding.x11_available() {
-                    access::bounded(
-                        &approval,
-                        writer.request_x11(
+                    writer
+                        .request_x11(
                             true,
                             single_connection,
                             x11_authentication_protocol,
                             x11_authentication_cookie,
                             x11_screen_number,
-                        ),
-                    )
-                    .await?
-                    .map_err(|_| "ssh_input_error")?;
-                    let ticket = approval.take().map(access::Authorization::release);
+                        )
+                        .await
+                        .map_err(|_| "ssh_input_error")?;
                     accepted = request_accepted(reader, &mut start).await?;
-                    if let Some(ticket) = ticket {
-                        ticket
-                            .finish(if accepted {
-                                "success"
-                            } else {
-                                "upstream_denied"
-                            })
-                            .await?;
-                    }
                     if accepted {
                         upstream.forwarding.enable_x11();
                     }
@@ -1693,10 +1367,9 @@ async fn start_session(
                 let _ = reply.send(accepted);
                 continue;
             }
-            Some(ChannelMsg::RequestShell { .. }) => (
-                Program::Shell,
-                access::bounded(&approval, writer.request_shell(true)).await?,
-            ),
+            Some(ChannelMsg::RequestShell { .. }) => {
+                (Program::Shell, writer.request_shell(true).await)
+            }
             Some(ChannelMsg::RequestSubsystem { name, .. }) => {
                 let (safe_name, _) =
                     super::observers::truncate_utf8_summary(name.as_bytes(), 128, false);
@@ -1708,9 +1381,7 @@ async fn start_session(
                     None
                 };
                 if let Some((outcome_code, close_reason)) = blocked {
-                    let reply = access::bounded(&approval, requests.recv())
-                        .await?
-                        .ok_or("client_closed")?;
+                    let reply = requests.recv().await.ok_or("client_closed")?;
                     let _ = reply.send(false);
                     audit
                         .emitter
@@ -1728,56 +1399,36 @@ async fn start_session(
                 start.subsystem_name = Some(safe_name);
                 (
                     Program::Subsystem,
-                    access::bounded(&approval, writer.request_subsystem(true, name)).await?,
+                    writer.request_subsystem(true, name).await,
                 )
             }
             Some(ChannelMsg::Exec { command, .. })
-                if !command.is_empty()
-                    && command.len() <= 8192
-                    && !command.contains(&0)
-                    && (!exec_only
-                        || std::str::from_utf8(&command)
-                            .is_ok_and(|cmd| !cmd.trim().is_empty())) =>
+                if !command.is_empty() && command.len() <= 8192 && !command.contains(&0) =>
             {
-                if audit.rules.is_none() && audit.emitter.is_enabled() {
-                    let preview =
-                        activity::summary(&upstream.connection, &command, max_summary_bytes);
-                    if preview.1 {
-                        // Transparent exec already enforces the SSH command
-                        // size limit. Hold only until its activity is scoped.
-                        start.full_command = Some(Zeroizing::new(command.clone()));
-                    }
-                    start.exec_command = Some(preview);
-                }
+                let summary =
+                    super::observers::truncate_utf8_summary(&command, max_summary_bytes, false);
+                start.exec_command = Some(summary);
                 let deadline = Instant::now() + exec_timeout;
                 start.exec_deadline = Some(deadline);
-                let sent = tokio::time::timeout_at(
-                    deadline,
-                    access::bounded(&approval, writer.exec(true, command)),
-                )
-                .await
-                .map_err(|_| "ssh_exec_timeout")??;
+                let sent = tokio::time::timeout_at(deadline, writer.exec(true, command))
+                    .await
+                    .map_err(|_| "ssh_exec_timeout")?;
                 (Program::Exec, sent)
             }
             Some(ChannelMsg::Exec { .. }) => {
                 if start.pty {
-                    if let Some(reply) = access::bounded(&approval, requests.recv()).await? {
+                    if let Some(reply) = requests.recv().await {
                         let _ = reply.send(false);
                     }
                 } else {
                     let _ = frontend.channel_failure(id).await;
                 }
-                return Err(if exec_only {
-                    "ssh_exec_only"
-                } else {
-                    "ssh_exec_rejected"
-                });
+                return Err("ssh_exec_rejected");
             }
             Some(ChannelMsg::Eof | ChannelMsg::Data { .. }) => return Err("ssh_exec_rejected"),
             Some(_) => continue,
             None => return Err("client_closed"),
         };
-        start.ticket = approval.map(access::Authorization::release);
         start.program = program;
         let reply = if program != Program::Exec || start.pty {
             let Some(reply) = requests.recv().await else {
@@ -1805,9 +1456,6 @@ async fn start_session(
             }
             false => {
                 upstream.running = false;
-                if let Some(ticket) = start.ticket.take() {
-                    ticket.finish("upstream_denied").await?
-                }
                 let _ = reply.send(false);
                 return Err(match program {
                     Program::Shell => "ssh_shell_rejected",
@@ -1828,11 +1476,10 @@ async fn relay(
     output: &ChannelWriteHalf<server::Msg>,
     requests: &mut mpsc::Receiver<oneshot::Sender<bool>>,
     upstream: &mut UpstreamCommand,
-    mut audit: ChannelAuditContext,
+    audit: ChannelAuditContext,
 ) -> &'static str {
     let channel_started = Instant::now();
     let SessionStart {
-        mut ticket,
         program,
         exec_deadline,
         pty,
@@ -1840,7 +1487,6 @@ async fn relay(
         cols,
         rows,
         exec_command,
-        full_command,
         subsystem_name,
         mut pending_output,
         ..
@@ -1863,10 +1509,6 @@ async fn relay(
         }
         Err(reason) => return reason,
     };
-    let rules = audit.rules.clone();
-    if program == Program::Exec && rules.is_none() && audit.emitter.is_enabled() {
-        audit.emitter = audit.emitter.with_content();
-    }
     let cleanup_for_audit = upstream.cleanup.clone();
     let Some((reader, writer)) = upstream.reader.as_mut().zip(upstream.writer.as_ref()) else {
         return "ssh_channel_open_failed";
@@ -1897,11 +1539,6 @@ async fn relay(
         None
     };
     let terminal_recording_id = terminal_recorder.as_ref().map(|r| r.recording_id());
-    // Link before starting either pump, so a cancelled shell retains its
-    // recording id even if it never sends an exit status.
-    if let (Some(ticket), Some(recording_id)) = (&mut ticket, terminal_recording_id) {
-        ticket.progress(Some(recording_id), None, None);
-    }
     let mut finalizer = ChannelAuditFinalizer {
         cleanup: cleanup_for_audit,
         audit,
@@ -1920,48 +1557,11 @@ async fn relay(
         total_bytes_out: 0,
         finished: false,
     };
-    if let Some(command) = full_command
-        && let Err(reason) = activity::Content::Transparent(&finalizer.audit.emitter)
-            .command(&upstream.connection, &command)
-            .await
-    {
-        return reason;
-    }
     let (resize_tx, mut resize_rx) = mpsc::channel::<(u32, u32)>(16);
 
-    let channel = activity::Channel {
-        connection: &upstream.connection,
-        id: finalizer.audit.channel_seq,
-        pty,
-        term: &finalizer.term_label,
-        cols: initial_cols,
-        rows: initial_rows,
-    };
     let upload = async {
-        let fixed = rules.as_ref().filter(|r| r.policy.exec == "fixed");
-        let mut eof = fixed.is_some();
-        if eof && writer.eof().await.is_err() {
-            return "ssh_input_error";
-        }
+        let mut eof = false;
         while let Some(message) = input.wait().await {
-            if let Some(rules) = fixed {
-                let attempted = match &message {
-                    ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { .. } => Some("ssh_stdin"),
-                    ChannelMsg::Signal { .. } => Some("ssh_signal"),
-                    _ => None,
-                };
-                if let Some(op) = attempted {
-                    if let Err(reason) = rules.reject_input(op, channel).await {
-                        return reason;
-                    }
-                    continue;
-                }
-            }
-            if let Some(rules) = &rules
-                && let Err(reason) = rules.reject_late_request(&message, channel).await
-            {
-                return reason;
-            }
             let result = match message {
                 // Intentionally never sent to terminal_recorder so non-echoed secrets
                 // (e.g. sudo passwords) are never captured.
@@ -2009,20 +1609,13 @@ async fn relay(
     let download = async {
         let stream_exec_output =
             program == Program::Exec && application.config["stream_exec_output"] == true;
-        let exec_emitter = (program == Program::Exec
-            && activity::Content::for_exec(&finalizer.audit.emitter, ticket.as_ref()).is_some())
-        .then_some(&finalizer.audit.emitter);
         let limit = (program == Program::Exec && !stream_exec_output).then(|| {
             application.config["max_output_bytes"]
                 .as_u64()
                 .unwrap_or(65536)
         });
         let mut bytes = [0u64; 2];
-        // Binary passthrough never changes the wire bytes. Its recording
-        // still uses independent stdout/stderr credential filters.
-        let mut filters = (program != Program::Subsystem
-            && (!stream_exec_output || exec_emitter.is_some()))
-        .then(|| {
+        let mut filters = (program != Program::Subsystem && !stream_exec_output).then(|| {
             [
                 upstream.connection.output_filter(),
                 upstream.connection.output_filter(),
@@ -2076,15 +1669,8 @@ async fn relay(
                     }
                     received_eof = true;
                     if let Some(filters) = filters.take() {
-                        match flush_output(
-                            filters,
-                            output,
-                            finalizer.terminal_recorder.as_mut(),
-                            ticket.as_mut(),
-                            exec_emitter,
-                            stream_exec_output,
-                        )
-                        .await
+                        match flush_output(filters, output, finalizer.terminal_recorder.as_mut())
+                            .await
                         {
                             Ok(n) => finalizer.total_bytes_out += n,
                             Err(reason) => return reason,
@@ -2112,17 +1698,7 @@ async fn relay(
                     let filtered = filters
                         .as_mut()
                         .map(|filters| filters[usize::from(stderr)].filter(&data));
-                    if let (Some(emitter), Some(safe)) = (exec_emitter, filtered.as_deref())
-                        && let Some(content) = activity::Content::for_exec(emitter, ticket.as_ref())
-                        && let Err(reason) = content.output(stderr, safe).await
-                    {
-                        return reason;
-                    }
-                    let data = if stream_exec_output {
-                        data.as_ref()
-                    } else {
-                        filtered.as_deref().unwrap_or(&data)
-                    };
+                    let data = filtered.as_deref().unwrap_or(&data);
                     if data.is_empty() {
                         continue;
                     }
@@ -2140,20 +1716,10 @@ async fn relay(
                     if result.is_err() {
                         return "client_closed";
                     }
-                    if let Some(ticket) = &mut ticket {
-                        ticket.sent(data.len());
-                    }
                 }
                 ChannelMsg::ExitStatus { exit_status } => {
                     upstream.running = false;
                     finalizer.exit_status = Some(exit_status);
-                    if let Some(ticket) = &mut ticket {
-                        ticket.progress(
-                            terminal_recording_id,
-                            Some(exit_status),
-                            finalizer.exit_signal.as_deref(),
-                        );
-                    }
                     terminal = Some(ChannelMsg::ExitStatus { exit_status });
                 }
                 ChannelMsg::ExitSignal {
@@ -2163,21 +1729,7 @@ async fn relay(
                     lang_tag,
                 } => {
                     upstream.running = false;
-                    // A custom signal name can carry arbitrary remote text.
-                    finalizer.exit_signal = Some(
-                        if rules.is_some() && matches!(signal_name, russh::Sig::Custom(_)) {
-                            "OTHER".to_owned()
-                        } else {
-                            format!("{signal_name:?}")
-                        },
-                    );
-                    if let Some(ticket) = &mut ticket {
-                        ticket.progress(
-                            terminal_recording_id,
-                            finalizer.exit_status,
-                            finalizer.exit_signal.as_deref(),
-                        );
-                    }
+                    finalizer.exit_signal = Some(format!("{signal_name:?}"));
                     terminal = Some(ChannelMsg::ExitSignal {
                         signal_name,
                         core_dumped,
@@ -2196,16 +1748,7 @@ async fn relay(
             upstream.running = false;
         }
         if let Some(filters) = filters {
-            match flush_output(
-                filters,
-                output,
-                finalizer.terminal_recorder.as_mut(),
-                ticket.as_mut(),
-                exec_emitter,
-                stream_exec_output,
-            )
-            .await
-            {
+            match flush_output(filters, output, finalizer.terminal_recorder.as_mut()).await {
                 Ok(n) => finalizer.total_bytes_out += n,
                 Err(reason) => return reason,
             }
@@ -2248,18 +1791,6 @@ async fn relay(
         reason = upload => reason,
     };
 
-    if let Some(ticket) = ticket {
-        let outcome = match (reason, finalizer.exit_status) {
-            ("closed", Some(0)) => "success",
-            ("closed", Some(_)) => "upstream_error",
-            ("ssh_exec_rejected", _) => "upstream_denied",
-            ("closed", _) => "dispatched",
-            _ => "interrupted",
-        };
-        if let Err(reason) = ticket.finish(outcome).await {
-            return reason;
-        }
-    }
     if finalizer.finish().await.is_err() {
         return "audit_write_failed";
     }
@@ -2270,21 +1801,8 @@ async fn flush_output(
     filters: [SshOutputFilter<'_>; 2],
     output: &ChannelWriteHalf<server::Msg>,
     mut terminal_recorder: Option<&mut TerminalStreamRecorder>,
-    mut ticket: Option<&mut access::Ticket>,
-    exec_emitter: Option<&ActivityEmitter>,
-    stream_exec_output: bool,
 ) -> Result<u64, &'static str> {
     let [stdout, stderr] = filters.map(SshOutputFilter::finish);
-    if let Some(emitter) = exec_emitter
-        && let Some(content) = activity::Content::for_exec(emitter, ticket.as_deref())
-    {
-        content.output(false, &stdout).await?;
-        content.output(true, &stderr).await?;
-    }
-    if stream_exec_output {
-        // Already delivered unchanged. Only the recorder buffered a suffix.
-        return Ok(0);
-    }
     let mut written = 0u64;
     if !stdout.is_empty() {
         written += stdout.len() as u64;
@@ -2295,9 +1813,6 @@ async fn flush_output(
             .data(&stdout[..])
             .await
             .map_err(|_| "client_closed")?;
-        if let Some(ticket) = ticket.as_deref_mut() {
-            ticket.sent(stdout.len());
-        }
     }
     if !stderr.is_empty() {
         written += stderr.len() as u64;
@@ -2308,9 +1823,6 @@ async fn flush_output(
             .extended_data(1, &stderr[..])
             .await
             .map_err(|_| "client_closed")?;
-        if let Some(ticket) = ticket {
-            ticket.sent(stderr.len());
-        }
     }
     Ok(written)
 }

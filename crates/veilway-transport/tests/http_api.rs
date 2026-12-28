@@ -1,6 +1,6 @@
 //! HTTP-layer integration tests: routing, bearer auth, error envelope and
-//! the full admin → session → MCP flow over the Axum router. SSH tunnel
-//! tests use loopback sockets for real WebSocket upgrades and SSH peers.
+//! the full admin → session → MCP flow over the Axum router (in-process,
+//! no sockets).
 
 #[path = "auth/local_members.rs"]
 mod local_members;
@@ -23,11 +23,6 @@ mod agent_scope;
 
 #[path = "auth/agent_dpop.rs"]
 mod agent_dpop;
-
-#[path = "auth/ssh_browser.rs"]
-mod ssh_browser;
-#[path = "auth/ssh_interactive_tunnel.rs"]
-mod ssh_interactive_tunnel;
 
 #[path = "support/agent_identity.rs"]
 mod agent_identity;
@@ -533,60 +528,19 @@ async fn full_http_flow_admin_to_mcp() {
     assert_eq!(wildcard["total"], 0);
 }
 
-async fn personal_workspace_slug(app: &axum::Router) -> String {
-    let (s, workspaces) = get(app, "/api/v1/workspaces", Some(ADMIN_SESSION)).await;
+#[tokio::test]
+async fn management_activity_is_paged_and_reports_workspace_totals() {
+    let (app, _) = app().await;
+    let admin = Some(ADMIN_SESSION);
+    let (s, workspaces) = get(&app, "/api/v1/workspaces", admin).await;
     assert_eq!(s, 200, "{workspaces}");
-    workspaces
+    let personal_slug = workspaces
         .as_array()
         .unwrap()
         .iter()
         .find_map(|ws| ws["slug"].as_str().filter(|slug| slug.starts_with("ws-")))
         .expect("seeded local admin personal workspace")
-        .to_owned()
-}
-
-#[tokio::test]
-async fn new_agent_applications_require_an_explicit_access_policy_even_as_drafts() {
-    let (app, _) = app().await;
-    let slug = personal_workspace_slug(&app).await;
-    let path = format!("/api/v1/workspaces/{slug}/applications");
-    for (kind, config) in [
-        ("mysql-tunnel", json!({"host":"mysql.example.test"})),
-        ("postgres-tunnel", json!({"host":"pg.example.test"})),
-        ("redis-tunnel", json!({"host":"redis.example.test"})),
-        ("http-tunnel", json!({"host":"api.example.test"})),
-        ("ssh-tunnel", json!({"host":"ssh.example.test"})),
-        (
-            "ssh-tunnel",
-            json!({"profile":"jumpserver","jumpserver":{"mode":"inventory"}}),
-        ),
-        (
-            "ssh-tunnel",
-            json!({"profile":"jumpserver","jumpserver":{"mode":"direct"}}),
-        ),
-    ] {
-        let (status, body) = post(
-            &app,
-            &path,
-            Some(ADMIN_SESSION),
-            json!({"name":"missing policy","type_id":kind,"config":config,"save_as_draft":true}),
-        )
-        .await;
-        assert_eq!(status, 400, "{kind}: {body}");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("access policy")),
-            "{kind}: {body}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn management_activity_is_paged_and_reports_workspace_totals() {
-    let (app, _) = app().await;
-    let admin = Some(ADMIN_SESSION);
-    let personal_slug = personal_workspace_slug(&app).await;
+        .to_owned();
 
     for index in 0..2 {
         let (s, application) = post(
@@ -597,7 +551,6 @@ async fn management_activity_is_paged_and_reports_workspace_totals() {
                 "name": format!("draft-{index}"),
                 "type_id": "redis-tunnel",
                 "config": {
-                    "access_policy": { "kind": "transparent" },
                     "host": "10.0.0.10",
                     "port": 6379,
                     "tls": false
@@ -711,70 +664,63 @@ async fn session_revocation_stops_mcp_access() {
     assert_eq!(body["error"]["code"], "SESSION_REVOKED");
 }
 
-/// Exercise the installed Agent endpoints and their nonce handshake against
-/// both the HTTPS fixture and a local development origin.
-async fn device_request(
-    app: &axum::Router,
-    origin: &str,
-    method: &str,
-    path: &str,
-    credential: Option<&str>,
-    body: Value,
-) -> (u16, Value) {
-    let host = origin.split_once("://").unwrap().1;
-    let mut nonce: Option<String> = None;
-    for attempt in 0..2 {
-        let proof = agent_identity::proof(
-            method,
-            &format!("{origin}{}", path.split('?').next().unwrap()),
-            credential,
-            nonce.as_deref(),
-        );
-        let mut req = axum::http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", host)
-            .header("content-type", "application/json")
-            .header("dpop", proof);
-        if let Some(code) = credential {
-            req = req.header("authorization", format!("DPoP {code}"));
-        }
-        let content = if body.is_null() {
-            axum::body::Body::empty()
-        } else {
-            axum::body::Body::from(body.to_string())
-        };
-        let response = app
-            .clone()
-            .oneshot(req.body(content).unwrap())
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        nonce = response
-            .headers()
-            .get("dpop-nonce")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if attempt == 1 || nonce.is_none() || !matches!(status, 400 | 401) {
-            return (status, parsed);
-        }
-    }
-    unreachable!()
-}
+#[tokio::test]
+async fn enrolled_installation_mcp_exposes_only_application_discovery_and_retired_routes_are_unmounted()
+ {
+    let (app, _store) = app().await;
+    let admin = Some(ADMIN_SESSION);
 
-async fn enroll_device(
-    app: &axum::Router,
-    user_id: &str,
-    origin: &str,
-    admin_post: impl AsyncFn(&str, Value) -> (u16, Value),
-) -> (String, String) {
-    let device_post = async |path: &str, body: Value, credential: Option<&str>| {
-        device_request(app, origin, "POST", path, credential, body).await
+    let (status, session_info) = get(&app, "/api/v1/auth/session", admin).await;
+    assert_eq!(status, 200, "{session_info}");
+    let user_id = session_info["user"]["id"].as_str().unwrap().to_owned();
+    let personal_slug = format!("ws-{user_id}");
+
+    // Enroll a real device installation through the public enrollment + browser approval flow.
+    let device_post = |path: &str, body: Value, credential: Option<&str>| {
+        let app = app.clone();
+        let path = path.to_owned();
+        let credential = credential.map(str::to_owned);
+        async move {
+            let mut nonce: Option<String> = None;
+            for _ in 0..2 {
+                let proof = agent_identity::proof(
+                    "POST",
+                    &format!("https://gateway.test{path}"),
+                    credential.as_deref(),
+                    nonce.as_deref(),
+                );
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&path)
+                    .header("host", "gateway.test")
+                    .header("content-type", "application/json")
+                    .header("dpop", proof);
+                if let Some(code) = &credential {
+                    req = req.header("authorization", format!("DPoP {code}"));
+                }
+                let response = app
+                    .clone()
+                    .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status().as_u16();
+                nonce = response
+                    .headers()
+                    .get("dpop-nonce")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if nonce.is_none() {
+                    return (status, parsed);
+                }
+            }
+            panic!("device DPoP request exceeded nonce challenge limit");
+        }
     };
+
     let (status, enrollment_req) = device_post(
         "/api/v1/device-enrollments",
         json!({
@@ -789,18 +735,22 @@ async fn enroll_device(
     .await;
     assert_eq!(status, 201, "{enrollment_req}");
 
-    let (status, preview) = admin_post(
+    let (status, preview) = post(
+        &app,
         "/api/v1/device-enrollments/lookup",
+        admin,
         json!({"user_code": enrollment_req["user_code"]}),
     )
     .await;
     assert_eq!(status, 200, "{preview}");
 
-    let (status, approved) = admin_post(
+    let (status, approved) = post(
+        &app,
         &format!(
             "/api/v1/device-enrollments/{}/approve",
             enrollment_req["enrollment_id"].as_str().unwrap()
         ),
+        admin,
         json!({"expected_version": preview["version"]}),
     )
     .await;
@@ -827,32 +777,12 @@ async fn enroll_device(
     .await;
     assert_eq!(status, 201, "{token_resp}");
     let mcp_token = token_resp["session_token"].as_str().unwrap();
-    (installation_id.to_owned(), mcp_token.to_owned())
-}
-
-#[tokio::test]
-async fn enrolled_installation_mcp_exposes_only_application_discovery_and_retired_routes_are_unmounted()
- {
-    let (app, _store) = app().await;
-    let admin = Some(ADMIN_SESSION);
-
-    let (status, session_info) = get(&app, "/api/v1/auth/session", admin).await;
-    assert_eq!(status, 200, "{session_info}");
-    let user_id = session_info["user"]["id"].as_str().unwrap();
-    let personal_slug = format!("ws-{user_id}");
-    let (_, mcp_token) = enroll_device(
-        &app,
-        user_id,
-        agent_identity::PUBLIC_ORIGIN,
-        async |path, body| post(&app, path, admin, body).await,
-    )
-    .await;
 
     // POST /mcp tools/list for an enrolled Installation exposes ONLY applications.list and applications.describe.
     let (status, list) = post(
         &app,
         "/mcp",
-        Some(&mcp_token),
+        Some(mcp_token),
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
     )
     .await;

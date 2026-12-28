@@ -2,7 +2,6 @@
 withDefaults(defineProps<{ name: keyof typeof paths; size?: number }>(), { size: 18 })
 
 const paths = {
-  star: 'M12 2.5 15 9l7 .8-5.1 5 1.2 6.8-6.1-3.4-6.1 3.4 1.2-6.8-5.1-5L9 9Z',
   terminal: 'm5 7 5 5-5 5 M13 17h6',
   overview: 'M3 3h8v8H3z M13 3h8v5h-8z M13 10h8v11h-8z M3 13h8v8H3z',
   database:

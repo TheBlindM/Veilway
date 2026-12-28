@@ -52,8 +52,6 @@ async fn run() -> anyhow::Result<()> {
     let admin_auth = config.admin_auth.clone();
     // Persistence + migrations.
     let pool = connect_and_migrate(&config.database_url).await?;
-    // Revocation and session draining are coordinated by one live gateway.
-    let _lease = veilway_persistence::lock_gateway(&pool).await?;
     let directory = std::env::var_os("VEILWAY_DATA_DIR").map(std::path::PathBuf::from);
     let has_encrypted = DatabaseStore::new(pool.clone())
         .has_encrypted_material()
@@ -77,7 +75,6 @@ async fn run() -> anyhow::Result<()> {
     store.verify_totp_key().await?;
     store.verify_execution_log_key().await?;
     store.verify_secret_backend_key().await?;
-    store.reconcile_recording_sizes().await?;
     let interrupted = store.mark_interrupted_connection_sessions().await?;
     if interrupted > 0 {
         tracing::info!(
@@ -214,9 +211,6 @@ async fn clean_store(store: Arc<DatabaseStore>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        if store.purge_operation_audits().await.is_err() {
-            tracing::warn!("Operation audit cleanup failed");
-        }
         if store.purge_execution_logs(1_000).await.is_err() {
             tracing::warn!("Execution-log cleanup failed; expired content remains inaccessible");
         }

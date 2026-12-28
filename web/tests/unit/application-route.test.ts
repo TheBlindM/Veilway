@@ -33,14 +33,6 @@ const source = (): ApplicationDetail => ({
   updated_at: '',
 })
 
-it('rejects interactive and JumpServer routes even if the catalog changed during selection', () => {
-  for (const config of [{ interactive_auth: 'if_requested' }, { profile: 'jumpserver' }]) {
-    const app = source()
-    Object.assign(app.config, config)
-    expect(() => copySshApplicationRoute(app, credentials, null)).toThrow()
-  }
-})
-
 it('copies a complete route with bound credentials and appends the source SSH host', () => {
   const app = source()
   app.config.route = JSON.stringify({

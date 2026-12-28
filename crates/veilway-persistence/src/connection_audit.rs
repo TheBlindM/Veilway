@@ -145,7 +145,6 @@ impl DatabaseStore {
         &self,
         input: &StartConnectionSession,
     ) -> Result<(), DomainError> {
-        let _writer = self.writer.lock().await;
         let context_json =
             serde_json::to_string(&input.context).map_err(|_| DomainError::internal())?;
         sqlx::query(
@@ -180,7 +179,6 @@ impl DatabaseStore {
         session_id: uuid::Uuid,
         established_at: time::OffsetDateTime,
     ) -> Result<(), DomainError> {
-        let _writer = self.writer.lock().await;
         let updated = sqlx::query(
             "UPDATE connection_sessions SET established_at = $2 WHERE id = $1 AND ended_at IS NULL",
         )
@@ -201,7 +199,6 @@ impl DatabaseStore {
         &self,
         input: &FinishConnectionSession,
     ) -> Result<(), DomainError> {
-        let _writer = self.writer.lock().await;
         let context_json =
             serde_json::to_string(&input.context).map_err(|_| DomainError::internal())?;
         sqlx::query(

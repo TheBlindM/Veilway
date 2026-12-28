@@ -211,7 +211,6 @@ try {
   assert.equal(value(await earlyDevice.client.call('applications_list')).applications.length, 0);
   const credential = (await request(owner, `/workspaces/${owner.personal}/credentials`, 'POST', { name: 'qa-api-key', kind: 'token', data: { secret: upstreamSecret } }, 201)).body;
   const config = { scheme: 'https', host: upstreamHost, port: upstreamPort, tls_ca_pem: tlsCa,
-    access_policy: { kind: 'transparent' },
     allowed_path_prefix: '/qa', allowed_methods: 'GET,POST', allowed_headers: 'content-type',
     authentication: 'header', injection_name: 'x-api-key' };
   const newApplication = { name: 'QA state API', type_id: 'http-tunnel',

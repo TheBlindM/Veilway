@@ -14,23 +14,6 @@
 //! - Read-only authorization supports discovery and previews. Execution uses
 //!   `admit_execution` and begins only after its quota transaction commits.
 
-pub mod mysql_read;
-pub mod pg_read;
-
-/// A fresh trace per statement. The grammar records only its first failed
-/// binding. Its presence never changes the return value of a policy check.
-#[derive(Default)]
-pub struct SqlTrace(std::cell::Cell<Option<veilway_domain::denial::SqlResource>>);
-impl SqlTrace {
-    fn denied(&self, resource: veilway_domain::denial::SqlResource) -> &'static str {
-        self.0.set(Some(resource));
-        "RESOURCE_DENIED"
-    }
-    pub fn take(&self) -> Option<veilway_domain::denial::SqlResource> {
-        self.0.take()
-    }
-}
-
 pub use veilway_domain::ExecutionDenied;
 
 use async_trait::async_trait;

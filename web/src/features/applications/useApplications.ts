@@ -9,7 +9,6 @@ import {
   type Workspace,
 } from '../../lib/api'
 import { t } from '../../lib/i18n'
-import { useSshCheck } from '../ssh/useSshCheck'
 import { formatDuration } from '../../lib/format'
 import { connectionDiagnostic } from '../../lib/connection-diagnostic'
 
@@ -21,7 +20,6 @@ export function useApplications(options: {
   notify: (message: string, tone?: 'warning') => void
   fail: (message: string) => void
 }) {
-  const { pending, cancelCheck, checkConnection } = useSshCheck()
   const slug = () => options.workspace.value?.slug ?? ''
 
   const types = ref<ApplicationTypeView[]>([])
@@ -59,7 +57,6 @@ export function useApplications(options: {
     details.value = Object.fromEntries(fetched.filter((entry) => entry !== null))
   }
   function reset() {
-    cancelCheck()
     generation++
     types.value = []
     directory.value = []
@@ -182,23 +179,14 @@ export function useApplications(options: {
     checkingId.value = application.id
     const isCurrent = () => slug() === workspace && checkingId.value === application.id
     try {
-      const saved = details.value[application.id]
-      const config = saved?.config ?? { interactive_auth: application.interactive_auth }
-      const detail = await checkConnection(workspace, application.id, config, saved?.config_version)
+      const detail = await api.checkApplication(workspace, application.id)
       if (!isCurrent()) return
       if (detail.connection_state?.state === 'failed')
         checkError.value = {
           id: application.id,
           message: detail.connection_state.message || t('Connection check failed.'),
         }
-      else
-        options.notify(
-          t(
-            config.profile === 'jumpserver'
-              ? 'JumpServer login succeeded. Asset access is checked when you connect.'
-              : 'Connection check passed.',
-          ),
-        )
+      else options.notify(t('Connection check passed.'))
       await options.reload()
     } catch (cause) {
       if (!isCurrent()) return
@@ -254,8 +242,6 @@ export function useApplications(options: {
     editing,
     busyId,
     checkingId,
-    pending,
-    cancelCheck,
     setCatalog,
     setDirectory,
     loadDetails,

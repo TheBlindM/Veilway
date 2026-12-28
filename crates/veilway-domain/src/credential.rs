@@ -10,7 +10,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use zeroize::Zeroizing;
 
 /// The protocol-agnostic kind of a credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,8 +18,6 @@ pub enum CredentialKind {
     Password,
     Keypair,
     Token,
-    AccessKey,
-    Totp,
     Certificate,
     SshCa,
 }
@@ -31,8 +28,6 @@ impl std::fmt::Display for CredentialKind {
             Self::Password => write!(f, "password"),
             Self::Keypair => write!(f, "keypair"),
             Self::Token => write!(f, "token"),
-            Self::AccessKey => write!(f, "access_key"),
-            Self::Totp => write!(f, "totp"),
             Self::Certificate => write!(f, "certificate"),
             Self::SshCa => write!(f, "ssh_ca"),
         }
@@ -41,18 +36,6 @@ impl std::fmt::Display for CredentialKind {
 
 fn default_ssh_ca_mount() -> String {
     "ssh".into()
-}
-
-fn default_totp_algorithm() -> String {
-    "SHA1".into()
-}
-
-fn default_totp_digits() -> u32 {
-    6
-}
-
-fn default_totp_period() -> u32 {
-    30
 }
 
 /// In-memory cleartext data for a credential when creating, updating, or revealing.
@@ -74,21 +57,6 @@ pub enum CredentialData {
     },
     Token {
         secret: String,
-    },
-    /// JumpServer API signature material. Keep both fields in the encrypted payload.
-    AccessKey {
-        id: String,
-        secret: String,
-    },
-    /// An upstream authenticator. Never used to verify Veilway sign-ins.
-    Totp {
-        secret: String,
-        #[serde(default = "default_totp_algorithm")]
-        algorithm: String,
-        #[serde(default = "default_totp_digits")]
-        digits: u32,
-        #[serde(default = "default_totp_period")]
-        period: u32,
     },
     Certificate {
         client_cert: String,
@@ -121,8 +89,6 @@ impl CredentialData {
             Self::Password { .. } => CredentialKind::Password,
             Self::Keypair { .. } => CredentialKind::Keypair,
             Self::Token { .. } => CredentialKind::Token,
-            Self::AccessKey { .. } => CredentialKind::AccessKey,
-            Self::Totp { .. } => CredentialKind::Totp,
             Self::Certificate { .. } => CredentialKind::Certificate,
             Self::SshCa { .. } => CredentialKind::SshCa,
         }
@@ -151,8 +117,7 @@ impl CredentialData {
                     push_ref(p);
                 }
             }
-            Self::Token { secret } | Self::AccessKey { secret, .. } => push_ref(secret),
-            Self::Totp { .. } => {}
+            Self::Token { secret } => push_ref(secret),
             Self::Certificate {
                 client_cert,
                 private_key,
@@ -239,22 +204,6 @@ impl CredentialData {
                 }
                 check_ref_syntax(secret)?;
             }
-            Self::AccessKey { id, secret } => {
-                if crate::SecretRef::is_scheme_candidate(secret) {
-                    validate_access_key_id(id)?;
-                    crate::SecretRef::parse(secret)?;
-                } else {
-                    validate_access_key(id, secret)?;
-                }
-            }
-            Self::Totp {
-                secret,
-                algorithm,
-                digits,
-                period,
-            } => {
-                decode_totp_credential(secret, algorithm, *digits, *period)?;
-            }
             Self::Certificate {
                 client_cert,
                 private_key,
@@ -297,66 +246,6 @@ impl CredentialData {
         }
         Ok(())
     }
-}
-
-/// Accept grouped or padded Base32. Reject ambiguous characters, truncated
-/// keys and nonzero trailing bits before saving or using the authenticator.
-pub fn decode_totp_credential(
-    secret: &str,
-    algorithm: &str,
-    digits: u32,
-    period: u32,
-) -> Result<Zeroizing<Vec<u8>>, DomainError> {
-    if !matches!(algorithm, "SHA1" | "SHA256" | "SHA512")
-        || !matches!(digits, 6 | 8)
-        || !(15..=120).contains(&period)
-    {
-        return Err(DomainError::validation("Invalid TOTP parameters"));
-    }
-    let invalid = || DomainError::validation("Invalid TOTP secret");
-    if secret.len() > 512 {
-        return Err(invalid());
-    }
-    let input = Zeroizing::new(
-        secret
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .map(|b| b.to_ascii_uppercase())
-            .collect::<Vec<_>>(),
-    );
-    let encoding = if input.ends_with(b"=") {
-        data_encoding::BASE32
-    } else {
-        data_encoding::BASE32_NOPAD
-    };
-    let key = Zeroizing::new(encoding.decode(&input).map_err(|_| invalid())?);
-    if !(10..=128).contains(&key.len()) {
-        return Err(invalid());
-    }
-    Ok(key)
-}
-
-fn validate_access_key_id(id: &str) -> Result<(), DomainError> {
-    // JumpServer v4.10.16 apps/authentication/models/access_key.py uses a UUID.
-    if id.len() != 36 || !uuid::Uuid::parse_str(id).is_ok_and(|key| !key.is_nil()) {
-        return Err(DomainError::validation("Invalid JumpServer access key ID"));
-    }
-    Ok(())
-}
-
-/// Validate the actual signing material, after resolving any Vault reference.
-pub fn validate_access_key(id: &str, secret: &str) -> Result<(), DomainError> {
-    validate_access_key_id(id)?;
-    if secret.is_empty()
-        || secret.len() > 4096
-        || !secret.bytes().all(|b| b.is_ascii_graphic())
-        || crate::SecretRef::is_scheme_candidate(secret)
-    {
-        return Err(DomainError::validation(
-            "Invalid JumpServer access key secret",
-        ));
-    }
-    Ok(())
 }
 
 /// Recognize a single OpenSSH public key line without parsing private material.
@@ -471,101 +360,6 @@ pub struct CredentialUsageApplication {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn totp_defaults_padding_normalization_and_redaction() {
-        let secret = "jbsw y3dp ehpk 3pxp";
-        let data: CredentialData = serde_json::from_value(serde_json::json!({
-            "type": "totp", "secret": secret
-        }))
-        .unwrap();
-        assert_eq!(data.kind().to_string(), "totp");
-        assert_eq!(
-            data,
-            CredentialData::Totp {
-                secret: secret.into(),
-                algorithm: "SHA1".into(),
-                digits: 6,
-                period: 30
-            }
-        );
-        data.validate().unwrap();
-        assert!(!format!("{data:?}").contains(secret));
-        assert_eq!(
-            decode_totp_credential(secret, "SHA1", 6, 30).unwrap(),
-            decode_totp_credential("JBSWY3DPEHPK3PXP", "SHA1", 6, 30).unwrap()
-        );
-        assert_eq!(
-            decode_totp_credential("JBSWY3DPEHPK3PXPAA======", "SHA256", 8, 60).unwrap(),
-            decode_totp_credential("JBSWY3DPEHPK3PXPAA", "SHA256", 8, 60).unwrap()
-        );
-        for invalid in [
-            "123456",
-            "secret://vault/path#seed",
-            "JBSWY3DPEHPK3PX!",
-            "JBSWY3DPEHPK3PXP=",
-            "JBSWY3DPEHPK3PXPAB",
-            &"A".repeat(206),
-        ] {
-            let error = decode_totp_credential(invalid, "SHA1", 6, 30).unwrap_err();
-            assert!(!error.message.contains(invalid));
-        }
-        for (algorithm, digits, period) in [
-            ("MD5", 6, 30),
-            ("SHA1", 7, 30),
-            ("SHA1", 6, 0),
-            ("SHA1", 6, 121),
-        ] {
-            assert!(decode_totp_credential(secret, algorithm, digits, period).is_err());
-        }
-    }
-
-    #[test]
-    fn access_keys_are_typed_redacted_and_validate_vault_references_separately() {
-        const ID: &str = "41d1938c-52fc-4eb6-a940-1fb71103545a";
-        const SECRET: &str = "access-key-secret-canary";
-        const REFERENCE: &str = "secret://team/kv/jms#signing-key";
-        let key = |id: &str, secret: &str| CredentialData::AccessKey {
-            id: id.into(),
-            secret: secret.into(),
-        };
-        let data = key(ID, SECRET);
-        assert_eq!(data.kind(), CredentialKind::AccessKey);
-        assert_eq!(data.kind().to_string(), "access_key");
-        data.validate().unwrap();
-        let encoded = serde_json::to_value(&data).unwrap();
-        assert_eq!(encoded["type"], "access_key");
-        assert_eq!(
-            serde_json::from_value::<CredentialData>(encoded).unwrap(),
-            data
-        );
-        for text in [ID, SECRET] {
-            assert!(!format!("{data:?}").contains(text));
-        }
-        for id in [
-            "",
-            "invalid",
-            "00000000-0000-0000-0000-000000000000",
-            "41d1938c52fc4eb6a9401fb71103545a",
-        ] {
-            assert!(key(id, SECRET).validate().is_err());
-        }
-        for secret in [
-            "",
-            " ",
-            "secret with spaces",
-            "foo\n",
-            "secret://bad",
-            &"x".repeat(4097),
-        ] {
-            assert!(key(ID, secret).validate().is_err());
-        }
-        let dynamic = key(ID, REFERENCE);
-        dynamic.validate().unwrap();
-        assert_eq!(dynamic.referenced_secret_backends(), ["team"]);
-        assert!(validate_access_key(ID, REFERENCE).is_err());
-        assert!(validate_access_key(ID, SECRET).is_ok());
-    }
 
     #[test]
     fn credential_name_validation() {

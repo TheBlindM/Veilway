@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { createAuthManager, publicSettings } from "./auth-manager.mjs";
 import { runDeviceStdio } from "./stdio.mjs";
-import { AssetSelectionError, isTunnelId, listAssets, runTunnel } from "./tunnel.mjs";
 import { gatewayFailure } from "./client.mjs";
 import { isRuntimeDigest, managedRuntime } from "./runtime-update.mjs";
 import { TtySessionError, runTtyAttach, runTtyExec, runTtyRevoke } from "./ssh-tty.mjs";
@@ -9,29 +8,6 @@ import { OnboardError, runOnboardScan, runOnboardStage, runOnboardUnlockAttach }
 import { quotePosix } from "./terminal-launch.mjs";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-
-function applicationArguments(command, [id, ...args]) {
-  const listing = command === "assets";
-  const usage = listing
-    ? "Use assets <application-id> [--q <query>] [--folder <absolute-path>] [--org-name <name>] [--offset <n>] [--limit <1-100>]."
-    : "Use tunnel <application-id> [--share <share-id> | --asset <asset-id>].";
-  const allowed = listing ? ["--q", "--folder", "--org-name", "--offset", "--limit"] : ["--share", "--asset"];
-  if (!isTunnelId(id) || args.length % 2 || (!listing && args.length > 2)) throw new Error(usage);
-  const options = {};
-  for (let i = 0; i < args.length; i += 2) {
-    const flag = args[i], value = args[i + 1];
-    const key = flag === "--org-name" ? "org_name" : flag.slice(2);
-    if (!allowed.includes(flag) || Object.hasOwn(options, key)) throw new Error(usage);
-    if (key === "limit" || key === "offset") {
-      if (!/^\d+$/.test(value)) throw new Error(usage);
-      options[key] = Number(value);
-    } else {
-      if (!listing && !isTunnelId(value)) throw new Error(usage);
-      options[key] = value;
-    }
-  }
-  return options;
-}
 
 function parseTtyArguments(args) {
   const [subcommand, flag, configPath, ...rest] = args;
@@ -65,6 +41,7 @@ let auth;
 try {
   const args = process.argv.slice(2),
     command = args.shift() || "connect";
+  const isId = (value) => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
   if (command === "tty") {
     const parsed = parseTtyArguments(args);
     if (parsed.subcommand === "attach") {
@@ -153,11 +130,14 @@ try {
       );
     }
   } else {
-  const options = ["assets", "tunnel"].includes(command) ? applicationArguments(command, args) : undefined;
-  if (!options && (!["connect", "login", "status", "devices", "logout"].includes(command) ||
-      args.some((a) => a !== "--force") || (args.length && command !== "login")))
+  if (
+    !["connect", "login", "status", "devices", "logout", "tunnel"].includes(command) ||
+    (command === "tunnel"
+      ? !isId(args[0]) || !(args.length === 1 || (args.length === 3 && args[1] === "--share" && isId(args[2])))
+      : args.some((a) => a !== "--force") || (args.length && command !== "login"))
+  )
     throw new Error(
-      "Use connect, login [--force], status, devices, logout, assets <application-id>, tunnel <application-id> [--share <share-id> | --asset <asset-id>], tty <attach|exec|revoke> --tty-config <path>, or onboard <scan|stage>. Use the launcher for update and rollback.",
+      "Use connect, login [--force], status, devices, logout, tunnel <application-id> [--share <share-id>], tty <attach|exec|revoke> --tty-config <path>, or onboard <scan|stage>. Use the launcher for update and rollback.",
     );
   if (process.env.VEILWAY_CONNECTION_CONFIG)
     throw new Error(
@@ -174,10 +154,9 @@ try {
   } else if (command === "logout")
     process.stdout.write(JSON.stringify(await auth.logout()) + "\n");
   else if (command === "connect") await runDeviceStdio(auth, updates);
-  else if (command === "assets") {
-    process.stdout.write(JSON.stringify(await listAssets(auth, args[0], options)) + "\n");
-  } else if (command === "tunnel") {
-    await runTunnel(auth, args[0], options.share, options.asset);
+  else if (command === "tunnel") {
+    const { runTunnel } = await import("./tunnel.mjs");
+    await runTunnel(auth, args[0], args[2]);
   } else if (command === "login") {
     let state = await auth.login({ force: args.includes("--force") });
     if (state.status === "ENROLLMENT_PENDING")
@@ -198,10 +177,9 @@ try {
     process.stderr.write(error.message + "\n");
     process.exitCode = error.exitCode || 1;
   } else {
-    const failure = ["tunnel", "assets", "onboard"].includes(process.argv[2]) ? gatewayFailure(error) : undefined;
+    const failure = ["tunnel", "onboard"].includes(process.argv[2]) ? gatewayFailure(error) : undefined;
     process.stderr.write(
       failure ? failure.message + "\n" :
-        error instanceof AssetSelectionError ||
         error?.message?.startsWith("VEILWAY_") ||
         error?.message?.startsWith("Set VEILWAY_") ||
         error?.message?.startsWith("Use ") ||

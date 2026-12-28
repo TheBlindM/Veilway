@@ -37,13 +37,6 @@ fn invalid() -> io::Error {
 pub(super) async fn frontend(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
 ) -> io::Result<Frontend> {
-    frontend_for(stream, None).await
-}
-
-async fn frontend_for(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    database: Option<&str>,
-) -> io::Result<Frontend> {
     for _ in 0..3 {
         let length = stream.read_u32().await? as usize;
         if !(8..=MAX_STARTUP).contains(&length) {
@@ -68,24 +61,6 @@ async fn frontend_for(
                     .collect();
                 if fields.last() != Some(&&[][..]) || fields.len() % 2 == 0 {
                     return Err(invalid());
-                }
-                if let Some(db) = database {
-                    let mut seen = std::collections::BTreeSet::new();
-                    for pair in fields[..fields.len() - 1].chunks_exact(2) {
-                        if !seen.insert(pair[0]) {
-                            return Err(invalid());
-                        }
-                        match pair[0] {
-                            b"user" if pair[1] == b"veilway" => {}
-                            b"database" if pair[1] == b"local" || pair[1] == db.as_bytes() => {}
-                            b"application_name" => {}
-                            b"client_encoding" if pair[1].eq_ignore_ascii_case(b"UTF8") => {}
-                            _ => return Err(invalid()),
-                        }
-                    }
-                    if !seen.contains(b"user".as_slice()) {
-                        return Err(invalid());
-                    }
                 }
                 let application_name = fields[..fields.len() - 1]
                     .chunks_exact(2)
@@ -495,9 +470,3 @@ fn declaration() -> veilway_domain::ApplicationType {
     super::add_database_name(&mut definition);
     definition
 }
-
-mod catalog;
-mod commands;
-mod strict;
-mod wire;
-pub(super) use strict::{StrictPostgres, catalog, strict_login};

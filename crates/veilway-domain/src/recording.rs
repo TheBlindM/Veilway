@@ -45,8 +45,6 @@ impl BackpressureMode {
 pub enum RecordingKind {
     /// Structured JSON activity timeline (SQL, Redis, HTTP, SSH exec/subsystem/forwarding).
     Activity,
-    /// Encrypted binary chunks, loaded separately from timeline summaries.
-    Content,
     /// Output-only SSH interactive terminal recording (never records raw client stdin).
     Terminal,
 }
@@ -55,7 +53,6 @@ impl RecordingKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Activity => "activity",
-            Self::Content => "content",
             Self::Terminal => "terminal",
         }
     }
@@ -63,7 +60,6 @@ impl RecordingKind {
     pub fn parse(raw: &str) -> Result<Self, DomainError> {
         match raw {
             "activity" => Ok(Self::Activity),
-            "content" => Ok(Self::Content),
             "terminal" => Ok(Self::Terminal),
             _ => Err(DomainError::internal()),
         }
@@ -95,54 +91,14 @@ pub struct SessionActivityEvent {
     /// Unix timestamp in milliseconds when the activity finished or was observed.
     pub occurred_at_ms: i64,
     pub protocol: String,
-    /// Optional for transparent connections and recordings made before enforcement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audit: Option<ActivityAudit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<ActivityContent>,
     #[serde(flatten)]
     pub payload: SessionActivityPayload,
-}
-
-/// Expected totals make missing response chunks visible to replay clients.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActivityContent {
-    /// Last committed file boundary before this operation started.
-    #[serde(default)]
-    pub cursor: u64,
-    pub id: uuid::Uuid,
-    pub bytes: u64,
-    pub chunks: u64,
-}
-
-/// Link an encrypted protocol event to its independent operation audit. Never
-/// copy the protocol payload in the opposite direction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActivityAudit {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub denial_detail: Option<crate::denial::DenialDetail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<serde_json::Value>,
-    pub operation_id: uuid::Uuid,
-    pub operation: String,
-    pub outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub denial: Option<String>,
-    pub rows: u64,
-    pub bytes: u64,
-    pub latency_ms: u64,
 }
 
 /// Protocol-specific structured payload for a session activity record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionActivityPayload {
-    /// Control messages and undecodable frames without a protocol-specific event.
-    ProtocolOperation {
-        operation: String,
-        summary: String,
-        truncated: bool,
-    },
     MysqlQuery {
         sql: String,
         truncated: bool,
