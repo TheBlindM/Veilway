@@ -1,6 +1,9 @@
 //! Application configuration, access sources and management operations.
 //! SSH deployment targets also retain their separate connection projection.
 
+pub(crate) mod jump_assets;
+pub mod templates;
+
 use crate::DatabaseStore;
 use crate::agent_identity::lock_guard;
 use crate::capability_quota::lock_workspace;
@@ -12,6 +15,55 @@ use veilway_domain::*;
 
 fn db(_: sqlx::Error) -> DomainError {
     DomainError::internal()
+}
+
+// Older records without any of these fields retain their existing behavior,
+// including imported rows that have not yet been through a configuration check.
+fn interactive_profile(
+    type_id: &str,
+    config: &serde_json::Value,
+) -> Result<Option<SshProfile>, DomainError> {
+    if type_id != "ssh-tunnel"
+        || ![
+            "profile",
+            "jumpserver",
+            "interactive_auth",
+            "totp_mode",
+            "interactive_timeout_seconds",
+            "ssh_reuse",
+        ]
+        .iter()
+        .any(|key| config.get(*key).is_some())
+    {
+        return Ok(None);
+    }
+    Ok(Some(SshProfile::parse(config)?).filter(SshProfile::is_interactive))
+}
+
+async fn ensure_private_ssh_tx(
+    tx: &mut Transaction<'_, Any>,
+    app: &Application,
+) -> Result<(), DomainError> {
+    let owner = app
+        .owner_user_id
+        .ok_or_else(|| DomainError::validation("Interactive SSH requires a local owner"))?;
+    let personal: Option<String> = sqlx::query_scalar(
+        "SELECT w.id FROM workspaces w JOIN local_users u ON u.id=$2
+         WHERE w.id=$1 AND w.slug=('ws-' || u.id)
+           AND NOT EXISTS (SELECT 1 FROM application_shares s WHERE s.application_id=$3)",
+    )
+    .bind(app.workspace_id.to_string())
+    .bind(owner.to_string())
+    .bind(app.id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if personal.is_none() {
+        return Err(DomainError::capability_denied(
+            "Interactive SSH requires an unshared personal application",
+        ));
+    }
+    Ok(())
 }
 
 /// A group name collision is a user-visible conflict; every other database
@@ -259,26 +311,57 @@ pub(crate) async fn get_application_tx(
 /// The edit handler resolves kinds before taking the workspace lock; this
 /// check closes the window in which a credential could be deleted or moved
 /// between that read and the insert. Compatibility applications may carry
-/// external provider references and are exempt.
+/// external provider references and are exempt until they enable interactive SSH.
 async fn ensure_local_bindings_tx(
     tx: &mut Transaction<'_, Any>,
     application: &Application,
 ) -> Result<(), DomainError> {
+    let profile = interactive_profile(&application.type_id, &application.config)?;
+    let interactive = profile.is_some();
+    if interactive {
+        ensure_private_ssh_tx(tx, application).await?;
+    }
+    let generated = profile.is_some_and(|p| p.totp_mode != TotpMode::Manual);
+    if generated != application.credential_bindings.contains_key("totp") {
+        return Err(DomainError::validation(
+            "Invalid TOTP binding for this application",
+        ));
+    }
     let mut seen_inline = std::collections::HashSet::new();
-    for reference in application.credential_bindings.values() {
+    for (alias, reference) in &application.credential_bindings {
         let id: CredentialId = if let Some(clean) = reference.strip_prefix("cred_") {
             clean
                 .parse()
                 .map_err(|_| DomainError::workspace_mismatch())?
-        } else if application.legacy_kind.is_some() {
+        } else if application.legacy_kind.is_some() && !interactive {
             continue;
         } else {
             reference
                 .parse()
                 .map_err(|_| DomainError::workspace_mismatch())?
         };
+        if alias == "totp" {
+            let owner = application
+                .owner_user_id
+                .ok_or_else(DomainError::workspace_mismatch)?;
+            let eligible: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM credentials WHERE workspace_id=$1 AND id=$2 AND owner_user_id=$3
+                 AND material_owner_id=$3 AND kind='totp' AND enabled=1 AND bound_application_id IS NULL",
+            )
+            .bind(application.workspace_id.to_string())
+            .bind(id.to_string())
+            .bind(owner.to_string())
+            .fetch_optional(&mut **tx)
+            .await.map_err(db)?;
+            if eligible.is_none() {
+                return Err(DomainError::capability_denied(
+                    "Select an enabled personal TOTP credential",
+                ));
+            }
+            continue;
+        }
         let bound_app: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
+            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2 AND kind <> 'totp'",
         )
         .bind(application.workspace_id.to_string())
         .bind(id.to_string())
@@ -307,6 +390,7 @@ async fn insert_application_row_tx(
     application: &Application,
 ) -> Result<(), DomainError> {
     application.validate_shape()?;
+    templates::resolve(tx, application).await?;
     sqlx::query(
         "INSERT INTO applications (id, workspace_id, name, type_id, config_schema_version, config, operations, policy, config_version, connection_state, legacy_kind, created_by, created_at, updated_at, owner_user_id)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
@@ -392,6 +476,23 @@ async fn update_application_tx(
     if result.rows_affected() == 0 {
         return Err(DomainError::not_found("application not found"));
     }
+    // A schedule authorizes one verified connection configuration. Invalidate
+    // in-flight work on every update path, including the policy-only endpoint.
+    if application.type_id == "ssh-tunnel"
+        && (!application.policy.enabled
+            || !application
+                .connection_state
+                .permits_execution(application.config_version))
+    {
+        sqlx::query(
+            "UPDATE jump_sync_schedules SET paused=1, last_error='configuration',
+                     lease_id=NULL, lease_until=0 WHERE application_id=$1",
+        )
+        .bind(application.id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    }
     sqlx::query("DELETE FROM application_credential_bindings WHERE application_id = $1")
         .bind(application.id.to_string())
         .execute(&mut **tx)
@@ -444,6 +545,14 @@ impl DatabaseStore {
         Ok(tx)
     }
 
+    /// A previous check may become stale after a credential rotation.
+    pub async fn access_policy_current(&self, app: &Application) -> bool {
+        let Ok(mut tx) = self.pool.begin().await else {
+            return false;
+        };
+        access_policy_current_tx(&mut tx, app).await
+    }
+
     /// Unified directory. It reads only the generic table so legacy and
     /// generic rows can never produce two entries for one application id.
     pub async fn list_applications(
@@ -454,7 +563,8 @@ impl DatabaseStore {
         // group to still exist, so a stale membership row can never point the
         // console at a group the workspace cannot see.
         let rows = sqlx::query(
-            "SELECT a.id, a.workspace_id, a.name, a.type_id, a.config_schema_version, a.config, a.operations, a.policy, a.config_version, a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at, a.owner_user_id, g.id AS group_id, s.id AS share_id, w.slug AS source_slug, w.display_name AS source_name, owner.display_name AS owner_display_name
+            "SELECT a.id, a.workspace_id, a.name, a.type_id, a.config_schema_version, a.config, a.operations, a.policy, a.config_version, a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at, a.owner_user_id, g.id AS group_id, s.id AS share_id, w.slug AS source_slug, w.display_name AS source_name, owner.display_name AS owner_display_name,
+                    (SELECT CAST(1 AS BIGINT) FROM jump_assets j WHERE j.application_id = a.id AND j.unavailable = 0 AND j.grant_id IS NOT NULL LIMIT 1) AS granted_asset
              FROM applications a
              LEFT JOIN application_group_members m ON m.application_id = a.id AND m.workspace_id = $1
              LEFT JOIN application_groups g ON g.id = m.group_id AND g.workspace_id = a.workspace_id
@@ -470,7 +580,15 @@ impl DatabaseStore {
         .map_err(db)?;
         let mut applications = Vec::with_capacity(rows.len());
         for row in rows {
-            let application = row_to_application(&row)?;
+            let mut application = row_to_application(&row)?;
+            if veilway_domain::application::is_connection_type(&application.type_id)
+                && application
+                    .connection_state
+                    .permits_execution(application.config_version)
+                && !self.access_policy_current(&application).await
+            {
+                application.connection_state = ApplicationConnectionState::Draft;
+            }
             let mut summary = ApplicationSummary::from_application(&application);
             summary.shared = application.workspace_id != workspace;
             summary.owner_display_name = row.try_get("owner_display_name").map_err(db)?;
@@ -478,6 +596,12 @@ impl DatabaseStore {
                 .try_get::<Option<String>, _>("group_id")
                 .map_err(|_| DomainError::internal())?;
             if is_connection_type(&application.type_id)
+                && summary.jumpserver_mode.as_deref() != Some("menu")
+                && (summary.jumpserver_mode.as_deref() != Some("inventory")
+                    || row
+                        .try_get::<Option<i64>, _>("granted_asset")
+                        .map_err(db)?
+                        .is_some())
                 && application.policy.enabled
                 && application
                     .connection_state
@@ -561,11 +685,13 @@ impl DatabaseStore {
         if changed != 1 {
             return Err(DomainError::not_found("application not found"));
         }
-        let row = sqlx::query("SELECT owner_user_id, created_by FROM applications WHERE id = $1")
-            .bind(application.to_string())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
+        let row = sqlx::query(
+            "SELECT owner_user_id, created_by, type_id, config FROM applications WHERE id = $1",
+        )
+        .bind(application.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
         let owner: Option<String> = row.try_get(0).map_err(|_| DomainError::internal())?;
         let created_by: Option<String> = row.try_get(1).map_err(|_| DomainError::internal())?;
         let owner = owner
@@ -576,6 +702,15 @@ impl DatabaseStore {
             return Err(DomainError::capability_denied(
                 "only the application owner may share it",
             ));
+        }
+        let type_id: String = row.try_get("type_id").map_err(db)?;
+        if type_id == "ssh-tunnel" {
+            let config = decode(&row.try_get::<String, _>("config").map_err(db)?)?;
+            if interactive_profile(&type_id, &config)?.is_some() {
+                return Err(DomainError::capability_denied(
+                    "Interactive SSH applications cannot be shared",
+                ));
+            }
         }
         let role = crate::workspace_members::member_role_tx(&mut tx, workspace, actor).await?;
         if !role.can_edit() {
@@ -662,6 +797,7 @@ impl DatabaseStore {
         share: ApplicationShareId,
         actor: UserId,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let row = sqlx::query(
             "SELECT id, application_id, workspace_id, shared_by_user_id, created_at, updated_at
@@ -697,6 +833,7 @@ impl DatabaseStore {
             .map_err(db)?;
         record_share_event(&mut tx, &share, actor, false).await?;
         tx.commit().await.map_err(db)?;
+        self.revocations.unshare(share.id);
         Ok(())
     }
 
@@ -1006,6 +1143,7 @@ impl DatabaseStore {
         expected_config_version: Option<u64>,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<Application, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self
             .application_transaction(application.workspace_id)
             .await?;
@@ -1020,6 +1158,47 @@ impl DatabaseStore {
             ));
         }
         let mut updated = application.clone();
+        if current.type_id != updated.type_id || current.workspace_id != updated.workspace_id {
+            return Err(DomainError::validation(
+                "Application type and scope cannot change",
+            ));
+        }
+        updated.owner_user_id = current.owner_user_id;
+        if current.config.get("permission_template").is_some()
+            && updated.config.get("permission_template").is_none()
+        {
+            return Err(DomainError::conflict(
+                "Detach the permission template before editing with an older client",
+            ));
+        }
+        templates::resolve(&mut tx, &updated).await?;
+        if let Some(previous) = interactive_profile(&current.type_id, &current.config)? {
+            if updated.config.get("interactive_auth").is_none() && updated.config != current.config
+            {
+                return Err(DomainError::validation(
+                    "Explicit SSH interaction policy required when updating this application",
+                ));
+            }
+            let replacement = SshProfile::parse(&updated.config)?;
+            previous.validate_update(&replacement)?;
+            if previous.is_inventory() {
+                jump_assets::check_target_change(&mut tx, &current, &updated, &replacement).await?;
+            }
+        }
+        let before = current.access_policy()?;
+        let after = updated.access_policy()?;
+        if before.is_some() && after.is_none() {
+            return Err(DomainError::conflict(
+                "A protected application cannot switch to transparent access",
+            ));
+        }
+        if (before.is_some() || after.is_some())
+            && expected_config_version != Some(current.config_version)
+        {
+            return Err(DomainError::conflict(
+                "Refresh the Application access policy before editing",
+            ));
+        }
         let configuration_changed = current.config != updated.config
             || current.credential_bindings != updated.credential_bindings
             || current.network_bindings != updated.network_bindings
@@ -1086,6 +1265,13 @@ impl DatabaseStore {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
         tx.commit().await.map_err(db)?;
+        if !updated.policy.enabled {
+            self.revocations.disable(updated.id);
+        } else if configuration_changed
+            || (current.policy.enabled && current.policy != updated.policy)
+        {
+            self.revocations.changed(updated.id);
+        }
         Ok(updated)
     }
 
@@ -1096,18 +1282,37 @@ impl DatabaseStore {
         policy: &ApplicationPolicy,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let mut application = get_application_tx(&mut tx, workspace, id)
             .await?
             .ok_or_else(|| DomainError::not_found("application not found"))?;
         policy.validate_for_type(&application.type_id)?;
+        if policy.enabled
+            && application.access_policy()?.is_some()
+            && (!application
+                .connection_state
+                .permits_execution(application.config_version)
+                || !access_policy_current_tx(&mut tx, &application).await)
+        {
+            return Err(DomainError::conflict(
+                "Check the protected application first",
+            ));
+        }
+        let changed = application.policy.enabled && application.policy != *policy;
         application.policy = policy.clone();
         application.updated_at = time::OffsetDateTime::now_utc();
         update_application_tx(&mut tx, &application).await?;
         if let Some(event) = audit {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        if !policy.enabled {
+            self.revocations.disable(id);
+        } else if changed {
+            self.revocations.changed(id);
+        }
+        Ok(())
     }
 
     pub async fn set_application_connection_state(
@@ -1137,6 +1342,26 @@ impl DatabaseStore {
         expected_credentials: Option<&BTreeMap<String, String>>,
         state: ApplicationConnectionState,
     ) -> Result<(), DomainError> {
+        self.publish_checked_state(
+            workspace,
+            id,
+            expected_config_version,
+            expected_credentials,
+            state,
+            None,
+        )
+        .await
+    }
+
+    pub async fn publish_checked_state(
+        &self,
+        workspace: WorkspaceId,
+        id: ConnectorId,
+        expected_config_version: u64,
+        expected_credentials: Option<&BTreeMap<String, String>>,
+        state: ApplicationConnectionState,
+        policy_check: Option<(&str, Option<&str>)>,
+    ) -> Result<(), DomainError> {
         let mut tx = self.application_transaction(workspace).await?;
         let mut application = get_application_tx(&mut tx, workspace, id)
             .await?
@@ -1156,6 +1381,32 @@ impl DatabaseStore {
                 ));
             }
         }
+        if let Some(policy) = application.access_policy()? {
+            let (check_id, fingerprint) = policy_check
+                .ok_or_else(|| DomainError::conflict("An application policy check is required"))?;
+            let versions = expected_credentials.ok_or_else(DomainError::internal)?;
+            if state.permits_execution(expected_config_version) {
+                if policy.empty() || fingerprint.is_none_or(str::is_empty) {
+                    return Err(DomainError::conflict(
+                        "Verify the selected policy before publishing",
+                    ));
+                }
+                let active:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM connection_sessions WHERE application_id=$1 AND status='active' AND config_version<>$2)")
+                    .bind(id.to_string()).bind(expected_config_version as i64).fetch_one(&mut *tx).await.map_err(db)?;
+                if active != 0 {
+                    return Err(DomainError::conflict(
+                        "Previous connections are closing. Run the check again",
+                    ));
+                }
+            }
+            let result = sqlx::query("UPDATE application_policy_versions SET fingerprint=$1,checked_credentials=$2,check_id=NULL
+                WHERE application_id=$3 AND revision=$4 AND check_id=$5")
+                .bind(fingerprint).bind(encode(versions)?).bind(id.to_string()).bind(expected_config_version as i64)
+                .bind(check_id).execute(&mut *tx).await.map_err(db)?;
+            if result.rows_affected() != 1 {
+                return Err(DomainError::conflict("Application policy check superseded"));
+            }
+        }
         application.connection_state = state;
         application.updated_at = time::OffsetDateTime::now_utc();
         update_application_tx(&mut tx, &application).await?;
@@ -1170,6 +1421,7 @@ impl DatabaseStore {
         id: ConnectorId,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         get_application_tx(&mut tx, workspace, id)
             .await?
@@ -1208,7 +1460,9 @@ impl DatabaseStore {
         if let Some(event) = audit {
             crate::admin_auth::insert_admin_event(&mut tx, event).await?;
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.revocations.removed(id);
+        Ok(())
     }
 
     /// Bound credential kinds for validation. Only local workspace
@@ -1271,13 +1525,7 @@ impl DatabaseStore {
             .map_err(db)?
             .map(|value| value.parse().map_err(|_| DomainError::internal()))
             .transpose()?;
-        let parsed_kind = match kind.as_str() {
-            "password" => CredentialKind::Password,
-            "keypair" => CredentialKind::Keypair,
-            "token" => CredentialKind::Token,
-            "ssh_ca" => CredentialKind::SshCa,
-            _ => CredentialKind::Certificate,
-        };
+        let parsed_kind = crate::store::parse_credential_kind(&kind)?;
         Ok(Some((parsed_kind, bound_app)))
     }
 
@@ -1326,6 +1574,11 @@ impl DatabaseStore {
         }
         let mut material = BTreeMap::new();
         for (alias, reference) in &current.credential_bindings {
+            // This reference participates in version and revocation checks, but
+            // only the login's challenge responder may request a generated code.
+            if current.type_id == "ssh-tunnel" && alias == "totp" {
+                continue;
+            }
             let data = self
                 .resolve_credential_by_id(current.workspace_id, reference)
                 .await?
@@ -1451,6 +1704,14 @@ async fn visible_application_tx(
             "application is awaiting a connection check",
         ));
     }
+    if veilway_domain::application::is_connection_type(&application.type_id) {
+        let versions = if application.access_policy()?.is_some() {
+            Some(credential_versions_tx(tx, workspace, &application.credential_bindings).await?)
+        } else {
+            None
+        };
+        crate::operation_audit::published_policy_tx(tx, &application, versions.as_ref()).await?;
+    }
     Ok(application)
 }
 
@@ -1466,6 +1727,16 @@ async fn connection_sources_tx(
         sources.push(ConnectionSource::Personal {
             workspace_id: application.workspace_id,
         });
+    }
+    // This function is shared by MCP discovery and explicit tunnel admission,
+    // including renewals. Menu sessions are exclusively human controlled.
+    if let Some(profile) = interactive_profile(&application.type_id, &application.config)? {
+        if profile.is_menu()
+            || (profile.is_inventory() && !jump_assets::has_grant(tx, application.id).await?)
+        {
+            sources.clear();
+        }
+        return Ok(sources);
     }
     let shared = sqlx::query(
         "SELECT s.id, w.id, w.slug, w.display_name
@@ -1609,6 +1880,11 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
             {
                 continue;
             }
+            if veilway_domain::application::is_connection_type(&application.type_id)
+                && !access_policy_current_tx(&mut tx, &application).await
+            {
+                continue;
+            }
             let mut summary = ApplicationSummary::from_application(&application);
             summary.connection_sources =
                 connection_sources_tx(&mut tx, principal, user, &application).await?;
@@ -1620,6 +1896,23 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
         }
         Ok(applications)
     }
+}
+
+async fn access_policy_current_tx(tx: &mut Transaction<'_, Any>, app: &Application) -> bool {
+    let versions = if app.config.get("access_policy").is_some() {
+        let Ok((bindings, _)) = bindings_tx(tx, app.id).await else {
+            return false;
+        };
+        let Ok(versions) = credential_versions_tx(tx, app.workspace_id, &bindings).await else {
+            return false;
+        };
+        Some(versions)
+    } else {
+        None
+    };
+    crate::operation_audit::published_policy_tx(tx, app, versions.as_ref())
+        .await
+        .is_ok()
 }
 
 async fn credential_versions_tx(

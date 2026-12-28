@@ -43,6 +43,9 @@ async function seedActiveInstallation(homeDir, origin, workspace, installationId
 
 async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "veilway-stdio-"));
+  const directoryResult = {
+    applications: [{ id: "fixture", access_summary: { kind: "mysql_query_only", policy_revision: 2 } }],
+  };
   const cert = await readFile(join(fixture, "localhost.crt"));
   const key = await readFile(join(fixture, "localhost.key"));
   const installationId = "01900000-0000-7000-8000-000000000010";
@@ -142,7 +145,7 @@ async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
         } else {
           assert.equal(message.params.name, "applications.list");
           result = {
-            content: [{ type: "text", text: "value-from-upstream" }],
+            content: [{ type: "text", text: JSON.stringify(directoryResult) }],
             isError: false,
           };
         }
@@ -221,6 +224,11 @@ async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
     [1, 2, 3],
   );
   assert.equal(replies[0].result.serverInfo.version, "0.1.1");
+  assert.match(replies[0].result.instructions, /mysql_query_only/);
+  assert.match(
+    replies[1].result.tools.find(tool => tool.name === "veilway_tunnel_open").description,
+    /parameters\.access_summary/,
+  );
   assert.ok(
     replies[1].result.tools.some((tool) => tool.name === "applications_list"),
   );
@@ -230,7 +238,7 @@ async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
     1,
   );
   if (denyCall) assert.equal(replies[2].error.code, -32001);
-  else assert.equal(replies[2].result.content[0].text, "value-from-upstream");
+  else assert.deepEqual(JSON.parse(replies[2].result.content[0].text), directoryResult);
   assert.equal(exchangeCount, expireFirst ? 2 : 1);
   assert.equal(
     received.filter((method) => method === "tools/call").length,

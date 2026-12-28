@@ -1,3 +1,8 @@
+mod restricted;
+mod upload;
+pub(super) use restricted::handle;
+use upload::RecordedUpload;
+
 use std::{
     io,
     sync::{
@@ -59,7 +64,20 @@ pub(super) struct RequestAudit {
 /// Strip query parameter values so audit logs record route + query keys only
 /// without ever leaking query tokens or secrets.
 pub(super) fn redact_request_path(uri: &Uri) -> String {
+    request_path(uri, false)
+}
+
+fn request_path(uri: &Uri, restricted: bool) -> String {
     let path = uri.path();
+    // Rejected requests may include an encoded query, userinfo or arbitrary
+    // credentials where a literal route was expected.
+    if restricted
+        && !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+    {
+        return "[REDACTED]".into();
+    }
     let Some(query) = uri.query() else {
         return path.to_owned();
     };
@@ -69,8 +87,20 @@ pub(super) fn redact_request_path(uri: &Uri) -> String {
     let mut keys = Vec::new();
     for part in query.split('&') {
         let key = part.split('=').next().unwrap_or_default();
-        if !key.is_empty() && keys.len() < 32 {
+        if restricted
+            && (!part.contains('=')
+                || key.len() > 64
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        {
+            continue;
+        }
+        if !key.is_empty() {
             keys.push(key);
+            if keys.len() == 32 {
+                break;
+            }
         }
     }
     if keys.is_empty() {
@@ -78,6 +108,13 @@ pub(super) fn redact_request_path(uri: &Uri) -> String {
     } else {
         format!("{path}?{}", keys.join("&"))
     }
+}
+
+fn authentication_kind(config: &serde_json::Value) -> &str {
+    config["authentication"]
+        .as_str()
+        .filter(|mode| matches!(*mode, "header" | "bearer" | "query" | "basic"))
+        .unwrap_or("none")
 }
 
 impl RequestAudit {
@@ -88,16 +125,12 @@ impl RequestAudit {
         uri: &Uri,
     ) -> Self {
         Self {
-            emitter: Some(emitter),
+            emitter: Some(emitter.with_content()),
             method: method.as_str().to_owned(),
             path: redact_request_path(uri),
             metadata: RequestAuditMetadata {
                 route_id: "configured_path".into(),
-                authentication: app.config["authentication"]
-                    .as_str()
-                    .filter(|mode| matches!(*mode, "header" | "bearer" | "query" | "basic"))
-                    .unwrap_or("none")
-                    .into(),
+                authentication: authentication_kind(&app.config).into(),
                 status: None,
                 outcome: "request_interrupted".into(),
             },
@@ -170,8 +203,29 @@ pub(super) async fn connect(
         }
         return Ok(Box::new(stream));
     }
+    secure_stream(stream, &target.endpoint, target.ca_pem.as_deref(), identity).await
+}
+
+/// The JumpServer catalog uses the same routed dialer and TLS trust policy
+/// as HTTPS tunnels, without exposing a plaintext or client-identity option.
+pub(crate) async fn connect_https(
+    dialer: &ConnectionDialer,
+    endpoint: &NetworkEndpoint,
+    route: &veilway_domain::ConnectionRoute,
+    ca_pem: Option<&str>,
+) -> Result<Box<dyn ConnectionStream>, DomainError> {
+    let stream = dialer.connect(endpoint, route).await?;
+    secure_stream(stream, endpoint, ca_pem, None).await
+}
+
+async fn secure_stream(
+    stream: impl ConnectionStream + 'static,
+    endpoint: &NetworkEndpoint,
+    ca_pem: Option<&str>,
+    identity: Option<CredentialData>,
+) -> Result<Box<dyn ConnectionStream>, DomainError> {
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(pem) = &target.ca_pem {
+    if let Some(pem) = ca_pem {
         let mut count = 0;
         for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
             roots
@@ -209,8 +263,8 @@ pub(super) async fn connect(
     } else {
         config.with_no_client_auth()
     };
-    let name = ServerName::try_from(target.endpoint.host.clone())
-        .map_err(|_| invalid("Invalid HTTPS host"))?;
+    let name =
+        ServerName::try_from(endpoint.host.clone()).map_err(|_| invalid("Invalid HTTPS host"))?;
     let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(name, stream)
         .await
@@ -577,6 +631,21 @@ impl ResponseStream {
         drop(self);
         io::Error::other("HTTP response stopped before completion")
     }
+
+    // Capture only bytes cleared by the rolling credential-echo filter, including
+    // the final tail. This applies to non-2xx responses as well.
+    async fn release(mut self, bytes: Bytes) -> Result<Option<(Bytes, Self)>, io::Error> {
+        if let Some(emitter) = &self.audit.emitter
+            && emitter
+                .record_content("http_response", &bytes)
+                .await
+                .is_err()
+        {
+            return Err(self.fail("audit_write_failed"));
+        }
+        self.audit.downloaded += bytes.len() as u64;
+        Ok(Some((bytes, self)))
+    }
 }
 
 fn contains_secret(data: &[u8], secrets: &[Zeroizing<Vec<u8>>]) -> bool {
@@ -656,6 +725,17 @@ pub(super) async fn forward(
     }));
     let metadata = audit.as_mut().ok_or_else(DomainError::internal)?;
     let uploaded = metadata.uploaded.clone();
+    let emitter = metadata.emitter.clone().ok_or_else(DomainError::internal)?;
+    let body = RecordedUpload::new(
+        body,
+        emitter.is_enabled(),
+        Box::new(move |bytes| {
+            let emitter = emitter.clone();
+            Box::pin(async move { emitter.record_content("http_request", &bytes).await })
+        }),
+    )
+    .await
+    .map_err(|_| DomainError::internal())?;
     let body = Limited::new(body, max_request).map_frame(move |frame| {
         if let Some(bytes) = frame.data_ref() {
             uploaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -694,6 +774,12 @@ pub(super) async fn forward(
         }
     };
     if body.is_end_stream() {
+        if let Some(emitter) = &metadata.emitter {
+            emitter
+                .record_content("http_response", &[])
+                .await
+                .map_err(|_| DomainError::internal())?;
+        }
         metadata.metadata.outcome = "completed".into();
         return Ok(Response::from_parts(parts, Body::empty()));
     }
@@ -736,18 +822,22 @@ pub(super) async fn forward(
                 if count > 0 {
                     let remainder = state.pending.split_off(count);
                     let result = Bytes::from(std::mem::replace(&mut *state.pending, remainder));
-                    state.audit.downloaded += result.len() as u64;
-                    return Ok(Some((result, state)));
+                    return state.release(result).await;
                 }
             } else {
                 state.finished = true;
                 state.audit.metadata.outcome = "completed".into();
                 if state.pending.is_empty() {
+                    if state.audit.downloaded == 0
+                        && let Some(emitter) = &state.audit.emitter
+                        && emitter.record_content("http_response", &[]).await.is_err()
+                    {
+                        return Err(state.fail("audit_write_failed"));
+                    }
                     return Ok(None);
                 }
                 let result = Bytes::from(std::mem::take(&mut *state.pending));
-                state.audit.downloaded += result.len() as u64;
-                return Ok(Some((result, state)));
+                return state.release(result).await;
             }
         }
     });
@@ -1043,18 +1133,33 @@ mod tests {
         credential: Option<CredentialData>,
         raw_upstream_response: &'static [u8],
     ) -> Result<Response<Body>, DomainError> {
+        forward_with_upload(
+            app,
+            credential,
+            raw_upstream_response,
+            b"",
+            ActivityEmitter::disabled("http"),
+        )
+        .await
+    }
+
+    async fn forward_with_upload(
+        app: &Application,
+        credential: Option<CredentialData>,
+        raw_upstream_response: &'static [u8],
+        upload: &'static [u8],
+        emitter: ActivityEmitter,
+    ) -> Result<Response<Body>, DomainError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let target = test_target();
         let uri: Uri = "/v1/items".parse().unwrap();
-        let plan = RequestPlan::build(
-            app,
-            &target,
-            &Method::GET,
-            &uri,
-            &HeaderMap::new(),
-            credential,
-        )?;
+        let method = if upload.is_empty() {
+            Method::GET
+        } else {
+            Method::POST
+        };
+        let plan = RequestPlan::build(app, &target, &method, &uri, &HeaderMap::new(), credential)?;
 
         let (client_io, server_io) = tokio::io::duplex(4096);
         let (mut tx, client_conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
@@ -1078,12 +1183,14 @@ mod tests {
                 .await;
         });
 
+        let request_method = method.clone();
         let _response_future = tokio::spawn(async move {
             let _ = tx
                 .send_request(
                     Request::builder()
+                        .method(request_method)
                         .uri("/v1/items")
-                        .body(Body::empty())
+                        .body(Body::from(upload))
                         .unwrap(),
                 )
                 .await;
@@ -1093,7 +1200,33 @@ mod tests {
         let (proxy_upstream, mut fake_upstream) = tokio::io::duplex(4096);
         let upstream_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
-            let _ = fake_upstream.read(&mut buf).await;
+            let mut n = 0;
+            loop {
+                let read = fake_upstream.read(&mut buf[n..]).await.unwrap();
+                assert_ne!(read, 0);
+                n += read;
+                if let Some(end) = memchr::memmem::find(&buf[..n], b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&buf[..end])
+                        .unwrap()
+                        .to_ascii_lowercase();
+                    let bytes = &buf[end + 4..n];
+                    if headers.contains("transfer-encoding: chunked") {
+                        if !bytes.ends_with(b"0\r\n\r\n") {
+                            continue;
+                        }
+                        let prefix = format!("{:X}\r\n", upload.len());
+                        assert_eq!(
+                            bytes,
+                            [prefix.as_bytes(), upload, b"\r\n0\r\n\r\n"].concat()
+                        );
+                    } else if bytes.len() < upload.len() {
+                        continue;
+                    } else {
+                        assert_eq!(bytes, upload);
+                    }
+                    break;
+                }
+            }
             fake_upstream
                 .write_all(raw_upstream_response)
                 .await
@@ -1101,12 +1234,7 @@ mod tests {
             fake_upstream.shutdown().await.unwrap();
         });
 
-        let mut audit = Some(RequestAudit::start(
-            ActivityEmitter::disabled("http"),
-            app,
-            &Method::GET,
-            &uri,
-        ));
+        let mut audit = Some(RequestAudit::start(emitter, app, &method, &uri));
         let result = forward(
             incoming_req,
             plan,
@@ -1118,10 +1246,130 @@ mod tests {
         )
         .await;
 
-        let _ = upstream_task.await;
+        upstream_task.await.unwrap();
         client_driver.abort();
         server_driver.abort();
         result
+    }
+
+    #[tokio::test]
+    async fn content_round_trips_entities_including_errors_without_auth_or_cross_request_leaks() {
+        use veilway_domain::{AgentId, BackpressureMode, UserId};
+        use veilway_persistence::{
+            DatabaseStore, Keyring, MasterKey, connect_and_migrate,
+            connection_audit::StartConnectionSession, execution_logs::ExecutionLogPolicy,
+            session_recording::SessionActivityRecorder,
+        };
+
+        let app = test_http_app(serde_json::json!({"scheme":"https","authentication":"bearer"}));
+        let ws = app.workspace_id;
+        let sid = uuid::Uuid::new_v4();
+        let owner = UserId::new();
+        let dir = tempfile::tempdir().unwrap();
+        let store = DatabaseStore::with_keyring(
+            connect_and_migrate("sqlite::memory:").await.unwrap(),
+            Keyring::from_single(MasterKey::generate_ephemeral()),
+        )
+        .with_recording_dir(dir.path().to_owned());
+        store
+            .start_connection_session(&StartConnectionSession {
+                id: sid,
+                workspace_id: ws,
+                user_id: Some(owner),
+                resource_owner_user_id: owner,
+                device_id: AgentId::new(),
+                application_id: app.id,
+                protocol: "http".into(),
+                source_kind: "personal",
+                config_version: 1,
+                context: serde_json::from_str("{}").unwrap(),
+                started_at: time::OffsetDateTime::now_utc(),
+            })
+            .await
+            .unwrap();
+        let policy = ExecutionLogPolicy {
+            record_protocol_content: true,
+            backpressure_mode: BackpressureMode::Strict,
+            ..Default::default()
+        };
+        let recorder = SessionActivityRecorder::start(store.clone(), ws, sid, "http", &policy);
+        let token = || {
+            Some(CredentialData::Token {
+                secret: "secret-token".into(),
+            })
+        };
+        let upload = b"\0binary-post\xff";
+        let error = b"HTTP/1.1 422 Invalid\r\nTransfer-Encoding: chunked\r\nSet-Cookie: private\r\n\r\n7\r\nfailure\r\n8\r\n\0binary\xff\r\n0\r\n\r\n";
+        let reply = forward_with_upload(&app, token(), error, upload, recorder.emitter())
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            reply.into_body().collect().await.unwrap().to_bytes(),
+            b"failure\0binary\xff".as_slice()
+        );
+
+        let empty = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let reply = forward_with_upload(&app, token(), empty, b"", recorder.emitter())
+            .await
+            .unwrap();
+        assert!(
+            reply
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+
+        let echo = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecret\r\n6\r\n-token\r\n0\r\n\r\n";
+        let reply = forward_with_upload(&app, token(), echo, b"", recorder.emitter())
+            .await
+            .unwrap();
+        assert!(reply.into_body().collect().await.is_err());
+
+        let stats = recorder.finish().await;
+        assert!(!stats.write_failed);
+        let events = store
+            .read_session_activities(ws, sid, None, 0, 10)
+            .await
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 3);
+        let mut ids = std::collections::HashSet::new();
+        for (index, event) in events.iter().enumerate() {
+            let content = event.content.as_ref().unwrap();
+            assert!(ids.insert(content.id));
+            let page = store
+                .read_session_content(ws, sid, None, content.id, 0)
+                .await
+                .unwrap();
+            let mut request = Vec::new();
+            let mut response = Vec::new();
+            for chunk in page.chunks {
+                let data = STANDARD.decode(chunk.data).unwrap();
+                match chunk.stream.as_str() {
+                    "http_request" => request.push(data),
+                    "http_response" => response.push(data),
+                    _ => panic!("headers are not body streams"),
+                }
+            }
+            assert!(!request.is_empty());
+            assert_eq!(
+                request.concat(),
+                if index == 0 { upload.as_slice() } else { b"" }
+            );
+            assert_eq!(response.is_empty(), index == 2);
+            assert_eq!(
+                response.concat(),
+                if index == 0 {
+                    b"failure\0binary\xff".as_slice()
+                } else {
+                    b""
+                }
+            );
+        }
     }
 
     #[tokio::test]

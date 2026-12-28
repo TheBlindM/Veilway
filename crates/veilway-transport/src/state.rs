@@ -71,6 +71,18 @@ impl AppState {
         let registry = self.secret_backends()?;
         let mut resolved = std::collections::BTreeMap::new();
         for (alias, data) in raw {
+            // Even a malformed persisted tunnel binding must not expand a
+            // JumpServer signing secret through the general connector path.
+            if matches!(data, veilway_domain::CredentialData::AccessKey { .. }) {
+                return Err(veilway_domain::DomainError::capability_denied(
+                    "Access keys are reserved for JumpServer asset synchronization",
+                ));
+            }
+            if matches!(data, veilway_domain::CredentialData::Totp { .. }) {
+                return Err(veilway_domain::DomainError::capability_denied(
+                    "TOTP credentials cannot be exported",
+                ));
+            }
             resolved.insert(alias, registry.resolve_credential_fields(data).await?);
         }
         Ok(resolved)

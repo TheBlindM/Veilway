@@ -15,11 +15,26 @@
 
 Want Claude Code, Cursor, or Codex to query your databases and debug Linux servers—without putting passwords in `.env` or exposing `~/.ssh` private keys?
 
-**Veilway** locks your passwords and SSH keys inside a single Docker container and opens a local port on `127.0.0.1` for your agent. **Standard `psql`, `mysql`, `redis-cli`, `curl`, and `ssh` work as usual, while the AI never sees a secret.**
+**Veilway** lets coding agents use native clients such as `psql`, `mysql`, `redis-cli`, `curl` and `ssh` through a local tunnel. The gateway authenticates to upstream services. You can grant access without distributing the upstream password, API token or SSH private key to the agent.
 
 - **Import servers in one prompt** — Migrate existing `OpenSSH`, `T-Shell`, `Tabby`, `FinalShell`, or `WindTerm` hosts without leaking a single password or key to the AI.
 - **Safe by default** — SFTP file transfers are blocked by default; when `sudo` is needed, a local terminal pops up so you type the password yourself.
-- **See everything, revoke in 1s** — Watch every SQL query and SSH command live; share access with teammates without sending passwords in chat.
+- **Shared access and revocation** — Management changes trigger revalidation. Active connections also recheck every second. A check can take up to two seconds before timing out. Actual disconnect latency depends on load.
+
+### What can the agent actually do?
+
+| Access mode | What the gateway checks |
+| --- | --- |
+| Basic | Connection admission, credential binding and configured protocol limits. Existing applications keep their permissions on upgrade. A database account with write access can still write. |
+| Enforced | Checks each supported operation. SQL reads are limited to allowed tables and columns. Joins, subqueries and unsupported syntax are rejected. Native clients may need different options. |
+
+**Development build.** The enforced policies, JumpServer inventory and recording controls described here are newer than the `v0.1.1` tag. Build the workspace to try them. Use a least-privilege account and check other routes to the same resource.
+
+[Try the MySQL demo](docs/96-orders-and-benchmark.md) · [Protocol support](docs/94-operation-policy.md) · [Local measurements](docs/96-orders-and-benchmark.md#benchmark) · [Sustained load and revocation](docs/97-sqlite-soak.md)
+
+The demo reads order 1 and blocks a second query for `orders.private_note`. The console shows the policy version and decision. The fixture also checks MySQL’s general log.
+
+![Allowed order query and denied private column in the audit console](./docs/assets/orders-denied.png)
 
 <p align="center">
   <img src="./assets/readme/en/section-proof.svg" width="100%" alt="01 Live Console and Zero-Leak Onboarding: Live Stream and 1-Prompt SSH Import">
@@ -29,7 +44,7 @@ Want Claude Code, Cursor, or Codex to query your databases and debug Linux serve
   <img src="./docs/assets/overview-live-feed.png" width="100%" alt="Veilway Overview and Live Activity Feed showing real-time SQL and SSH activity across Claude Code and Codex.">
 </p>
 
-**Live Activity Stream** — See which agent ran which SQL query, API call, or SSH command in real time, and spot blocked actions instantly.
+**Live Activity Stream** — Review supported protocol events and channel denials when activity recording is enabled.
 
 <table>
   <tr>
@@ -41,7 +56,7 @@ Want Claude Code, Cursor, or Codex to query your databases and debug Linux serve
     <td width="50%" valign="top">
       <img src="./docs/assets/session-timeline-replay.png" width="100%" alt="Veilway SSH Terminal Replay player.">
       <br>
-      <strong>Timeline &amp; Terminal Replay</strong> — Replay SSH sessions in the browser (records screen output only—never your keystrokes).
+      <strong>Timeline &amp; Terminal Replay</strong> — Opt in to record server output. It may include echoed input.
     </td>
   </tr>
 </table>
@@ -103,18 +118,15 @@ See the **[Agent Client Guide](./tools/agent-dpop-client/README.md)** for `psql`
   <img src="./assets/readme/en/section-capabilities.svg" width="100%" alt="03 Why Veilway and Agent Guardrails: Built for AI Agents, Not Human PAMs">
 </p>
 
-| Approach | Zero secrets on disk & in LLM context | Real `psql` / `mysql` / `ssh` & SDKs | Local `sudo` popup & default-off SFTP | 1s team revocation in one SQLite container |
-| :--- | :---: | :---: | :---: | :---: |
-| **Raw `.env` & `~/.ssh` keys** *(even read-only DB users)* | No | Yes | No | No *(must rotate leaked keys)* |
-| **Custom MCP wrappers** *(`run_sql`, `exec_cmd`)* | Often stored in local `mcp.json` | No *(breaks CLIs & ORMs)* | No | No |
-| **Enterprise human PAMs** *(Teleport, Boundary)* | Yes | Heavy client wrappers | No agent `sudo` handoff | Multi-service cluster |
-| **Veilway** *(Rust + embedded SQLite)* | **Yes** | **Yes (`127.0.0.1` tunnels)** | **Yes (`veilway tty` + channel policy)** | **Yes** |
+The workstation stores a local P-256 device key protected by file permissions. Processes running as the same OS user share that trust boundary. Gateway-managed credentials are encrypted at rest. New scopes record activity summaries by default. Full bodies and SSH terminal output require separate opt-in.
+
+**[Application permissions and operation audit](docs/94-operation-policy.md)** let owners restrict SQL tables and columns, Redis commands and key prefixes, HTTP routes and fields, SSH commands, and JumpServer assets and accounts. Review decisions and outcomes in **Logs → Operation audit**. Existing applications retain their previous permissions until the owner switches modes.
 
 - **Five Native Protocols** — Native wire proxying for **PostgreSQL**, **MySQL**, **Redis**, **HTTP/1.1**, and **SSH**; MCP is used only to discover apps and open local tunnels.
 - **Zero-Leak SSH Onboarding** — Locally scan **OpenSSH**, **T-Shell**, **Tabby**, **FinalShell**, and **WindTerm** via opaque handles; encrypted credentials upload directly to a staged batch and activate only after browser confirmation ([ADR-0030](./docs/adr/0030-zero-leakage-ssh-onboarding.md)).
 - **Human `sudo` Popup (`veilway tty`) & Channel Guardrails** — SFTP and port/agent forwarding default to **off**. When `sudo` is required, `veilway tty` opens a local terminal window so you enter the password once out-of-band without exposing it to the model.
 - **Encrypted Vault & 5-Minute Ephemeral SSH CA** — Seal secrets with AES-256-GCM, or connect **HashiCorp Vault / OpenBao** for live `secret://` resolution and zero-private-key 5-minute SSH user certificates (`ssh_ca`).
-- **Team Shared Spaces & 1-Second Revocation** — Share databases or servers with teammates without copying passwords; revoking a member or device cuts active connections within **1 second**.
+- **[SSH verification and JumpServer](./docs/92-ssh-interactive-auth.md)** let you answer SSH login prompts in your personal console. For JumpServer SSH and web password sign-in, enter an OTP manually or choose a personal TOTP credential to submit codes with your confirmation or automatically. [Manage multiple assets in one JumpServer application](./docs/93-jumpserver-inventory.md), schedule a JumpServer v4.10.16 inventory sync with a saved access key, browse folders, import CSV files and grant Agents non-PTY command access per asset and account. You can also choose an asset in a private browser terminal. The upstream server enforces MFA.
 
 <details>
 <summary><strong>Preview SSH channel guardrails &amp; Vault 5-minute SSH CA settings</strong></summary>

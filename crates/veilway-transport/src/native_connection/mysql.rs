@@ -1,5 +1,13 @@
 //! Separate MySQL connection-phase state machines. Command traffic is forwarded
-//! unchanged after both sides have completed authentication.
+//! unchanged only on the transparent path. Restricted sessions own their
+//! streams and never enter the observed relay.
+
+mod catalog;
+mod prepared;
+mod strict;
+mod wire;
+
+pub(super) use strict::{StrictMysql, catalog, strict_login};
 
 use std::{io, sync::Arc};
 
@@ -170,6 +178,7 @@ async fn local_login(
     client: &mut tokio::io::DuplexStream,
     sequence: &mut u8,
     verifier: &super::client_auth::ClientVerifier,
+    strict: bool,
 ) -> io::Result<LocalLogin> {
     let mut nonce = [0; 20];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
@@ -178,7 +187,15 @@ async fn local_login(
             *byte = 1;
         }
     }
-    let capabilities = SUPPORTED.bits().to_le_bytes();
+    let supported = if strict {
+        SUPPORTED
+            - Flags::CLIENT_MULTI_STATEMENTS
+            - Flags::CLIENT_MULTI_RESULTS
+            - Flags::CLIENT_PS_MULTI_RESULTS
+    } else {
+        SUPPORTED
+    };
+    let capabilities = supported.bits().to_le_bytes();
     let mut greeting = b"\x0a8.4.0-Veilway\0".to_vec();
     greeting.extend_from_slice(&0u32.to_le_bytes());
     greeting.extend_from_slice(&nonce[..8]);
@@ -209,8 +226,22 @@ async fn local_login(
     {
         return Err(invalid());
     }
+    // The MySQL 8.4 CLI declares MULTI_STATEMENTS and DEPRECATE_EOF
+    // even when the server did not offer them. Neither is negotiated here.
+    // Reject incompatible encodings, compression and metadata layout.
+    if strict
+        && (!matches!(login.collation(), 45 | 46 | 224 | 255)
+            || flags.intersects(
+                Flags::CLIENT_COMPRESS
+                    | Flags::CLIENT_ZSTD_COMPRESSION_ALGORITHM
+                    | Flags::CLIENT_SSL
+                    | Flags::CLIENT_OPTIONAL_RESULTSET_METADATA,
+            ))
+    {
+        return Err(invalid());
+    }
     Ok(LocalLogin {
-        flags: login.capabilities() & SUPPORTED,
+        flags: login.capabilities() & supported,
         collation: login.collation(),
         max_packet: u32::from_le_bytes(packet[4..8].try_into().map_err(|_| invalid())?),
         database: login.db_name().map(<[u8]>::to_vec),
@@ -397,7 +428,7 @@ impl super::tcp::Protocol for MySql {
         client: &mut tokio::io::DuplexStream,
         startup: super::tcp::Startup<'_>,
     ) -> Result<Option<super::tcp::Stream>, veilway_domain::DomainError> {
-        let login = local_login(client, &mut self.sequence, startup.verifier)
+        let login = local_login(client, &mut self.sequence, startup.verifier, false)
             .await
             .map_err(|_| super::client_auth::rejected())?;
         let upstream = startup.upstream;
@@ -497,4 +528,76 @@ fn declaration() -> veilway_domain::ApplicationType {
         .field_order
         .insert(4, "rsa_public_key_pem".into());
     definition
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn handshake(bits: u32, collation: u8, strict: bool) -> io::Result<LocalLogin> {
+        let verifier = super::super::client_auth::test_verifier(b"temporary");
+        let (mut gateway, mut client) = tokio::io::duplex(1024);
+        let mut incoming = 0;
+        let exchange = async {
+            let mut seq = 0;
+            let greeting = read_packet(&mut client, &mut seq).await.unwrap();
+            let parsed: HandshakePacket = ParseBuf(&greeting).parse(()).unwrap();
+            assert_eq!(
+                parsed
+                    .capabilities()
+                    .contains(Flags::CLIENT_MULTI_STATEMENTS),
+                !strict
+            );
+            let scramble = scramble_sha256(&parsed.nonce(), b"temporary").unwrap();
+            let mut response = vec![];
+            HandshakeResponse::new(
+                Some(scramble.as_slice()),
+                (8, 4, 0),
+                Some(b"veilway".as_slice()),
+                Some(b"shop".as_slice()),
+                Some(AuthPlugin::CachingSha2Password),
+                Flags::from_bits_retain(bits),
+                None,
+                1024 * 1024,
+            )
+            .serialize(&mut response);
+            response[8] = collation;
+            write_packet(&mut client, &mut seq, &response)
+                .await
+                .unwrap();
+        };
+        let (login, ()) = tokio::join!(
+            local_login(&mut gateway, &mut incoming, &verifier, strict),
+            exchange
+        );
+        login
+    }
+
+    #[tokio::test]
+    async fn restricted_cli_flags_do_not_enable_extra_capabilities() {
+        // Flags requested by the 8.4 CLI. The negotiated subset differs.
+        let cli = 0x19bf_a285;
+        let login = handshake(cli, 255, true).await.unwrap();
+        assert_eq!(login.database.as_deref(), Some(b"shop".as_slice()));
+        assert!(!login.flags.intersects(
+            Flags::CLIENT_MULTI_STATEMENTS
+                | Flags::CLIENT_MULTI_RESULTS
+                | Flags::CLIENT_DEPRECATE_EOF
+                | Flags::CLIENT_QUERY_ATTRIBUTES
+        ));
+        assert!(handshake(cli, 224, true).await.is_ok());
+        assert!(handshake(cli, 8, true).await.is_err());
+        assert!(
+            handshake(cli | Flags::CLIENT_COMPRESS.bits(), 255, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            handshake(cli, 8, false)
+                .await
+                .unwrap()
+                .flags
+                .contains(Flags::CLIENT_MULTI_STATEMENTS)
+        );
+    }
 }

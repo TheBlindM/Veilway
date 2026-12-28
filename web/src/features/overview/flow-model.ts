@@ -113,6 +113,7 @@ export function formatClientName(value?: string | null): string {
 }
 
 function connectionCommandFor(app: ApplicationSummary): string {
+  if (app.jumpserver_mode && app.jumpserver_mode !== 'direct') return ''
   const source = app.connection_sources?.[0]
   if (!source) return ''
   const args = source.kind === 'shared' ? ` --share ${source.share_id}` : ''

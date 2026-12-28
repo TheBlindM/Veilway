@@ -116,6 +116,8 @@ export function parseConnectionRoute(value: unknown): ConnectionRoute | null {
 export function isReusableSshApplication(app: ApplicationSummary): boolean {
   return (
     app.type_id === 'ssh-tunnel' &&
+    !app.interactive_auth &&
+    !app.jumpserver_mode &&
     !app.shared &&
     app.policy.enabled &&
     app.connection_state === 'connected'
@@ -174,6 +176,8 @@ export function copySshApplicationRoute(
 ): ConnectionRoute {
   if (
     app.type_id !== 'ssh-tunnel' ||
+    (app.config.interactive_auth ?? 'off') !== 'off' ||
+    (app.config.profile ?? 'standard') !== 'standard' ||
     !app.policy.enabled ||
     app.connection_state.state !== 'connected' ||
     app.connection_state.checked_config_version !== app.config_version

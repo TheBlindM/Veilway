@@ -810,6 +810,14 @@ impl SecretBackendRegistry {
             CredentialData::Token { secret } => Ok(CredentialData::Token {
                 secret: self.resolve_maybe_ref(secret).await?,
             }),
+            CredentialData::AccessKey { id, secret } => {
+                let secret = self.resolve_maybe_ref(secret).await?;
+                veilway_domain::validate_access_key(&id, &secret)?;
+                Ok(CredentialData::AccessKey { id, secret })
+            }
+            CredentialData::Totp { .. } => Err(DomainError::capability_denied(
+                "TOTP credentials cannot be exported",
+            )),
             CredentialData::Certificate {
                 client_cert,
                 private_key,

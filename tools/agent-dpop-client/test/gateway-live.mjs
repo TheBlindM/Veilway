@@ -179,7 +179,7 @@ try {
   const personal = `/workspaces/ws-${ownerAccount.id}`;
   const app = await admin(personal + '/applications', 'POST', {
     name: 'Directory fixture', type_id: 'http-tunnel',
-    config: { host: '127.0.0.1', port: upstreamPort, scheme: 'http', authentication: 'none' },
+    config: { host: '127.0.0.1', port: upstreamPort, scheme: 'http', authentication: 'none', access_policy: { kind: 'transparent' } },
     policy: { enabled: true, max_duration_seconds: 30 },
   });
   await admin(personal + `/applications/${app.id}/check`, 'POST', {});

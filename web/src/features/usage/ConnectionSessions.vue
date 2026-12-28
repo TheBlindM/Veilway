@@ -272,6 +272,14 @@ function protocolBadge(record: ConnectionAuditRecord): string {
                 record.context.application_name || shortId(record.context.application_id || '')
               }}</strong>
               <BaseTag tone="neutral">{{ protocolBadge(record) }}</BaseTag>
+              <span
+                v-if="record.context.connection.jumpserver_asset"
+                class="text-sm [overflow-wrap:anywhere]"
+              >
+                {{ record.context.connection.jumpserver_asset.account }}@{{
+                  record.context.connection.jumpserver_asset.name
+                }}
+              </span>
               <BaseTag v-if="record.activity_count" tone="neutral">
                 {{ t('{count} activities', { count: record.activity_count }) }}
               </BaseTag>

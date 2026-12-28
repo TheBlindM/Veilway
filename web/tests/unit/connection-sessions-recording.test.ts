@@ -509,7 +509,13 @@ it('omits the redundant Source filter, merges All scopes sessions routed to thei
         )
       }
       if (path === '/api/v1/workspaces/ws-u1/execution-log-policy') {
-        if (init?.method === 'PUT') savedPolicySlugs.push('ws-u1')
+        if (init?.method === 'PUT') {
+          expect(JSON.parse(String(init.body))).toMatchObject({
+            record_protocol_content: true,
+            recording_quota_mib: 128,
+          })
+          savedPolicySlugs.push('ws-u1')
+        }
         return new Response(
           JSON.stringify({
             enabled: true,
@@ -597,6 +603,18 @@ it('omits the redundant Source filter, merges All scopes sessions routed to thei
     btn.textContent?.includes('Save policy'),
   )!
   expect(saveBtn.disabled).toBe(false)
+  const content = policyDialog.querySelectorAll<HTMLButtonElement>('[role=switch]')[2]
+  expect(content.getAttribute('aria-checked')).toBe('false')
+  content.click()
+  const quota = policyDialog.querySelector<HTMLInputElement>('input[max="1048576"]')!
+  quota.value = '0'
+  quota.dispatchEvent(new Event('input', { bubbles: true }))
+  await flushPromises()
+  expect(saveBtn.disabled).toBe(true)
+  quota.value = '128'
+  quota.dispatchEvent(new Event('input', { bubbles: true }))
+  await flushPromises()
+  expect(saveBtn.disabled).toBe(false)
   saveBtn.click()
   await flushPromises()
   expect(savedPolicySlugs).toEqual(['ws-u1'])
@@ -624,4 +642,116 @@ it('omits the redundant Source filter, merges All scopes sessions routed to thei
 
   wrapper.unmount()
   workspace.clearWorkspaces()
+})
+
+it('pages through guarded activity with matching audit IDs, decisions and results', async () => {
+  const sessionId = '11111111-1111-4111-8111-111111111111'
+  const operationId = '33333333-3333-4333-8333-333333333333'
+  const result = 'C\x00\x00\x00\x0dSELECT 1\x00Z\x00\x00\x00\x05I'
+  const detail = {
+    protocol: 'postgres',
+    device_id: 'device-test',
+    started_at: '2026-12-26T07:00:00Z',
+    ended_at: '2026-12-26T07:00:02Z',
+    close_reason: 'closed',
+    duration_ms: 2000,
+    bytes_in: 4096,
+    bytes_out: 4096,
+    status: 'closed',
+    activity_count: 201,
+    has_recording: true,
+    recording_bytes: 16000,
+    context: { application_name: 'Recorded DB', connection: { id: sessionId } },
+  }
+  const base = { protocol: 'postgres', occurred_at_ms: 1797318002000, truncated: false }
+  const audit = {
+    operation_id: operationId,
+    operation: 'query',
+    rows: 1,
+    bytes: 136,
+    latency_ms: 9,
+    outcome: 'success',
+  }
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string) => {
+      if (path.endsWith('/connection-sessions/' + sessionId)) return Response.json(detail)
+      if (path.endsWith('/connection-sessions/' + sessionId + '/content/replay-1?cursor=48')) {
+        return Response.json({
+          chunks: [
+            { id: 'replay-1', index: 0, stream: 'postgres', elapsed_ms: 3, data: btoa(result) },
+          ],
+          next: null,
+        })
+      }
+      const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset') ?? 0)
+      const events =
+        offset === 200
+          ? [
+              {
+                ...base,
+                seq: 201,
+                kind: 'postgres_query',
+                sql: 'DELETE FROM orders',
+                status: 'denied',
+                audit: {
+                  ...audit,
+                  operation_id: 'last-action',
+                  outcome: 'not_sent',
+                  denial: 'WRITE_DENIED',
+                  rows: 0,
+                  bytes: 0,
+                },
+              },
+            ]
+          : [
+              {
+                ...base,
+                seq: 1,
+                kind: 'postgres_query',
+                sql: 'SELECT id FROM orders',
+                status: 'ok',
+                content: { id: 'replay-1', bytes: result.length, cursor: 48, chunks: 1 },
+                audit,
+              },
+              {
+                ...base,
+                seq: 2,
+                kind: 'protocol_operation',
+                operation: 'bind',
+                summary: 'Bind order lookup',
+              },
+            ]
+      return Response.json({ session_id: sessionId, total: 201, offset, limit: 200, events })
+    }),
+  )
+  const Modal = (await import('../../src/features/usage/ConnectionSessionDetailModal.vue')).default
+  const wrapper = mount(Modal, {
+    props: { open: true, scope: 'personal', sessionId },
+    attachTo: document.body,
+  })
+  await flushPromises()
+  const drawer = document.querySelector('dialog[open]')!
+  expect(drawer.textContent).toContain('SELECT id FROM orders')
+  expect(drawer.textContent).toContain('Succeeded')
+  expect(drawer.textContent).toContain(operationId)
+  expect(drawer.textContent).toContain('Bind order lookup')
+  const button = (name: string) =>
+    Array.from(drawer.querySelectorAll('button')).find((el) => el.textContent?.trim() === name)!
+  expect(drawer.textContent).not.toContain('ReadyForQuery')
+  button('View full content').click()
+  await flushPromises()
+  expect(drawer.textContent).toContain('ReadyForQuery I')
+  expect(drawer.textContent).toContain('Database response')
+  button('Next page').click()
+  await flushPromises()
+  expect(drawer.textContent).toContain('DELETE FROM orders')
+  expect(drawer.textContent).toContain('WRITE_DENIED')
+  expect(drawer.textContent).toContain('Not sent upstream')
+  expect(drawer.textContent).not.toContain(operationId)
+  expect(drawer.textContent).not.toContain('ReadyForQuery I')
+  button('Previous page').click()
+  await flushPromises()
+  expect(drawer.textContent).toContain(operationId)
+  wrapper.unmount()
 })

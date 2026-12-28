@@ -13,10 +13,13 @@ import {
   rotatedHostKeyConfig,
   type HostKeyReview,
 } from '../../lib/ssh-host-key-review'
+import SshCheckDialog from '../ssh/SshCheckDialog.vue'
+import { useSshCheck } from '../ssh/useSshCheck'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 
+const { pending, cancelCheck, checkConnection } = useSshCheck()
 const props = defineProps<{ workspaceSlug: string; review: HostKeyReview }>()
 const saving = defineModel<boolean>('saving', { required: true })
 const open = defineModel<boolean>('open', { required: true })
@@ -99,7 +102,7 @@ async function apply() {
     })
     if (version !== generation) return
     try {
-      const checked = await api.checkApplication(slug, id)
+      const checked = await checkConnection(slug, id, saved.config, saved.config_version)
       if (checked.config_version !== saved.config_version) {
         throw new ApiError(
           'CONFLICT',
@@ -213,4 +216,5 @@ async function apply() {
       </BaseButton>
     </div>
   </section>
+  <SshCheckDialog :pending="pending" @cancel="cancelCheck" />
 </template>

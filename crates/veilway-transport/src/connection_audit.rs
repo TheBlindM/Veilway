@@ -64,6 +64,7 @@ pub(crate) fn budget_rejected(
         budget_scope: Some(scope.into()),
         established: Some(false),
         http_request: None,
+        jumpserver_asset: None,
     };
     let occurred_at = time::OffsetDateTime::now_utc();
     tokio::spawn(async move {
@@ -117,6 +118,27 @@ fn record_rejection_loss(state: &AppState) {
     if failures.is_power_of_two() {
         tracing::warn!(failures, "Connection budget rejection records dropped");
     }
+}
+
+pub(crate) async fn operations(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    actor: Option<Extension<HumanActor>>,
+    Query(filter): Query<veilway_persistence::operation_audit::OperationFilter>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&headers));
+    let ws = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(fail)?;
+    let items = state
+        .store
+        .operations(ws.id, actor.map(|v| v.0.0), &filter)
+        .await
+        .map_err(fail)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(items)).into_response())
 }
 
 pub(crate) async fn list(
@@ -194,6 +216,40 @@ pub(crate) async fn activities(
             actor.map(|value| value.0.0),
             query.offset.unwrap_or(0),
             query.limit.unwrap_or(200),
+        )
+        .await
+        .map_err(fail)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContentQuery {
+    #[serde(default)]
+    cursor: u64,
+}
+
+pub(crate) async fn content(
+    State(state): State<AppState>,
+    Path((slug, session_id, content_id)): Path<(String, uuid::Uuid, uuid::Uuid)>,
+    Query(query): Query<ContentQuery>,
+    actor: Option<Extension<HumanActor>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let fail = |error| ApiError::new(error, request_id_from(&headers));
+    let workspace = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(fail)?;
+    let page = state
+        .store
+        .read_session_content(
+            workspace.id,
+            session_id,
+            actor.map(|value| value.0.0),
+            content_id,
+            query.cursor,
         )
         .await
         .map_err(fail)?;

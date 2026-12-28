@@ -128,6 +128,11 @@ fn default_true() -> bool {
 impl ApplicationCredentialSlot {
     fn validate(&self) -> Result<(), DomainError> {
         validate_alias(&self.alias, "credential slot")?;
+        if self.accepted_kinds.contains(&CredentialKind::AccessKey) {
+            return Err(DomainError::validation(
+                "Access keys are reserved for JumpServer asset synchronization",
+            ));
+        }
         if self.accepted_kinds.is_empty() || self.accepted_kinds.len() > 4 {
             return Err(DomainError::validation(
                 "credential slot must accept between 1 and 4 credential kinds",
@@ -314,6 +319,16 @@ impl ApplicationType {
         let mut aliases = BTreeSet::new();
         for slot in &self.credential_slots {
             slot.validate()?;
+            if slot.accepted_kinds.contains(&CredentialKind::Totp)
+                && (self.id != "ssh-tunnel"
+                    || slot.alias != "totp"
+                    || slot.accepted_kinds != [CredentialKind::Totp]
+                    || slot.required)
+            {
+                return Err(DomainError::validation(
+                    "TOTP requires a dedicated optional verification slot",
+                ));
+            }
             if !aliases.insert(slot.alias.as_str()) {
                 return Err(DomainError::validation(
                     "application credential slot aliases must be distinct",
@@ -640,6 +655,12 @@ pub fn is_connection_type(type_id: &str) -> bool {
 }
 
 impl Application {
+    pub fn ssh_profile(&self) -> Result<Option<crate::SshProfile>, DomainError> {
+        (self.type_id == "ssh-tunnel")
+            .then(|| crate::SshProfile::parse(&self.config))
+            .transpose()
+    }
+
     pub fn validate_shape(&self) -> Result<(), DomainError> {
         validate_text(&self.name, APPLICATION_NAME_MAX, "application name")?;
         validate_application_type_id(&self.type_id)?;
@@ -705,6 +726,44 @@ impl Application {
             ));
         }
         validate_instance(&application_type.config_schema, &self.config, "$")?;
+        if let Some(policy) = self.access_policy()?
+            && policy.empty()
+            && (self.policy.enabled || require_credentials)
+        {
+            return Err(DomainError::validation(
+                "Select at least one table before enabling or checking the application",
+            ));
+        }
+        let profile = self.ssh_profile()?;
+        if let Some(ssh) = &profile {
+            let generated = ssh.totp_mode != crate::TotpMode::Manual;
+            if generated != self.credential_bindings.contains_key("totp")
+                || (generated && credential_kinds.get("totp") != Some(&CredentialKind::Totp))
+            {
+                return Err(DomainError::validation(
+                    "Choose a TOTP credential only for generated codes",
+                ));
+            }
+        }
+        if let Some(profile) = profile
+            && profile.is_interactive()
+            && let Some(kind) = credential_kinds.get("primary")
+        {
+            use crate::SshAuthentication;
+            if !matches!(
+                (profile.authentication, kind),
+                (SshAuthentication::Password, CredentialKind::Password)
+                    | (SshAuthentication::PrivateKey, CredentialKind::Keypair)
+                    | (
+                        SshAuthentication::Certificate,
+                        CredentialKind::SshCa | CredentialKind::Certificate
+                    )
+            ) {
+                return Err(DomainError::validation(
+                    "SSH login credential does not match authentication method",
+                ));
+            }
+        }
 
         for alias in self.credential_bindings.keys() {
             if application_type.credential_slot(alias).is_none() {
@@ -790,6 +849,15 @@ pub struct ApplicationSummary {
     #[serde(default)]
     pub shared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_policy_kind: Option<String>,
+    #[serde(skip)]
+    pub access_summary: Option<Value>,
+    /// Console hints only. No asset, account or challenge data is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive_auth: Option<crate::SshInteractionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jumpserver_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_state: Option<String>,
@@ -808,6 +876,7 @@ pub struct ApplicationSummary {
 
 impl ApplicationSummary {
     pub fn from_application(application: &Application) -> Self {
+        let ssh = application.ssh_profile().ok().flatten();
         Self {
             id: application.id,
             name: application.name.clone(),
@@ -815,7 +884,23 @@ impl ApplicationSummary {
             operations: application.operations.clone(),
             policy: application.policy.clone(),
             shared: false,
-
+            access_policy_kind: is_connection_type(&application.type_id).then(|| match application
+                .access_policy()
+            {
+                Ok(Some(p)) => p.kind().to_string(),
+                Ok(None) => "transparent".into(),
+                Err(_) => "invalid".into(),
+            }),
+            access_summary: application
+                .access_policy()
+                .ok()
+                .flatten()
+                .map(|p| p.summary(application.config_version)),
+            interactive_auth: ssh
+                .as_ref()
+                .filter(|p| p.is_interactive())
+                .map(|p| p.policy),
+            jumpserver_mode: ssh.and_then(|p| p.jumpserver_mode()).map(str::to_owned),
             config_version: Some(application.config_version),
             connection_state: Some(application.connection_state.kind().into()),
             owner_user_id: application.owner_user_id,
@@ -1595,6 +1680,15 @@ mod tests {
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
         }
+    }
+
+    #[test]
+    fn application_slots_cannot_offer_jumpserver_access_keys() {
+        let mut definition = mongodb_type();
+        definition.credential_slots[0]
+            .accepted_kinds
+            .push(CredentialKind::AccessKey);
+        assert!(definition.validate().is_err());
     }
 
     #[test]

@@ -34,6 +34,19 @@ impl std::str::FromStr for SshAuthentication {
     }
 }
 
+/// Controls keyboard-interactive challenges after the initial SSH method.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SshInteractionPolicy {
+    /// Reject any request for further interaction.
+    #[default]
+    Off,
+    /// Continue interactively only when the server requests it.
+    IfRequested,
+    /// Require a nonempty human answer. This alone does not guarantee MFA.
+    RequireInput,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkEndpoint {
@@ -271,6 +284,30 @@ pub fn validate_host_key_pin(pin: &str) -> Result<(), DomainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_interaction_policy_defaults_to_off_and_round_trips() {
+        use SshInteractionPolicy::*;
+
+        assert_eq!(SshInteractionPolicy::default(), Off);
+        for (policy, name) in [
+            (Off, "off"),
+            (IfRequested, "if_requested"),
+            (RequireInput, "require_input"),
+        ] {
+            let value = serde_json::to_value(policy).unwrap();
+            assert_eq!(value, name);
+            assert_eq!(
+                serde_json::from_value::<SshInteractionPolicy>(value).unwrap(),
+                policy
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_interaction_policy_rejects_unknown_values() {
+        assert!(serde_json::from_str::<SshInteractionPolicy>(r#""unknown""#).is_err());
+    }
 
     fn proxy(url: &str) -> ConnectionProxy {
         ConnectionProxy {

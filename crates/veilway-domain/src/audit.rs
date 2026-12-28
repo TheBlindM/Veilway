@@ -66,6 +66,17 @@ pub struct ConnectionAuditContext {
     pub established: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_request: Option<HttpRequestAudit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jumpserver_asset: Option<JumpAssetAudit>,
+}
+
+/// The exact target of a multi-asset login, independent of future catalog edits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JumpAssetAudit {
+    pub id: uuid::Uuid,
+    pub asset_id: uuid::Uuid,
+    pub name: String,
+    pub account: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

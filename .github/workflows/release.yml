@@ -17,6 +17,11 @@ permissions:
   packages: write
 
 jobs:
+  native-contracts:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/protocols.yml
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -28,7 +33,7 @@ jobs:
       - run: scripts/container-smoke.sh veilway:release-check
 
   build:
-    needs: verify
+    needs: [verify, native-contracts]
     strategy:
       fail-fast: false
       matrix:

@@ -43,6 +43,15 @@ const navigation = computed(
           { to: '/applications', label: 'Applications', icon: 'grid' },
           { to: '/workspaces', label: 'Shared spaces', icon: 'layers' },
           { to: '/credentials', label: 'Credentials', icon: 'key' },
+          ...(authState.mode === 'local'
+            ? [
+                {
+                  to: '/permission-templates',
+                  label: 'Permission templates',
+                  icon: 'shield',
+                } as const,
+              ]
+            : []),
         ],
       },
       {
@@ -50,6 +59,9 @@ const navigation = computed(
         links: [
           { to: '/agents', label: 'MCP', icon: 'terminal' },
           { to: '/devices', label: 'Devices', icon: 'shield' },
+          ...(authState.mode === 'local'
+            ? [{ to: '/ssh-verification', label: 'SSH verification', icon: 'lock' } as const]
+            : []),
         ],
       },
       {

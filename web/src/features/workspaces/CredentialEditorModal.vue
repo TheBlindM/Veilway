@@ -16,6 +16,8 @@ import BaseModal from '../../components/base/BaseModal.vue'
 import BaseSegmented from '../../components/base/BaseSegmented.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import CredentialFileInput from './CredentialFileInput.vue'
+import TotpMaterialFields from './TotpMaterialFields.vue'
+import { validAccessKeyId } from '../../lib/access-key'
 
 const open = defineModel<boolean>({ default: false })
 const props = withDefaults(
@@ -29,7 +31,15 @@ const props = withDefaults(
   }>(),
   {
     editing: null,
-    acceptedKinds: () => ['password', 'keypair', 'token', 'certificate', 'ssh_ca'],
+    acceptedKinds: () => [
+      'password',
+      'keypair',
+      'token',
+      'access_key',
+      'totp',
+      'certificate',
+      'ssh_ca',
+    ],
     initialName: '',
     initialUsername: '',
     submitLabel: 'Create',
@@ -56,6 +66,15 @@ const formPublicKey = ref('')
 
 // Token fields
 const formSecret = ref('')
+const formAccessId = ref('')
+const formAccessSecret = ref('')
+const totpFields = ref<InstanceType<typeof TotpMaterialFields>>()
+const personal = computed(
+  () =>
+    authState.mode === 'local' &&
+    !!authState.user?.id &&
+    props.slug === personalWorkspace.value?.slug,
+)
 
 // Certificate fields
 const formClientCert = ref('')
@@ -74,9 +93,15 @@ const kindOptions = computed(() =>
     { value: 'password', label: t('Password') },
     { value: 'keypair', label: t('Keypair') },
     { value: 'token', label: t('Token') },
+    { value: 'access_key', label: t('Access key') },
+    { value: 'totp', label: t('Dynamic code (TOTP)') },
     { value: 'certificate', label: t('Certificate') },
     { value: 'ssh_ca', label: t('SSH CA (Vault)') },
-  ].filter((option) => props.acceptedKinds.includes(option.value as CredentialKind)),
+  ].filter(
+    (option) =>
+      props.acceptedKinds.includes(option.value as CredentialKind) &&
+      (option.value !== 'totp' || personal.value),
+  ),
 )
 
 function resetCreateForm() {
@@ -89,6 +114,8 @@ function resetCreateForm() {
   formPassphrase.value = ''
   formPublicKey.value = ''
   formSecret.value = ''
+  formAccessId.value = ''
+  formAccessSecret.value = ''
   formClientCert.value = ''
   formCertPrivateKey.value = ''
   formCaCert.value = ''
@@ -111,6 +138,10 @@ async function loadBackendSummaries() {
 watch(
   () => [open.value, formKind.value] as const,
   ([isOpen, kind]) => {
+    if (kind !== 'access_key') {
+      formAccessId.value = ''
+      formAccessSecret.value = ''
+    }
     if (isOpen && kind === 'ssh_ca') {
       void loadBackendSummaries()
     }
@@ -153,6 +184,11 @@ async function handleCreate() {
   }
 
   if (!editing && !props.acceptedKinds.includes(formKind.value as CredentialKind)) return
+  if (
+    formKind.value === 'totp' &&
+    (!personal.value || (editing && editing.material_owner_id !== authState.user?.id))
+  )
+    return
 
   let data: Record<string, unknown> = {}
   if (writeMaterial && formKind.value === 'password') {
@@ -185,6 +221,21 @@ async function handleCreate() {
       type: 'token',
       secret: formSecret.value,
     }
+  } else if (writeMaterial && formKind.value === 'access_key') {
+    const id = formAccessId.value.trim()
+    const secret = formAccessSecret.value.trim()
+    if (!validAccessKeyId(id) || !secret) {
+      createError.value = t('Enter the access key ID as a UUID and provide its Secret.')
+      return
+    }
+    data = { type: 'access_key', id, secret }
+  } else if (writeMaterial && formKind.value === 'totp') {
+    const totp = totpFields.value?.material()
+    if (!totp) {
+      createError.value = t('Check the Base32 setup key and use a period from 15 to 120 seconds.')
+      return
+    }
+    data = totp
   } else if (writeMaterial && formKind.value === 'certificate') {
     if (!formClientCert.value.trim() || !formCertPrivateKey.value.trim()) {
       createError.value = t('Client certificate and private key are required.')
@@ -231,8 +282,15 @@ async function handleCreate() {
     if (version !== createVersion) return
     if (e instanceof ApiError && (e.status === 409 || e.code === 'CONFLICT')) {
       createError.value = t('A credential with this name already exists in this workspace.')
+    } else if (formKind.value === 'totp') {
+      createError.value = t('Could not save the TOTP credential. Check the setup key and settings.')
     } else {
-      createError.value = e instanceof ApiError ? e.message : t('Failed to create credential.')
+      createError.value =
+        formKind.value === 'access_key'
+          ? t('Could not save the access key. Check the ID and Secret and try again.')
+          : e instanceof ApiError
+            ? e.message
+            : t('Failed to create credential.')
     }
   } finally {
     if (version === createVersion) creating.value = false
@@ -364,6 +422,41 @@ async function handleCreate() {
               required
             />
           </template>
+
+          <template v-else-if="formKind === 'access_key'">
+            <p class="text-xs text-muted">
+              {{
+                t(
+                  'Use the ID and Secret from JumpServer under Personal settings → Access keys. The Secret is shown only when you create the key.',
+                )
+              }}
+            </p>
+            <BaseInput
+              v-model="formAccessId"
+              :label="t('Access key ID')"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+              required
+            />
+            <BaseInput
+              v-model="formAccessSecret"
+              :label="t('Access key Secret')"
+              type="password"
+              autocomplete="new-password"
+              autocapitalize="off"
+              spellcheck="false"
+              :hint="t('Supports Vault references: secret://backend/mount/path#field')"
+              required
+            />
+          </template>
+
+          <TotpMaterialFields
+            v-else-if="formKind === 'totp' && open && personal"
+            :key="fileScope"
+            ref="totpFields"
+          />
 
           <!-- Certificate Type Fields -->
           <template v-else-if="formKind === 'certificate'">

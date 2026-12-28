@@ -16,10 +16,11 @@ use tokio::sync::{Mutex, SemaphorePermit, mpsc, oneshot};
 use veilway_connect::{SshConnection, SshForwardedChannel, SshForwardedKind};
 use veilway_domain::Application;
 
-use super::{CHANNEL_REPLY_TIMEOUT, MAX_SESSION_CHANNELS};
+use super::{CHANNEL_REPLY_TIMEOUT, MAX_SESSION_CHANNELS, access, activity::Forward};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Policy {
+    pub exec_only: bool,
     pub local_tcp: bool,
     pub remote_tcp: bool,
     pub streamlocal: bool,
@@ -30,7 +31,14 @@ pub(super) struct Policy {
 
 impl Policy {
     pub fn for_application(app: &Application) -> Self {
+        if app.config["profile"] == "jumpserver" {
+            return Self {
+                exec_only: true,
+                ..Self::default()
+            };
+        }
         Self {
+            exec_only: false,
             local_tcp: app.config["allow_tcp_forwarding"] == true,
             remote_tcp: app.config["allow_remote_tcp_forwarding"] == true,
             streamlocal: app.config["allow_streamlocal_forwarding"] == true,
@@ -89,6 +97,10 @@ pub(super) struct SessionForwards {
 }
 
 impl SessionForwards {
+    pub fn exec_only(&self) -> bool {
+        self.policy.exec_only
+    }
+
     pub fn agent_available(&self) -> bool {
         self.policy.agent
     }
@@ -138,6 +150,7 @@ impl Forwarding {
         &self,
         connection: &SshConnection,
         mut requests: mpsc::Receiver<ListenerRequest>,
+        rules: Option<&access::Rules>,
     ) -> &'static str {
         while let Some(request) = requests.recv().await {
             let ListenerRequest {
@@ -150,6 +163,9 @@ impl Forwarding {
             if (listen && (exists || listeners.len() >= MAX_SESSION_CHANNELS))
                 || (!listen && !exists)
             {
+                if let Some(rules) = rules {
+                    rules.refused(Forward::listener(&listener, listen), "listener_unavailable");
+                }
                 let _ = reply.send(None);
                 continue;
             }
@@ -157,7 +173,11 @@ impl Forwarding {
             // registry through the reply so it sees the newly installed bind.
             let change = tokio::time::timeout(
                 CHANNEL_REPLY_TIMEOUT,
-                change_listener(connection, listener, listen),
+                access::open_forward(
+                    rules,
+                    Forward::listener(&listener, listen),
+                    change_listener(connection, listener, listen),
+                ),
             )
             .await;
             match change {
@@ -203,8 +223,13 @@ impl Forwarding {
         frontend: &server::Handle,
         open: SshForwardedChannel,
         _permit: SemaphorePermit<'_>,
+        rules: Option<&access::Rules>,
     ) {
+        let detail = Forward::reverse(&open.kind);
         if !self.permits(&open.kind).await {
+            if let Some(rules) = rules {
+                rules.refused(detail, "forwarding_disabled");
+            }
             return;
         }
         let channel = async {
@@ -229,7 +254,9 @@ impl Forwarding {
                 } => frontend.channel_open_x11(originator, originator_port).await,
             }
         };
-        if let Some(downstream) = confirm(channel, open.reply).await {
+        if let Some(downstream) =
+            confirm(access::open_forward(rules, detail, channel), open.reply).await
+        {
             relay_stream(downstream, open.channel).await;
         }
     }
@@ -269,7 +296,9 @@ pub(super) async fn serve_direct(
     connection: &SshConnection,
     open: DirectOpen,
     _permit: SemaphorePermit<'_>,
+    rules: Option<&access::Rules>,
 ) {
+    let detail = Forward::direct(&open.destination);
     let channel = async {
         match open.destination {
             Destination::Tcp {
@@ -285,7 +314,8 @@ pub(super) async fn serve_direct(
             Destination::Streamlocal(path) => connection.open_direct_streamlocal(path).await,
         }
     };
-    if let Some(upstream) = confirm(channel, open.reply).await {
+    if let Some(upstream) = confirm(access::open_forward(rules, detail, channel), open.reply).await
+    {
         relay_stream(open.channel, upstream).await;
     }
 }

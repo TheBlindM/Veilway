@@ -481,6 +481,7 @@ async fn native_ssh_tunnel_application_authenticates_stored_credential() {
             "name": "ssh-wire",
             "type_id": "ssh-tunnel",
             "config": {
+                "access_policy": { "kind": "transparent" },
                 "host": network.target.host,
                 "port": network.target.port,
                 "user": "deploy",
