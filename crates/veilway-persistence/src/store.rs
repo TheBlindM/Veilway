@@ -197,6 +197,12 @@ pub struct DatabaseStore {
     recording_dir: Option<std::path::PathBuf>,
     active_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     connection_changes: tokio::sync::watch::Sender<()>,
+    // Queue frequent writers before checking out a connection. Lock order:
+    // operation barrier (if needed), writer, pool, SQLite. Never take this
+    // mutex from an existing transaction or hold it across external I/O.
+    pub(crate) writer: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) revocations: std::sync::Arc<crate::revocations::Revocations>,
+    operation_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     connection_audit_failures: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) live_feed: std::sync::Arc<crate::live_feed::LiveFeedHub>,
     secret_backend_cache: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
@@ -211,6 +217,9 @@ impl DatabaseStore {
             recording_dir: None,
             active_sessions: Default::default(),
             connection_changes: tokio::sync::watch::channel(()).0,
+            writer: Default::default(),
+            revocations: Default::default(),
+            operation_gate: Default::default(),
             connection_audit_failures: Default::default(),
             live_feed: Default::default(),
             secret_backend_cache: std::sync::OnceLock::new(),
@@ -224,6 +233,9 @@ impl DatabaseStore {
             recording_dir: None,
             active_sessions: Default::default(),
             connection_changes: tokio::sync::watch::channel(()).0,
+            writer: Default::default(),
+            revocations: Default::default(),
+            operation_gate: Default::default(),
             connection_audit_failures: Default::default(),
             live_feed: Default::default(),
             secret_backend_cache: std::sync::OnceLock::new(),
@@ -289,6 +301,10 @@ impl DatabaseStore {
 
     pub fn with_master_key(pool: Pool<Any>, master_key: MasterKey) -> Self {
         Self::with_keyring(pool, Keyring::from_single(master_key))
+    }
+
+    pub fn operation_barrier(&self) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        self.operation_gate.clone()
     }
 
     pub fn watch_connection_changes(&self) -> tokio::sync::watch::Receiver<()> {
@@ -1141,6 +1157,24 @@ impl DatabaseStore {
         } else {
             None
         };
+        if cred.kind == CredentialKind::Totp {
+            let personal: Option<String> = sqlx::query_scalar(
+                "SELECT w.id FROM workspaces w JOIN workspace_members m ON m.workspace_id=w.id
+                 JOIN local_users u ON u.id=m.user_id AND u.active=1
+                 WHERE w.id=$1 AND w.slug=('ws-' || u.id) AND m.user_id=$2
+                   AND m.active=1 AND m.role='owner'",
+            )
+            .bind(cred.workspace_id.to_string())
+            .bind(&material_owner)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(credential_db_err)?;
+            if personal.is_none() {
+                return Err(DomainError::capability_denied(
+                    "TOTP credentials require a personal workspace",
+                ));
+            }
+        }
         sqlx::query(
             "INSERT INTO credentials (id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at,material_owner_id,enabled,owner_user_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,$11,$12,$13)",
@@ -1175,6 +1209,11 @@ impl DatabaseStore {
         now: OffsetDateTime,
     ) -> Result<(), DomainError> {
         let (workspace_id, application_id) = owner;
+        if data.kind() == CredentialKind::Totp {
+            return Err(DomainError::validation(
+                "TOTP credentials must be created in the personal credential library",
+            ));
+        }
         data.validate()?;
         let name = format!("inline:{cred_id}");
         veilway_domain::validate_credential_name(&name)?;
@@ -1430,18 +1469,10 @@ impl DatabaseStore {
     ) -> Result<(), DomainError> {
         cred.validate()?;
         let mut tx = self.begin_credential_change(cred.workspace_id).await?;
-        let bound_app: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(cred.workspace_id.to_string())
-        .bind(cred.id.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if bound_app.flatten().is_some() {
-            return Err(DomainError::validation(
-                "inline application credentials must be updated through their application or promoted first",
-            ));
+        if reusable_credential_tx(&mut tx, cred.workspace_id, cred.id, material_owner).await?
+            != cred.kind
+        {
+            return Err(DomainError::validation("credential kind cannot be changed"));
         }
         if let Some(user) = material_owner {
             let role =
@@ -1497,7 +1528,7 @@ impl DatabaseStore {
 
             let res = sqlx::query(
                 "UPDATE credentials
-                 SET name = $1, description = $2, encrypted_payload = $3, nonce = $4, updated_at = $5, material_owner_id=COALESCE($8,material_owner_id)
+                 SET name = $1, description = $2, encrypted_payload = $3, nonce = $4, updated_at = $5, material_owner_id=COALESCE($8,material_owner_id), revision = revision + 1
                  WHERE workspace_id = $6 AND id = $7",
             )
             .bind(&cred.name)
@@ -1584,19 +1615,7 @@ impl DatabaseStore {
         enabled: bool,
     ) -> Result<(), DomainError> {
         let mut tx = self.begin_credential_change(workspace_id).await?;
-        let bound_app: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(id.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if bound_app.flatten().is_some() {
-            return Err(DomainError::validation(
-                "inline application credentials must be managed through their application or promoted first",
-            ));
-        }
+        reusable_credential_tx(&mut tx, workspace_id, id, actor).await?;
         // Credential status changes affect every application bound to it, so
         // they belong to the trusted connection-maintenance authority (owner),
         // not to an editor's own-material rule. An OIDC administrator is a
@@ -1623,6 +1642,10 @@ impl DatabaseStore {
         .map_err(credential_db_err)?;
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("credential not found"));
+        }
+        if !enabled {
+            sqlx::query("UPDATE jump_sync_schedules SET paused=1, last_error='credential', lease_id=NULL, lease_until=0 WHERE credential_id=$1")
+                .bind(id.to_string()).execute(&mut *tx).await.map_err(db_err)?;
         }
         if let Some(actor) = actor {
             workspace_security_event_tx(
@@ -1667,19 +1690,7 @@ impl DatabaseStore {
         user: Option<veilway_domain::UserId>,
     ) -> Result<(), DomainError> {
         let mut tx = self.begin_credential_change(workspace_id).await?;
-        let bound_app: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT bound_application_id FROM credentials WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id.to_string())
-        .bind(id.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if bound_app.flatten().is_some() {
-            return Err(DomainError::validation(
-                "inline application credentials must be managed through their application or promoted first",
-            ));
-        }
+        reusable_credential_tx(&mut tx, workspace_id, id, user).await?;
         if let Some(user) = user {
             let role =
                 crate::workspace_members::member_role_tx(&mut tx, workspace_id, user).await?;
@@ -1733,6 +1744,40 @@ impl DatabaseStore {
         Ok(())
     }
 
+    /// Resolve a reusable authenticator only for its active personal owner.
+    /// Decrypt only after all authorization and status checks have passed.
+    pub async fn resolve_personal_totp(
+        &self,
+        workspace: WorkspaceId,
+        user: UserId,
+        id: CredentialId,
+    ) -> Result<CredentialData, DomainError> {
+        let row = sqlx::query(
+            "SELECT c.encrypted_payload, c.nonce FROM credentials c
+             JOIN workspaces w ON w.id=c.workspace_id
+             JOIN local_users u ON u.id=c.owner_user_id AND u.active=1
+             JOIN workspace_members m ON m.workspace_id=w.id AND m.user_id=u.id
+             WHERE c.workspace_id=$1 AND c.id=$2 AND c.owner_user_id=$3 AND c.material_owner_id=$3
+               AND w.slug=('ws-' || u.id) AND m.active=1 AND m.role='owner'
+               AND c.kind='totp' AND c.enabled=1 AND c.bound_application_id IS NULL",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .bind(user.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(credential_db_err)?
+        .ok_or_else(|| DomainError::capability_denied("TOTP credential is unavailable"))?;
+        let payload: String = row.try_get(0).map_err(credential_db_err)?;
+        let nonce: String = row.try_get(1).map_err(credential_db_err)?;
+        let (data, _) =
+            decrypt_credential_envelope(self.keyring()?, workspace, id, &payload, &nonce)?;
+        if data.kind() != CredentialKind::Totp {
+            return Err(DomainError::internal());
+        }
+        Ok(data)
+    }
+
     pub async fn resolve_credential_by_id(
         &self,
         workspace_id: WorkspaceId,
@@ -1746,7 +1791,7 @@ impl DatabaseStore {
         let row = sqlx::query(
             "SELECT id, workspace_id, name, kind, encrypted_payload, nonce, description, created_by, created_at, updated_at, enabled
              FROM credentials
-             WHERE id = $1 AND workspace_id = $2",
+             WHERE id = $1 AND workspace_id = $2 AND kind <> 'totp'",
         )
         .bind(id.to_string())
         .bind(workspace_id.to_string())
@@ -1865,11 +1910,56 @@ impl CapabilityStore for DatabaseStore {
     }
 }
 
-fn parse_credential_kind(s: &str) -> Result<CredentialKind, DomainError> {
+/// Inline material is managed only via its application. A personal
+/// authenticator can only be managed by its local owner, even if the
+/// workspace gains another maintainer.
+async fn reusable_credential_tx(
+    tx: &mut sqlx::Transaction<'_, Any>,
+    workspace: WorkspaceId,
+    id: CredentialId,
+    actor: Option<UserId>,
+) -> Result<CredentialKind, DomainError> {
+    let row = sqlx::query(
+        "SELECT bound_application_id, kind, owner_user_id FROM credentials
+         WHERE workspace_id=$1 AND id=$2",
+    )
+    .bind(workspace.to_string())
+    .bind(id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(credential_db_err)?
+    .ok_or_else(|| DomainError::not_found("credential not found"))?;
+    if row
+        .try_get::<Option<String>, _>(0)
+        .map_err(credential_db_err)?
+        .is_some()
+    {
+        return Err(DomainError::validation(
+            "inline application credentials must be managed through their application or promoted first",
+        ));
+    }
+    let kind = parse_credential_kind(&row.try_get::<String, _>(1).map_err(credential_db_err)?)?;
+    if kind == CredentialKind::Totp
+        && (actor.is_none()
+            || row
+                .try_get::<Option<String>, _>(2)
+                .map_err(credential_db_err)?
+                != actor.map(|u| u.to_string()))
+    {
+        return Err(DomainError::capability_denied(
+            "TOTP credential is unavailable",
+        ));
+    }
+    Ok(kind)
+}
+
+pub(crate) fn parse_credential_kind(s: &str) -> Result<CredentialKind, DomainError> {
     match s {
         "password" => Ok(CredentialKind::Password),
         "keypair" => Ok(CredentialKind::Keypair),
         "token" => Ok(CredentialKind::Token),
+        "access_key" => Ok(CredentialKind::AccessKey),
+        "totp" => Ok(CredentialKind::Totp),
         "certificate" => Ok(CredentialKind::Certificate),
         "ssh_ca" => Ok(CredentialKind::SshCa),
         _ => Err(DomainError::internal()),
@@ -1927,7 +2017,11 @@ pub(crate) async fn credential_usage_tx(
         "SELECT DISTINCT a.id, a.name, a.type_id
          FROM application_credential_bindings b
          JOIN applications a ON a.id = b.application_id
-         WHERE a.workspace_id = $1 AND b.credential_ref IN ($2, $3)",
+         WHERE a.workspace_id = $1 AND b.credential_ref IN ($2, $3)
+         UNION
+         SELECT a.id, a.name, a.type_id FROM jump_sync_schedules s
+         JOIN applications a ON a.id=s.application_id
+         WHERE a.workspace_id=$1 AND s.credential_id=$3",
     )
     .bind(workspace_id.to_string())
     .bind(&wanted)

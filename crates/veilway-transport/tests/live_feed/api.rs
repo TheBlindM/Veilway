@@ -149,6 +149,7 @@ async fn live_feed_hydrates_high_signal_operations_with_three_state_badges_and_s
                     budget_scope: None,
                     established: Some(true),
                     http_request: None,
+                    jumpserver_asset: None,
                 }),
             },
             started_at: now,

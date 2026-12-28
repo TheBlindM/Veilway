@@ -108,6 +108,7 @@ test('real gateway: credentials can be created, reused, rotated, audited and del
             name,
             type_id: 'ssh-tunnel',
             config: {
+              access_policy: { kind: 'transparent' },
               host: '127.0.0.1',
               port: 22,
               user: 'deployer',

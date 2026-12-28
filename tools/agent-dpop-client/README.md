@@ -77,6 +77,12 @@ copy the current configuration from the console.
   Manage all registered computers in the console's Devices page.
 - `veilway logout`: clear the local identity. The gateway device remains registered
   until explicitly revoked in the console.
+- `veilway assets <application-id> [--q <text>] [--folder <path>] [--org-name <name>] [--offset <n>] [--limit <1-100>]`
+  searches the JumpServer asset accounts authorized for this Agent. Use an exact
+  organization name and an absolute folder path to include its descendants.
+  The default page contains up to 50 rows.
+- `veilway tunnel <application-id> --asset <id>` opens a listener for the selected
+  Veilway asset record. Use the row ID from `veilway assets`. Each listener is bound to one target.
 - `veilway tty <attach|exec|revoke> --tty-config <path>`: coordinate a local
   persistent elevated SSH PTY session bound to an open SSH tunnel (`parameters.tty_config_path`).
   `exec` probes the session's `sudo` ticket, opens a visible local terminal window
@@ -167,6 +173,20 @@ MCP 返回的 `handle` 可交给同一进程的 `veilway_tunnel_close`。
 `connection_id` 在有权限的控制台查看连接记录。意外断网时客户端只能报告传输中断。
 HTTP 客户端可从网关错误响应读取 `error.request_id` 和 `error.details.connection_id`。
 
+### 按应用检查操作权限
+
+先看 `applications_list` 或 `applications_describe` 返回的 `access_summary`，打开隧道后再核对 `parameters.access_summary` 及 `usage`。终端在 stderr 提示连接限制。摘要对应获取时的配置版本，不能替代网关实时判断。摘要中的命令、路径和前缀只用于确认用户请求的范围。遇到拒绝时请说明原因，不要自动切换应用或共享来源重试。
+
+| 策略 | 受限客户端用法 |
+| --- | --- |
+| `mysql_query_only` | 使用下方 MySQL 强制只读示例。 |
+| `postgres_query_only` | 使用下表 psql 命令并附加 `-X -c '<单表 SELECT>'`。仅支持 public 模式中的授权表列。仅当 `allow_catalog` 为真时才可请求授权目录。 |
+| `redis_query_only` | 仅使用 `commands` 中的读取命令。每个键都需匹配 `key_prefixes` 中的实际前缀。数据库由 `database` 固定。 |
+| `http_routes` | 按 `routes` 精确匹配方法和路径。查询参数名必须出现在 `query` 中。请求正文仅支持 `body_fields` 授权的扁平 JSON 字段，列表为空时不得发送正文。 |
+| `ssh_restricted` | 按 `exec`、`allow_shell` 和 `allow_pty` 选择通道。固定命令必须整行匹配 `commands` 中的一项，用 `ssh -T` 执行，不能写入标准输入。JumpServer 同时检查已授权的资产账号。 |
+
+### 原生客户端基础参数
+
 | 协议与实测版本 | 本地客户端参数 |
 | --- | --- |
 | Redis 7.0.15，redis-cli RESP2 / RESP3 | `REDISCLI_AUTH="$(cat '<client_config_path>')" redis-cli -3 -h 127.0.0.1 -p <port>`。RESP2 用 `-2`。 |
@@ -178,7 +198,43 @@ HTTP 请求默认上限 8 MiB，响应默认 32 MiB。响应只支持 identity �
 网关拒绝已注入凭据的可识别回显。下载中断时客户端应把文件视为不完整。
 SSH 本机需要 OpenSSH 的 `ssh` 和 `ssh-keygen`。适配器为每个监听器生成临时客户端密钥，
 通过独立的 OpenSSH 配置固定网关主机公钥。网关使用已保存的凭据登录配置好的目标，并校验目标及跳板的主机指纹。
-每条 SSH 连接可承载多个会话通道，通过原生客户端执行命令、打开交互 shell，或在应用显式启用 `allow_sftp` 时使用 SFTP（未知子系统默认拒绝）。使用以下方式打开终端，或在末尾附加命令以通过 PTY 执行单条命令。
+
+### SSH 登录验证与 JumpServer
+
+当 `applications_list` 返回 `jumpserver_mode: "inventory"` 时，一个应用下可以有多个资产账号。应用所有者在控制台逐项授权。未授权的资产账号不会出现在搜索结果和总数中，同一台服务器的不同账号分别授权。
+
+1. 调用 `veilway_assets_list` 时传入 `application_id`。用 `q` 模糊搜索名称、地址、账号、本地分组、组织或目录路径。用 `org_name` 精确匹配组织名，用 `folder` 限定目录及其子目录。三个条件可组合使用。例如 `/默认/生产` 包含 `/默认/生产/订单`，不包含 `/默认/生产预发`。目录路径最多 4096 个字符，组织名和搜索词各最多 128 个字符。返回 `assets` 和匹配的 `total`。默认 `offset=0`、`limit=50`，单页最多 100 项。
+2. 核对返回行的组织 `org_name`、目录列表 `node_paths`、目标与账号。同一台服务器可属于多个目录。这两个字段可能缺失，目录列表也可能为空。若无法确定组织、环境或目标，先让用户明确选择，不要默认连接第一项。将返回行的 `id` 作为 `veilway_tunnel_open` 的 `asset`，同时传入原 `application_id`。只接受 Veilway 资产记录 ID，不能使用上游 UUID、IP、账号或 `share_id`。
+3. 从返回的 `parameters.asset` 再次核对目标，再按 `usage` 执行单条非 PTY 命令。切换资产或账号时，另开监听器。通过 `veilway_tunnel_list` 查看现有监听器绑定的资产。撤权会断开已建立的连接。
+
+若资产包含大量目录路径，单页响应可能超过 Agent 的 1 MiB 限制。可缩小 `limit` 并使用 `offset` 逐页查询。
+
+终端中可使用同一组 ID，例如先在指定组织的生产目录中搜索，再用选中结果的 `id` 打开监听器。
+
+```sh
+veilway assets "$APPLICATION_ID" --org-name "研发" --folder "/默认/生产" --q "华东" --offset 0 --limit 50
+veilway tunnel "$APPLICATION_ID" --asset "$ASSET_RECORD_ID"
+```
+
+打开监听器后，先使用返回的 `usage` 运行一次 SSH 命令。若应用启用了交互认证，隧道进程可能在 stderr 提示访问网关的 `/ssh-verification#connection=<连接编号>`。请用本人账号在控制台核对设备、目标与账号，再按页面提示选择认证方式、输入动态码或等待上游审批。登录失败后先检查连接记录，避免重复提交命令。
+
+- 只有浏览器页面接收回答。不要向 Agent、聊天窗口或命令行提供验证码。若 Agent 也能操作本机浏览器，请在另一台可信设备上打开控制台。无桌面时可手动进入控制台的 SSH 验证页。
+- 默认仅输出链接。显式设置 `VEILWAY_OPEN_BROWSER=1` 后，适配器会尝试打开已配置网关的验证页，每进程 10 秒内最多打开一次。该提示出现在连接协商时，实际是否有待回答的问题由上游决定。打开页面不会自动同意请求。
+- `parameters.exec_only=true` 表示 JumpServer 固定资产或资产清单中选定的账号只接受 `ssh -T` 加非空命令。此时不提供交互终端、TTY 提权、文件传输或转发。人工资产菜单不向 Agent 提供隧道。
+
+默认每条新的 SSH 连接都独立认证，可能多次要求验证。若在应用设置中启用连接复用，支持的 OpenSSH 客户端会使用当前监听器私有目录中的控制套接字。使用同一配置、用户和端口的命令可在同一 SSH 连接上打开独立通道。最后一个通道结束后，连接最多继续空闲 30 秒。关闭隧道会断开连接并删除临时目录。收回权限和上游断开仍然生效。
+
+Windows、不支持多路复用的客户端或过长的套接字路径会退回独立连接，可用 `parameters.ssh_reuse` 查看本机配置是否已启用复用。上游支持的并发通道数和审计行为需在目标环境确认。可先使用 Linux、OpenSSH 和短临时目录在仓库根目录运行回环测试。
+
+```sh
+npm ci --ignore-scripts --prefix tools/agent-dpop-client
+npm ci --ignore-scripts --prefix tools/agent-dpop-client/test/fixtures/mysql-drivers
+VEILWAY_OPEN_BROWSER=0 VEILWAY_TEST_SSH_REUSE=1 node --test tools/agent-dpop-client/test/tunnel.test.mjs
+```
+
+### 普通 SSH 终端与提权
+
+普通 SSH 连接可承载多个会话通道，通过原生客户端执行命令、打开交互 shell，或在应用显式启用 `allow_sftp` 时使用 SFTP（未知子系统默认拒绝）。使用以下方式打开终端，或在末尾附加命令以通过 PTY 执行单条命令。
 
 ```sh
 ssh -F <ssh_config_path> -t -p <port> veilway@127.0.0.1
@@ -198,9 +254,26 @@ node '<tty_cli_entry>' tty exec --tty-config '<tty_config_path>' -- 'sudo /bin/b
 
 ### 个人 MySQL 原生连接
 
-在个人作用域创建 MySQL 原生连接应用，绑定含上游用户名的密码凭据，启用应用并执行连接检查。私有证书需要在应用配置提供 CA PEM。应用标识可从应用详情 URL 或 API 响应取得。
+在个人作用域创建 MySQL 原生连接应用，绑定含上游用户名的密码凭据。选择访问策略并完成连接检查后再启用。私有证书需要在应用配置提供 CA PEM。应用标识可从应用详情 URL 或 API 响应取得。
 
-在已配对设备运行 `veilway tunnel <application-id>`，使用其打印的客户端配置路径。
+在已配对设备运行 `veilway tunnel <application-id>`，使用其打印的客户端配置路径。MCP 的 `applications_list`、`applications_describe` 会在受限应用上返回 `access_summary`，`veilway_tunnel_open`、`veilway_tunnel_list` 在 `parameters.access_summary` 提供打开隧道时的策略摘要。摘要缺失不能作为操作授权依据，实际权限由网关逐次检查。
+
+#### 强制只读
+
+当 `kind` 为 `mysql_query_only` 时，只能在配置的数据库中查询获准表及其列。使用单表 SELECT，可通过 mysql2 的 `execute()` 执行带参数的预编译查询。`max_rows`、`response_bytes` 和 `timeout_ms` 分别限制行数、结果字节数和耗时。`allow_catalog` 为真时，可用 `SHOW TABLES` 和 `DESCRIBE 表名` 查看获准范围。网关记录操作决策和执行结果。
+
+例如，若 `orders.id` 已获准且行数上限至少为 1，可以按隧道的 `usage` 使用 MySQL 客户端。
+
+```sh
+mysql --defaults-file='<client_config_path>' --protocol=TCP --ssl-mode=DISABLED \
+  --default-character-set=utf8mb4 --batch --skip-column-names --execute 'SELECT id FROM orders LIMIT 1'
+```
+
+`--ssl-mode=DISABLED` 仅用于本机回环连接，网关连接上游时要求 TLS。写入、DDL、事务、多语句和 JOIN 均不可用。遇到拒绝或不支持的操作时，请向用户说明原因，不要自动更换应用、共享来源或连接模式重试。
+
+#### 透明连接
+
+透明模式沿用原有命令，具体 SQL 权限由上游账号决定。
 
 ```sh
 mysql --defaults-file='<client_config_path>' --protocol=TCP --ssl-mode=DISABLED

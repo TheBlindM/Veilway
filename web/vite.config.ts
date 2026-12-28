@@ -10,7 +10,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       // During development, proxy API + MCP calls to the Rust server.
-      '/api': backendUrl,
+      '/api': { target: backendUrl, ws: true },
       '/mcp': backendUrl,
       '/healthz': backendUrl,
     },

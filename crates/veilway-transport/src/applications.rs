@@ -126,6 +126,26 @@ pub async fn measure_latencies(
     Ok(Json(results))
 }
 
+fn require_policy_owner(
+    application: &Application,
+    context: &AdminMutationContext,
+) -> Result<(), DomainError> {
+    if (matches!(
+        application.type_id.as_str(),
+        "mysql-tunnel" | "postgres-tunnel"
+    ) || application.config.get("access_policy").is_some())
+        && (context.issuer != "veilway:local"
+            || application
+                .owner_user_id
+                .is_none_or(|id| id.to_string() != context.subject))
+    {
+        return Err(DomainError::capability_denied(
+            "Only the application owner can manage access",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn set_policy(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, ConnectorId)>,
@@ -151,6 +171,7 @@ pub async fn set_policy(
             )
         })?;
     native_connection::require_personal_scope(&current, &ws).map_err(fail)?;
+    require_policy_owner(&current, &context).map_err(fail)?;
     let event = management_event(&context, ws.id, "application.policy.updated", id, "/policy");
     state
         .store
@@ -521,6 +542,11 @@ fn prepare_inline_credentials(
     let mut generated_refs = BTreeMap::new();
     let mut generated_kinds = BTreeMap::new();
     for (alias, data) in inline_credentials {
+        if data.kind() == CredentialKind::Totp {
+            return Err(DomainError::validation(
+                "Select a saved personal TOTP credential",
+            ));
+        }
         if explicit_bindings
             .and_then(|map| map.get(&alias))
             .is_some_and(|reference| !reference.trim().is_empty())
@@ -584,6 +610,17 @@ pub async fn create_application(
     } else {
         body.config
     };
+    // Older forms may omit the policy on existing transparent applications.
+    // For new Agent entry points an omitted field is never consent to unrestricted access.
+    let human_menu = body.type_id == "ssh-tunnel"
+        && config["profile"] == "jumpserver"
+        && config["jumpserver"]["mode"] == "menu";
+    if !human_menu && config.get("access_policy").is_none() {
+        return Err(fail(DomainError::validation(
+            "Select an application access policy or explicitly confirm basic access",
+        )));
+    }
+    ensure_local_ssh(&state, &body.type_id, &config).map_err(fail)?;
     let application_id = ConnectorId::new();
     let explicit_bindings = body.credential_bindings.clone();
     let mut merged_bindings = body.credential_bindings;
@@ -673,7 +710,7 @@ pub async fn create_application(
 
 /// Append a safe management audit event. Only identifiers and the route are
 /// recorded; configuration values and credential references are omitted.
-fn management_event(
+pub(crate) fn management_event(
     context: &AdminMutationContext,
     workspace: WorkspaceId,
     action: &str,
@@ -748,17 +785,40 @@ pub async fn update_application(
             .map_err(fail)?;
     }
     native_connection::require_personal_scope(&current, &ws).map_err(fail)?;
+    require_policy_owner(&current, &context).map_err(fail)?;
     let definition = application_contract(&current).map_err(fail)?;
     let mut updated = current.clone();
     if let Some(name) = body.name {
         updated.name = name;
     }
     if let Some(config) = body.config {
+        if current.type_id == native_connection::ssh::TYPE
+            && SshProfile::parse(&current.config)
+                .map_err(fail)?
+                .is_interactive()
+            && (config.get("profile").is_none() || config.get("interactive_auth").is_none())
+        {
+            return Err(fail(DomainError::conflict(
+                "Use an updated console to edit interactive SSH",
+            )));
+        }
         updated.config = config;
     }
+    require_policy_owner(&updated, &context).map_err(fail)?;
+    ensure_local_ssh(&state, &updated.type_id, &updated.config).map_err(fail)?;
     let explicit_bindings = body.credential_bindings;
     if let Some(bindings) = &explicit_bindings {
         updated.credential_bindings = bindings.clone();
+    }
+    // A workspace editor must never redirect another user's authenticator
+    // to a different endpoint or enable automatic replies on their behalf.
+    if (current.credential_bindings.contains_key("totp")
+        || updated.credential_bindings.contains_key("totp"))
+        && (context.issuer != "veilway:local" || actor.is_none() || actor != current.owner_user_id)
+    {
+        return Err(fail(DomainError::capability_denied(
+            "Only the owner can edit an application using TOTP",
+        )));
     }
     if let Some(policy) = body.policy {
         updated.policy = policy;
@@ -819,6 +879,7 @@ pub async fn update_application(
 pub async fn get_application(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, ConnectorId)>,
+    actor: Option<Extension<crate::workspace_sharing::HumanActor>>,
     headers: HeaderMap,
 ) -> Result<Json<ApplicationDetailResponse>, ApiError> {
     let request_id = request_id_from(&headers);
@@ -835,6 +896,14 @@ pub async fn get_application(
         .ok_or_else(|| {
             ApiError::new(DomainError::not_found("application not found"), &request_id)
         })?;
+    if application.credential_bindings.contains_key("totp")
+        && actor.is_none_or(|Extension(user)| application.owner_user_id != Some(user.0))
+    {
+        return Err(ApiError::new(
+            DomainError::not_found("application not found"),
+            &request_id,
+        ));
+    }
     let mut detail = detail_response(&state, &application).await?;
     if native_connection::matches(&application) && application.workspace_id != ws.id {
         detail.config = serde_json::json!({});
@@ -914,8 +983,89 @@ pub async fn delete_application(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogRequest {
+    expected_config_version: u64,
+}
+
+pub async fn sql_catalog(
+    State(state): State<AppState>,
+    Path((slug, id)): Path<(String, ConnectorId)>,
+    Extension(context): Extension<AdminMutationContext>,
+    headers: HeaderMap,
+    Json(req): Json<CatalogRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&headers));
+    let ws = state
+        .store
+        .get_workspace_by_slug(&slug)
+        .await
+        .map_err(fail)?;
+    let app = state
+        .store
+        .get_application(ws.id, id)
+        .await
+        .map_err(fail)?
+        .ok_or_else(|| fail(DomainError::not_found("Application not found")))?;
+    native_connection::require_personal_scope(&app, &ws).map_err(fail)?;
+    require_policy_owner(&app, &context).map_err(fail)?;
+    if !matches!(app.type_id.as_str(), "mysql-tunnel" | "postgres-tunnel") {
+        return Err(fail(DomainError::capability_denied(
+            "Only the application owner can inspect its catalog",
+        )));
+    }
+    if app.config_version != req.expected_config_version {
+        return Err(fail(DomainError::conflict(
+            "Refresh the application before inspecting the catalog",
+        )));
+    }
+    let creds = state
+        .store
+        .application_credential_versions(&app)
+        .await
+        .map_err(fail)?;
+    let policy = MysqlReadPolicy {
+        kind: if app.type_id == "postgres-tunnel" {
+            mysql_access::PG_QUERY_ONLY
+        } else {
+            mysql_access::QUERY_ONLY
+        }
+        .into(),
+        database: app.config["database"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        tables: vec![],
+        allow_catalog: false,
+        limits: MysqlLimits {
+            rows: 1000,
+            response_bytes: 8388608,
+            timeout_ms: 10000,
+        },
+    };
+    let (tables, _) = native_connection::sql_catalog(&state, &app, &policy)
+        .await
+        .map_err(fail)?;
+    let latest = state.store.get_application(ws.id, id).await.map_err(fail)?;
+    if latest.is_none_or(|a| a.config_version != req.expected_config_version)
+        || state
+            .store
+            .application_credential_versions(&app)
+            .await
+            .map_err(fail)?
+            != creds
+    {
+        return Err(fail(DomainError::conflict(
+            "Database connection changed during catalog check",
+        )));
+    }
+    Ok(Json(serde_json::json!({"tables":tables})))
+}
+
 pub async fn check_application(
     State(state): State<AppState>,
+    Extension(context): Extension<AdminMutationContext>,
     Path((slug, id)): Path<(String, ConnectorId)>,
     headers: HeaderMap,
 ) -> Result<Json<ApplicationDetailResponse>, ApiError> {
@@ -935,6 +1085,7 @@ pub async fn check_application(
             ApiError::new(DomainError::not_found("application not found"), &request_id)
         })?;
     native_connection::require_personal_scope(&application, &ws).map_err(fail)?;
+    require_policy_owner(&application, &context).map_err(fail)?;
     let definition = application_contract(&application).map_err(fail)?;
     let kinds = state
         .store
@@ -944,42 +1095,57 @@ pub async fn check_application(
     application
         .validate_against_type(&definition, &kinds, true)
         .map_err(fail)?;
-    let checked_config_version = application.config_version;
+    if application.type_id == native_connection::ssh::TYPE
+        && SshProfile::parse(&application.config)
+            .map_err(fail)?
+            .is_interactive()
+    {
+        return Err(fail(DomainError::conflict(
+            "Use the interactive SSH check in an updated console",
+        )));
+    }
     let credential_versions = state
         .store
         .application_credential_versions(&application)
         .await
         .map_err(fail)?;
     let started = Instant::now();
-    let outcome = native_connection::check(&state, &application).await;
-    let failure = outcome.as_ref().err().cloned();
-    let state_value = match &failure {
-        None => veilway_domain::ApplicationConnectionState::Connected {
-            checked_config_version,
-            checked_at: time::OffsetDateTime::now_utc(),
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-            message: None,
-        },
-        Some(error) => veilway_domain::ApplicationConnectionState::Failed {
-            checked_config_version,
-            checked_at: time::OffsetDateTime::now_utc(),
-            message: safe_check_message(error),
-            connection: error.connection.clone(),
-        },
-    };
-    state
-        .store
-        .set_checked_application_connection_state(
-            ws.id,
-            id,
-            checked_config_version,
-            Some(&credential_versions),
-            state_value,
-        )
-        .await
-        .map_err(fail)?;
-    if let Some(error) = failure {
-        return Err(fail(error));
+    if let Some(policy) = application.access_policy().map_err(fail)? {
+        let check = state
+            .store
+            .start_policy_check(&application)
+            .await
+            .map_err(fail)?;
+        let result = match &policy {
+            AccessPolicy::Sql(p) => native_connection::sql_catalog(&state, &application, p)
+                .await
+                .map(|(_, hash)| hash),
+            other => native_connection::check(&state, &application)
+                .await
+                .map(|_| format!("{}:1", other.kind())),
+        };
+        let fingerprint = result.as_deref().ok();
+        let outcome = result.as_ref().map(|_| ()).map_err(|e| (*e).clone());
+        let _lock = state.store.operation_barrier().write_owned().await;
+        state
+            .store
+            .publish_checked_state(
+                ws.id,
+                id,
+                application.config_version,
+                Some(&credential_versions),
+                checked_state(&application, started, &outcome),
+                Some((&check, fingerprint)),
+            )
+            .await
+            .map_err(fail)?;
+        state.store.notify_connection_change();
+        outcome.map_err(fail)?;
+    } else {
+        let outcome = native_connection::check(&state, &application).await;
+        save_check_result(&state, &application, &credential_versions, started, outcome)
+            .await
+            .map_err(fail)?;
     }
     let refreshed = state
         .store
@@ -992,7 +1158,65 @@ pub async fn check_application(
     Ok(Json(detail_response(&state, &refreshed).await?))
 }
 
-fn application_contract(
+fn ensure_local_ssh(
+    state: &AppState,
+    type_id: &str,
+    config: &serde_json::Value,
+) -> Result<(), DomainError> {
+    if type_id == native_connection::ssh::TYPE
+        && SshProfile::parse(config)?.is_interactive()
+        && !matches!(state.admin_auth, crate::admin_auth::AdminAuth::Local(_))
+    {
+        return Err(DomainError::capability_denied(
+            "Interactive SSH requires a local account",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn save_check_result(
+    state: &AppState,
+    application: &Application,
+    credential_versions: &BTreeMap<String, String>,
+    started: Instant,
+    outcome: Result<(), DomainError>,
+) -> Result<(), DomainError> {
+    state
+        .store
+        .set_checked_application_connection_state(
+            application.workspace_id,
+            application.id,
+            application.config_version,
+            Some(credential_versions),
+            checked_state(application, started, &outcome),
+        )
+        .await?;
+    outcome
+}
+
+pub(crate) fn checked_state(
+    application: &Application,
+    started: Instant,
+    outcome: &Result<(), DomainError>,
+) -> ApplicationConnectionState {
+    let checked_config_version = application.config_version;
+    match outcome.as_ref().err() {
+        None => veilway_domain::ApplicationConnectionState::Connected {
+            checked_config_version,
+            checked_at: time::OffsetDateTime::now_utc(),
+            latency_ms: Some(started.elapsed().as_millis() as u64),
+            message: None,
+        },
+        Some(error) => veilway_domain::ApplicationConnectionState::Failed {
+            checked_config_version,
+            checked_at: time::OffsetDateTime::now_utc(),
+            message: safe_check_message(error),
+            connection: error.connection.clone(),
+        },
+    }
+}
+
+pub(crate) fn application_contract(
     application: &Application,
 ) -> Result<veilway_domain::ApplicationType, DomainError> {
     if native_connection::matches(application)
@@ -1103,6 +1327,13 @@ async fn detail_response(
         );
     }
     let application_type = application_contract(application).ok().map(type_response);
+    let mut connection_state = application.connection_state.clone();
+    if veilway_domain::application::is_connection_type(&application.type_id)
+        && connection_state.permits_execution(application.config_version)
+        && !state.store.access_policy_current(application).await
+    {
+        connection_state = ApplicationConnectionState::Draft;
+    }
     Ok(ApplicationDetailResponse {
         application_type,
         id: application.id,
@@ -1115,7 +1346,7 @@ async fn detail_response(
         operations: application.operations.clone(),
         policy: application.policy.clone(),
         config_version: application.config_version,
-        connection_state: application.connection_state.clone(),
+        connection_state,
         legacy_kind: application.legacy_kind.clone(),
         owner_user_id: application.owner_user_id,
         created_at: application

@@ -104,6 +104,7 @@ test('a native connection appears in the built console with metadata only', asyn
 
           type_id: 'http-tunnel',
           config: {
+            access_policy: { kind: 'transparent' },
             host: '127.0.0.1',
             port: endpoint.port,
             scheme: 'http',

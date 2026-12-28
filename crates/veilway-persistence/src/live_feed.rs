@@ -268,6 +268,34 @@ pub fn project_session_activity(
         bytes_total,
         recording_id,
     ) = match &event.payload {
+        SessionActivityPayload::ProtocolOperation {
+            operation,
+            summary,
+            truncated,
+        } => (
+            operation.as_str(),
+            summary.clone(),
+            *truncated,
+            LiveFeedTone::Ok,
+            "ok".into(),
+            None,
+            None,
+            None,
+        ),
+        SessionActivityPayload::PostgresParse { sql, truncated, .. }
+            if event.audit.as_ref().is_some_and(|a| a.denial.is_some()) =>
+        {
+            (
+                "prepare",
+                sql.clone(),
+                *truncated,
+                LiveFeedTone::Blocked,
+                "blocked".into(),
+                None,
+                None,
+                None,
+            )
+        }
         // Suppress low-level statement/portal housekeeping noise (Q4)
         SessionActivityPayload::MysqlStmtClose { .. }
         | SessionActivityPayload::PostgresParse { .. }
@@ -640,6 +668,15 @@ pub fn project_session_activity(
         ),
     };
 
+    // A refused channel never has a remote exit code, and a local HTTP
+    // rejection must not be presented as a failure from the target service.
+    let (tone, badge_label) = match &event.audit {
+        Some(a) if a.denial.is_some() => (LiveFeedTone::Blocked, "blocked".into()),
+        Some(a) if !matches!(a.outcome.as_str(), "success" | "local" | "dispatched") => {
+            (LiveFeedTone::Error, a.outcome.clone())
+        }
+        _ => (tone, badge_label),
+    };
     Some(LiveFeedItem {
         id: format!("act:{}:{}", meta.session_id, event.seq),
         workspace_id: meta.workspace_id,
@@ -652,8 +689,8 @@ pub fn project_session_activity(
         truncated,
         tone,
         badge_label,
-        latency_ms,
-        bytes_total,
+        latency_ms: latency_ms.or_else(|| event.audit.as_ref().map(|a| a.latency_ms)),
+        bytes_total: bytes_total.or_else(|| event.audit.as_ref().map(|a| a.bytes)),
         device_id: meta.device_id.clone(),
         device_label: meta.device_label.clone(),
         client_type: meta.client_type.clone(),
@@ -784,6 +821,10 @@ fn classify_connection_close(
         }
         Some("ssh_subsystem_disabled") => {
             Some((LiveFeedTone::Blocked, "blocked · subsystem disabled".into()))
+        }
+        Some("ssh_exec_only") => Some((LiveFeedTone::Blocked, "blocked · SSH exec only".into())),
+        Some("ssh_interaction_cancelled" | "ssh_interaction_required") => {
+            Some((LiveFeedTone::Blocked, "blocked · SSH verification".into()))
         }
         Some("client_authentication_failed" | "ssh_authentication_failed") => {
             Some((LiveFeedTone::Blocked, "blocked · client auth".into()))

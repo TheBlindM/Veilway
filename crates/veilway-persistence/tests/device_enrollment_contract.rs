@@ -284,10 +284,18 @@ async fn concurrent_consumption_recovers_the_same_installation_and_never_revives
     let devices = store.list_installations(ws.id).await.unwrap();
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].expires_at, None);
+    let app = ConnectorId::new();
+    let mut old = store.watch_native_revocation(app, devices[0].id, None);
+    let mut other = store.watch_native_revocation(app, AgentId::new(), None);
     store
         .revoke_installation(ws.id, devices[0].id, &actor())
         .await
         .unwrap();
+    assert_eq!(old.try_recv().unwrap(), "device_revoked");
+    assert_eq!(
+        other.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
     assert!(
         store
             .poll_device_enrollment(
@@ -527,7 +535,9 @@ async fn removing_membership_retires_only_the_team_applications() {
     };
     let personal_app = native_application(personal.id, member.id, "personal");
     let shared_app = native_application(owner_workspace.id, owner.id, "shared");
-    for app in [&personal_app, &shared_app] {
+    let mut menu = native_application(personal.id, member.id, "human-only");
+    menu.config = json!({"user":"alice", "profile":"jumpserver", "jumpserver":{"mode":"menu"}});
+    for app in [&personal_app, &shared_app, &menu] {
         store
             .create_application(app, app.owner_user_id, None)
             .await
@@ -580,6 +590,21 @@ async fn removing_membership_retires_only_the_team_applications() {
     };
     let apps = store.accessible_applications(&principal).await.unwrap();
     assert_eq!(apps.len(), 2);
+    assert!(!apps.iter().any(|app| app.id == menu.id));
+    assert!(
+        store
+            .authorize_native_connection(&principal, menu.id, None)
+            .await
+            .is_err()
+    );
+    let console = store.list_applications(personal.id).await.unwrap();
+    let item = console.iter().find(|a| a.id == menu.id).unwrap();
+    assert_eq!(item.jumpserver_mode.as_deref(), Some("menu"));
+    assert_eq!(
+        item.interactive_auth,
+        Some(SshInteractionPolicy::RequireInput)
+    );
+    assert!(item.connection_sources.is_empty());
     assert_eq!(
         store
             .authorize_native_connection(&principal, shared_app.id, Some(share.id))
@@ -623,6 +648,75 @@ async fn removing_membership_retires_only_the_team_applications() {
         .authorize_native_connection(&principal, personal_app.id, None)
         .await
         .unwrap();
+    let mut inventory = native_application(personal.id, member.id, "inventory");
+    inventory.config =
+        json!({"user":"alice", "profile":"jumpserver", "jumpserver":{"mode":"inventory"}});
+    assert_inventory_discovery(&store, &principal, member.id, &inventory).await;
+}
+
+async fn assert_inventory_discovery(
+    store: &DatabaseStore,
+    principal: &Principal,
+    user: UserId,
+    app: &Application,
+) {
+    use uuid::Uuid;
+    use veilway_persistence::{AdminAuthEvent, JumpAssetChange, JumpAssetInput};
+    use veilway_policy::ApplicationStore;
+    let event = || AdminAuthEvent {
+        id: Uuid::new_v4().to_string(),
+        issuer: Some("veilway:local".into()),
+        subject: Some(user.to_string()),
+        session_id: None,
+        action: "jumpserver.assets.updated".into(),
+        outcome: "success".into(),
+        method: Some("PATCH".into()),
+        route: Some("/assets".into()),
+        request_id: Uuid::new_v4().to_string(),
+        occurred_at: OffsetDateTime::now_utc().unix_timestamp(),
+        workspace_id: Some(app.workspace_id),
+        capability_id: None,
+    };
+    store
+        .create_application(app, Some(user), None)
+        .await
+        .unwrap();
+    let input: JumpAssetInput =
+        serde_json::from_value(json!({"asset_id":Uuid::new_v4(), "account":"ops"})).unwrap();
+    store
+        .upsert_jump_assets(app, user, &[input], &event())
+        .await
+        .unwrap();
+    let id = store.list_jump_assets(app, user).await.unwrap()[0].id;
+    // A known application ID does not bypass the inventory's grant requirement.
+    for state in [None, Some(true), Some(false)] {
+        if let Some(allowed) = state {
+            store
+                .update_jump_assets(
+                    app,
+                    user,
+                    &[id],
+                    JumpAssetChange::AgentAllowed(allowed),
+                    &event(),
+                )
+                .await
+                .unwrap();
+        }
+        let enabled = state == Some(true);
+        let directory = store.accessible_applications(principal).await.unwrap();
+        assert_eq!(directory.iter().any(|item| item.id == app.id), enabled);
+        assert_eq!(
+            store
+                .authorize_native_connection(principal, app.id, None)
+                .await
+                .is_ok(),
+            enabled
+        );
+        let console = store.list_applications(app.workspace_id).await.unwrap();
+        let item = console.iter().find(|item| item.id == app.id).unwrap();
+        assert_eq!(item.jumpserver_mode.as_deref(), Some("inventory"));
+        assert_eq!(!item.connection_sources.is_empty(), enabled);
+    }
 }
 
 #[tokio::test]

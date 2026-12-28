@@ -1505,7 +1505,7 @@ async fn application_latency_samples_tcp_without_changing_connection_verificatio
         &base,
         json!({
             "name":"Latency fixture", "type_id":"http-tunnel",
-            "config":{"scheme":"http","host":"127.0.0.1","port":port},
+            "config":{"access_policy":{"kind":"transparent"},"scheme":"http","host":"127.0.0.1","port":port},
             "policy":{"enabled":true,"max_duration_seconds":30},
         }),
         cookie,
@@ -1654,6 +1654,7 @@ async fn failed_ssh_check_preserves_the_jump_diagnostic_in_application_details()
             "name":"SSH check diagnostic",
             "type_id":"ssh-tunnel",
             "config":{
+                "access_policy":{"kind":"transparent"},
                 "host":"127.0.0.1","port":target_port,"user":"ssh-check-user",
                 "authentication":"password","host_key_sha256":stale_pin,"route":route.to_string(),
             },
@@ -2516,6 +2517,7 @@ async fn inline_application_credentials_can_be_created_isolated_promoted_and_cle
             "name": "Prod SSH",
             "type_id": "ssh-tunnel",
             "config": {
+                "access_policy": { "kind": "transparent" },
                 "host": "10.0.0.21",
                 "port": 22,
                 "user": "root",
@@ -2597,6 +2599,7 @@ async fn inline_application_credentials_can_be_created_isolated_promoted_and_cle
             "name": "Second SSH",
             "type_id": "ssh-tunnel",
             "config": {
+                "access_policy": { "kind": "transparent" },
                 "host": "10.0.0.22",
                 "port": 22,
                 "user": "root",
@@ -2661,6 +2664,7 @@ async fn inline_application_credentials_can_be_created_isolated_promoted_and_cle
             "name": "Second SSH",
             "type_id": "ssh-tunnel",
             "config": {
+                "access_policy": { "kind": "transparent" },
                 "host": "10.0.0.22",
                 "port": 22,
                 "user": "root",

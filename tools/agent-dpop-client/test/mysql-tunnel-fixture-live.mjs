@@ -31,10 +31,12 @@ const children = new Map();
 const secret = randomBytes(24).toString("hex");
 const rand = () => randomBytes(32).toString("hex");
 const driverMatrix = process.env.VEILWAY_TEST_MYSQL_MATRIX === "1";
+const guardOnly = process.env.VEILWAY_TEST_MYSQL_GUARD === "1";
+const guardWeb = guardOnly && process.env.VEILWAY_TEST_MYSQL_WEB === "1";
 const sshRenewal = process.env.VEILWAY_TEST_SSH_RENEWAL === "1";
 let verifySshShutdown;
 
-function fixtureDatabase(path, options) {
+function fixtureDatabase(path, options = {}) {
   const database = new DatabaseSync(path, options);
   database.exec("PRAGMA busy_timeout=2500");
   return database;
@@ -88,7 +90,7 @@ async function port() {
 let gateway;
 let edge;
 const sockets = new Set();
-try {
+async function runFixture() {
   const datadir = join(dir, "db");
   await mkdir(datadir);
   execFileSync(mysqld, ["--no-defaults", `--basedir=${base}`, `--datadir=${datadir}`, "--initialize-insecure"], { timeout: 60000 });
@@ -111,6 +113,7 @@ try {
   const db = child(mysqld, [
     "--no-defaults", `--basedir=${base}`, `--datadir=${datadir}`, `--socket=${socket}`,
     "--bind-address=127.0.0.1", `--port=${dbPort}`, "--mysqlx=OFF", "--skip-log-bin",
+    ...(guardOnly ? ["--skip-name-resolve", "--log-output=TABLE"] : []),
     "--require-secure-transport=ON", `--ssl-ca=${ca}`, `--ssl-cert=${cert}`, `--ssl-key=${certKey}`,
   ]);
   await until(() => {
@@ -122,12 +125,21 @@ try {
       input, timeout: 10000,
     });
   }
-  sql(`
-    CREATE DATABASE veilway_fixture;
-    CREATE USER 'veilway_fixture'@'127.0.0.1' IDENTIFIED BY '${secret}';
-    GRANT SELECT ON veilway_fixture.* TO 'veilway_fixture'@'127.0.0.1';
-  `);
-  if (driverMatrix) {
+  if (guardOnly) {
+    // Keep the high-privilege TCP identity exclusive to this disposable run.
+    sql(`
+      CREATE USER 'root'@'127.0.0.1' IDENTIFIED BY '${secret}' REQUIRE SSL;
+      GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
+      ALTER USER 'root'@'localhost' IDENTIFIED BY '${rand()}';
+    `);
+  } else {
+    sql(`
+      CREATE DATABASE veilway_fixture;
+      CREATE USER 'veilway_fixture'@'127.0.0.1' IDENTIFIED BY '${secret}';
+      GRANT SELECT ON veilway_fixture.* TO 'veilway_fixture'@'127.0.0.1';
+    `);
+  }
+  if (!guardOnly && driverMatrix) {
     sql(`
       GRANT CREATE TEMPORARY TABLES ON veilway_fixture.* TO 'veilway_fixture'@'127.0.0.1';
       CREATE TABLE veilway_fixture.fixture_values (
@@ -188,7 +200,8 @@ try {
     VEILWAY_AGENT_KEYRING_PATH: keyring, RUST_LOG: "info,veilway_transport::mysql_tunnel=debug",
     ...(sshRenewal && { VEILWAY_AGENT_SESSION_MAX_TTL_MINUTES: "1" }),
     // The protocol matrix opens many short-lived sessions inside one nonce lifetime.
-    VEILWAY_AGENT_DPOP_MAX_JKT_NONCES: "256",
+    VEILWAY_AGENT_DPOP_MAX_JKT_NONCES: ["benchmark", "soak"].includes(process.env.VEILWAY_MYSQL_SCENARIO) ? "512" : "256",
+    ...((guardWeb || process.env.VEILWAY_TEST_SSH_WEB === "1") && { VEILWAY_WEB_DIST: process.env.VEILWAY_WEB_DIST || join(root, "web/dist") }),
   });
   await until(async () => {
     if (gateway.proc.exitCode !== null) throw new Error(gateway.output);
@@ -210,28 +223,8 @@ try {
   const workspaces = (await request("/workspaces", account)).body;
   const workspace = workspaces.find(item => item.role === "owner").slug;
   const prefix = `/workspaces/${workspace}`;
-  const credential = (await request(prefix + "/credentials", {
-    ...account, method: "POST", code: 201, body: { name: "QA mysql", kind: "password",
-      data: { username: "veilway_fixture", password: secret } },
-  })).body;
-  const config = { host: "127.0.0.1", port: dbPort, database: "veilway_fixture" };
-  const create = (name, settings) => request(prefix + "/applications", {
-    ...account, method: "POST", code: 201,
-    body: { name, type_id: "mysql-tunnel", config: settings,
-      credential_bindings: { primary: `cred_${credential.id}` }, policy: { enabled: true, max_duration_seconds: 30 } },
-  });
-  const untrusted = (await create("Untrusted CA", config)).body;
-  const failed = await fetch(origin + "/api/v1" + prefix + `/applications/${untrusted.id}/check`, {
-    method: "POST", signal: AbortSignal.timeout(15000),
-    headers: { origin, cookie: account.cookie, "x-csrf-token": account.csrf },
-  });
-  assert.equal(failed.status, 502, "untrusted CA must prevent connection");
-  assert.equal((await failed.json()).error.code, "UPSTREAM_UNAVAILABLE");
-  const app = (await create("QA native MySQL", { ...config, tls_ca_pem: await readFile(ca, "utf8") })).body;
-  const checked = await request(prefix + `/applications/${app.id}/check`, { ...account, method: "POST", body: {} });
-  assert.equal(checked.body.connection_state.status ?? checked.body.connection_state.state, "connected");
   const env = { PATH: process.env.PATH, VEILWAY_URL: origin, VEILWAY_USER_ID: setup.body.user.id,
-    NODE_EXTRA_CA_CERTS: ca, VEILWAY_STATE_DIR: join(dir, "device"), VEILWAY_OPEN_BROWSER: "0", VEILWAY_CLIENT_TYPE: "mysql-qa" };
+    NODE_EXTRA_CA_CERTS: ca, VEILWAY_STATE_DIR: join(dir, "device"), VEILWAY_OPEN_BROWSER: "0", VEILWAY_CLIENT_TYPE: process.env.VEILWAY_MYSQL_SCENARIO === "demo" ? "mysql-demo" : "mysql-qa" };
   const agent = join(root, "tools/agent-dpop-client/agent.mjs");
   const pair = child(process.execPath, [agent, "login"], env);
   const code = await until(() => /Pairing code: ([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(pair.output)?.[1]);
@@ -283,6 +276,62 @@ try {
       tool: async (name, args = {}) => JSON.parse((await call("tools/call", { name, arguments: args })).content[0].text),
     };
   }
+  if (process.env.VEILWAY_TEST_SSH_GUARD === "1") {
+    const { verifySshGuard } = await import("./fixtures/ssh-guard.mjs");
+    const prior = process.env.VEILWAY_STATE_DIR;
+    process.env.VEILWAY_STATE_DIR = env.VEILWAY_STATE_DIR;
+    const auth = createAuthManager(publicSettings(env));
+    try {
+      await verifySshGuard({ origin, dir, child, until, request, prefix, account, dbPort, open: id => openTunnel(auth, id) });
+    } finally {
+      if (prior === undefined) delete process.env.VEILWAY_STATE_DIR;
+      else process.env.VEILWAY_STATE_DIR = prior;
+    }
+    return;
+  }
+  if (process.env.VEILWAY_TEST_HTTP_GUARD === "1") {
+    const { verifyHttpGuard } = await import("./fixtures/http-guard.mjs");
+    await verifyHttpGuard({ child, stop, until, port, request, prefix, account, withTunnel, localAuthorization, caPem, cert, certKey });
+    return;
+  }
+  if (process.env.VEILWAY_TEST_POSTGRES_GUARD === "1") {
+    const { verifyPostgresGuard } = await import("./fixtures/mysql-drivers/postgres-guard.mjs");
+    await verifyPostgresGuard({ dir, child, stop, until, port, cert, certKey, caPem, request, prefix, account, withTunnel });
+    return;
+  }
+  if (guardOnly) {
+    const { verifyMysqlGuard } = await import("./fixtures/mysql-drivers/guard.mjs");
+    await verifyMysqlGuard({
+      mysql, child, dbPort, caPem, secret, request, prefix, account, until, registerMember, gatewayPid: gateway.proc.pid,
+      withTunnel, localPassword, openMcp: () => openMcp(env), controlStore: () => fixtureDatabase(storage),
+    });
+    if (guardWeb) {
+      const { verifyAuditConsole } = await import("./fixtures/mysql-drivers/guard-web.mjs");
+      await verifyAuditConsole(origin, account.cookie);
+    }
+    assert.ok(!gateway.output.includes(secret));
+    return;
+  }
+  const credential = (await request(prefix + "/credentials", {
+    ...account, method: "POST", code: 201, body: { name: "QA mysql", kind: "password",
+      data: { username: "veilway_fixture", password: secret } },
+  })).body;
+  const config = { host: "127.0.0.1", port: dbPort, database: "veilway_fixture", access_policy: { kind: "transparent" } };
+  const create = (name, settings) => request(prefix + "/applications", {
+    ...account, method: "POST", code: 201,
+    body: { name, type_id: "mysql-tunnel", config: settings,
+      credential_bindings: { primary: `cred_${credential.id}` }, policy: { enabled: true, max_duration_seconds: 30 } },
+  });
+  const untrusted = (await create("Untrusted CA", config)).body;
+  const failed = await fetch(origin + "/api/v1" + prefix + `/applications/${untrusted.id}/check`, {
+    method: "POST", signal: AbortSignal.timeout(15000),
+    headers: { origin, cookie: account.cookie, "x-csrf-token": account.csrf },
+  });
+  assert.equal(failed.status, 502, "untrusted CA must prevent connection");
+  assert.equal((await failed.json()).error.code, "UPSTREAM_UNAVAILABLE");
+  const app = (await create("QA native MySQL", { ...config, tls_ca_pem: await readFile(ca, "utf8") })).body;
+  const checked = await request(prefix + `/applications/${app.id}/check`, { ...account, method: "POST", body: {} });
+  assert.equal(checked.body.connection_state.status ?? checked.body.connection_state.state, "connected");
   const endpoint = id => `/api/v1/applications/${id}/tunnel`;
   async function upgradeStatus(path, config, accessToken, options = {}) {
     const target = origin + path;
@@ -352,16 +401,18 @@ try {
   assert.equal(await verified.done, 0, verified.output);
   const audit = fixtureDatabase(storage, { readOnly: true });
   try {
-    const events = await until(() => {
-      const rows = audit.prepare("SELECT tool_name, status, context_json FROM audit_events WHERE tool_name IN ('mysql.connection.started','mysql.connection.ended')").all();
-      return rows.length >= 8 && rows;
+    const sessions = await until(() => {
+      const rows = audit.prepare(`SELECT id, started_at, ended_at, context_json FROM connection_sessions
+        WHERE application_id = ?`).all(app.id);
+      return rows.length >= 4 && rows.every(row => row.ended_at) && rows;
     });
-    const starts = events.filter(row => row.tool_name.endsWith(".started")).map(row => JSON.parse(row.context_json).connection.id);
-    const ends = events.filter(row => row.tool_name.endsWith(".ended")).map(row => JSON.parse(row.context_json).connection.id);
-    assert.deepEqual(ends.sort(), starts.sort());
-    assert.equal(starts.length, 4);
-    const ended = events.filter(row => row.tool_name.endsWith(".ended"));
-    const finished = ended.map(row => JSON.parse(row.context_json).connection);
+    assert.equal(sessions.length, 4);
+    const finished = sessions.map(row => {
+      const connection = JSON.parse(row.context_json).connection;
+      assert.equal(connection.id, row.id);
+      assert.ok(row.started_at);
+      return connection;
+    });
     const established = finished.filter(connection => connection.established);
     assert.equal(established.length, 2);
     assert.ok(established.every(connection => [
@@ -370,8 +421,8 @@ try {
     assert.equal(finished.filter(connection => !connection.established).length, 2);
     assert.ok(finished.some(connection => connection.close_reason === "authentication_failed"));
     assert.ok(finished.every(connection => connection.credential_versions.primary));
-    assert.ok(!JSON.stringify(events).includes(secret));
-    assert.ok(!JSON.stringify(events).includes("SELECT 42"));
+    assert.ok(!JSON.stringify(sessions).includes(secret));
+    assert.ok(!JSON.stringify(sessions).includes("SELECT 42"));
   } finally { audit.close(); }
   if (process.env.VEILWAY_TEST_REMOTE_EDGE === "1") {
     await withTunnel(app.id, async (port, clientConfig) => {
@@ -456,12 +507,14 @@ try {
       assert.equal(await upgradeStatus(endpoint(app.id), memberConfig, session.session_token), 403);
       assert.equal(await upgradeStatus(withShare(randomUUID()), memberConfig, session.session_token), 403);
       assert.equal(await upgradeStatus(withShare(otherShare.id), memberConfig, session.session_token), 403);
-      const listed = await requestWithDpop(memberConfig, {
-        accessToken: session.session_token, method: "POST", path: "/mcp",
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-          params: { name: "applications_list", arguments: {} } }),
-      });
-      const visible = JSON.parse(JSON.parse(listed.body.toString("utf8")).result.content[0].text).applications;
+      const catalog = await openMcp(memberEnv);
+      let visible;
+      try {
+        visible = (await catalog.tool("applications_list", {})).applications;
+      } finally {
+        catalog.host.proc.stdin.end();
+        await catalog.host.done;
+      }
       const sameNames = visible.filter(item => item.name === app.name);
       assert.equal(sameNames.length, 2);
       assert.deepEqual(new Set(sameNames.map(item => item.owner_display_name)), new Set(["QA owner", "QA member"]));
@@ -542,7 +595,7 @@ try {
       const records = fixtureDatabase(storage, { readOnly: true });
       try {
         const used = await until(() => {
-          const rows = records.prepare("SELECT context_json FROM audit_events WHERE tool_name = 'mysql.connection.started'").all()
+          const rows = records.prepare("SELECT context_json FROM connection_sessions WHERE protocol='mysql' AND established_at IS NOT NULL").all()
             .map(row => JSON.parse(row.context_json)).filter(context => context.user_id === registered.body.user.id && context.application_id === app.id);
           return rows.length === 3 && rows;
         });
@@ -565,30 +618,31 @@ try {
       if (revocationMatrix || runtimeRevoke || revokeAccount) {
         async function verifyRevocation(share, change, reason) {
           const live = await holdSharedConnection(share);
-          const started = Date.now();
-          try {
-            await change();
-            assert.equal(await Promise.race([live.done, delay(5000, null)]), 0, live.output);
-            assert.ok(Date.now() - started < 5000);
-          } finally { await stop(live); }
           const read = fixtureDatabase(storage, { readOnly: true });
           try {
-            await until(() => read.prepare("SELECT context_json FROM audit_events WHERE tool_name = 'mysql.connection.ended'").all()
-              .map(row => JSON.parse(row.context_json).connection)
-              .some(connection => connection.source.share_id === share && connection.close_reason === reason));
-          } finally { read.close(); }
+            const session = read.prepare(`SELECT id, json_extract(context_json, '$.runtime_session_id') AS runtime
+              FROM connection_sessions WHERE device_id=? AND application_id=? AND status='active'
+              AND json_extract(context_json, '$.connection.source.share_id')=?
+              ORDER BY started_at DESC LIMIT 1`).get(memberConfig.installationId, app.id, share);
+            assert.ok(session, "expected the selected live connection");
+            const started = performance.now();
+            await change(session);
+            assert.equal(await Promise.race([live.done, delay(5000, null, {ref:false})]), 0, live.output);
+            const elapsed = performance.now()-started;
+            assert.ok(elapsed < 5000);
+            const closed = read.prepare("SELECT close_reason FROM connection_sessions WHERE id=? AND ended_at IS NOT NULL");
+            const result = await until(() => closed.get(session.id), 5000);
+            assert.equal(result.close_reason, reason);
+            console.log("revocation", reason, elapsed.toFixed(1), "ms");
+          } finally {
+            read.close();
+            await stop(live);
+          }
         }
 
         if (runtimeRevoke) {
-          await verifyRevocation(second.id, async () => {
-            const db = fixtureDatabase(storage, { readOnly: true });
-            let runtime;
-            try {
-              runtime = db.prepare(`SELECT tokens.runtime_session_id FROM audit_events events
-                INNER JOIN agent_runtime_tokens tokens ON tokens.jwt_session_id = events.session_id
-                WHERE events.agent_id = ? AND events.tool_name = 'mysql.connection.started'
-                ORDER BY events.id DESC LIMIT 1`).get(memberConfig.installationId).runtime_session_id;
-            } finally { db.close(); }
+          await verifyRevocation(second.id, async ({runtime}) => {
+            assert.ok(runtime);
             const ended = await requestWithDpop(memberConfig, { method: "POST",
               path: `/api/v1/runtime-sessions/${encodeURIComponent(runtime)}/end`, accessToken: session.session_token });
             assert.equal(ended.status, 204);
@@ -650,6 +704,7 @@ try {
       else process.env.VEILWAY_STATE_DIR = previousDir;
     }
     console.log("PASS: pre-existing device discovers a shared MySQL app once, selects its source and reconnects through remaining shares");
+    if (process.env.VEILWAY_MYSQL_SCENARIO === "revocations") return;
   }
   if (process.env.VEILWAY_TEST_MYSQL_AUDIT === "1") {
     const auditStore = fixtureDatabase(storage);
@@ -1055,6 +1110,13 @@ try {
     ].join("\n") + "\n", { mode: 0o600 });
     const redisServer = child(join(redisBin, "redis-server"), [redisConf]);
     await until(() => redisServer.output.toLowerCase().includes("ready to accept connections"));
+    if (process.env.VEILWAY_TEST_REDIS_GUARD === "1") {
+      try {
+        const { verifyRedisGuard } = await import("./fixtures/redis-guard.mjs");
+        await verifyRedisGuard({ redisBin, redisPort, password, caPem, request, prefix, account, withTunnel, redisPassword, child });
+      } finally { await stop(redisServer); }
+      return;
+    }
     async function redisApp(name, material, expected, { username, roots = caPem, config = {}, bindings = {}, expectedError } = {}) {
       const bound = (await request(prefix + "/credentials", {
         ...account, method: "POST", code: 201, body: { name, kind: "password", data: { password: material, username } },
@@ -1062,7 +1124,7 @@ try {
       const app = (await request(prefix + "/applications", {
         ...account, method: "POST", code: 201, body: {
           name, type_id: "redis-tunnel",
-          config: { host: "127.0.0.1", port: redisPort, tls: true, ...(roots && { tls_ca_pem: roots }), ...config },
+          config: { host: "127.0.0.1", port: redisPort, tls: true, access_policy: { kind: "transparent" }, ...(roots && { tls_ca_pem: roots }), ...config },
           credential_bindings: { primary: `cred_${bound.id}`, ...bindings }, policy: { enabled: true, max_duration_seconds: 30 },
         },
       })).body;
@@ -1080,7 +1142,7 @@ try {
       username: "fixture_acl", roots: null, config: { port: redisPlainPort, tls: false },
     });
     await withTunnel(plain.id, async (port, clientConfig) => {
-      const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", port, "PING"], { PATH: process.env.PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 5000);
+      const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", port, "PING"], { PATH: process.env.PATH, LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 5000);
       assert.equal(await client.done, 0, client.output);
       assert.equal(client.output.trim(), "PONG");
     });
@@ -1088,7 +1150,7 @@ try {
     await withTunnel(redis.id, async (port, clientConfig) => {
       async function cli(mode, ...args) {
         const client = child(join(redisBin, "redis-cli"), [mode, "-h", "127.0.0.1", "-p", port, "--raw", ...args],
-          { PATH: process.env.PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 12000);
+          { PATH: process.env.PATH, LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 12000);
         assert.equal(await client.done, 0, client.output);
         return client.output.trim();
       }
@@ -1165,7 +1227,7 @@ try {
           config: { route: JSON.stringify({ proxy: { url: `http://127.0.0.1:${port}` } }), max_connections: 1 },
           bindings: { route_proxy: `cred_${proxy.id}` } });
         await withTunnel(routed.id, async (localPort, clientConfig) => {
-          const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", localPort, "PING"], { PATH: process.env.PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 5000);
+          const client = child(join(redisBin, "redis-cli"), ["-3", "-h", "127.0.0.1", "-p", localPort, "PING"], { PATH: process.env.PATH, LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH, REDISCLI_AUTH: await redisPassword(clientConfig) }, 5000);
           assert.equal(await client.done, 0, client.output);
           assert.equal(client.output.trim(), "PONG");
         });
@@ -1228,7 +1290,7 @@ try {
     const pgPort = await port();
     const data = join(dir, "postgres");
     const pgSocket = await mkdtemp("/tmp/veilway-pg-");
-    const system = { PATH: process.env.PATH, LANG: "C", LC_ALL: "C" };
+    const system = { PATH: process.env.PATH, LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH, LANG: "C", LC_ALL: "C" };
     let server;
     try {
       execFileSync(join(bin, "initdb"), ["-D", data, "-U", "fixture_admin", "--auth-local=trust", "--auth-host=scram-sha-256", "--no-locale", "--encoding=UTF8"], { env: system, timeout: 35000 });
@@ -1246,7 +1308,7 @@ try {
       const pg = (await request(prefix + "/applications", {
         ...account, method: "POST", code: 201, body: {
           name: "Native PostgreSQL", type_id: "postgres-tunnel",
-          config: { host: "127.0.0.1", port: pgPort, database: "postgres", tls_ca_pem: caPem },
+          config: { host: "127.0.0.1", port: pgPort, database: "postgres", tls_ca_pem: caPem, access_policy: { kind: "transparent" } },
           credential_bindings: { primary: `cred_${credential.id}` }, policy: { enabled: true, max_duration_seconds: 30 },
         },
       })).body;
@@ -1263,7 +1325,7 @@ try {
           await until(() => replacement.output.includes("database system is ready to accept connections"));
           execFileSync(join(bin, "psql"), ["-h", pgSocket, "-p", String(replacementPort), "-U", "fixture_admin", "-d", "postgres", "-XAqt"],
             { env: system, input: `CREATE USER veilway_fixture WITH PASSWORD '${password}';`, timeout: 10000 });
-          const replacementConfig = { host: "127.0.0.1", port: replacementPort, database: "postgres", tls_ca_pem: caPem };
+          const replacementConfig = { host: "127.0.0.1", port: replacementPort, database: "postgres", tls_ca_pem: caPem, access_policy: { kind: "transparent" } };
           const second = (await request(prefix + "/applications", { ...account, method: "POST", code: 201, body: {
             name: "PostgreSQL replacement cluster", type_id: "postgres-tunnel",
             config: replacementConfig, credential_bindings: { primary: `cred_${credential.id}` },
@@ -1304,7 +1366,7 @@ try {
         const untrustedPg = (await request(prefix + "/applications", {
           ...account, method: "POST", code: 201, body: {
             name: "PostgreSQL without private CA", type_id: "postgres-tunnel",
-            config: { host: "127.0.0.1", port: pgPort, database: "postgres" },
+            config: { host: "127.0.0.1", port: pgPort, database: "postgres", access_policy: { kind: "transparent" } },
             credential_bindings: { primary: `cred_${credential.id}` },
           },
         })).body;
@@ -1345,7 +1407,7 @@ try {
           const limited = (await request(prefix + "/applications", {
             ...account, method: "POST", code: 201, body: {
               name: `Native PostgreSQL with one connection (TLS ${tls})`, type_id: "postgres-tunnel",
-              config: { host: "127.0.0.1", port: pgPort, database: "postgres", tls, ...(tls && { tls_ca_pem: caPem }), max_connections: 1 },
+              config: { host: "127.0.0.1", port: pgPort, database: "postgres", tls, access_policy: { kind: "transparent" }, ...(tls && { tls_ca_pem: caPem }), max_connections: 1 },
               credential_bindings: { primary: `cred_${credential.id}` }, policy: { enabled: true, max_duration_seconds: 30 },
             },
           })).body;
@@ -1469,6 +1531,7 @@ try {
           ...account, method: "POST", code: 201, body: {
             name, type_id: "http-tunnel",
             config: { host: "127.0.0.1", port, scheme: "https", tls_ca_pem: caPem, authentication,
+              access_policy: { kind: "transparent" },
               injection_name: authentication === "query" ? "access_token" : "x-service-token",
               allowed_methods: "GET,POST", allowed_headers: "content-type,authorization", allowed_path_prefix: "/allowed",
               ...(outbound.route ? { route: outbound.route } : {}) },
@@ -1646,6 +1709,7 @@ try {
           ...account, method: "POST", code: 201, body: {
             name, type_id: "ssh-tunnel",
             config: { ...target, user, host_key_sha256: fingerprint, authentication: mode, description,
+              access_policy: { kind: "transparent" },
               ...limits, ...(route && { route }) },
             credential_bindings: { primary: `cred_${credential.id}`,
               ...Object.fromEntries(jumps.map((_, i) => [`route_jump_${i}`, `cred_${loginCredential.id}`])),
@@ -2032,6 +2096,10 @@ try {
   await verifySshShutdown?.();
   assert.ok(!gateway.output.includes(secret));
   console.log("PASS: MySQL 8.4 over authenticated WSS, upstream TLS, real pairing, independent CLI sessions, handshake failure, early disconnect, and metadata without secrets");
+}
+
+try {
+  await runFixture();
 } catch (error) {
   console.error(error);
   if (gateway) console.error(gateway.output.replaceAll(secret, "[test secret]"));

@@ -1,6 +1,124 @@
 use super::*;
 
 #[tokio::test]
+async fn jumpserver_access_key_rotation_is_write_only_and_cannot_bind_to_tunnels() {
+    use veilway_domain::{CredentialData, CredentialKind, ErrorCode};
+    const ID: &str = "41d1938c-52fc-4eb6-a940-1fb71103545a";
+    const SECOND: &str = "60f64d26-cc98-42d9-823b-7871f450065c";
+    const SECRET: &str = "jms-key-canary";
+    const ROTATED: &str = "jms-rotated-canary";
+    let redacted = |text: &str| {
+        for private in [ID, SECOND, SECRET, ROTATED] {
+            assert!(!text.contains(private));
+        }
+    };
+    let (app, store) = app_with_auth(None, agent_identity::local_admin_auth()).await;
+    let user = agent_identity::seed_local_admin(&store).await;
+    let slug = format!("ws-{}", user.id);
+    let ws = store.get_workspace_by_slug(&slug).await.unwrap();
+    let path = format!("/api/v1/workspaces/{slug}/credentials");
+    let admin = Some(ADMIN_SESSION);
+    let create = async |data: Value| {
+        post(
+            &app,
+            &path,
+            admin,
+            json!({"name":"JMS API","kind":"access_key","data":data}),
+        )
+        .await
+    };
+    for data in [
+        json!({"id":ID}),
+        json!({"id":ID,"secret":SECRET,"username":"alice"}),
+        json!({"id":SECRET,"secret":ROTATED}),
+        json!({"type":"token","secret":SECRET}),
+    ] {
+        let (status, body) = create(data).await;
+        assert_eq!(status, 400);
+        redacted(&body.to_string());
+    }
+    let material = json!({"type":"access_key","id":ID,"secret":SECRET});
+    let (status, created) = create(material.clone()).await;
+    assert_eq!(status, 201);
+    assert_eq!(created["kind"], "access_key");
+    assert_eq!(created["material_owner_id"], user.id.to_string());
+    let id = created["id"].as_str().unwrap();
+    let single = format!("{path}/{id}");
+    redacted(&created.to_string());
+    redacted(&get(&app, &single, admin).await.1.to_string());
+    redacted(&get(&app, &path, admin).await.1.to_string());
+    assert_eq!(
+        store.credential_binding_kind(ws.id, id).await.unwrap(),
+        Some(CredentialKind::AccessKey)
+    );
+    for binding in [
+        json!({"credential_bindings":{"primary":format!("cred_{id}")}}),
+        json!({"inline_credentials":{"primary":material}}),
+    ] {
+        let mut body = json!({"name":"invalid tunnel","type_id":"ssh-tunnel","save_as_draft":true,
+            "config":{"access_policy":{"kind":"transparent"},
+                "host":"host.example.test","user":"user","authentication":"password","port":22}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(binding.as_object().unwrap().clone());
+        let (status, response) = post(
+            &app,
+            &format!("/api/v1/workspaces/{slug}/applications"),
+            admin,
+            body,
+        )
+        .await;
+        assert_eq!(status, 400, "{response}");
+        redacted(&response.to_string());
+    }
+    let (status, error) = put(
+        &app,
+        &single,
+        admin,
+        json!({"data":{"type":"token","secret":SECRET}}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    redacted(&error.to_string());
+    let (status, changed) = put(
+        &app,
+        &single,
+        admin,
+        json!({"data":{"id":SECOND,"secret":ROTATED}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    redacted(&changed.to_string());
+    let resolve = async || store.resolve_credential_by_id(ws.id, id).await;
+    let (status, disabled) = post(&app, &format!("{single}/disable"), admin, json!({})).await;
+    assert_eq!(status, 200);
+    redacted(&disabled.to_string());
+    assert_eq!(
+        resolve().await.unwrap_err().code,
+        ErrorCode::CredentialDisabled
+    );
+    assert_eq!(
+        post(&app, &format!("{single}/enable"), admin, json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        resolve().await.unwrap(),
+        Some(CredentialData::AccessKey {
+            id: SECOND.into(),
+            secret: ROTATED.into()
+        })
+    );
+    assert_eq!(delete(&app, &single, admin).await.0, 204);
+    assert!(resolve().await.unwrap().is_none());
+    redacted(&format!(
+        "{:?}",
+        store.list_admin_auth_events(None, None, 128).await.unwrap()
+    ));
+}
+
+#[tokio::test]
 async fn credential_full_crud_lifecycle_and_masking() {
     let (app, store) = app().await;
     let admin = Some(ADMIN_SESSION);
@@ -396,4 +514,256 @@ async fn all_credential_kinds_are_stored_without_ever_returning_secret_material(
         assert_eq!(status, 404, "reveal of {name} must be unmounted: {refused}");
         assert!(!refused.to_string().contains(kind));
     }
+}
+
+#[tokio::test]
+async fn totp_credentials_are_personal_and_only_emit_current_codes() {
+    use veilway_domain::UserId;
+    use veilway_transport::totp;
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let store = Arc::new(SqliteStore::with_master_key(
+        pool.clone(),
+        veilway_persistence::MasterKey::from_bytes([42; 32]),
+    ));
+    let (app, store) =
+        app_with_existing_store_auth(None, agent_identity::local_admin_auth(), store).await;
+    let user = agent_identity::seed_local_admin(&store).await;
+    let slug = format!("ws-{}", user.id);
+    let ws = store.get_workspace_by_slug(&slug).await.unwrap();
+    let path = format!("/api/v1/workspaces/{slug}/credentials");
+    let admin = Some(ADMIN_SESSION);
+    let input = json!({"name":"Gateway MFA","kind":"totp","data":{"secret":SECRET}});
+    let redacted = |value: &Value| assert!(!value.to_string().contains(SECRET));
+    assert_eq!(
+        post(
+            &app,
+            "/api/v1/workspaces",
+            admin,
+            json!({
+                "slug":"shared-space","display_name":"Shared"
+            })
+        )
+        .await
+        .0,
+        201
+    );
+    let (status, denied) = post(
+        &app,
+        "/api/v1/workspaces/shared-space/credentials",
+        admin,
+        input.clone(),
+    )
+    .await;
+    assert_eq!(status, 403);
+    redacted(&denied);
+    for data in [
+        json!({"secret":SECRET,"algorithm":"MD5"}),
+        json!({"secret":SECRET,"period":0}),
+        json!({"secret":SECRET,"digits":9}),
+        json!({"secret":"123456"}),
+        json!({"secret":SECRET,"time":1}),
+    ] {
+        let mut bad = input.clone();
+        bad["data"] = data;
+        let (status, value) = post(&app, &path, admin, bad).await;
+        assert_eq!(status, 400);
+        redacted(&value);
+    }
+    let (status, created) = post(&app, &path, admin, input).await;
+    assert_eq!(status, 201);
+    assert_eq!(created["kind"], "totp");
+    redacted(&created);
+    let id = created["id"].as_str().unwrap();
+    let single = format!("{path}/{id}");
+    let code_uri = format!("{single}/totp");
+    for uri in [&path, &single] {
+        let (status, summary) = get(&app, uri, admin).await;
+        assert_eq!(status, 200);
+        redacted(&summary);
+        assert!(!summary.to_string().contains("\"code\""));
+    }
+    let payload: String =
+        sqlx::query_scalar("SELECT encrypted_payload FROM credentials WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!payload.contains(SECRET));
+    assert!(
+        store
+            .resolve_credential_by_id(ws.id, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .resolve_personal_totp(ws.id, UserId::new(), id.parse().unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(post(&app, &code_uri, None, json!({})).await.0, 401);
+    assert_eq!(get(&app, &code_uri, admin).await.0, 405);
+    assert_eq!(
+        agent_identity::request_with_headers(
+            &app,
+            "POST",
+            &code_uri,
+            admin,
+            json!({}),
+            &[("origin", "https://other.test")]
+        )
+        .await
+        .status(),
+        403
+    );
+    let before = OffsetDateTime::now_utc().unix_timestamp();
+    let response = agent_identity::request(&app, "POST", &code_uri, admin, json!({})).await;
+    let after = OffsetDateTime::now_utc().unix_timestamp();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let code: Value = serde_json::from_slice(&bytes).unwrap();
+    redacted(&code);
+    let expires = code["expires_at"].as_i64().unwrap();
+    assert!(expires > before && expires <= after + 30);
+    assert_eq!(expires % 30, 0);
+    let expected = totp::code_for_step(&totp::base32_decode(SECRET).unwrap(), expires / 30 - 1);
+    assert_eq!(
+        code,
+        json!({"code":expected,"period":30,"expires_at":expires})
+    );
+    let (status, rotated) = put(
+        &app,
+        &single,
+        admin,
+        json!({
+            "data":{"secret":"JBSWY3DPEHPK3PXP","algorithm":"SHA512","digits":8,"period":60}
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!rotated.to_string().contains("JBSWY3DPEHPK3PXP"));
+    let (status, next) = post(&app, &code_uri, admin, json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(next["period"], 60);
+    assert_eq!(next["code"].as_str().unwrap().len(), 8);
+    assert_eq!(
+        post(&app, &format!("{single}/disable"), admin, json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(post(&app, &code_uri, admin, json!({})).await.0, 403);
+    assert_eq!(
+        post(&app, &format!("{single}/enable"), admin, json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(post(&app, &code_uri, admin, json!({})).await.0, 200);
+    assert_eq!(delete(&app, &single, admin).await.0, 204);
+    assert_eq!(post(&app, &code_uri, admin, json!({})).await.0, 403);
+
+    let audit = format!(
+        "{:?}",
+        store.list_admin_auth_events(None, None, 128).await.unwrap()
+    );
+    assert!(!audit.contains(SECRET));
+    assert!(!audit.contains("JBSWY3DPEHPK3PXP"));
+}
+
+#[tokio::test]
+async fn totp_is_private_even_if_a_maintainer_has_workspace_access() {
+    let pool = veilway_persistence::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let store = Arc::new(SqliteStore::with_master_key(
+        pool.clone(),
+        veilway_persistence::MasterKey::from_bytes([42; 32]),
+    ));
+    let (app, store) =
+        app_with_existing_store_auth(None, agent_identity::local_admin_auth(), store).await;
+    let owner = agent_identity::seed_local_admin(&store).await;
+    let slug = format!("ws-{}", owner.id);
+    let workspace = store.get_workspace_by_slug(&slug).await.unwrap();
+    let path = format!("/api/v1/workspaces/{slug}/credentials");
+    let (status, created) = post(
+        &app,
+        &path,
+        Some(ADMIN_SESSION),
+        json!({
+            "name":"Private authenticator","kind":"totp","data":{"secret":"JBSWY3DPEHPK3PXP"}
+        }),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let single = format!("{path}/{}", created["id"].as_str().unwrap());
+
+    let editor = store
+        .create_local_user("editor", "Editor", "$argon2id$fixture", false)
+        .await
+        .unwrap();
+    let token = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    store
+        .create_admin_session(
+            &veilway_persistence::AdminSession {
+                id: uuid::Uuid::now_v7().to_string(),
+                token_hash: veilway_domain::hash_token(token),
+                issuer: "veilway:local".into(),
+                subject: editor.id.to_string(),
+                display_name: None,
+                created_at: now,
+                expires_at: now + 3600,
+                revoked_at: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_members(workspace_id,user_id,role,active,version,created_at)
+         VALUES($1,$2,'editor',1,1,$3)",
+    )
+    .bind(workspace.id.to_string())
+    .bind(editor.id.to_string())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let actor = Some(token);
+    let (status, list) = get(&app, &path, actor).await;
+    assert_eq!(status, 200);
+    assert_eq!(list, json!([]));
+    assert_eq!(get(&app, &single, actor).await.0, 404);
+    assert_eq!(get(&app, &format!("{single}/usage"), actor).await.0, 404);
+    assert_eq!(
+        post(&app, &format!("{single}/totp"), actor, json!({}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        post(&app, &format!("{single}/disable"), actor, json!({}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        put(&app, &single, actor, json!({"name":"Wrong owner"}))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(delete(&app, &single, actor).await.0, 403);
+    assert_eq!(
+        get(&app, &single, Some(ADMIN_SESSION)).await.1["name"],
+        "Private authenticator"
+    );
 }

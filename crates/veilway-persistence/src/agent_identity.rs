@@ -42,9 +42,10 @@ impl DatabaseStore {
         proof: &DpopProofReceipt,
         replay: &DpopReplayPolicy,
     ) -> Result<DpopOutcome<JwtSessionGrant>, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         lock_guard(&mut tx).await?;
-        let key_row = lock_key(&mut tx, key_id, request.workspace_id).await?;
+        let key_row = key_under_guard(&mut tx, key_id, request.workspace_id).await?;
         let agent: Option<String> =
             sqlx::query_scalar("SELECT id FROM agents WHERE id = $1 AND workspace_id = $2")
                 .bind(request.agent_id.to_string())
@@ -211,10 +212,11 @@ impl DatabaseStore {
         requirement: &SessionRequirement<'_>,
         replay: &DpopReplayPolicy,
     ) -> Result<DpopOutcome<ValidatedSession>, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         lock_guard(&mut tx).await?;
-        let key_row = lock_key(&mut tx, claims.client_id, claims.workspace_id).await?;
-        let grant_row = lock_grant(&mut tx, claims.jti).await?;
+        let key_row = key_under_guard(&mut tx, claims.client_id, claims.workspace_id).await?;
+        let grant_row = grant_under_guard(&mut tx, claims.jti).await?;
         let now = observe_time(&mut tx).await?;
         let outcome = async {
             let mut tx = tx.begin().await.map_err(db_error)?;
@@ -280,10 +282,11 @@ impl DatabaseStore {
         claims: &AgentJwtClaims,
         requirement: &SessionRequirement<'_>,
     ) -> Result<ValidatedSession, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         lock_guard(&mut tx).await?;
-        let key_row = lock_key(&mut tx, claims.client_id, claims.workspace_id).await?;
-        let grant_row = lock_grant(&mut tx, claims.jti).await?;
+        let key_row = key_under_guard(&mut tx, claims.client_id, claims.workspace_id).await?;
+        let grant_row = grant_under_guard(&mut tx, claims.jti).await?;
         let now = observe_time(&mut tx).await?;
         if let Err(error) =
             crate::device_enrollments::validate_installation(&mut tx, claims.sub, now).await
@@ -363,17 +366,13 @@ pub(crate) async fn lock_guard(tx: &mut Transaction<'_, Any>) -> Result<(), Doma
     Ok(())
 }
 
-async fn lock_key(
+// SQLite has one writer. All callers already hold it via lock_guard,
+// so a second no-op UPDATE on the key or grant adds no protection.
+async fn key_under_guard(
     tx: &mut Transaction<'_, Any>,
     id: ClientKeyId,
     workspace: WorkspaceId,
 ) -> Result<Option<AnyRow>, DomainError> {
-    sqlx::query("UPDATE client_keys SET label = label WHERE id = $1 AND workspace_id = $2")
-        .bind(id.to_string())
-        .bind(workspace.to_string())
-        .execute(&mut **tx)
-        .await
-        .map_err(db_error)?;
     sqlx::query(KEY_COLUMNS)
         .bind(id.to_string())
         .bind(workspace.to_string())
@@ -382,15 +381,10 @@ async fn lock_key(
         .map_err(db_error)
 }
 
-async fn lock_grant(
+async fn grant_under_guard(
     tx: &mut Transaction<'_, Any>,
     id: SessionId,
 ) -> Result<Option<AnyRow>, DomainError> {
-    sqlx::query("UPDATE agent_sessions SET status = status WHERE id = $1")
-        .bind(id.to_string())
-        .execute(&mut **tx)
-        .await
-        .map_err(db_error)?;
     sqlx::query(GRANT_COLUMNS)
         .bind(id.to_string())
         .fetch_optional(&mut **tx)
@@ -415,6 +409,9 @@ pub(crate) async fn observe_time(tx: &mut Transaction<'_, Any>) -> Result<i64, D
             ErrorCode::UpstreamUnavailable,
             "Agent authentication database clock is unavailable",
         ));
+    }
+    if previous == now {
+        return Ok(now);
     }
     sqlx::query("UPDATE agent_auth_guard SET observed_epoch = $1 WHERE id = 1")
         .bind(now)

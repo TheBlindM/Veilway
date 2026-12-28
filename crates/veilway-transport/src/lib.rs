@@ -19,17 +19,23 @@ pub mod configuration_events;
 mod connection_audit;
 mod connection_budget;
 mod connection_lifecycle;
+mod credential_totp;
 pub mod device_enrollments;
 pub mod error;
 pub mod execution_logs;
+mod jump_assets;
+mod jump_sync;
 mod live_feed;
 pub mod local_accounts;
 pub mod mcp_route;
 mod native_connection;
 mod native_routing;
 pub mod onboarding;
+mod operation_reviews;
+mod permission_templates;
 pub mod secret_backends;
 mod shutdown;
+mod ssh_challenges;
 pub mod state;
 pub mod totp;
 pub mod user_management;
@@ -180,6 +186,26 @@ pub fn build_router_with_shutdown(
                 .delete(applications::delete_application),
         )
         .route(
+            "/workspaces/{slug}/applications/{id}/access-policy/catalog",
+            post(applications::sql_catalog),
+        )
+        .route(
+            "/workspaces/{slug}/permission-templates",
+            get(permission_templates::list).post(permission_templates::change),
+        )
+        .route(
+            "/workspaces/{slug}/operation-reviews",
+            get(operation_reviews::list),
+        )
+        .route(
+            "/workspaces/{slug}/operation-reviews/{id}",
+            post(operation_reviews::decide),
+        )
+        .route(
+            "/workspaces/{slug}/operation-audits",
+            get(connection_audit::operations),
+        )
+        .route(
             "/workspaces/{slug}/applications/{id}/check",
             post(applications::check_application),
         )
@@ -214,6 +240,10 @@ pub fn build_router_with_shutdown(
             get(connection_audit::activities),
         )
         .route(
+            "/workspaces/{slug}/connection-sessions/{id}/content/{content_id}",
+            get(connection_audit::content),
+        )
+        .route(
             "/workspaces/{slug}/connection-sessions/{id}/recordings/{recording_id}",
             get(connection_audit::terminal_recording),
         )
@@ -246,6 +276,10 @@ pub fn build_router_with_shutdown(
         .route(
             "/workspaces/{slug}/credentials/{id}/usage",
             get(admin::credential_usage),
+        )
+        .route(
+            "/workspaces/{slug}/credentials/{id}/totp",
+            post(credential_totp::show),
         )
         .route(
             "/workspaces/{slug}/credentials/{id}/enable",
@@ -335,6 +369,18 @@ pub fn build_router_with_shutdown(
             "/onboarding/batches/{id}/discard",
             post(onboarding::discard),
         )
+        .route(
+            "/workspaces/{slug}/applications/{id}/assets",
+            get(jump_assets::list)
+                .post(jump_assets::upsert)
+                .patch(jump_assets::update)
+                .delete(jump_assets::delete),
+        )
+        .route(
+            "/workspaces/{slug}/applications/{id}/assets/sync",
+            post(jump_sync::sync).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
+        .merge(ssh_challenges::routes())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             connection_lifecycle::notify_control_commit,
@@ -383,6 +429,10 @@ pub fn build_router_with_shutdown(
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route(
+            "/api/v1/applications/{id}/assets",
+            get(jump_assets::discover),
+        )
+        .route(
             "/api/v1/applications/{id}/connection",
             get(native_connection::describe),
         )
@@ -427,7 +477,11 @@ pub fn build_router_with_shutdown(
         _ => router,
     };
 
+    let sync = jump_sync::Registry::default();
+    sync.start(&state, &shutdown);
     router
+        .layer(axum::Extension(sync))
+        .layer(axum::Extension(ssh_challenges::Registry::default()))
         .layer(axum::Extension(shutdown))
         .layer(
             TraceLayer::new_for_http()

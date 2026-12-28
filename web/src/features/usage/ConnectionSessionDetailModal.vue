@@ -5,6 +5,7 @@ import {
   api,
   ApiError,
   type ConnectionAuditRecord,
+  type SessionActivitiesPage,
   type SessionActivityEvent,
   type SessionRecordingSummary,
 } from '../../lib/api'
@@ -12,6 +13,8 @@ import { clientLabel } from '../../lib/audit-display'
 import { formatBytes, formatDuration } from '../../lib/format'
 import { formatDateTime, t } from '../../lib/i18n'
 import { shortId } from '../../lib/principal'
+import DenialExplanation from './DenialExplanation.vue'
+import { label, operations, outcomes, reviews, risks } from './operation-labels'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
@@ -20,7 +23,9 @@ import BaseModal from '../../components/base/BaseModal.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import StatusTag from '../../components/base/StatusTag.vue'
+import ProtocolReplay from './ProtocolReplay.vue'
 import TerminalReplayPlayer from './TerminalReplayPlayer.vue'
+import OperationAudits from './OperationAudits.vue'
 
 const props = defineProps<{
   open: boolean
@@ -39,9 +44,12 @@ const emit = defineEmits<{
 const detailRecord = ref<ConnectionAuditRecord | null>(null)
 const detailLoading = ref(false)
 const detailError = ref('')
-const detailTab = ref<'activities' | 'replay'>('activities')
+const detailTab = ref<'activities' | 'replay' | 'operations'>('activities')
 const activities = ref<SessionActivityEvent[]>([])
+const reviewSummary = ref<SessionActivitiesPage['review_summary']>()
 const activitiesTotal = ref(0)
+const activityOffset = ref(0)
+const pageSize = 200
 const activitiesLoading = ref(false)
 const activitiesError = ref('')
 const activitySearch = ref('')
@@ -56,6 +64,12 @@ const drawerOpen = computed({
     emit('update:open', value)
   },
 })
+
+const serverStream = computed(() =>
+  detailRecord.value?.recordings?.find(
+    (rec) => rec.kind === 'content' && rec.channel_label === 'server',
+  ),
+)
 
 const terminalRecordings = computed<SessionRecordingSummary[]>(() =>
   (detailRecord.value?.recordings ?? []).filter((rec) => rec.kind === 'terminal'),
@@ -78,10 +92,16 @@ const filteredActivities = computed(() => {
   return activities.value.filter((event) => {
     const summary = activitySummary(event).toLowerCase()
     const kind = activityKindLabel(event).toLowerCase()
-    return summary.includes(q) || kind.includes(q)
+    return (
+      summary.includes(q) ||
+      kind.includes(q) ||
+      event.audit?.operation_id.includes(q) ||
+      event.audit?.denial?.toLowerCase().includes(q)
+    )
   })
 })
 
+const jumpAsset = computed(() => detailRecord.value?.context.connection?.jumpserver_asset)
 const resolvedConnectionId = computed(
   () => detailRecord.value?.context.connection?.id || props.sessionId || '',
 )
@@ -126,6 +146,31 @@ function openTerminalReplay(recordingId: string) {
   detailTab.value = 'replay'
 }
 
+async function loadActivityPage(offset: number) {
+  if (!props.sessionId || !props.scope || activitiesLoading.value) return
+  const gen = detailGen
+  activitiesLoading.value = true
+  activitiesError.value = ''
+  try {
+    const page = await api.listConnectionSessionActivities(props.scope, props.sessionId, {
+      offset,
+      limit: pageSize,
+    })
+    if (gen !== detailGen) return
+    reviewSummary.value = page.review_summary
+    activities.value = page.events
+    activityOffset.value = page.offset
+    activitiesTotal.value = page.total
+    activitySearch.value = ''
+  } catch (cause) {
+    if (gen !== detailGen) return
+    activitiesError.value =
+      cause instanceof ApiError ? cause.message : t('Unable to load session activity.')
+  } finally {
+    if (gen === detailGen) activitiesLoading.value = false
+  }
+}
+
 async function loadDetail() {
   if (!props.open || !props.sessionId || !props.scope) {
     return
@@ -138,24 +183,29 @@ async function loadDetail() {
   detailTab.value = !hasHighlightSeq && props.initialRecordingId ? 'replay' : 'activities'
   activitySearch.value = ''
   activeRecordingId.value = props.initialRecordingId ?? null
+  reviewSummary.value = undefined
   activities.value = []
   activitiesTotal.value = 0
+  activityOffset.value = 0
   activitiesError.value = ''
   const gen = ++detailGen
   detailLoading.value = !detailRecord.value
   activitiesLoading.value = true
   const initialOffset =
-    hasHighlightSeq && props.highlightSeq! > 200
-      ? Math.floor((props.highlightSeq! - 1) / 200) * 200
+    hasHighlightSeq && props.highlightSeq! > pageSize
+      ? Math.floor((props.highlightSeq! - 1) / pageSize) * pageSize
       : 0
-  const activityQuery = initialOffset > 0 ? { offset: initialOffset, limit: 200 } : { limit: 200 }
+  const activityQuery =
+    initialOffset > 0 ? { offset: initialOffset, limit: pageSize } : { limit: pageSize }
   try {
     const [full, actPage] = await Promise.all([
       api.getConnectionSession(sessionScope, sessionId),
       api.listConnectionSessionActivities(sessionScope, sessionId, activityQuery).catch((err) => {
-        if (err instanceof ApiError && err.status === 403) {
-          throw err
-        }
+        if (gen === detailGen)
+          activitiesError.value =
+            err instanceof ApiError && err.status === 403
+              ? t('The workspace owner has restricted access to session recordings.')
+              : t('Unable to load session activity.')
         return null
       }),
     ])
@@ -171,7 +221,9 @@ async function loadDetail() {
       activeRecordingId.value = firstTerm.id
     }
     if (actPage) {
+      reviewSummary.value = actPage.review_summary
       activities.value = actPage.events
+      activityOffset.value = actPage.offset
       activitiesTotal.value = actPage.total
     }
     if (
@@ -234,6 +286,8 @@ onBeforeUnmount(() => {
 
 function activityKindLabel(event: SessionActivityEvent): string {
   switch (event.kind) {
+    case 'protocol_operation':
+      return label(operations, event.operation)
     case 'mysql_query':
       return 'SQL'
     case 'mysql_init_db':
@@ -273,6 +327,8 @@ function activityKindLabel(event: SessionActivityEvent): string {
 
 function activitySummary(event: SessionActivityEvent): string {
   switch (event.kind) {
+    case 'protocol_operation':
+      return event.summary === event.operation ? label(operations, event.operation) : event.summary
     case 'mysql_query':
     case 'postgres_query':
       return event.sql
@@ -311,12 +367,31 @@ function activitySummary(event: SessionActivityEvent): string {
 
 function activityMeta(event: SessionActivityEvent): string {
   const parts: string[] = []
-  if ('latency_ms' in event && event.latency_ms !== null && event.latency_ms !== undefined) {
+  if (event.audit) {
+    const { denial, rows, bytes, outcome, latency_ms } = event.audit
+    if (denial) parts.push(denial)
+    if (
+      !denial &&
+      outcome === 'success' &&
+      [
+        'mysql_query',
+        'mysql_stmt_execute',
+        'postgres_query',
+        'postgres_execute',
+        'redis_command',
+      ].includes(event.kind)
+    ) {
+      parts.push(`${t('Rows')} ${rows}`)
+    }
+    if (!denial && event.kind !== 'http_request' && bytes) parts.push(formatBytes(bytes))
+    parts.push(formatDuration(latency_ms))
+  } else if ('latency_ms' in event && event.latency_ms !== null && event.latency_ms !== undefined) {
     parts.push(formatDuration(event.latency_ms))
   } else if ('duration_ms' in event) {
     parts.push(formatDuration(event.duration_ms))
   }
   if (
+    !event.audit &&
     'affected_rows' in event &&
     event.affected_rows !== null &&
     event.affected_rows !== undefined
@@ -337,7 +412,11 @@ function activityMeta(event: SessionActivityEvent): string {
       parts.push(`SIG${event.exit_signal}`)
     }
   }
-  if ((event.kind === 'ssh_subsystem' || event.kind === 'ssh_forwarding') && event.outcome) {
+  if (
+    !event.audit &&
+    (event.kind === 'ssh_subsystem' || event.kind === 'ssh_forwarding') &&
+    event.outcome
+  ) {
     parts.push(event.outcome)
   }
   if ('error_code' in event && event.error_code !== null && event.error_code !== undefined) {
@@ -350,6 +429,7 @@ function activityMeta(event: SessionActivityEvent): string {
 }
 
 function activityIsError(event: SessionActivityEvent): boolean {
+  if (event.audit && !['success', 'local', 'dispatched'].includes(event.audit.outcome)) return true
   if (event.kind === 'observer_degraded') return true
   if ((event.kind === 'ssh_subsystem' || event.kind === 'ssh_forwarding') && event.outcome) {
     return true
@@ -429,6 +509,20 @@ function activityIsError(event: SessionActivityEvent): boolean {
             {{ formatDeviceDisplay(detailRecord) }}
           </dd>
         </div>
+        <template v-if="jumpAsset">
+          <div
+            v-for="(value, label) in {
+              'Asset name': jumpAsset.name,
+              'Asset account': jumpAsset.account,
+              'Asset UUID': jumpAsset.asset_id,
+              'Asset record ID': jumpAsset.id,
+            }"
+            :key="label"
+          >
+            <dt class="text-muted">{{ t(label) }}</dt>
+            <dd class="mt-0.5 [overflow-wrap:anywhere]">{{ value }}</dd>
+          </div>
+        </template>
         <div>
           <dt class="text-muted">{{ t('Established') }}</dt>
           <dd class="mt-0.5 tabular-nums">
@@ -490,6 +584,32 @@ function activityIsError(event: SessionActivityEvent): boolean {
           {{ t('Activity timeline') }} ({{ activitiesTotal }})
         </button>
         <button
+          v-if="
+            [
+              'MYSQL',
+              'POSTGRES',
+              'POSTGRESQL',
+              'REDIS',
+              'HTTP',
+              'HTTPS',
+              'SSH',
+              'JUMPSERVER',
+            ].includes(protocolBadge(detailRecord))
+          "
+          type="button"
+          role="tab"
+          :aria-selected="detailTab === 'operations'"
+          class="rounded-md px-3 py-1.5 text-xs"
+          :class="
+            detailTab === 'operations'
+              ? 'bg-surface-1 font-medium text-ink shadow-xs'
+              : 'text-muted hover:text-ink'
+          "
+          @click="detailTab = 'operations'"
+        >
+          {{ t('Operation audit') }}
+        </button>
+        <button
           v-if="terminalRecordings.length"
           type="button"
           role="tab"
@@ -507,11 +627,84 @@ function activityIsError(event: SessionActivityEvent): boolean {
       </div>
 
       <div v-if="detailTab === 'activities'" class="space-y-3">
+        <div
+          v-if="activitiesTotal > pageSize"
+          class="flex items-center justify-between gap-2 text-xs text-muted"
+        >
+          <BaseButton
+            size="sm"
+            variant="secondary"
+            :disabled="!activityOffset || activitiesLoading"
+            @click="loadActivityPage(Math.max(0, activityOffset - pageSize))"
+            >{{ t('Previous page') }}</BaseButton
+          >
+          <span class="tabular-nums"
+            >{{ activityOffset + 1 }}–{{ activityOffset + activities.length }} /
+            {{ activitiesTotal }}</span
+          >
+          <BaseButton
+            size="sm"
+            variant="secondary"
+            :disabled="activityOffset + pageSize >= activitiesTotal || activitiesLoading"
+            @click="loadActivityPage(activityOffset + pageSize)"
+            >{{ t('Next page') }}</BaseButton
+          >
+        </div>
+        <div v-if="reviewSummary" class="rounded-lg bg-surface-2 p-3 text-xs leading-6">
+          <strong>{{ t('Operation review summary') }}</strong>
+          <p>
+            {{
+              t('{commands} operations · {denied} denied · {approved} authorized by reviewer', {
+                ...reviewSummary,
+              })
+            }}
+          </p>
+          <p v-if="reviewSummary.escalated || reviewSummary.ai_denied || reviewSummary.unavailable">
+            {{
+              t(
+                'AI review · {escalated} escalated · {ai_denied} blocked · {unavailable} unavailable',
+                { ...reviewSummary },
+              )
+            }}
+          </p>
+        </div>
         <BaseInput
           v-if="activities.length > 0"
           v-model="activitySearch"
           :label="t('Filter activities')"
           :placeholder="t('Search SQL, command, path…')"
+        />
+        <p
+          v-if="detailRecord.observer_degraded || detailRecord.dropped_events"
+          role="alert"
+          class="text-xs text-warn"
+        >
+          {{ t('The recorder reported a problem. Some activity or content may be missing.') }}
+        </p>
+        <p
+          v-else-if="
+            !activitiesLoading &&
+            !activitiesError &&
+            !serverStream &&
+            activities.some(
+              (event) => event.audit && !event.audit.denial && event.audit.bytes > 0,
+            ) &&
+            !activities.some((event) => event.content)
+          "
+          class="text-xs text-muted"
+        >
+          {{
+            t(
+              'Only summaries are available for these activities. Response content was not recorded.',
+            )
+          }}
+        </p>
+        <ProtocolReplay
+          v-if="serverStream && !activitiesError && resolvedConnectionId"
+          :key="serverStream.id"
+          :scope="scope"
+          :session="resolvedConnectionId"
+          :content="{ id: serverStream.id, chunks: serverStream.item_count }"
         />
         <BaseFeedback v-if="activitiesError" tone="danger" :diagnostic="activitiesError" />
         <BaseSkeleton
@@ -520,7 +713,11 @@ function activityIsError(event: SessionActivityEvent): boolean {
           :label="t('Loading session activity…')"
         />
         <p v-else-if="filteredActivities.length === 0" class="text-xs text-muted">
-          {{ t('No protocol activity was recorded for this session.') }}
+          {{
+            activitySearch.trim()
+              ? t('No matching records')
+              : t('No protocol activity was recorded for this session.')
+          }}
         </p>
         <ul v-else class="divide-y divide-line rounded-lg border border-line">
           <li
@@ -537,6 +734,23 @@ function activityIsError(event: SessionActivityEvent): boolean {
                 <BaseTag :tone="activityIsError(event) ? 'danger' : 'neutral'">
                   {{ activityKindLabel(event) }}
                 </BaseTag>
+                <template v-if="event.audit">
+                  <BaseTag :tone="event.audit.denial ? 'danger' : 'success'">
+                    {{ t(event.audit.denial ? 'Denied' : 'Allowed') }}
+                  </BaseTag>
+                  <span class="text-xs text-muted">{{ label(outcomes, event.audit.outcome) }}</span>
+                </template>
+                <template v-if="event.audit?.review">
+                  <span v-if="!event.audit.denial">{{
+                    label(reviews, event.audit.review.decision)
+                  }}</span>
+                  <span v-if="event.audit.review.ai && event.audit.review.ai !== 'off'"
+                    >AI · {{ label(risks, event.audit.review.ai) }}</span
+                  >
+                  <span class="break-all text-muted" v-if="event.audit.review.reviewer"
+                    >{{ t('Reviewer') }} {{ event.audit.review.reviewer }}</span
+                  >
+                </template>
                 <BaseTag v-if="'redacted' in event && event.redacted" tone="warning">
                   {{ t('Redacted') }}
                 </BaseTag>
@@ -551,10 +765,24 @@ function activityIsError(event: SessionActivityEvent): boolean {
             <pre
               class="overflow-x-auto rounded bg-surface-2 px-2.5 py-1.5 font-mono text-xs whitespace-pre-wrap break-all text-ink"
               >{{ activitySummary(event) }}</pre>
+            <DenialExplanation
+              v-if="event.audit?.denial"
+              :reason="event.audit.denial"
+              :detail="event.audit.denial_detail"
+              :review="event.audit.review"
+              :protocol="event.protocol"
+              :operation="event.audit.operation"
+            />
             <div class="flex flex-wrap items-center justify-between gap-2">
               <p v-if="activityMeta(event)" class="font-mono text-[11px] text-muted tabular-nums">
                 {{ activityMeta(event) }}
               </p>
+              <span
+                v-if="event.audit"
+                class="select-all break-all font-mono text-[11px] text-muted"
+              >
+                {{ t('Operation ID') }} {{ event.audit.operation_id }}
+              </span>
               <BaseButton
                 v-if="event.kind === 'ssh_shell' && event.recording_id"
                 size="sm"
@@ -564,10 +792,25 @@ function activityIsError(event: SessionActivityEvent): boolean {
                 {{ t('Replay terminal') }}
               </BaseButton>
             </div>
+            <ProtocolReplay
+              v-if="event.content && resolvedConnectionId"
+              :key="event.content.id"
+              :scope="scope"
+              :session="resolvedConnectionId"
+              :content="event.content"
+              :kind="event.kind"
+              :denied="Boolean(event.audit?.denial)"
+            />
           </li>
         </ul>
       </div>
 
+      <OperationAudits
+        v-else-if="detailTab === 'operations' && resolvedConnectionId"
+        :key="`${scope}:${resolvedConnectionId}`"
+        :scopes="[{ slug: scope }]"
+        :session-id="resolvedConnectionId"
+      />
       <div v-else-if="detailTab === 'replay'" class="space-y-3">
         <div v-if="terminalRecordings.length > 1" class="flex flex-wrap gap-2">
           <BaseButton

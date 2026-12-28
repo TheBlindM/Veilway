@@ -12,6 +12,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  native-contracts:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/protocols.yml
+
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 30

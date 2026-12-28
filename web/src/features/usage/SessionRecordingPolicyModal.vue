@@ -35,7 +35,16 @@ let loadGeneration = 0
 
 const enabled = ref(true)
 const recordProtocolActivity = ref(true)
-const recordTerminalOutput = ref(true)
+const recordTerminalOutput = ref(false)
+const recordContent = ref(false)
+const quota = ref('1024')
+const loadedScope = ref('')
+const validQuota = computed(
+  () =>
+    Number.isInteger(Number(quota.value)) &&
+    Number(quota.value) >= 1 &&
+    Number(quota.value) <= 1048576,
+)
 const backpressureMode = ref<'best_effort' | 'strict'>('best_effort')
 const retentionDays = ref('7')
 const maxBodyBytes = ref(16384)
@@ -75,6 +84,7 @@ async function loadPolicy() {
   const targetScope = effectiveScope.value
   if (!targetScope) return
   const attempt = ++loadGeneration
+  loadedScope.value = ''
   loading.value = true
   error.value = ''
   saved.value = ''
@@ -83,7 +93,10 @@ async function loadPolicy() {
     if (attempt !== loadGeneration) return
     enabled.value = policy.enabled
     recordProtocolActivity.value = policy.record_protocol_activity ?? true
-    recordTerminalOutput.value = policy.record_terminal_output ?? true
+    recordTerminalOutput.value = policy.record_terminal_output ?? false
+    recordContent.value = policy.record_protocol_content ?? false
+    quota.value = String(policy.recording_quota_mib ?? 1024)
+    loadedScope.value = targetScope
     backpressureMode.value = policy.backpressure_mode ?? 'best_effort'
     retentionDays.value = String(policy.retention_days)
     maxBodyBytes.value = policy.max_body_bytes
@@ -101,7 +114,13 @@ async function loadPolicy() {
 
 async function savePolicy() {
   const targetScope = effectiveScope.value
-  if (!targetScope || !canEditPolicy.value) return
+  if (
+    !targetScope ||
+    !canEditPolicy.value ||
+    loadedScope.value !== targetScope ||
+    !validQuota.value
+  )
+    return
   saving.value = true
   error.value = ''
   saved.value = ''
@@ -112,12 +131,17 @@ async function savePolicy() {
       max_body_bytes: maxBodyBytes.value,
       minimum_role: minimumRole.value,
       record_protocol_activity: recordProtocolActivity.value,
+      record_protocol_content: enabled.value && recordProtocolActivity.value && recordContent.value,
+      recording_quota_mib: Number(quota.value),
       record_terminal_output: recordTerminalOutput.value,
       backpressure_mode: backpressureMode.value,
       max_summary_bytes: Number(maxSummaryBytes.value),
     }
     await api.updateExecutionLogPolicy(targetScope, body)
-    saved.value = t('Recording policy saved.')
+    if (effectiveScope.value === targetScope) {
+      recordContent.value = !!body.record_protocol_content
+      saved.value = t('Recording policy saved.')
+    }
   } catch (cause) {
     error.value =
       cause instanceof ApiError ? cause.message : t('Unable to update recording policy.')
@@ -192,11 +216,7 @@ watch(
           <div>
             <p class="font-medium text-ink">{{ t('Record protocol activity') }}</p>
             <p class="text-xs text-muted">
-              {{
-                t(
-                  'Capture SQL statements (incl. prepared statements), Redis commands, redacted HTTP requests, and SSH exec metadata.',
-                )
-              }}
+              {{ t('Save operation summaries. Full content requires separate permission.') }}
             </p>
           </div>
           <BaseSwitch
@@ -206,6 +226,23 @@ watch(
           />
         </div>
 
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="font-medium text-ink">{{ t('Record full protocol content') }}</p>
+            <p class="text-xs text-muted">
+              {{
+                t(
+                  'Save database results, Redis replies, HTTP bodies and SSH command output. Recordings may contain sensitive business data.',
+                )
+              }}
+            </p>
+          </div>
+          <BaseSwitch
+            v-model="recordContent"
+            :disabled="!enabled || !recordProtocolActivity || !canEditPolicy"
+            :label="t('Record full protocol content')"
+          />
+        </div>
         <div class="flex items-center justify-between gap-4">
           <div>
             <p class="font-medium text-ink">{{ t('Record SSH terminal output') }}</p>
@@ -224,6 +261,21 @@ watch(
           />
         </div>
 
+        <BaseInput
+          v-model="quota"
+          type="number"
+          :disabled="!canEditPolicy"
+          :label="t('Recording quota per scope (MiB)')"
+          min="1"
+          max="1048576"
+        />
+        <p class="text-xs text-muted">
+          {{
+            t(
+              'All recordings share this limit. Changes apply to new sessions. Minimum operation audits continue independently.',
+            )
+          }}
+        </p>
         <BaseSelect
           v-model="backpressureMode"
           :disabled="!canEditPolicy"
@@ -231,7 +283,7 @@ watch(
           :options="[
             {
               value: 'best_effort',
-              label: t('Best effort (never block data plane; count dropped events)'),
+              label: t('Best effort (continue on failure and count dropped events)'),
             },
             {
               value: 'strict',
@@ -279,7 +331,7 @@ watch(
       <BaseButton
         variant="primary"
         :loading="saving"
-        :disabled="loading || !canEditPolicy"
+        :disabled="loading || !canEditPolicy || loadedScope !== effectiveScope || !validQuota"
         @click="savePolicy"
       >
         {{ t('Save policy') }}

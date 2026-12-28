@@ -512,6 +512,7 @@ async function main() {
         name: 'internal-billing-api',
         type_id: 'http-tunnel',
         config: {
+          access_policy: { kind: 'transparent' },
           scheme: 'https',
           host: '127.0.0.1',
           port: httpsStub.port,
@@ -541,6 +542,7 @@ async function main() {
         name: 'prod-postgres',
         type_id: 'postgres-tunnel',
         config: {
+          access_policy: { kind: 'transparent' },
           host: '127.0.0.1',
           port: pgPort,
           tls: false,
@@ -569,6 +571,7 @@ async function main() {
           host: '127.0.0.1',
           port: mysqlPort,
           tls: false,
+          access_policy: { kind: 'transparent' },
         },
         credential_bindings: {},
         inline_credentials: {
@@ -591,6 +594,7 @@ async function main() {
         name: 'session-redis',
         type_id: 'redis-tunnel',
         config: {
+          access_policy: { kind: 'transparent' },
           host: '127.0.0.1',
           port: redisPort,
           tls: false,
@@ -616,6 +620,7 @@ async function main() {
         name: 'prod-bastion-ssh',
         type_id: 'ssh-tunnel',
         config: {
+          access_policy: { kind: 'transparent' },
           host: '127.0.0.1',
           port: sshPort,
           user: 'alex',

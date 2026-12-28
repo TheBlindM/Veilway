@@ -614,6 +614,7 @@ mod tests {
                         budget_scope: None,
                         established: Some(true),
                         http_request: None,
+                        jumpserver_asset: None,
                     }),
                 },
                 started_at: time::OffsetDateTime::now_utc(),

@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Any, Row, Transaction};
 use veilway_domain::*;
 
+fn default_quota_mib() -> u32 {
+    1024
+}
+
 fn default_true() -> bool {
     true
 }
@@ -23,7 +27,11 @@ pub struct ExecutionLogPolicy {
     pub minimum_role: WorkspaceRole,
     #[serde(default = "default_true")]
     pub record_protocol_activity: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    pub record_protocol_content: bool,
+    #[serde(default = "default_quota_mib")]
+    pub recording_quota_mib: u32,
+    #[serde(default)]
     pub record_terminal_output: bool,
     #[serde(default)]
     pub backpressure_mode: BackpressureMode,
@@ -38,7 +46,9 @@ impl Default for ExecutionLogPolicy {
             max_body_bytes: 16_384,
             minimum_role: WorkspaceRole::Owner,
             record_protocol_activity: true,
-            record_terminal_output: true,
+            record_protocol_content: false,
+            recording_quota_mib: default_quota_mib(),
+            record_terminal_output: false,
             backpressure_mode: BackpressureMode::BestEffort,
             max_summary_bytes: DEFAULT_MAX_SUMMARY_BYTES,
         }
@@ -46,6 +56,11 @@ impl Default for ExecutionLogPolicy {
 }
 impl ExecutionLogPolicy {
     fn validate(&self) -> Result<(), DomainError> {
+        if !(1..=1_048_576).contains(&self.recording_quota_mib) {
+            return Err(DomainError::validation(
+                "Recording quota must be 1–1048576 MiB",
+            ));
+        }
         if !(1..=90).contains(&self.retention_days)
             || !(1024..=65_536).contains(&self.max_body_bytes)
             || !(MIN_MAX_SUMMARY_BYTES..=MAX_MAX_SUMMARY_BYTES).contains(&self.max_summary_bytes)
@@ -86,7 +101,7 @@ pub(crate) async fn policy_tx(
     tx: &mut Transaction<'_, Any>,
     ws: WorkspaceId,
 ) -> Result<ExecutionLogPolicy, DomainError> {
-    let row = sqlx::query("SELECT enabled,retention_days,max_body_bytes,minimum_role,record_protocol_activity,record_terminal_output,backpressure_mode,max_summary_bytes FROM workspace_log_policies WHERE workspace_id=$1").bind(ws.to_string()).fetch_optional(&mut **tx).await.map_err(db)?;
+    let row = sqlx::query("SELECT enabled,retention_days,max_body_bytes,minimum_role,record_protocol_activity,record_terminal_output,backpressure_mode,max_summary_bytes,record_protocol_content,recording_quota_mib FROM workspace_log_policies WHERE workspace_id=$1").bind(ws.to_string()).fetch_optional(&mut **tx).await.map_err(db)?;
     row.map(|r| {
         let role = match r.get::<String, _>("minimum_role").as_str() {
             "member" => WorkspaceRole::Member,
@@ -102,6 +117,8 @@ pub(crate) async fn policy_tx(
             max_body_bytes: r.get::<i64, _>("max_body_bytes") as usize,
             minimum_role: role,
             record_protocol_activity: r.get::<i64, _>("record_protocol_activity") == 1,
+            record_protocol_content: r.get::<i64, _>("record_protocol_content") == 1,
+            recording_quota_mib: r.get::<i64, _>("recording_quota_mib") as u32,
             record_terminal_output: r.get::<i64, _>("record_terminal_output") == 1,
             backpressure_mode,
             max_summary_bytes: r.get::<i64, _>("max_summary_bytes") as usize,
@@ -138,7 +155,7 @@ impl DatabaseStore {
             return Ok(true);
         }
         let recordings: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM (SELECT id FROM session_recordings LIMIT 1) AS existing_recordings",
+            "SELECT COUNT(*) FROM (SELECT id FROM session_recordings UNION ALL SELECT id FROM operation_decisions WHERE resource_payload IS NOT NULL LIMIT 1) AS existing_recordings",
         )
         .fetch_one(&self.pool)
         .await
@@ -197,7 +214,13 @@ impl DatabaseStore {
                 "Only the workspace owner can change execution logging",
             ));
         }
-        sqlx::query("INSERT INTO workspace_log_policies(workspace_id,enabled,retention_days,max_body_bytes,minimum_role,record_protocol_activity,record_terminal_output,backpressure_mode,max_summary_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(workspace_id) DO UPDATE SET enabled=$2,retention_days=$3,max_body_bytes=$4,minimum_role=$5,record_protocol_activity=$6,record_terminal_output=$7,backpressure_mode=$8,max_summary_bytes=$9")
+        sqlx::query("INSERT INTO workspace_log_policies (
+            workspace_id,enabled,retention_days,max_body_bytes,minimum_role,record_protocol_activity,
+            record_terminal_output,backpressure_mode,max_summary_bytes,record_protocol_content,recording_quota_mib
+        ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(workspace_id) DO UPDATE SET
+            enabled=$2,retention_days=$3,max_body_bytes=$4,minimum_role=$5,record_protocol_activity=$6,
+            record_terminal_output=$7,backpressure_mode=$8,max_summary_bytes=$9,record_protocol_content=$10,
+            recording_quota_mib=$11")
             .bind(ws.to_string())
             .bind(i64::from(policy.enabled))
             .bind(i64::from(policy.retention_days))
@@ -207,6 +230,8 @@ impl DatabaseStore {
             .bind(i64::from(policy.record_terminal_output))
             .bind(policy.backpressure_mode.as_str())
             .bind(policy.max_summary_bytes as i64)
+            .bind(i64::from(policy.record_protocol_content && policy.record_protocol_activity && policy.enabled))
+            .bind(i64::from(policy.recording_quota_mib))
             .execute(&mut *tx)
             .await
             .map_err(db)?;
