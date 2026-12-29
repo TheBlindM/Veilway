@@ -1011,6 +1011,7 @@ pub(super) async fn serve(
     loop {
         tokio::select! {
             biased;
+            () = emitter.wait_failed() => return "audit_write_failed",
             Some(reason) = channels.next() => {
                 match reason {
                     "upstream_transport_error" | "audit_write_failed" => return reason,

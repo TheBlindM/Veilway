@@ -26,6 +26,7 @@ pub mod workspace_members;
 
 pub use admin_auth::{AdminAuthEvent, AdminLogin, AdminMutationContext, AdminSession};
 pub use credential_encryption::{Keyring, MASTER_KEY_ENV, MASTER_KEY_OLD_ENV, MasterKey};
+pub use migration_lock::lock_gateway;
 pub use store::DatabaseStore;
 /// Compatibility name for existing local deployments and integration tests.
 pub type SqliteStore = DatabaseStore;

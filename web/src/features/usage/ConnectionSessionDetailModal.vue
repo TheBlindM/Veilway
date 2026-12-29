@@ -42,6 +42,8 @@ const detailError = ref('')
 const detailTab = ref<'activities' | 'replay'>('activities')
 const activities = ref<SessionActivityEvent[]>([])
 const activitiesTotal = ref(0)
+const activityOffset = ref(0)
+const ACTIVITY_WINDOW_SIZE = 200
 const activitiesLoading = ref(false)
 const activitiesError = ref('')
 const activitySearch = ref('')
@@ -86,6 +88,17 @@ const resolvedConnectionId = computed(
   () => detailRecord.value?.context.connection?.id || props.sessionId || '',
 )
 
+const showActivityPagination = computed(
+  () => activitiesTotal.value > ACTIVITY_WINDOW_SIZE || activityOffset.value > 0,
+)
+
+const activityRangeLabel = computed(() => {
+  if (activitiesTotal.value === 0) return '0 / 0'
+  const start = activityOffset.value + 1
+  const end = Math.min(activityOffset.value + ACTIVITY_WINDOW_SIZE, activitiesTotal.value)
+  return `${start}–${end} / ${activitiesTotal.value}`
+})
+
 async function copyConnectionId(id: string) {
   if (!id) return
   try {
@@ -126,6 +139,36 @@ function openTerminalReplay(recordingId: string) {
   detailTab.value = 'replay'
 }
 
+function recordingActivityError(cause: unknown): string {
+  if (cause instanceof ApiError && cause.status === 403) {
+    return t('The workspace owner has restricted access to session recordings.')
+  }
+  return cause instanceof ApiError ? cause.message : t('Unable to load session activity.')
+}
+
+async function loadActivityWindow(nextOffset: number) {
+  if (!props.sessionId || !props.scope || activitiesLoading.value) return
+  const gen = detailGen
+  activitiesLoading.value = true
+  activitiesError.value = ''
+  try {
+    const page = await api.listConnectionSessionActivities(props.scope, props.sessionId, {
+      offset: nextOffset,
+      limit: ACTIVITY_WINDOW_SIZE,
+    })
+    if (gen !== detailGen) return
+    activities.value = page.events
+    activityOffset.value = page.offset
+    activitiesTotal.value = page.total
+    activitySearch.value = ''
+  } catch (cause) {
+    if (gen !== detailGen) return
+    activitiesError.value = recordingActivityError(cause)
+  } finally {
+    if (gen === detailGen) activitiesLoading.value = false
+  }
+}
+
 async function loadDetail() {
   if (!props.open || !props.sessionId || !props.scope) {
     return
@@ -140,15 +183,19 @@ async function loadDetail() {
   activeRecordingId.value = props.initialRecordingId ?? null
   activities.value = []
   activitiesTotal.value = 0
+  activityOffset.value = 0
   activitiesError.value = ''
   const gen = ++detailGen
   detailLoading.value = !detailRecord.value
   activitiesLoading.value = true
   const initialOffset =
-    hasHighlightSeq && props.highlightSeq! > 200
-      ? Math.floor((props.highlightSeq! - 1) / 200) * 200
+    hasHighlightSeq && props.highlightSeq! > ACTIVITY_WINDOW_SIZE
+      ? Math.floor((props.highlightSeq! - 1) / ACTIVITY_WINDOW_SIZE) * ACTIVITY_WINDOW_SIZE
       : 0
-  const activityQuery = initialOffset > 0 ? { offset: initialOffset, limit: 200 } : { limit: 200 }
+  const activityQuery =
+    initialOffset > 0
+      ? { offset: initialOffset, limit: ACTIVITY_WINDOW_SIZE }
+      : { limit: ACTIVITY_WINDOW_SIZE }
   try {
     const [full, actPage] = await Promise.all([
       api.getConnectionSession(sessionScope, sessionId),
@@ -172,6 +219,7 @@ async function loadDetail() {
     }
     if (actPage) {
       activities.value = actPage.events
+      activityOffset.value = actPage.offset ?? initialOffset
       activitiesTotal.value = actPage.total
     }
     if (
@@ -196,12 +244,7 @@ async function loadDetail() {
       detailError.value =
         cause instanceof ApiError ? cause.message : t('Unable to load connections.')
     } else {
-      activitiesError.value =
-        cause instanceof ApiError && cause.status === 403
-          ? t('The workspace owner has restricted access to session recordings.')
-          : cause instanceof ApiError
-            ? cause.message
-            : t('Unable to load session activity.')
+      activitiesError.value = recordingActivityError(cause)
     }
   } finally {
     if (gen === detailGen) {
@@ -507,6 +550,32 @@ function activityIsError(event: SessionActivityEvent): boolean {
       </div>
 
       <div v-if="detailTab === 'activities'" class="space-y-3">
+        <div
+          v-if="showActivityPagination"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-1 px-3 py-2 text-xs"
+        >
+          <span class="font-mono text-muted tabular-nums">{{ activityRangeLabel }}</span>
+          <div class="flex items-center gap-1.5">
+            <BaseButton
+              size="sm"
+              variant="secondary"
+              :disabled="activitiesLoading || activityOffset === 0"
+              @click="loadActivityWindow(Math.max(0, activityOffset - ACTIVITY_WINDOW_SIZE))"
+            >
+              {{ t('Previous window') }}
+            </BaseButton>
+            <BaseButton
+              size="sm"
+              variant="secondary"
+              :disabled="
+                activitiesLoading || activityOffset + ACTIVITY_WINDOW_SIZE >= activitiesTotal
+              "
+              @click="loadActivityWindow(activityOffset + ACTIVITY_WINDOW_SIZE)"
+            >
+              {{ t('Next window') }}
+            </BaseButton>
+          </div>
+        </div>
         <BaseInput
           v-if="activities.length > 0"
           v-model="activitySearch"

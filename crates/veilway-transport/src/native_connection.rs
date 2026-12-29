@@ -749,6 +749,7 @@ async fn run(
                                     && http_emitter.wait_strict_capacity().await.is_err()
                                 {
                                     request_audit.rejected(ErrorCode::Internal);
+                                    let _ = request_audit.finish().await;
                                     return Ok::<_, std::convert::Infallible>(
                                         axum::response::IntoResponse::into_response(
                                             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -757,6 +758,13 @@ async fn run(
                                 }
                                 if !verifier.matches_http(request.headers()) {
                                     request_audit.rejected(ErrorCode::AuthRequired);
+                                    if request_audit.finish().await.is_err() {
+                                        return Ok::<_, std::convert::Infallible>(
+                                            axum::response::IntoResponse::into_response(
+                                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                            ),
+                                        );
+                                    }
                                     return Ok::<_, std::convert::Infallible>(
                                         axum::response::IntoResponse::into_response((
                                             axum::http::StatusCode::UNAUTHORIZED,
@@ -843,6 +851,15 @@ async fn run(
                                         )
                                     }
                                 };
+                                if let Some(mut audit) = request_audit.take()
+                                    && audit.finish().await.is_err()
+                                {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        axum::response::IntoResponse::into_response(
+                                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                        ),
+                                    );
+                                }
                                 Ok::<_, std::convert::Infallible>(response)
                             }
                         },
@@ -854,15 +871,20 @@ async fn run(
                         return "audit_write_failed";
                     }
                     *established_ref = true;
-                    return match hyper::server::conn::http1::Builder::new()
+                    let http_conn = hyper::server::conn::http1::Builder::new()
                         .max_buf_size(32 * 1024)
                         .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(limits.authentication)
-                        .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service)
-                        .await
-                    {
-                        Ok(_) => "closed",
-                        Err(_) => "http_transport_error",
+                        .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service);
+                    return tokio::select! {
+                        biased;
+                        () = activity_emitter.wait_failed() => "audit_write_failed",
+                        res = http_conn => match res {
+                            Ok(_) if activity_emitter.has_failed() => "audit_write_failed",
+                            Ok(_) => "closed",
+                            Err(_) if activity_emitter.has_failed() => "audit_write_failed",
+                            Err(_) => "http_transport_error",
+                        },
                     };
                 }
             };

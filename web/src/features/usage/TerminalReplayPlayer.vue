@@ -20,25 +20,49 @@ const currentTime = ref(0)
 const copied = ref(false)
 const screenEl = ref<HTMLPreElement | null>(null)
 const stickToBottom = ref(true)
+const TERMINAL_WINDOW_LIMIT = 500
 let pointerDraggingScrollbar = false
 let rafId: number | null = null
 let lastTick = 0
 let loadGen = 0
 
-const totalDuration = computed(() => {
+const currentOffset = computed(() => payload.value?.offset ?? 0)
+const currentLimit = computed(() => payload.value?.limit ?? TERMINAL_WINDOW_LIMIT)
+const totalFrames = computed(() => payload.value?.total_frames ?? payload.value?.frames.length ?? 0)
+const hasNextSegment = computed(
+  () =>
+    Boolean(payload.value?.has_more) ||
+    currentOffset.value + (payload.value?.frames.length ?? 0) < totalFrames.value,
+)
+
+const segmentBounds = computed(() => {
   const frames = payload.value?.frames ?? []
-  let maxT = (payload.value?.recording.duration_ms ?? 0) / 1000
+  let minT = Number.POSITIVE_INFINITY
+  let maxT = 0
   for (const frame of frames) {
-    if (frame.type !== 'header' && frame.t > maxT) {
-      maxT = frame.t
+    if (frame.type !== 'header') {
+      if (frame.t < minT) minT = frame.t
+      if (frame.t > maxT) maxT = frame.t
     }
   }
-  return Math.max(maxT, 0.1)
+  const start = currentOffset.value === 0 || !Number.isFinite(minT) ? 0 : minT
+  const fullDuration = (payload.value?.recording.duration_ms ?? 0) / 1000
+  const rawEnd = hasNextSegment.value ? maxT : Math.max(maxT, fullDuration)
+  const end = Math.max(rawEnd, start + 0.1)
+  return { start, end }
 })
+
+const segmentStart = computed(() => segmentBounds.value.start)
+const totalDuration = computed(() => segmentBounds.value.end)
 
 const terminalSize = computed(() => {
   let cols = 80
   let rows = 24
+  const hdr = payload.value?.header
+  if (hdr && hdr.type === 'header') {
+    cols = hdr.cols || 80
+    rows = hdr.rows || 24
+  }
   for (const frame of payload.value?.frames ?? []) {
     if (frame.type === 'header') {
       cols = frame.cols || 80
@@ -49,6 +73,22 @@ const terminalSize = computed(() => {
     }
   }
   return { cols, rows }
+})
+const showSegmentControls = computed(
+  () => currentOffset.value > 0 || hasNextSegment.value || totalFrames.value > currentLimit.value,
+)
+const segmentRangeLabel = computed(() => {
+  if (totalFrames.value === 0) return ''
+  const start = currentOffset.value + 1
+  const end = Math.min(
+    currentOffset.value + Math.max(payload.value?.frames.length ?? 0, currentLimit.value),
+    totalFrames.value,
+  )
+  return t('Frames {start}–{end} / {total}', {
+    start: String(start),
+    end: String(end),
+    total: String(totalFrames.value),
+  })
 })
 
 const VW_MARKER_LINE_RE = /^\s*__VW_(?:BOOT|PRB|UNL|END|DRN)_[0-9a-f]{0,16}(?::\d*)?(?:__)?\s*$/
@@ -306,8 +346,8 @@ function togglePlay() {
     stopLoop()
     return
   }
-  if (currentTime.value >= totalDuration.value) {
-    currentTime.value = 0
+  if (currentTime.value >= totalDuration.value || currentTime.value < segmentStart.value) {
+    currentTime.value = segmentStart.value
   }
   stickToBottom.value = true
   playing.value = true
@@ -344,14 +384,21 @@ async function copyOutput() {
   }
 }
 
-async function load() {
+async function load(offset = 0) {
   stopLoop()
   const gen = ++loadGen
   loading.value = true
   error.value = ''
-  payload.value = null
+  if (offset === 0) {
+    payload.value = null
+  }
   try {
-    const data = await api.getTerminalRecording(props.scope, props.sessionId, props.recordingId)
+    const data = await api.getTerminalRecording(
+      props.scope,
+      props.sessionId,
+      props.recordingId,
+      offset > 0 ? { offset, limit: TERMINAL_WINDOW_LIMIT } : undefined,
+    )
     if (gen !== loadGen) return
     payload.value = data
     stickToBottom.value = true
@@ -374,7 +421,7 @@ async function load() {
 watch(
   () => [props.scope, props.sessionId, props.recordingId],
   () => {
-    void load()
+    void load(0)
   },
   { immediate: true },
 )
@@ -395,7 +442,11 @@ onBeforeUnmount(stopLoop)
 <template>
   <div class="space-y-3">
     <BaseFeedback v-if="error" tone="danger" :diagnostic="error" />
-    <BaseSkeleton v-else-if="loading" class="py-4" :label="t('Loading terminal recording…')" />
+    <BaseSkeleton
+      v-if="loading && !payload"
+      class="py-4"
+      :label="t('Loading terminal recording…')"
+    />
     <template v-else-if="payload">
       <div
         class="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 text-zinc-100 shadow-xs [color-scheme:dark]"
@@ -443,10 +494,35 @@ onBeforeUnmount(stopLoop)
           </div>
         </div>
 
+        <div
+          v-if="showSegmentControls"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/70 px-3.5 py-1.5 text-xs"
+        >
+          <span class="font-mono text-zinc-400 tabular-nums">{{ segmentRangeLabel }}</span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              :disabled="loading || currentOffset === 0"
+              class="inline-flex h-6 items-center rounded border border-zinc-700/80 bg-zinc-800/70 px-2 text-xs text-zinc-200 transition-colors hover:bg-zinc-700/80 disabled:cursor-not-allowed disabled:opacity-40"
+              @click="load(Math.max(0, currentOffset - currentLimit))"
+            >
+              {{ t('Previous segment') }}
+            </button>
+            <button
+              type="button"
+              :disabled="loading || !hasNextSegment"
+              class="inline-flex h-6 items-center rounded border border-zinc-700/80 bg-zinc-800/70 px-2 text-xs text-zinc-200 transition-colors hover:bg-zinc-700/80 disabled:cursor-not-allowed disabled:opacity-40"
+              @click="load(payload.next_offset ?? currentOffset + currentLimit)"
+            >
+              {{ t('Next segment') }}
+            </button>
+          </div>
+        </div>
+
         <div class="flex items-center border-b border-zinc-800/80 bg-zinc-900/50 px-3.5 py-1.5">
           <input
             type="range"
-            min="0"
+            :min="segmentStart"
             :max="totalDuration"
             step="0.05"
             :value="currentTime"

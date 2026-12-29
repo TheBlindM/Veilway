@@ -52,6 +52,9 @@ async fn run() -> anyhow::Result<()> {
     let admin_auth = config.admin_auth.clone();
     // Persistence + migrations.
     let pool = connect_and_migrate(&config.database_url).await?;
+    let _gateway_lock = veilway_persistence::lock_gateway(&pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     let directory = std::env::var_os("VEILWAY_DATA_DIR").map(std::path::PathBuf::from);
     let has_encrypted = DatabaseStore::new(pool.clone())
         .has_encrypted_material()
@@ -75,6 +78,13 @@ async fn run() -> anyhow::Result<()> {
     store.verify_totp_key().await?;
     store.verify_execution_log_key().await?;
     store.verify_secret_backend_key().await?;
+    let reconciled_recordings = store.reconcile_recording_sizes().await?;
+    if reconciled_recordings > 0 {
+        tracing::info!(
+            recordings = reconciled_recordings,
+            "reconciled unclosed session recordings against disk sizes"
+        );
+    }
     let interrupted = store.mark_interrupted_connection_sessions().await?;
     if interrupted > 0 {
         tracing::info!(

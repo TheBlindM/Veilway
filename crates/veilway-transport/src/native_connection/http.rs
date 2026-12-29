@@ -125,6 +125,25 @@ impl RequestAudit {
         }
         .into();
     }
+
+    pub(super) async fn finish(&mut self) -> Result<(), &'static str> {
+        let Some(emitter) = self.emitter.take() else {
+            return Ok(());
+        };
+        emitter
+            .emit_async(SessionActivityPayload::HttpRequest {
+                method: std::mem::take(&mut self.method),
+                path: std::mem::take(&mut self.path),
+                route_id: std::mem::take(&mut self.metadata.route_id),
+                authentication: std::mem::take(&mut self.metadata.authentication),
+                status: self.metadata.status,
+                outcome: std::mem::take(&mut self.metadata.outcome),
+                bytes_in: self.uploaded.load(Ordering::Relaxed),
+                bytes_out: self.downloaded,
+                latency_ms: self.started.elapsed().as_millis() as u64,
+            })
+            .await
+    }
 }
 
 impl Drop for RequestAudit {

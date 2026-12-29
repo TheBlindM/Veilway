@@ -1887,5 +1887,13 @@
   "SSH onboarding batches require personal account mode": "SSH 协同收编仅支持个人账号模式。",
   "Unable to load this onboarding batch.": "无法加载该收编批次。",
   "Unable to confirm this onboarding batch.": "无法确认该收编批次。",
-  "Unable to discard this onboarding batch.": "无法放弃该收编批次。"
+  "Unable to discard this onboarding batch.": "无法放弃该收编批次。",
+  "Recording quota per scope (MiB)": "单作用域录制容量配额（MiB）",
+  "Recording quota must be an integer between 1 and 1,048,576 MiB.": "录制容量配额必须为 1 至 1,048,576 MiB 之间的整数。",
+  "Shared by protocol activity logs and SSH terminal recordings in this scope.": "由当前作用域内的协议活动记录与 SSH 终端录制共享该容量上限。",
+  "Previous window": "上一窗口",
+  "Next window": "下一窗口",
+  "Frames {start}–{end} / {total}": "帧 {start}–{end} / {total}",
+  "Previous segment": "上一段",
+  "Next segment": "下一段"
 }

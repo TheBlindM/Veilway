@@ -62,9 +62,41 @@ impl MigrationLock {
     }
 }
 
+/// Hold an exclusive sidecar lock for the lifetime of a running gateway process,
+/// ensuring startup recording-size reconciliation and live revocation belong to
+/// a single active gateway instance per SQLite database file.
+pub async fn lock_gateway(pool: &sqlx::Pool<sqlx::Any>) -> Result<Option<File>, DomainError> {
+    let path: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| DomainError::internal())?;
+    if path.is_empty() || path == ":memory:" {
+        return Ok(None);
+    }
+    let mut name = Path::new(&path)
+        .canonicalize()
+        .map_err(gateway_lock_error)?
+        .into_os_string();
+    name.push(".veilway-gateway.lock");
+    let file = open_private_lock(Path::new(&name)).map_err(gateway_lock_error)?;
+    file.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => {
+            DomainError::conflict("This database already has a running Veilway gateway")
+        }
+        std::fs::TryLockError::Error(io_err) => gateway_lock_error(io_err),
+    })?;
+    Ok(Some(file))
+}
+
 fn lock_error(_: io::Error) -> DomainError {
     // Both paths and OS errors can contain operator-supplied credentials.
     tracing::error!("failed to acquire SQLite migration lock");
+    DomainError::internal()
+}
+
+fn gateway_lock_error(_: io::Error) -> DomainError {
+    tracing::error!("failed to acquire gateway process lock");
     DomainError::internal()
 }
 

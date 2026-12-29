@@ -202,6 +202,7 @@ export interface ExecutionLogPolicy {
   record_terminal_output?: boolean
   backpressure_mode?: 'best_effort' | 'strict'
   max_summary_bytes?: number
+  recording_quota_mib?: number
 }
 export interface ExecutionLogContent {
   input: { text: string; truncated: boolean }
@@ -401,6 +402,12 @@ export type TerminalFrame =
 
 export interface TerminalRecordingPayload {
   recording: SessionRecordingSummary
+  offset?: number
+  limit?: number
+  total_frames?: number
+  has_more?: boolean
+  next_offset?: number | null
+  header?: TerminalFrame | null
   frames: TerminalFrame[]
 }
 
@@ -920,11 +927,22 @@ export const api = {
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(id)}/activities?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))}`,
     ),
-  getTerminalRecording: (slug: string, sessionId: string, recordingId: string) =>
-    request<TerminalRecordingPayload>(
+  getTerminalRecording: (
+    slug: string,
+    sessionId: string,
+    recordingId: string,
+    window?: { offset?: number; limit?: number },
+  ) => {
+    const entries = window ? Object.entries(window).filter(([, value]) => value !== undefined) : []
+    const query =
+      entries.length > 0
+        ? `?${new URLSearchParams(entries.map(([key, value]) => [key, String(value)])).toString()}`
+        : ''
+    return request<TerminalRecordingPayload>(
       'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}`,
-    ),
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}${query}`,
+    )
+  },
   terminalRecordingCastUrl: (slug: string, sessionId: string, recordingId: string) =>
     `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}/cast`,
   getLiveFeed: (params: { workspaces: string[]; since?: number; limit?: number }) => {
