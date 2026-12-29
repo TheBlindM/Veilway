@@ -792,6 +792,10 @@ async fn start_gateway() -> GatewayHarness {
         proxy_credential,
         admin_auth: AdminAuth::local(PUBLIC_ORIGIN, true).unwrap(),
         ssh_challenges: Default::default(),
+        approval: veilway_approval::ApprovalRuntime::lazy_in_memory(
+            store.cloned_keyring(),
+            Some(store.live_feed_hub()),
+        ),
     };
     let ssh_host_key = SshHostKey::load(dir.path()).unwrap();
     let router = veilway_transport::build_router_with_web(state.clone(), None)

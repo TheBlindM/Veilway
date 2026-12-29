@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  reactive,
+  ref,
+  useId,
+  watch,
+} from 'vue'
 import {
   api,
   ApiError,
@@ -55,6 +64,12 @@ import {
   planHostKeyReview,
   type HostKeyReview,
 } from '../../lib/ssh-host-key-review'
+import { authState } from '../../lib/auth-session'
+import type { ExperimentalApprovalConfig } from '../experimental-approval/api'
+
+const ApplicationGuardSection = defineAsyncComponent(
+  () => import('../experimental-approval/ApplicationGuardSection.vue'),
+)
 
 /**
  * Create or edit an application using its type declaration.
@@ -249,6 +264,7 @@ function showConfigField(name: string): boolean {
 const genericFields = computed(() =>
   orderedFields.value.filter(
     (item) =>
+      item.name !== 'experimental_approval' &&
       showConfigField(item.name) &&
       !(routeSupport.value && item.name === 'route') &&
       !(isSsh.value && ['host_key_sha256', 'authentication'].includes(item.name)) &&
@@ -341,6 +357,10 @@ const canReuseSsh = computed(
 )
 const routeMode = ref('direct')
 const route = ref<ConnectionRoute>({ proxy: null, jump_hosts: [] })
+const experimentalApproval = ref<ExperimentalApprovalConfig | null>(null)
+const showExperimentalGuard = computed(
+  () => authState.experimentalApprovalEnabled || Boolean(experimentalApproval.value?.enabled),
+)
 const portValue = computed(() => draft.port || defaultPort.value)
 const routeTarget = computed(() => {
   if (isHttp.value) {
@@ -406,11 +426,19 @@ const formTabs = computed(() => {
       modified: routeMode.value !== 'direct',
     })
   }
-  if (capabilityFields.value.length) {
+  if (capabilityFields.value.length || showExperimentalGuard.value) {
     tabs.push({
       id: 'capabilities',
-      label: t(isSsh.value ? 'Forwarding & output' : 'Access limits'),
-      modified: hasFieldModification(capabilityFields.value),
+      label: t(
+        isSsh.value
+          ? 'Forwarding & output'
+          : capabilityFields.value.length
+            ? 'Access limits'
+            : 'Operation guard',
+      ),
+      modified:
+        hasFieldModification(capabilityFields.value) ||
+        Boolean(experimentalApproval.value?.enabled),
     })
   }
   tabs.push({
@@ -1121,6 +1149,7 @@ function clearDraftState() {
   busy.value = false
   routeMode.value = 'direct'
   route.value = { proxy: null, jump_hosts: [] }
+  experimentalApproval.value = null
 }
 function applyDefaults() {
   for (const key of Object.keys(draft)) delete draft[key]
@@ -1183,6 +1212,11 @@ function applyEditing(editing: ApplicationTemplate) {
     )
   }
   if (routeSupport.value) applyRoute(editing.config.route, editing.credential_bindings)
+  const rawExp = editing.config.experimental_approval
+  experimentalApproval.value =
+    rawExp && typeof rawExp === 'object' && !Array.isArray(rawExp)
+      ? (JSON.parse(JSON.stringify(rawExp)) as ExperimentalApprovalConfig)
+      : null
   enabled.value = editing.policy.enabled
   maxDuration.value = editing.policy.max_duration_seconds
   saveAsDraft.value = false
@@ -1287,7 +1321,12 @@ watch(hasActiveTotpBinding, (bound) => {
 function buildConfig(): Record<string, unknown> {
   const config: Record<string, unknown> = {}
   for (const { name: fieldName, field } of orderedFields.value) {
-    if (!showConfigField(fieldName) || (routeSupport.value && fieldName === 'route')) continue
+    if (
+      fieldName === 'experimental_approval' ||
+      !showConfigField(fieldName) ||
+      (routeSupport.value && fieldName === 'route')
+    )
+      continue
     if (field.type === 'array' || field.type === 'object') {
       const raw = jsonFields[fieldName]?.trim()
       if (!raw && !requiredFields.value.has(fieldName)) continue
@@ -1326,6 +1365,9 @@ function buildConfig(): Record<string, unknown> {
           host_key_sha256: hop.host_key_sha256.trim(),
         })),
       })
+  }
+  if (experimentalApproval.value !== null) {
+    config.experimental_approval = JSON.parse(JSON.stringify(experimentalApproval.value))
   }
   return config
 }
@@ -2003,9 +2045,9 @@ async function submit(asDraft = false, confirmedAutoTotpShare = false) {
         </div>
       </div>
 
-      <!-- Tab 3: Protocol Capabilities (SSH forwarding & output / HTTP access limits) -->
+      <!-- Tab 3: Protocol Capabilities (SSH forwarding & output / HTTP access limits / experimental guard) -->
       <div
-        v-if="capabilityFields.length"
+        v-if="capabilityFields.length || showExperimentalGuard"
         v-show="activeTab === 'capabilities'"
         :id="panelId('capabilities')"
         role="tabpanel"
@@ -2014,6 +2056,7 @@ async function submit(asDraft = false, confirmedAutoTotpShare = false) {
         class="form-tab-panel grid content-start gap-4"
       >
         <ApplicationConfigFields
+          v-if="capabilityFields.length"
           :fields="capabilityFields"
           :draft="draft"
           :json-fields="jsonFields"
@@ -2021,6 +2064,16 @@ async function submit(asDraft = false, confirmedAutoTotpShare = false) {
           :layout="isSsh ? 'list' : 'grid'"
           @field="setDraftField"
           @json="(key, value) => (jsonFields[key] = value)"
+        />
+        <ApplicationGuardSection
+          v-if="showExperimentalGuard"
+          v-model="experimentalApproval"
+          :type-id="type.type_id"
+          :database-hint="
+            typeof draft.database === 'string' && draft.database.trim()
+              ? draft.database.trim()
+              : undefined
+          "
         />
       </div>
 

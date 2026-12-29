@@ -312,6 +312,10 @@ async fn build_local_app() -> (Router, Arc<DatabaseStore>) {
         proxy_credential: provider,
         admin_auth: AdminAuth::local("http://127.0.0.1:8088", true).unwrap(),
         ssh_challenges: Default::default(),
+        approval: veilway_approval::ApprovalRuntime::lazy_in_memory(
+            store.cloned_keyring(),
+            Some(store.live_feed_hub()),
+        ),
     };
     let router = agent_identity::test_router(state);
     (router, store)

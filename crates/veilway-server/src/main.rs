@@ -139,6 +139,18 @@ async fn run() -> anyhow::Result<()> {
     ));
 
     let proxy_credential = provider.clone();
+    std::fs::create_dir_all(&data_dir)?;
+    let approval_db_url = format!(
+        "sqlite://{}?mode=rwc",
+        data_dir.join("experimental_approval.db").display()
+    );
+    let approval = veilway_approval::ApprovalRuntime::open(
+        &approval_db_url,
+        store.cloned_keyring(),
+        Some(store.live_feed_hub()),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
 
     let state = AppState {
         store: store.clone(),
@@ -149,6 +161,7 @@ async fn run() -> anyhow::Result<()> {
         admin_auth,
         agent_auth: config.agent_auth,
         ssh_challenges: Default::default(),
+        approval,
     };
 
     // SPA static dir: VEILWAY_WEB_DIST, else ./web/dist when it exists.

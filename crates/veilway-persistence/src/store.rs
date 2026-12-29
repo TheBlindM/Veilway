@@ -320,6 +320,14 @@ impl DatabaseStore {
             .ok_or_else(|| DomainError::validation("credential master key is not configured"))
     }
 
+    pub fn cloned_keyring(&self) -> Option<Keyring> {
+        self.keyring.clone()
+    }
+
+    pub fn live_feed_hub(&self) -> std::sync::Arc<crate::live_feed::LiveFeedHub> {
+        self.live_feed.clone()
+    }
+
     /// Cheap liveness probe for `/readyz`.
     pub async fn ping(&self) -> bool {
         sqlx::query("SELECT 1").fetch_one(&self.pool).await.is_ok()

@@ -773,6 +773,129 @@ pub(super) async fn forward(
     Ok(Response::from_parts(parts, Body::from_stream(stream)))
 }
 
+pub(super) async fn collect_request_body(
+    body: Incoming,
+    max_request: usize,
+    audit: &mut RequestAudit,
+) -> Result<Bytes, &'static str> {
+    let limited = Limited::new(body, max_request);
+    match limited.collect().await {
+        Ok(collected) => {
+            let bytes = collected.to_bytes();
+            audit.uploaded.store(bytes.len() as u64, Ordering::Relaxed);
+            Ok(bytes)
+        }
+        Err(_) => {
+            audit.set_outcome("request_limit");
+            Err("REQUEST_TOO_LARGE")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn forward_guarded(
+    method: Method,
+    canonical_body: Bytes,
+    plan: RequestPlan,
+    stream: Box<dyn ConnectionStream>,
+    max_response: usize,
+    duration: Duration,
+    response_fields: &[String],
+    audit: &mut RequestAudit,
+) -> Result<(Response<Body>, u64), DomainError> {
+    let deadline = tokio::time::Instant::now() + duration;
+    let RequestPlan {
+        uri,
+        mut headers,
+        secrets,
+    } = plan;
+    if !canonical_body.is_empty()
+        && let Ok(len_hdr) = HeaderValue::from_str(&canonical_body.len().to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, len_hdr);
+    }
+    let (mut sender, connection) = tokio::time::timeout_at(
+        deadline,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| upstream_failure())?
+    .map_err(|_| upstream_failure())?;
+    let _connection = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let mut outbound = Request::new(Body::from(canonical_body));
+    *outbound.method_mut() = method;
+    *outbound.uri_mut() = uri;
+    *outbound.headers_mut() = headers;
+    let response = match tokio::time::timeout_at(deadline, sender.send_request(outbound)).await {
+        Ok(Ok(response)) => response,
+        _ => return Err(upstream_failure()),
+    };
+    let (mut parts, body) = response.into_parts();
+    audit.metadata.status = Some(parts.status.as_u16());
+    let identity_encoding = parts
+        .headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let known_length_exceeds_budget = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|size| size > max_response);
+    if !identity_encoding
+        || known_length_exceeds_budget
+        || parts.status == StatusCode::SWITCHING_PROTOCOLS
+    {
+        return Err(upstream_failure());
+    }
+    parts.headers = match filter_response_headers(&parts.headers, &secrets) {
+        Ok(filtered) => filtered,
+        Err(error) => {
+            audit.metadata.outcome = "credential_echo_blocked".into();
+            return Err(error);
+        }
+    };
+    let raw_resp_bytes =
+        match tokio::time::timeout_at(deadline, Limited::new(body, max_response).collect()).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(_)) => {
+                audit.metadata.outcome = "response_limit".into();
+                return Err(upstream_failure());
+            }
+            Err(_) => {
+                audit.metadata.outcome = "response_timeout".into();
+                return Err(upstream_failure());
+            }
+        };
+    if contains_secret(&raw_resp_bytes, &secrets) {
+        audit.metadata.outcome = "credential_echo_blocked".into();
+        return Err(upstream_failure());
+    }
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let filtered_bytes =
+        veilway_approval::filter_http_response_body(response_fields, content_type, raw_resp_bytes)
+            .map_err(|reason| {
+                audit.metadata.outcome = "policy_blocked".into();
+                DomainError::capability_denied(reason)
+            })?;
+    let out_len = filtered_bytes.len() as u64;
+    audit.downloaded = out_len;
+    audit.metadata.outcome = "completed".into();
+    if let Ok(len_hdr) = HeaderValue::from_str(&out_len.to_string()) {
+        parts.headers.insert(header::CONTENT_LENGTH, len_hdr);
+    }
+    Ok((
+        Response::from_parts(parts, Body::from(filtered_bytes)),
+        out_len,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

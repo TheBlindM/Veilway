@@ -71,6 +71,11 @@ const router = createRouter({
       component: () => import('../features/ssh/SshVerificationPage.vue'),
     },
     {
+      path: '/permission-templates',
+      name: 'permission-templates',
+      component: () => import('../features/experimental-approval/PermissionTemplatesPage.vue'),
+    },
+    {
       path: '/device',
       name: 'device-approval',
       component: () => import('../features/devices/DeviceApprovalPage.vue'),

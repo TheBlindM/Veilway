@@ -633,6 +633,8 @@ pub async fn create_application(
     application
         .validate_against_type(&definition, &kinds, !body.save_as_draft)
         .map_err(fail)?;
+    veilway_approval::parse_application_guard(&application.type_id, &application.config)
+        .map_err(fail)?;
     if !body.save_as_draft
         && application.type_id == "ssh-tunnel"
         && application.config["host_key_sha256"]
@@ -665,6 +667,16 @@ pub async fn create_application(
         )
         .await
         .map_err(fail)?;
+    if veilway_approval::is_guarded_application(&application) {
+        let owner = veilway_approval::ApprovalPrincipal::new(
+            context.issuer.clone(),
+            context.subject.clone(),
+        );
+        let _ = state
+            .approval
+            .snapshot_application_policy(&application, &owner)
+            .await;
+    }
     Ok((
         StatusCode::CREATED,
         Json(detail_response(&state, &application).await?),
@@ -839,6 +851,7 @@ pub async fn update_application(
             }
         }
     }
+    veilway_approval::parse_application_guard(&updated.type_id, &updated.config).map_err(fail)?;
     let event = management_event(&context, ws.id, "application.updated", updated.id, "");
     let saved = state
         .store
@@ -860,6 +873,16 @@ pub async fn update_application(
             "",
         );
         let _ = state.store.append_admin_auth_event(&confirm_event).await;
+    }
+    if veilway_approval::is_guarded_application(&saved) {
+        let owner = veilway_approval::ApprovalPrincipal::new(
+            context.issuer.clone(),
+            context.subject.clone(),
+        );
+        let _ = state
+            .approval
+            .snapshot_application_policy(&saved, &owner)
+            .await;
     }
     Ok(Json(detail_response(&state, &saved).await?))
 }
@@ -1140,7 +1163,7 @@ fn derived_network(
         .map_err(|error| ApiError::new(error, ""))
 }
 
-async fn detail_response(
+pub(crate) async fn detail_response(
     state: &AppState,
     application: &Application,
 ) -> Result<ApplicationDetailResponse, ApiError> {

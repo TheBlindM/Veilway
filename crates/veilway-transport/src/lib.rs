@@ -23,6 +23,7 @@ mod credential_totp;
 pub mod device_enrollments;
 pub mod error;
 pub mod execution_logs;
+pub mod experimental_approval;
 mod live_feed;
 pub mod local_accounts;
 pub mod mcp_route;
@@ -366,6 +367,7 @@ pub fn build_router_with_shutdown(
             post(resource_sync::sync),
         )
         .merge(ssh_challenges::routes())
+        .merge(experimental_approval::routes())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             connection_lifecycle::notify_control_commit,

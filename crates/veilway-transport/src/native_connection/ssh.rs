@@ -435,6 +435,22 @@ impl SshHostKey {
     pub(super) fn parameters(&self) -> serde_json::Value {
         serde_json::json!({"username": "veilway", "host_key": self.public_key})
     }
+
+    pub(super) fn server_config(&self) -> Arc<server::Config> {
+        self.config.clone()
+    }
+}
+
+pub(super) async fn connect_guarded(
+    state: &AppState,
+    app: &Application,
+    responder: Option<&dyn SshChallengeResponder>,
+    deadline: Instant,
+) -> Result<Arc<SshConnection>, &'static str> {
+    Box::pin(connect_with_deadline(state, app, true, responder, deadline))
+        .await
+        .map(Arc::new)
+        .map_err(login_failure_reason)
 }
 
 pub(super) fn parse_identity(value: &str) -> Option<PublicKey> {

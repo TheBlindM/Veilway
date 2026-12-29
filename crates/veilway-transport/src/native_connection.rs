@@ -180,7 +180,12 @@ pub(super) fn definition(
                 "connect_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10},
                 "idle_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 120},
                 "session_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 28800, "default": 900},
-                "max_connections": {"type": "integer", "minimum": 1, "maximum": 64, "default": 8}
+                "max_connections": {"type": "integer", "minimum": 1, "maximum": 64, "default": 8},
+                "experimental_approval": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Experimental operation guard & approval (Beta)"
+                }
             }
         }),
         credential_slots: vec![
@@ -282,6 +287,9 @@ fn protocol_failure(error: io::Error, message: &'static str) -> DomainError {
 }
 
 pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), DomainError> {
+    if veilway_approval::is_guarded_application(app) && !state.approval.is_enabled() {
+        return Err(veilway_approval::fail_closed_disabled_error());
+    }
     if app.type_id == ssh::TYPE {
         return ssh::check(state, app).await;
     }
@@ -358,6 +366,11 @@ pub(crate) async fn describe(
             "Native connection application is unavailable",
         )));
     }
+    if veilway_approval::is_guarded_application(&access.application) && !state.approval.is_enabled()
+    {
+        return Err(fail(veilway_approval::fail_closed_disabled_error())
+            .with_details(json!({"reason": "experimental_feature_disabled"})));
+    }
     state
         .store
         .application_credential_versions(&access.application)
@@ -422,6 +435,11 @@ pub(crate) async fn open(
         return Err(fail(DomainError::capability_denied(
             "Native connection application is unavailable",
         )));
+    }
+    if veilway_approval::is_guarded_application(&access.application) && !state.approval.is_enabled()
+    {
+        return Err(fail(veilway_approval::fail_closed_disabled_error())
+            .with_details(json!({"reason": "experimental_feature_disabled"})));
     }
     let versions = state
         .store
@@ -731,6 +749,63 @@ async fn run(
             if let Some(reason) = access_ref.invalidated().await {
                 return reason;
             }
+            let guarded_session = if veilway_approval::is_guarded_application(app_ref) {
+                if !state_ref.approval.is_enabled() {
+                    return "experimental_feature_disabled";
+                }
+                let (initiator, fallback_owner) = match &state_ref.admin_auth {
+                    crate::admin_auth::AdminAuth::Local(_) => {
+                        let init = veilway_approval::ApprovalPrincipal::local(user_id);
+                        let own = veilway_approval::ApprovalPrincipal::local(owner);
+                        (init, own)
+                    }
+                    crate::admin_auth::AdminAuth::Oidc(_) => {
+                        let Ok(inst) = state_ref
+                            .store
+                            .get_installation(principal_ref.agent_id)
+                            .await
+                        else {
+                            return "experimental_guard_error";
+                        };
+                        let init = veilway_approval::ApprovalPrincipal::new(
+                            inst.installation.approved_by.issuer,
+                            inst.installation.approved_by.subject,
+                        );
+                        let own = init.clone();
+                        (init, own)
+                    }
+                };
+                let scope_kind = match source_ref {
+                    ConnectionSource::Personal { .. } => {
+                        veilway_approval::ConnectionScopeKind::Personal
+                    }
+                    ConnectionSource::Shared {
+                        workspace_id: shared_ws,
+                        ..
+                    } => veilway_approval::ConnectionScopeKind::Shared {
+                        shared_workspace_id: *shared_ws,
+                    },
+                };
+                match state_ref
+                    .approval
+                    .prepare_guarded_session(
+                        app_ref,
+                        session,
+                        workspace_id,
+                        fallback_owner,
+                        initiator,
+                        principal_ref.agent_id.to_string(),
+                        scope_kind,
+                        access_ref.live_rechecker(),
+                    )
+                    .await
+                {
+                    Ok(prepared) => Some(prepared),
+                    Err(reason) => return reason,
+                }
+            } else {
+                None
+            };
             let mut client = client;
             let adapter = match adapter {
                 Adapter::Ssh(admission) => {
@@ -755,6 +830,74 @@ async fn run(
                         activity_ref.set_authenticating(true);
                     }
                     let responder = login.as_ref().map(|l| l.responder(state_ref, access_ref));
+                    if let Some((guarded_ctx, guard_policy)) = guarded_session {
+                        let veilway_approval::GuardPolicy::SshRestricted(ssh_policy) = guard_policy
+                        else {
+                            if let Some(cleanup_tx) = ssh_cleanup {
+                                let _ = cleanup_tx.send(());
+                            }
+                            activity_ref.set_authenticating(false);
+                            return "experimental_guard_error";
+                        };
+                        let max_output_bytes =
+                            app_ref.config["max_output_bytes"].as_u64().unwrap_or(65536);
+                        let exec_timeout = limits.idle.unwrap_or(Duration::from_secs(60));
+                        let mut serving = Box::pin(veilway_approval::ApprovalRuntime::serve_ssh(
+                            client,
+                            admission.host_key.server_config(),
+                            admission.identity,
+                            || async {
+                                if let Some(reason) = access_ref.invalidated().await {
+                                    return Err(reason);
+                                }
+                                let conn = ssh::connect_guarded(
+                                    state_ref,
+                                    app_ref,
+                                    responder
+                                        .as_ref()
+                                        .map(|r| r as &dyn veilway_connect::SshChallengeResponder),
+                                    deadline,
+                                )
+                                .await?;
+                                if let Some(reason) = access_ref.invalidated().await {
+                                    return Err(reason);
+                                }
+                                let audit_deadline = if let Some(login) = &login {
+                                    if !login.commit(state_ref).await {
+                                        return Err("ssh_interaction_cancelled");
+                                    }
+                                    tokio::time::Instant::now() + limits.authentication
+                                } else {
+                                    deadline
+                                };
+                                record_established(state_ref, session, audit_deadline).await?;
+                                if let Some(login) = &login {
+                                    login.success();
+                                }
+                                activity_ref.set_authenticating(false);
+                                *established_ref = true;
+                                Ok(conn)
+                            },
+                            ssh_policy,
+                            guarded_ctx,
+                            max_output_bytes,
+                            exec_timeout,
+                            deadline,
+                        ));
+                        let outcome = match &login {
+                            None => serving.await,
+                            Some(login) => tokio::select! {
+                                biased;
+                                _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
+                                reason = &mut serving => reason,
+                            },
+                        };
+                        if let Some(cleanup_tx) = ssh_cleanup {
+                            let _ = cleanup_tx.send(());
+                        }
+                        activity_ref.set_authenticating(false);
+                        return outcome;
+                    }
                     let mut serving = Box::pin(ssh::serve(
                         client,
                         app_ref,
@@ -814,6 +957,324 @@ async fn run(
                 Adapter::Tcp(adapter, verifier) => (adapter, verifier),
                 Adapter::Ssh(_) => unreachable!("SSH is handled above"),
                 Adapter::Http(verifier) => {
+                    if let Some((guarded_ctx, guard_policy)) = guarded_session {
+                        let veilway_approval::GuardPolicy::HttpRoutes(http_policy) = guard_policy
+                        else {
+                            return "experimental_guard_error";
+                        };
+                        if record_established(state_ref, session, deadline)
+                            .await
+                            .is_err()
+                        {
+                            return "audit_write_failed";
+                        }
+                        *established_ref = true;
+                        return veilway_approval::ApprovalRuntime::run_isolated(async {
+                            let http_emitter = activity_emitter.clone();
+                            let http_policy = std::sync::Arc::new(http_policy);
+                            let (abort_tx, mut abort_rx) =
+                                tokio::sync::watch::channel::<Option<&'static str>>(None);
+                            let service = hyper::service::service_fn(
+                                |request: hyper::Request<hyper::body::Incoming>| {
+                                    let http_emitter = http_emitter.clone();
+                                    let verifier = verifier.clone();
+                                    let guarded_ctx = guarded_ctx.clone();
+                                    let http_policy = http_policy.clone();
+                                    let abort_tx = abort_tx.clone();
+                                    async move {
+                                        let request_id = InvocationId::new();
+                                        let mut request_audit = http::RequestAudit::start(
+                                            http_emitter.clone(),
+                                            app_ref,
+                                            request.method(),
+                                            request.uri(),
+                                        );
+                                        if http_emitter.mode() == BackpressureMode::Strict
+                                            && http_emitter.wait_strict_capacity().await.is_err()
+                                        {
+                                            request_audit.rejected(ErrorCode::Internal);
+                                            let _ = request_audit.finish().await;
+                                            return Ok::<_, std::convert::Infallible>(
+                                                axum::response::IntoResponse::into_response(
+                                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                                ),
+                                            );
+                                        }
+                                        if !verifier.matches_http(request.headers()) {
+                                            request_audit.rejected(ErrorCode::AuthRequired);
+                                            if request_audit.finish().await.is_err() {
+                                                return Ok::<_, std::convert::Infallible>(
+                                                    axum::response::IntoResponse::into_response(
+                                                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                                    ),
+                                                );
+                                            }
+                                            return Ok::<_, std::convert::Infallible>(
+                                                axum::response::IntoResponse::into_response((
+                                                    axum::http::StatusCode::UNAUTHORIZED,
+                                                    [(
+                                                        axum::http::header::WWW_AUTHENTICATE,
+                                                        "Bearer",
+                                                    )],
+                                                )),
+                                            );
+                                        }
+                                        let max_request = app_ref.config["max_request_bytes"]
+                                            .as_u64()
+                                            .unwrap_or(8 * 1024 * 1024)
+                                            as usize;
+                                        let max_response = app_ref.config["max_response_bytes"]
+                                            .as_u64()
+                                            .unwrap_or(32 * 1024 * 1024)
+                                            as usize;
+                                        let (parts, incoming_body) = request.into_parts();
+                                        let raw_body = match http::collect_request_body(
+                                            incoming_body,
+                                            max_request,
+                                            &mut request_audit,
+                                        )
+                                        .await
+                                        {
+                                            Ok(bytes) => bytes,
+                                            Err(reason) => {
+                                                request_audit.metadata.status = Some(
+                                                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                                                        .as_u16(),
+                                                );
+                                                let _ = request_audit.finish().await;
+                                                return Ok::<_, std::convert::Infallible>(
+                                                    axum::response::IntoResponse::into_response((
+                                                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                                                        axum::Json(
+                                                            veilway_approval::http_denied_json_body(
+                                                                uuid::Uuid::nil(),
+                                                                reason,
+                                                            ),
+                                                        ),
+                                                    )),
+                                                );
+                                            }
+                                        };
+                                        let eval = veilway_approval::guards::http::evaluate_request(
+                                            &guarded_ctx,
+                                            &http_policy,
+                                            &parts.method,
+                                            &parts.uri,
+                                            &parts.headers,
+                                            &raw_body,
+                                        )
+                                        .await;
+                                        let (
+                                            operation_id,
+                                            canonical_uri,
+                                            canonical_body,
+                                            response_fields,
+                                        ) = match eval {
+                                            veilway_approval::HttpGuardEvaluation::Allowed {
+                                                operation_id,
+                                                canonical_uri,
+                                                canonical_body,
+                                                response_fields,
+                                            } => (
+                                                operation_id,
+                                                canonical_uri,
+                                                canonical_body,
+                                                response_fields,
+                                            ),
+                                            veilway_approval::HttpGuardEvaluation::Denied {
+                                                operation_id,
+                                                status,
+                                                reason,
+                                            } => {
+                                                request_audit.set_outcome("policy_blocked");
+                                                request_audit.metadata.status =
+                                                    Some(status.as_u16());
+                                                if request_audit.finish().await.is_err() {
+                                                    return Ok::<_, std::convert::Infallible>(
+                                                        axum::response::IntoResponse::into_response(
+                                                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                                        ),
+                                                    );
+                                                }
+                                                return Ok::<_, std::convert::Infallible>(
+                                                    axum::response::IntoResponse::into_response((
+                                                        status,
+                                                        axum::Json(
+                                                            veilway_approval::http_denied_json_body(
+                                                                operation_id,
+                                                                reason,
+                                                            ),
+                                                        ),
+                                                    )),
+                                                );
+                                            }
+                                            veilway_approval::HttpGuardEvaluation::AbortSession(
+                                                stop_reason,
+                                            ) => {
+                                                let _ = abort_tx.send(Some(stop_reason));
+                                                request_audit.set_outcome("access_revoked");
+                                                let _ = request_audit.finish().await;
+                                                return Ok::<_, std::convert::Infallible>(
+                                                    axum::response::IntoResponse::into_response((
+                                                        axum::http::StatusCode::FORBIDDEN,
+                                                        axum::Json(
+                                                            veilway_approval::http_denied_json_body(
+                                                                uuid::Uuid::nil(),
+                                                                stop_reason,
+                                                            ),
+                                                        ),
+                                                    )),
+                                                );
+                                            }
+                                        };
+
+                                        let op_started = tokio::time::Instant::now();
+                                        let forwarded = async {
+                                            if access_ref.invalidated().await.is_some() {
+                                                request_audit.set_outcome("access_revoked");
+                                                return Err(DomainError::capability_denied(
+                                                    "HTTP application access expired",
+                                                ));
+                                            }
+                                            let mut material = state_ref
+                                                .resolved_application_secrets(app_ref)
+                                                .await?;
+                                            let plan = http::RequestPlan::build_with_audit(
+                                                app_ref,
+                                                &target_ref.endpoint,
+                                                &parts.method,
+                                                &canonical_uri,
+                                                &parts.headers,
+                                                material.remove("primary"),
+                                                |outcome| {
+                                                    request_audit.set_outcome(outcome);
+                                                },
+                                            )?;
+                                            let dialer = native_routing::dialer(
+                                                state_ref,
+                                                app_ref.workspace_id,
+                                            )
+                                            .await?;
+                                            let stream = tokio::time::timeout(
+                                                limits.authentication,
+                                                http::connect(
+                                                    app_ref,
+                                                    target_ref,
+                                                    &dialer,
+                                                    material.remove("tls_client"),
+                                                ),
+                                            )
+                                            .await
+                                            .map_err(|_| {
+                                                unavailable()
+                                                    .at_connection_stage(ConnectionStage::Timeout)
+                                            })??;
+                                            http::forward_guarded(
+                                                parts.method,
+                                                canonical_body,
+                                                plan,
+                                                stream,
+                                                max_response,
+                                                limits
+                                                    .lifetime
+                                                    .expect("HTTP has a default session lifetime"),
+                                                &response_fields,
+                                                &mut request_audit,
+                                            )
+                                            .await
+                                        }
+                                        .await;
+
+                                        let response = match forwarded {
+                                            Ok((resp, out_bytes)) => {
+                                                if let Err(stop) = guarded_ctx
+                                                    .complete_operation(
+                                                        operation_id,
+                                                        "ok",
+                                                        1,
+                                                        out_bytes,
+                                                        op_started.elapsed(),
+                                                        false,
+                                                    )
+                                                    .await
+                                                {
+                                                    let _ = abort_tx.send(Some(stop));
+                                                }
+                                                resp
+                                            }
+                                            Err(error) => {
+                                                request_audit.rejected(error.code);
+                                                let outcome_label =
+                                                    if error.code == ErrorCode::CapabilityDenied {
+                                                        "response_denied"
+                                                    } else {
+                                                        "upstream_error"
+                                                    };
+                                                if let Err(stop) = guarded_ctx
+                                                    .complete_operation(
+                                                        operation_id,
+                                                        outcome_label,
+                                                        0,
+                                                        0,
+                                                        op_started.elapsed(),
+                                                        true,
+                                                    )
+                                                    .await
+                                                {
+                                                    let _ = abort_tx.send(Some(stop));
+                                                }
+                                                let failure =
+                                                    ApiError::new(error, request_id.to_string());
+                                                let mut details = failure
+                                                    .details
+                                                    .as_deref()
+                                                    .cloned()
+                                                    .unwrap_or_else(|| json!({}));
+                                                details["connection_id"] = json!(session);
+                                                axum::response::IntoResponse::into_response(
+                                                    failure.with_details(details),
+                                                )
+                                            }
+                                        };
+                                        if request_audit.finish().await.is_err() {
+                                            return Ok::<_, std::convert::Infallible>(
+                                                axum::response::IntoResponse::into_response(
+                                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                                ),
+                                            );
+                                        }
+                                        Ok::<_, std::convert::Infallible>(response)
+                                    }
+                                },
+                            );
+                            let http_conn = hyper::server::conn::http1::Builder::new()
+                                .max_buf_size(32 * 1024)
+                                .timer(hyper_util::rt::TokioTimer::new())
+                                .header_read_timeout(limits.authentication)
+                                .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service);
+                            tokio::select! {
+                                biased;
+                                () = activity_emitter.wait_failed() => "audit_write_failed",
+                                Ok(()) = abort_rx.changed() => {
+                                    let reason_opt = *abort_rx.borrow();
+                                    reason_opt.unwrap_or("closed")
+                                }
+                                res = http_conn => {
+                                    if let Some(reason) = *abort_rx.borrow() {
+                                        reason
+                                    } else {
+                                        match res {
+                                            Ok(_) if activity_emitter.has_failed() => "audit_write_failed",
+                                            Ok(_) => "closed",
+                                            Err(_) if activity_emitter.has_failed() => "audit_write_failed",
+                                            Err(_) => "http_transport_error",
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    }
                     let http_emitter = activity_emitter.clone();
                     let service = hyper::service::service_fn(
                         |request: hyper::Request<hyper::body::Incoming>| {
@@ -1030,6 +1491,46 @@ async fn run(
                     if let Err(reason) = adapter.accept(&mut client, &mut upstream, deadline).await
                     {
                         return reason;
+                    }
+                    if let Some((guarded_ctx, guard_policy)) = guarded_session {
+                        let outcome = match guard_policy {
+                            veilway_approval::GuardPolicy::MysqlQueryOnly(p)
+                                if adapter.name() == "mysql" =>
+                            {
+                                veilway_approval::ApprovalRuntime::serve_mysql(
+                                    client,
+                                    upstream,
+                                    p,
+                                    guarded_ctx,
+                                )
+                                .await
+                            }
+                            veilway_approval::GuardPolicy::PostgresQueryOnly(p)
+                                if adapter.name() == "postgres" =>
+                            {
+                                veilway_approval::ApprovalRuntime::serve_postgres(
+                                    client,
+                                    upstream,
+                                    p,
+                                    guarded_ctx,
+                                )
+                                .await
+                            }
+                            veilway_approval::GuardPolicy::RedisQueryOnly(p)
+                                if adapter.name() == "redis" =>
+                            {
+                                veilway_approval::ApprovalRuntime::serve_redis(
+                                    client,
+                                    upstream,
+                                    adapter.redis_forwarded_hello(),
+                                    p,
+                                    guarded_ctx,
+                                )
+                                .await
+                            }
+                            _ => "experimental_guard_error",
+                        };
+                        return outcome;
                     }
                     let mut observer = adapter.create_observer(activity_emitter.clone());
                     match relay::copy_bidirectional_observed(

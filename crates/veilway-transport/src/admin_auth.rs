@@ -114,6 +114,7 @@ impl AdminAuth {
 }
 
 pub async fn config(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let experimental_approval_enabled = state.approval.is_enabled();
     match &state.admin_auth {
         AdminAuth::Local(_) => {
             let allow_registration = state.store.is_registration_allowed().await.unwrap_or(false);
@@ -123,11 +124,11 @@ pub async fn config(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
                 .await
                 .map_err(|e| ApiError::new(e, "auth-config"))?;
             Ok(Json(
-                json!({"mode":"local","login_url":null,"needs_setup":needs_setup,"allow_registration":allow_registration}),
+                json!({"mode":"local","login_url":null,"needs_setup":needs_setup,"allow_registration":allow_registration,"experimental_approval_enabled":experimental_approval_enabled}),
             ))
         }
         AdminAuth::Oidc(_) => Ok(Json(
-            json!({"mode":"oidc","login_url":"/api/v1/auth/login","allow_registration":false}),
+            json!({"mode":"oidc","login_url":"/api/v1/auth/login","allow_registration":false,"experimental_approval_enabled":experimental_approval_enabled}),
         )),
     }
 }
@@ -428,7 +429,11 @@ pub async fn session(
                 .await
                 .map_err(|e| ApiError::new(e, &request_id))?;
             let Some(session) = session else {
-                return Ok(Json(json!({"mode":"oidc","authenticated":false})));
+                return Ok(Json(json!({
+                    "mode":"oidc",
+                    "authenticated":false,
+                    "experimental_approval_enabled":state.approval.is_enabled()
+                })));
             };
             let token = cookie_token(&headers, &auth.cookie_name("admin"))
                 .ok_or_else(|| ApiError::new(invalid_session(), &request_id))?;
@@ -438,7 +443,8 @@ pub async fn session(
                 .map_err(|_| ApiError::new(DomainError::internal(), &request_id))?;
             Ok(Json(json!({"mode":"oidc","authenticated":true,
                 "user":{"issuer":session.issuer,"subject":session.subject,"display_name":session.display_name,"role":"platform_admin"},
-                "expires_at":expires_at,"csrf_token":derive("veilway-admin-csrf-v1", token, "")
+                "expires_at":expires_at,"csrf_token":derive("veilway-admin-csrf-v1", token, ""),
+                "experimental_approval_enabled":state.approval.is_enabled()
             })))
         }
     }

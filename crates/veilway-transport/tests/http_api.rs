@@ -158,6 +158,10 @@ async fn app_with_agent_auth(
         proxy_credential,
         admin_auth,
         ssh_challenges: Default::default(),
+        approval: veilway_approval::ApprovalRuntime::lazy_in_memory(
+            store.cloned_keyring(),
+            Some(store.live_feed_hub()),
+        ),
     };
     (
         agent_identity::with_test_issuer(

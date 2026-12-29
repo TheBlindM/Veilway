@@ -66,6 +66,10 @@ async fn build_app() -> (axum::Router, Arc<SqliteStore>, tempfile::TempDir) {
         proxy_credential,
         admin_auth: agent_identity::local_admin_auth(),
         ssh_challenges: Default::default(),
+        approval: veilway_approval::ApprovalRuntime::lazy_in_memory(
+            store.cloned_keyring(),
+            Some(store.live_feed_hub()),
+        ),
     };
     let router = veilway_transport::build_router_with_web(state, None);
     (router, store, dir)
@@ -467,6 +471,10 @@ async fn strict_recording_quota_exhaustion_terminates_live_native_tunnel_with_au
         admin_auth: veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8080", true)
             .unwrap(),
         ssh_challenges: Default::default(),
+        approval: veilway_approval::ApprovalRuntime::lazy_in_memory(
+            store.cloned_keyring(),
+            Some(store.live_feed_hub()),
+        ),
     };
     let router = veilway_transport::build_router_with_web(state, None);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

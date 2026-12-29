@@ -8,6 +8,7 @@ members = [
     "crates/veilway-connect",
     "crates/veilway-persistence",
     "crates/veilway-mcp",
+    "crates/veilway-approval",
     "crates/veilway-transport",
     "crates/veilway-server",
 ]
@@ -27,6 +28,7 @@ veilway-credential = { path = "crates/veilway-credential" }
 veilway-connect = { path = "crates/veilway-connect" }
 veilway-persistence = { path = "crates/veilway-persistence" }
 veilway-mcp = { path = "crates/veilway-mcp" }
+veilway-approval = { path = "crates/veilway-approval" }
 veilway-transport = { path = "crates/veilway-transport" }
 
 # Async runtime

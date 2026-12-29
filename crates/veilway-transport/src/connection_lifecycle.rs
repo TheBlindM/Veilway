@@ -40,6 +40,9 @@ fn is_read_only_post(route: Option<&str>) -> bool {
                 | "/api/v1/account/ssh-challenges/{id}/confirm-totp"
                 | "/api/v1/account/ssh-challenges/{id}/reject"
                 | "/api/v1/device-enrollments/lookup"
+                | "/api/v1/system-settings/experimental-approval/test-ai"
+                | "/api/v1/experimental/approval/settings/test-ai"
+                | "/api/v1/experimental/approval/pending/{id}/decide"
         )
     )
 }
@@ -103,6 +106,34 @@ impl<'a> ConnectionAccess<'a> {
         time::timeout(CHECK_TIMEOUT, self.recheck(&grant))
             .await
             .unwrap_or(Some("access_recheck_timeout"))
+    }
+
+    pub(crate) fn live_rechecker(&self) -> veilway_approval::LiveAccessRecheckFn {
+        let state = self.state.clone();
+        let grants = self.grants.clone();
+        let app = self.app.clone();
+        let share = self.share;
+        let versions = self.versions.clone();
+        std::sync::Arc::new(move || {
+            let state = state.clone();
+            let grants = grants.clone();
+            let app = app.clone();
+            let versions = versions.clone();
+            Box::pin(async move {
+                let grant = grants.borrow().clone();
+                if time::Instant::now() >= grant.expires_at {
+                    return Some("session_expired");
+                }
+                let access = ConnectionAccess {
+                    state: &state,
+                    grants: &grants,
+                    app: &app,
+                    share,
+                    versions: &versions,
+                };
+                access.invalidated().await
+            })
+        })
     }
 
     fn application_change(&self, current: &Application) -> Option<&'static str> {

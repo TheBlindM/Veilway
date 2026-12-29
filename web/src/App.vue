@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from './lib/i18n'
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import BaseButton from './components/base/BaseButton.vue'
 import BaseModal from './components/base/BaseModal.vue'
@@ -14,6 +14,10 @@ import { api, type OnboardingBatchSummary } from './lib/api'
 import { useTheme } from './lib/theme'
 import { refreshWorkspaces, clearWorkspaces } from './app/workspace'
 import { onBeforeUnmount, onMounted } from 'vue'
+
+const PendingApprovalBanner = defineAsyncComponent(
+  () => import('./features/experimental-approval/PendingApprovalBanner.vue'),
+)
 
 const route = useRoute()
 const router = useRouter()
@@ -51,6 +55,15 @@ const navigation = computed(
           { to: '/agents', label: 'MCP', icon: 'terminal' },
           { to: '/devices', label: 'Devices', icon: 'shield' },
           { to: '/ssh-verification', label: 'SSH verification', icon: 'lock' },
+          ...(authState.experimentalApprovalEnabled
+            ? ([
+                {
+                  to: '/permission-templates',
+                  label: 'Permission templates',
+                  icon: 'shield',
+                },
+              ] as const)
+            : []),
         ],
       },
       {
@@ -253,6 +266,7 @@ async function signOut() {
         tabindex="-1"
         class="min-h-0 min-w-0 flex-1 overflow-y-auto outline-none"
       >
+        <PendingApprovalBanner v-if="!isLogin && authState.experimentalApprovalEnabled" />
         <div
           v-if="!isLogin && pendingBatches.length && !route.path.startsWith('/onboard/')"
           class="border-b border-line bg-surface-1 px-6 py-2.5 text-xs"
