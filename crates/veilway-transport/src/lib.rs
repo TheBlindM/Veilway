@@ -161,7 +161,11 @@ pub fn build_router_with_shutdown(
         )
         .route(
             "/workspaces/{slug}/application-groups/{id}",
-            patch(application_groups::rename).delete(application_groups::delete),
+            patch(application_groups::update).delete(application_groups::delete),
+        )
+        .route(
+            "/workspaces/{slug}/application-groups/{id}/policy",
+            post(application_groups::set_subtree_policy),
         )
         .route(
             "/workspaces/{slug}/applications/{id}/group",

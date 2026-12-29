@@ -123,11 +123,79 @@ fn row_to_application(row: &sqlx::any::AnyRow) -> Result<Application, DomainErro
     })
 }
 
-/// Group listing projection. The count is a correlated subquery so the same
-/// statement preserves SQLite aggregate behavior without a GROUP BY rewrite.
-const GROUP_SUMMARY_COLUMNS: &str = "g.id, g.name, (SELECT COUNT(*) FROM application_group_members m WHERE m.group_id = g.id AND m.workspace_id = g.workspace_id), g.created_at, g.updated_at";
+/// Raw group row loaded for in-memory hierarchy, canonical path, depth, cycle,
+/// and subtree count resolution within a single workspace.
+struct RawGroupRow {
+    id: ApplicationGroupId,
+    parent_id: Option<ApplicationGroupId>,
+    name: String,
+    direct_count: u64,
+    created_at: time::OffsetDateTime,
+    updated_at: time::OffsetDateTime,
+}
 
-fn row_to_group_summary(row: &sqlx::any::AnyRow) -> Result<ApplicationGroupSummary, DomainError> {
+struct ResolvedGroupTree {
+    rows: Vec<RawGroupRow>,
+    by_id: std::collections::HashMap<ApplicationGroupId, usize>,
+    children: std::collections::HashMap<Option<ApplicationGroupId>, Vec<ApplicationGroupId>>,
+    summaries: Vec<ApplicationGroupSummary>,
+    summary_by_id: std::collections::HashMap<ApplicationGroupId, ApplicationGroupSummary>,
+    paths_by_id: std::collections::HashMap<ApplicationGroupId, String>,
+}
+
+impl ResolvedGroupTree {
+    fn max_descendant_offset(&self, id: ApplicationGroupId) -> u32 {
+        fn walk(
+            id: ApplicationGroupId,
+            children: &std::collections::HashMap<
+                Option<ApplicationGroupId>,
+                Vec<ApplicationGroupId>,
+            >,
+            seen: &mut std::collections::HashSet<ApplicationGroupId>,
+        ) -> u32 {
+            if !seen.insert(id) {
+                return 0;
+            }
+            children
+                .get(&Some(id))
+                .into_iter()
+                .flatten()
+                .map(|&child| 1 + walk(child, children, seen))
+                .max()
+                .unwrap_or(0)
+        }
+        walk(id, &self.children, &mut std::collections::HashSet::new())
+    }
+
+    fn is_ancestor_or_self(
+        &self,
+        candidate_ancestor: ApplicationGroupId,
+        node: ApplicationGroupId,
+    ) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = Some(node);
+        while let Some(gid) = cur {
+            if gid == candidate_ancestor {
+                return true;
+            }
+            if !seen.insert(gid) {
+                break;
+            }
+            cur = self
+                .by_id
+                .get(&gid)
+                .and_then(|&idx| self.rows[idx].parent_id);
+        }
+        false
+    }
+}
+
+const GROUP_ROW_QUERY: &str = "SELECT g.id, g.parent_id, g.name, \
+    (SELECT COUNT(*) FROM application_group_members m WHERE m.group_id = g.id AND m.workspace_id = g.workspace_id), \
+    g.created_at, g.updated_at \
+    FROM application_groups g WHERE g.workspace_id = $1 ORDER BY g.created_at, g.name, g.id";
+
+fn parse_raw_group_row(row: &sqlx::any::AnyRow) -> Result<RawGroupRow, DomainError> {
     let text = |index: usize| -> Result<String, DomainError> {
         row.try_get::<String, _>(index)
             .map_err(|_| DomainError::internal())
@@ -136,49 +204,192 @@ fn row_to_group_summary(row: &sqlx::any::AnyRow) -> Result<ApplicationGroupSumma
         time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
             .map_err(|_| DomainError::internal())
     };
+    let parent_id = row
+        .try_get::<Option<String>, _>(1)
+        .map_err(|_| DomainError::internal())?
+        .map(|raw| raw.parse().map_err(|_| DomainError::internal()))
+        .transpose()?;
     let count = row
-        .try_get::<i64, _>(2)
+        .try_get::<i64, _>(3)
         .map_err(|_| DomainError::internal())?;
-    Ok(ApplicationGroupSummary {
+    Ok(RawGroupRow {
         id: text(0)?.parse().map_err(|_| DomainError::internal())?,
-        name: text(1)?,
-        application_count: u64::try_from(count).map_err(|_| DomainError::internal())?,
-        created_at: time(text(3)?)?,
-        updated_at: time(text(4)?)?,
+        parent_id,
+        name: text(2)?,
+        direct_count: u64::try_from(count).map_err(|_| DomainError::internal())?,
+        created_at: time(text(4)?)?,
+        updated_at: time(text(5)?)?,
     })
 }
 
-async fn group_name_taken_tx(
-    tx: &mut Transaction<'_, Any>,
-    workspace: WorkspaceId,
-    name: &str,
-    except: Option<ApplicationGroupId>,
-) -> Result<bool, DomainError> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM application_groups WHERE workspace_id = $1 AND name = $2",
-    )
-    .bind(workspace.to_string())
-    .bind(name)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?;
-    Ok(id.is_some_and(|id| except.is_none_or(|except| id != except.to_string())))
+fn resolve_group_tree(rows: Vec<RawGroupRow>) -> Result<ResolvedGroupTree, DomainError> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut by_id = HashMap::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        by_id.insert(row.id, idx);
+    }
+
+    let mut children: HashMap<Option<ApplicationGroupId>, Vec<ApplicationGroupId>> = HashMap::new();
+    for row in &rows {
+        let effective_parent = row.parent_id.filter(|pid| by_id.contains_key(pid));
+        children.entry(effective_parent).or_default().push(row.id);
+    }
+
+    fn compute_subtree_count(
+        id: ApplicationGroupId,
+        rows: &[RawGroupRow],
+        by_id: &HashMap<ApplicationGroupId, usize>,
+        children: &HashMap<Option<ApplicationGroupId>, Vec<ApplicationGroupId>>,
+        memo: &mut HashMap<ApplicationGroupId, u64>,
+        visiting: &mut HashSet<ApplicationGroupId>,
+    ) -> Result<u64, DomainError> {
+        if let Some(&cached) = memo.get(&id) {
+            return Ok(cached);
+        }
+        if !visiting.insert(id) {
+            return Err(DomainError::internal());
+        }
+        let Some(&idx) = by_id.get(&id) else {
+            visiting.remove(&id);
+            return Ok(0);
+        };
+        let mut total = rows[idx].direct_count;
+        if let Some(kids) = children.get(&Some(id)) {
+            for &kid in kids {
+                total = total.saturating_add(compute_subtree_count(
+                    kid, rows, by_id, children, memo, visiting,
+                )?);
+            }
+        }
+        visiting.remove(&id);
+        memo.insert(id, total);
+        Ok(total)
+    }
+
+    let mut subtree_memo = HashMap::with_capacity(rows.len());
+    let mut visiting = HashSet::new();
+    let mut summary_by_id = HashMap::with_capacity(rows.len());
+    let mut paths_by_id = HashMap::with_capacity(rows.len());
+
+    for row in &rows {
+        let mut segments = Vec::with_capacity(APPLICATION_GROUP_MAX_DEPTH as usize);
+        let mut seen = HashSet::new();
+        let mut cur = Some(row.id);
+        while let Some(gid) = cur {
+            if !seen.insert(gid) {
+                return Err(DomainError::internal());
+            }
+            let Some(&idx) = by_id.get(&gid) else {
+                break;
+            };
+            segments.push(rows[idx].name.as_str());
+            cur = rows[idx].parent_id.filter(|pid| by_id.contains_key(pid));
+        }
+        segments.reverse();
+        let depth = u32::try_from(segments.len()).map_err(|_| DomainError::internal())?;
+        let path = segments.join("/");
+        let subtree_application_count = compute_subtree_count(
+            row.id,
+            &rows,
+            &by_id,
+            &children,
+            &mut subtree_memo,
+            &mut visiting,
+        )?;
+        paths_by_id.insert(row.id, path.clone());
+        summary_by_id.insert(
+            row.id,
+            ApplicationGroupSummary {
+                id: row.id,
+                parent_id: row.parent_id,
+                name: row.name.clone(),
+                path,
+                depth,
+                application_count: row.direct_count,
+                subtree_application_count,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            },
+        );
+    }
+
+    fn collect_dfs(
+        parent: Option<ApplicationGroupId>,
+        children: &HashMap<Option<ApplicationGroupId>, Vec<ApplicationGroupId>>,
+        summary_by_id: &HashMap<ApplicationGroupId, ApplicationGroupSummary>,
+        visited: &mut HashSet<ApplicationGroupId>,
+        out: &mut Vec<ApplicationGroupSummary>,
+    ) {
+        if let Some(kids) = children.get(&parent) {
+            for &kid in kids {
+                if visited.insert(kid)
+                    && let Some(summary) = summary_by_id.get(&kid)
+                {
+                    out.push(summary.clone());
+                    collect_dfs(Some(kid), children, summary_by_id, visited, out);
+                }
+            }
+        }
+    }
+
+    let mut summaries = Vec::with_capacity(rows.len());
+    let mut visited = HashSet::with_capacity(rows.len());
+    collect_dfs(
+        None,
+        &children,
+        &summary_by_id,
+        &mut visited,
+        &mut summaries,
+    );
+    for row in &rows {
+        if visited.insert(row.id)
+            && let Some(summary) = summary_by_id.get(&row.id)
+        {
+            summaries.push(summary.clone());
+        }
+    }
+
+    Ok(ResolvedGroupTree {
+        rows,
+        by_id,
+        children,
+        summaries,
+        summary_by_id,
+        paths_by_id,
+    })
 }
 
-async fn group_summary_tx(
+async fn load_group_tree_tx(
     tx: &mut Transaction<'_, Any>,
     workspace: WorkspaceId,
-    id: ApplicationGroupId,
-) -> Result<Option<ApplicationGroupSummary>, DomainError> {
-    let row = sqlx::query(&format!(
-        "SELECT {GROUP_SUMMARY_COLUMNS} FROM application_groups g WHERE g.workspace_id = $1 AND g.id = $2"
-    ))
-    .bind(workspace.to_string())
-    .bind(id.to_string())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?;
-    row.as_ref().map(row_to_group_summary).transpose()
+) -> Result<ResolvedGroupTree, DomainError> {
+    let rows = sqlx::query(GROUP_ROW_QUERY)
+        .bind(workspace.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+    let raw: Vec<RawGroupRow> = rows
+        .iter()
+        .map(parse_raw_group_row)
+        .collect::<Result<_, _>>()?;
+    resolve_group_tree(raw)
+}
+
+async fn load_group_tree_pool(
+    pool: &sqlx::Pool<Any>,
+    workspace: WorkspaceId,
+) -> Result<ResolvedGroupTree, DomainError> {
+    let rows = sqlx::query(GROUP_ROW_QUERY)
+        .bind(workspace.to_string())
+        .fetch_all(pool)
+        .await
+        .map_err(db)?;
+    let raw: Vec<RawGroupRow> = rows
+        .iter()
+        .map(parse_raw_group_row)
+        .collect::<Result<_, _>>()?;
+    resolve_group_tree(raw)
 }
 
 async fn bindings_tx(
@@ -468,15 +679,27 @@ impl DatabaseStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
+        let group_tree = load_group_tree_pool(&self.pool, workspace).await?;
         let mut applications = Vec::with_capacity(rows.len());
         for row in rows {
             let application = row_to_application(&row)?;
             let mut summary = ApplicationSummary::from_application(&application);
             summary.shared = application.workspace_id != workspace;
+            if summary.shared {
+                summary.description = None;
+            }
             summary.owner_display_name = row.try_get("owner_display_name").map_err(db)?;
             summary.group_id = row
                 .try_get::<Option<String>, _>("group_id")
                 .map_err(|_| DomainError::internal())?;
+            if !summary.shared
+                && let Some(gid) = summary
+                    .group_id
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<ApplicationGroupId>().ok())
+            {
+                summary.group_path = group_tree.paths_by_id.get(&gid).cloned();
+            }
             if is_connection_type(&application.type_id)
                 && application.policy.enabled
                 && application
@@ -704,45 +927,73 @@ impl DatabaseStore {
         Ok(())
     }
 
-    /// Workspace application groups in creation order, each with its current
-    /// membership count.
+    /// Workspace application groups in hierarchical folder-tree order, each with
+    /// its canonical path, depth, direct membership count, and subtree count.
     pub async fn list_application_groups(
         &self,
         workspace: WorkspaceId,
     ) -> Result<Vec<ApplicationGroupSummary>, DomainError> {
-        let rows = sqlx::query(&format!(
-            "SELECT {GROUP_SUMMARY_COLUMNS} FROM application_groups g WHERE g.workspace_id = $1 ORDER BY g.created_at, g.name"
-        ))
-        .bind(workspace.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db)?;
-        rows.iter().map(row_to_group_summary).collect()
+        Ok(load_group_tree_pool(&self.pool, workspace).await?.summaries)
     }
 
-    /// Create a group. Names are trimmed, bounded and unique per workspace.
+    /// Create a root group. Names are trimmed, bounded, `/`-free, and unique
+    /// among sibling root groups in the workspace.
     pub async fn create_application_group(
         &self,
         workspace: WorkspaceId,
         name: &str,
     ) -> Result<ApplicationGroupSummary, DomainError> {
+        self.create_application_group_with_parent(workspace, name, None)
+            .await
+    }
+
+    /// Create a root or nested application group (up to 8 levels deep).
+    pub async fn create_application_group_with_parent(
+        &self,
+        workspace: WorkspaceId,
+        name: &str,
+        parent_id: Option<ApplicationGroupId>,
+    ) -> Result<ApplicationGroupSummary, DomainError> {
         let name = validate_application_group_name(name)?;
         let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
-        // Check first for a clear conflict; the UNIQUE constraint remains the
-        // race-proof guard and maps to the same conflict.
-        if group_name_taken_tx(&mut tx, workspace, &name, None).await? {
+        let tree = load_group_tree_tx(&mut tx, workspace).await?;
+
+        let (depth, path) = match parent_id {
+            None => (1, name.clone()),
+            Some(pid) => {
+                let parent = tree
+                    .summary_by_id
+                    .get(&pid)
+                    .ok_or_else(|| DomainError::not_found("parent application group not found"))?;
+                let next_depth = parent.depth + 1;
+                if next_depth > APPLICATION_GROUP_MAX_DEPTH {
+                    return Err(DomainError::validation(format!(
+                        "application group hierarchy cannot exceed {APPLICATION_GROUP_MAX_DEPTH} levels"
+                    )));
+                }
+                (next_depth, format!("{}/{name}", parent.path))
+            }
+        };
+
+        if tree
+            .rows
+            .iter()
+            .any(|row| row.parent_id == parent_id && row.name == name)
+        {
             return Err(DomainError::conflict(
                 "a group with this name already exists",
             ));
         }
+
         let id = ApplicationGroupId::new();
         let now = time::OffsetDateTime::now_utc();
         sqlx::query(
-            "INSERT INTO application_groups (id, workspace_id, name, created_at, updated_at) VALUES ($1,$2,$3,$4,$5)",
+            "INSERT INTO application_groups (id, workspace_id, parent_id, name, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6)",
         )
         .bind(id.to_string())
         .bind(workspace.to_string())
+        .bind(parent_id.map(|pid| pid.to_string()))
         .bind(&name)
         .bind(crate::store::fmt_time(&now))
         .bind(crate::store::fmt_time(&now))
@@ -752,59 +1003,118 @@ impl DatabaseStore {
         tx.commit().await.map_err(db)?;
         Ok(ApplicationGroupSummary {
             id,
+            parent_id,
             name,
+            path,
+            depth,
             application_count: 0,
+            subtree_application_count: 0,
             created_at: now,
             updated_at: now,
         })
     }
 
-    /// Rename a group without touching its membership.
+    /// Rename a group without changing its parent or membership.
     pub async fn rename_application_group(
         &self,
         workspace: WorkspaceId,
         id: ApplicationGroupId,
         name: &str,
     ) -> Result<ApplicationGroupSummary, DomainError> {
-        let name = validate_application_group_name(name)?;
+        self.update_application_group(workspace, id, Some(name), None)
+            .await
+    }
+
+    /// Rename and/or reparent an application group, enforcing sibling uniqueness,
+    /// strict cycle detection, and max subtree depth `<= 8`.
+    pub async fn update_application_group(
+        &self,
+        workspace: WorkspaceId,
+        id: ApplicationGroupId,
+        name: Option<&str>,
+        parent_id: Option<Option<ApplicationGroupId>>,
+    ) -> Result<ApplicationGroupSummary, DomainError> {
+        if name.is_none() && parent_id.is_none() {
+            return Err(DomainError::validation(
+                "at least one of name or parent_id must be provided",
+            ));
+        }
+        let validated_name = name.map(validate_application_group_name).transpose()?;
         let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM application_groups WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace.to_string())
-        .bind(id.to_string())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?;
-        if existing.is_none() {
-            return Err(DomainError::not_found("application group not found"));
+        let tree = load_group_tree_tx(&mut tx, workspace).await?;
+        let &current_idx = tree
+            .by_id
+            .get(&id)
+            .ok_or_else(|| DomainError::not_found("application group not found"))?;
+        let current = &tree.rows[current_idx];
+
+        let target_name = validated_name.unwrap_or_else(|| current.name.clone());
+        let target_parent = parent_id.unwrap_or(current.parent_id);
+
+        let new_depth = match target_parent {
+            None => 1,
+            Some(pid) => {
+                if pid == id {
+                    return Err(DomainError::validation(
+                        "an application group cannot be its own parent",
+                    ));
+                }
+                let parent_summary = tree
+                    .summary_by_id
+                    .get(&pid)
+                    .ok_or_else(|| DomainError::not_found("parent application group not found"))?;
+                if tree.is_ancestor_or_self(id, pid) {
+                    return Err(DomainError::validation(
+                        "cannot move an application group into its own descendant",
+                    ));
+                }
+                parent_summary.depth + 1
+            }
+        };
+
+        let max_subtree_depth = new_depth + tree.max_descendant_offset(id);
+        if max_subtree_depth > APPLICATION_GROUP_MAX_DEPTH {
+            return Err(DomainError::validation(format!(
+                "application group hierarchy cannot exceed {APPLICATION_GROUP_MAX_DEPTH} levels"
+            )));
         }
-        if group_name_taken_tx(&mut tx, workspace, &name, Some(id)).await? {
+
+        if tree
+            .rows
+            .iter()
+            .any(|row| row.id != id && row.parent_id == target_parent && row.name == target_name)
+        {
             return Err(DomainError::conflict(
                 "a group with this name already exists",
             ));
         }
+
         let now = time::OffsetDateTime::now_utc();
         sqlx::query(
-            "UPDATE application_groups SET name = $3, updated_at = $4 WHERE workspace_id = $1 AND id = $2",
+            "UPDATE application_groups SET name = $3, parent_id = $4, updated_at = $5 WHERE workspace_id = $1 AND id = $2",
         )
         .bind(workspace.to_string())
         .bind(id.to_string())
-        .bind(&name)
+        .bind(&target_name)
+        .bind(target_parent.map(|pid| pid.to_string()))
         .bind(crate::store::fmt_time(&now))
         .execute(&mut *tx)
         .await
         .map_err(group_db_error)?;
-        let summary = group_summary_tx(&mut tx, workspace, id)
-            .await?
+        let updated_tree = load_group_tree_tx(&mut tx, workspace).await?;
+        let summary = updated_tree
+            .summary_by_id
+            .get(&id)
+            .cloned()
             .ok_or_else(DomainError::internal)?;
         tx.commit().await.map_err(db)?;
         Ok(summary)
     }
 
-    /// Delete a group and drop its membership rows. The applications
-    /// themselves are never deleted; they simply become ungrouped.
+    /// Delete a group without ever deleting Application entities.
+    /// Direct child groups are reparented up one level to the deleted group's
+    /// `parent_id`, and applications directly in the deleted group become ungrouped.
     pub async fn delete_application_group(
         &self,
         workspace: WorkspaceId,
@@ -812,17 +1122,22 @@ impl DatabaseStore {
     ) -> Result<(), DomainError> {
         let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM application_groups WHERE workspace_id = $1 AND id = $2",
+        let existing_row = sqlx::query(
+            "SELECT parent_id FROM application_groups WHERE workspace_id = $1 AND id = $2",
         )
         .bind(workspace.to_string())
         .bind(id.to_string())
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
-        if existing.is_none() {
+        let Some(existing_row) = existing_row else {
             return Err(DomainError::not_found("application group not found"));
-        }
+        };
+        let target_parent_id: Option<String> = existing_row
+            .try_get(0)
+            .map_err(|_| DomainError::internal())?;
+        let now = time::OffsetDateTime::now_utc();
+
         sqlx::query(
             "DELETE FROM application_group_members WHERE workspace_id = $1 AND group_id = $2",
         )
@@ -831,6 +1146,18 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+        // Reparent direct children before removing the parent row so foreign-key
+        // integrity holds throughout the transaction.
+        sqlx::query(
+            "UPDATE application_groups SET parent_id = $3, updated_at = $4 WHERE workspace_id = $1 AND parent_id = $2",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .bind(&target_parent_id)
+        .bind(crate::store::fmt_time(&now))
+        .execute(&mut *tx)
+        .await
+        .map_err(group_db_error)?;
         sqlx::query("DELETE FROM application_groups WHERE workspace_id = $1 AND id = $2")
             .bind(workspace.to_string())
             .bind(id.to_string())
@@ -840,13 +1167,27 @@ impl DatabaseStore {
         tx.commit().await.map_err(db)
     }
 
-    /// Move one application into a group, or clear its membership with `None`.
-    /// Both the application and the target group must belong to the workspace.
+    /// Move one application into a group (recording `manual_override = 1`), or
+    /// clear its membership with `None`. Both the application and the target
+    /// group must belong to the workspace.
     pub async fn set_application_group(
         &self,
         workspace: WorkspaceId,
         application_id: ConnectorId,
         group_id: Option<ApplicationGroupId>,
+    ) -> Result<(), DomainError> {
+        self.set_application_group_with_override(workspace, application_id, group_id, true)
+            .await
+    }
+
+    /// Assign or clear an application's group with an explicit `manual_override`
+    /// flag (`true` for human control-plane moves, `false` for automated sync).
+    pub async fn set_application_group_with_override(
+        &self,
+        workspace: WorkspaceId,
+        application_id: ConnectorId,
+        group_id: Option<ApplicationGroupId>,
+        manual_override: bool,
     ) -> Result<(), DomainError> {
         let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
@@ -866,12 +1207,20 @@ impl DatabaseStore {
                 if group_exists.is_none() {
                     return Err(DomainError::not_found("application group not found"));
                 }
+                let override_flag: i64 = i64::from(manual_override);
                 sqlx::query(
-                    "INSERT INTO application_group_members (application_id, group_id, workspace_id, created_at) VALUES ($1,$2,$3,$4) ON CONFLICT (application_id) DO UPDATE SET group_id = excluded.group_id, workspace_id = excluded.workspace_id, created_at = excluded.created_at",
+                    "INSERT INTO application_group_members (application_id, group_id, workspace_id, manual_override, created_at) \
+                     VALUES ($1,$2,$3,$4,$5) \
+                     ON CONFLICT (application_id) DO UPDATE SET \
+                       group_id = excluded.group_id, \
+                       workspace_id = excluded.workspace_id, \
+                       manual_override = excluded.manual_override, \
+                       created_at = excluded.created_at",
                 )
                 .bind(application_id.to_string())
                 .bind(group.to_string())
                 .bind(workspace.to_string())
+                .bind(override_flag)
                 .bind(crate::store::fmt_time(&time::OffsetDateTime::now_utc()))
                 .execute(&mut *tx)
                 .await
@@ -889,6 +1238,152 @@ impl DatabaseStore {
             }
         }
         tx.commit().await.map_err(db)
+    }
+
+    /// List all owned applications currently assigned to `id` or any of its
+    /// descendant subgroups (up to 8 levels).
+    pub async fn list_application_group_subtree_applications(
+        &self,
+        workspace: WorkspaceId,
+        id: ApplicationGroupId,
+    ) -> Result<Vec<Application>, DomainError> {
+        let group_exists: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM application_groups WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        if group_exists.is_none() {
+            return Err(DomainError::not_found("application group not found"));
+        }
+        let rows = sqlx::query(
+            "WITH RECURSIVE subtree(id, lvl) AS (
+               SELECT id, 1 FROM application_groups WHERE workspace_id = $1 AND id = $2
+               UNION ALL
+               SELECT g.id, s.lvl + 1
+               FROM application_groups g
+               JOIN subtree s ON g.parent_id = s.id AND g.workspace_id = $1
+               WHERE s.lvl < $3
+             )
+             SELECT a.id, a.workspace_id, a.name, a.type_id, a.config_schema_version, a.config,
+                    a.operations, a.policy, a.config_version, a.connection_state, a.legacy_kind,
+                    a.created_by, a.created_at, a.updated_at, a.owner_user_id
+             FROM applications a
+             JOIN application_group_members m
+               ON m.application_id = a.id AND m.workspace_id = a.workspace_id
+             JOIN subtree s ON s.id = m.group_id
+             WHERE a.workspace_id = $1",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .bind(i64::from(APPLICATION_GROUP_MAX_DEPTH))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)?;
+        rows.iter().map(row_to_application).collect()
+    }
+
+    /// Atomically enable or disable every owned application in group `id` and
+    /// its descendant subgroups (up to 8 levels). When disabling, fires live
+    /// post-commit revocation notifications for every application that
+    /// transitioned from enabled to disabled.
+    pub async fn set_application_group_subtree_policy(
+        &self,
+        workspace: WorkspaceId,
+        id: ApplicationGroupId,
+        enabled: bool,
+        audit: Option<&crate::AdminAuthEvent>,
+    ) -> Result<u64, DomainError> {
+        let _writer = self.writer.lock().await;
+        let mut tx = self.application_transaction(workspace).await?;
+        let group_exists: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM application_groups WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if group_exists.is_none() {
+            return Err(DomainError::not_found("application group not found"));
+        }
+
+        let rows = sqlx::query(
+            "WITH RECURSIVE subtree(id, lvl) AS (
+               SELECT id, 1 FROM application_groups WHERE workspace_id = $1 AND id = $2
+               UNION ALL
+               SELECT g.id, s.lvl + 1
+               FROM application_groups g
+               JOIN subtree s ON g.parent_id = s.id AND g.workspace_id = $1
+               WHERE s.lvl < $3
+             )
+             SELECT a.id, a.policy, a.config
+             FROM applications a
+             JOIN application_group_members m
+               ON m.application_id = a.id AND m.workspace_id = a.workspace_id
+             JOIN subtree s ON s.id = m.group_id
+             WHERE a.workspace_id = $1",
+        )
+        .bind(workspace.to_string())
+        .bind(id.to_string())
+        .bind(i64::from(APPLICATION_GROUP_MAX_DEPTH))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+
+        let now = crate::store::fmt_time(&time::OffsetDateTime::now_utc());
+        let mut changed_ids = Vec::new();
+        for row in rows {
+            let app_id: ConnectorId = row
+                .try_get::<String, _>(0)
+                .map_err(|_| DomainError::internal())?
+                .parse()
+                .map_err(|_| DomainError::internal())?;
+            let mut policy: ApplicationPolicy = decode(
+                &row.try_get::<String, _>(1)
+                    .map_err(|_| DomainError::internal())?,
+            )?;
+            let config: serde_json::Value = decode(
+                &row.try_get::<String, _>(2)
+                    .map_err(|_| DomainError::internal())?,
+            )?;
+            if enabled
+                && config
+                    .get("upstream_unavailable")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if policy.enabled != enabled {
+                policy.enabled = enabled;
+                sqlx::query(
+                    "UPDATE applications SET policy = $3, updated_at = $4 WHERE workspace_id = $1 AND id = $2",
+                )
+                .bind(workspace.to_string())
+                .bind(app_id.to_string())
+                .bind(encode(&policy)?)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                changed_ids.push(app_id);
+            }
+        }
+
+        if let Some(event) = audit {
+            crate::admin_auth::insert_admin_event(&mut tx, event).await?;
+        }
+        tx.commit().await.map_err(db)?;
+        if !enabled {
+            for app_id in &changed_ids {
+                self.notify_policy_revocation(*app_id, false, false);
+            }
+        }
+        drop(_writer);
+        Ok(changed_ids.len() as u64)
     }
 
     pub async fn find_application_by_name(
@@ -1632,6 +2127,33 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(db)?;
+        let group_tree = load_group_tree_tx(&mut tx, principal.workspace_id).await?;
+        let membership_rows = sqlx::query(
+            "SELECT m.application_id, m.group_id
+             FROM application_group_members m
+             JOIN application_groups g
+               ON g.id = m.group_id AND g.workspace_id = m.workspace_id
+             WHERE m.workspace_id = $1",
+        )
+        .bind(principal.workspace_id.to_string())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        let mut group_by_app: std::collections::HashMap<ConnectorId, ApplicationGroupId> =
+            std::collections::HashMap::with_capacity(membership_rows.len());
+        for mrow in membership_rows {
+            if let (Ok(app_id), Ok(group_id)) = (
+                mrow.try_get::<String, _>(0)
+                    .map_err(|_| DomainError::internal())?
+                    .parse::<ConnectorId>(),
+                mrow.try_get::<String, _>(1)
+                    .map_err(|_| DomainError::internal())?
+                    .parse::<ApplicationGroupId>(),
+            ) {
+                group_by_app.insert(app_id, group_id);
+            }
+        }
+
         let mut applications = Vec::new();
         for row in &rows {
             let application = row_to_application(row)?;
@@ -1648,6 +2170,16 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
                 connection_sources_tx(&mut tx, principal, user, &application).await?;
             if summary.connection_sources.is_empty() {
                 continue;
+            }
+            if application.workspace_id == principal.workspace_id {
+                if let Some(&gid) = group_by_app.get(&application.id) {
+                    summary.group_id = Some(gid.to_string());
+                    summary.group_path = group_tree.paths_by_id.get(&gid).cloned();
+                }
+            } else {
+                // Never leak another user's private personal-scope folder names or
+                // private config remarks across shared spaces.
+                summary.description = None;
             }
             summary.owner_display_name = row.try_get("owner_display_name").map_err(db)?;
             applications.push(summary);

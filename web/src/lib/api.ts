@@ -563,14 +563,20 @@ export interface ApplicationSummary {
   owner_display_name?: string
   /// Group the application is organized into; absent when ungrouped.
   group_id?: string
+  /// Canonical `/`-separated folder path within the workspace that owns the group.
+  group_path?: string
   shared?: boolean
 }
 
-/// A workspace-scoped folder that organizes applications in the console.
+/// A workspace-scoped folder that organizes applications in the console (up to 8 levels).
 export interface ApplicationGroupSummary {
   id: string
+  parent_id?: string | null
   name: string
+  path?: string
+  depth?: number
   application_count: number
+  subtree_application_count?: number
   created_at: string
   updated_at: string
 }
@@ -1062,11 +1068,21 @@ export const api = {
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups`,
     ),
-  createApplicationGroup: (slug: string, name: string) =>
+  createApplicationGroup: (slug: string, name: string, parentId?: string | null) =>
     request<ApplicationGroupSummary>(
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups`,
-      { name },
+      parentId ? { name, parent_id: parentId } : { name },
+    ),
+  updateApplicationGroup: (
+    slug: string,
+    id: string,
+    payload: { name?: string; parent_id?: string | null },
+  ) =>
+    request<ApplicationGroupSummary>(
+      'PATCH',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}`,
+      payload,
     ),
   renameApplicationGroup: (slug: string, id: string, name: string) =>
     request<ApplicationGroupSummary>(
@@ -1078,6 +1094,12 @@ export const api = {
     request<void>(
       'DELETE',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}`,
+    ),
+  setApplicationGroupSubtreePolicy: (slug: string, id: string, enabled: boolean) =>
+    request<{ enabled: boolean; updated_count: number }>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}/policy`,
+      { enabled },
     ),
   setApplicationGroup: (slug: string, id: string, groupId: string | null) =>
     request<void>(

@@ -155,18 +155,58 @@ const scopeOptions = computed(() => {
     })),
   ]
 })
-// Application groups organize the same unified directory. Group data never
-// changes an application's access contract; it only drives the top folder bar
-// and inline group badges on the single unified table.
+// Application groups organize the same unified directory into up to 8 nested
+// folder levels. Group data never changes an application's access contract; it
+// drives the folder bar, breadcrumbs, subtree bulk enable/disable, and row chips.
+const MAX_GROUP_DEPTH = 8
+interface GroupNode {
+  id: string
+  parentId: string | null
+  name: string
+  path: string
+  depth: number
+  group: ApplicationGroupSummary
+  childrenIds: string[]
+  subtreeIds: Set<string>
+  maxDescendantOffset: number
+}
 const groups = ref<ApplicationGroupSummary[]>([])
+const expandedGroupIds = ref<Set<string>>(new Set())
 const activeGroup = ref<'all' | 'ungrouped' | string>('all')
 const groupStorageKey = computed(() =>
   currentWorkspace.value && supportsGroups.value
     ? `veilway.active-application-group.${currentWorkspace.value.slug}`
     : '',
 )
+function expandAncestorsOf(groupId: string, nodeMap?: Map<string, GroupNode>) {
+  const lookup = nodeMap ?? groupTree.value.byId
+  const target = lookup.get(groupId)
+  if (!target?.parentId) return
+  const next = new Set(expandedGroupIds.value)
+  let changed = false
+  const seen = new Set<string>()
+  let cur: string | null = target.parentId
+  while (cur && !seen.has(cur)) {
+    seen.add(cur)
+    if (!next.has(cur)) {
+      next.add(cur)
+      changed = true
+    }
+    cur = lookup.get(cur)?.parentId ?? null
+  }
+  if (changed) expandedGroupIds.value = next
+}
+function toggleGroupExpand(groupId: string) {
+  const next = new Set(expandedGroupIds.value)
+  if (next.has(groupId)) next.delete(groupId)
+  else next.add(groupId)
+  expandedGroupIds.value = next
+}
 function selectGroup(key: 'all' | 'ungrouped' | string) {
   activeGroup.value = key
+  if (key !== 'all' && key !== 'ungrouped') {
+    expandAncestorsOf(key)
+  }
   if (groupStorageKey.value) {
     try {
       localStorage.setItem(groupStorageKey.value, key)
@@ -198,8 +238,9 @@ const populateOpen = ref(false)
 const populateBusyId = ref('')
 const populateError = ref('')
 const groupDialogOpen = ref(false)
-const groupDialogMode = ref<'create' | 'rename' | 'delete'>('create')
+const groupDialogMode = ref<'create' | 'rename' | 'move' | 'delete'>('create')
 const groupTarget = ref<ApplicationGroupSummary | null>(null)
+const groupParentId = ref('')
 const groupName = ref('')
 const groupBusy = ref(false)
 const groupError = ref('')
@@ -361,13 +402,123 @@ const filteredRows = computed(() => {
   })
 })
 const groupsById = computed(() => new Map(groups.value.map((group) => [group.id, group] as const)))
+const groupTree = computed(() => {
+  const rawById = groupsById.value
+  const childrenMap = new Map<string | null, string[]>()
+  const effectiveParent = (group: ApplicationGroupSummary): string | null => {
+    const pid = group.parent_id ?? null
+    return pid && pid !== group.id && rawById.has(pid) ? pid : null
+  }
+  for (const group of groups.value) {
+    const pid = effectiveParent(group)
+    const list = childrenMap.get(pid) ?? []
+    list.push(group.id)
+    childrenMap.set(pid, list)
+  }
+
+  const collectSubtree = (
+    id: string,
+    seen = new Set<string>(),
+  ): { ids: Set<string>; maxOffset: number } => {
+    const ids = new Set<string>([id])
+    if (seen.has(id)) return { ids, maxOffset: 0 }
+    const nextSeen = new Set(seen)
+    nextSeen.add(id)
+    let maxOffset = 0
+    for (const childId of childrenMap.get(id) ?? []) {
+      const childSub = collectSubtree(childId, nextSeen)
+      for (const subId of childSub.ids) ids.add(subId)
+      maxOffset = Math.max(maxOffset, 1 + childSub.maxOffset)
+    }
+    return { ids, maxOffset }
+  }
+
+  const byId = new Map<string, GroupNode>()
+  for (const group of groups.value) {
+    const segments: string[] = []
+    const seen = new Set<string>()
+    let cur: ApplicationGroupSummary | undefined = group
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      segments.push(cur.name)
+      const pid = effectiveParent(cur)
+      cur = pid ? rawById.get(pid) : undefined
+    }
+    segments.reverse()
+    const { ids: subtreeIds, maxOffset } = collectSubtree(group.id)
+    byId.set(group.id, {
+      id: group.id,
+      parentId: effectiveParent(group),
+      name: group.name,
+      path: group.path || segments.join('/'),
+      depth: group.depth ?? segments.length,
+      group,
+      childrenIds: childrenMap.get(group.id) ?? [],
+      subtreeIds,
+      maxDescendantOffset: maxOffset,
+    })
+  }
+
+  const ordered: GroupNode[] = []
+  const visited = new Set<string>()
+  const walkDfs = (parentId: string | null) => {
+    for (const childId of childrenMap.get(parentId) ?? []) {
+      if (visited.has(childId)) continue
+      visited.add(childId)
+      const node = byId.get(childId)
+      if (node) {
+        ordered.push(node)
+        walkDfs(childId)
+      }
+    }
+  }
+  walkDfs(null)
+  for (const group of groups.value) {
+    if (!visited.has(group.id)) {
+      const node = byId.get(group.id)
+      if (node) ordered.push(node)
+    }
+  }
+  return { byId, ordered }
+})
+const orderedGroupNodes = computed(() => groupTree.value.ordered)
 const activeGroupObject = computed(() =>
   activeGroup.value !== 'all' && activeGroup.value !== 'ungrouped'
     ? (groupsById.value.get(activeGroup.value) ?? null)
     : null,
 )
+const activeGroupNode = computed(() =>
+  activeGroup.value !== 'all' && activeGroup.value !== 'ungrouped'
+    ? (groupTree.value.byId.get(activeGroup.value) ?? null)
+    : null,
+)
+const activeGroupAncestors = computed<GroupNode[]>(() => {
+  const node = activeGroupNode.value
+  if (!node) return []
+  const ancestors: GroupNode[] = []
+  const seen = new Set<string>([node.id])
+  let pid = node.parentId
+  while (pid && !seen.has(pid)) {
+    seen.add(pid)
+    const parent = groupTree.value.byId.get(pid)
+    if (!parent) break
+    ancestors.push(parent)
+    pid = parent.parentId
+  }
+  return ancestors.reverse()
+})
+const activeGroupChildren = computed<GroupNode[]>(() => {
+  const node = activeGroupNode.value
+  if (!node) return []
+  return node.childrenIds
+    .map((id) => groupTree.value.byId.get(id))
+    .filter((child): child is GroupNode => Boolean(child))
+})
 function rowGroup(row: ApplicationRow): ApplicationGroupSummary | null {
   return row.summary.group_id ? (groupsById.value.get(row.summary.group_id) ?? null) : null
+}
+function rowGroupNode(row: ApplicationRow): GroupNode | null {
+  return row.summary.group_id ? (groupTree.value.byId.get(row.summary.group_id) ?? null) : null
 }
 
 const visibleRows = computed(() => {
@@ -380,7 +531,11 @@ const visibleRows = computed(() => {
       (row) => !row.summary.group_id || !known.has(row.summary.group_id),
     )
   }
-  return filteredRows.value.filter((row) => row.summary.group_id === activeGroup.value)
+  const subtree = groupTree.value.byId.get(activeGroup.value)?.subtreeIds
+  if (!subtree) return []
+  return filteredRows.value.filter((row) =>
+    Boolean(row.summary.group_id && subtree.has(row.summary.group_id)),
+  )
 })
 
 function liveLatencyLabel(id: string) {
@@ -393,6 +548,10 @@ const totalApplications = computed(() => rows.value.length)
 interface GroupTabStat {
   key: string
   name: string
+  path: string
+  depth: number
+  hasChildren: boolean
+  expanded: boolean
   group: ApplicationGroupSummary | null
   count: number
   totalCount: number
@@ -417,16 +576,36 @@ function summarizeRows(targetRows: ApplicationRow[]) {
 const hasActiveFilters = computed(
   () => Boolean(query.value.trim()) || checkFilter.value !== 'all' || typeFilter.value !== 'all',
 )
+function areAncestorsExpanded(node: GroupNode): boolean {
+  const lookup = groupTree.value.byId
+  const expanded = expandedGroupIds.value
+  const seen = new Set<string>([node.id])
+  let pid = node.parentId
+  while (pid && !seen.has(pid)) {
+    seen.add(pid)
+    if (!expanded.has(pid)) return false
+    pid = lookup.get(pid)?.parentId ?? null
+  }
+  return true
+}
 const groupTabs = computed<GroupTabStat[]>(() => {
   if (!supportsGroups.value || !groups.value.length) return []
   const matching = filteredRows.value
-  return groups.value.map((group) => {
-    const allInGroup = rows.value.filter((row) => row.summary.group_id === group.id)
-    const matchedInGroup = matching.filter((row) => row.summary.group_id === group.id)
+  return orderedGroupNodes.value.filter(areAncestorsExpanded).map((node) => {
+    const allInGroup = rows.value.filter((row) =>
+      Boolean(row.summary.group_id && node.subtreeIds.has(row.summary.group_id)),
+    )
+    const matchedInGroup = matching.filter((row) =>
+      Boolean(row.summary.group_id && node.subtreeIds.has(row.summary.group_id)),
+    )
     return {
-      key: group.id,
-      name: group.name,
-      group,
+      key: node.id,
+      name: node.name,
+      path: node.path,
+      depth: node.depth,
+      hasChildren: node.childrenIds.length > 0,
+      expanded: expandedGroupIds.value.has(node.id),
+      group: node.group,
       count: matchedInGroup.length,
       totalCount: allInGroup.length,
       ...summarizeRows(allInGroup),
@@ -444,6 +623,10 @@ const ungroupedTab = computed<GroupTabStat>(() => {
   return {
     key: 'ungrouped',
     name: t('Ungrouped'),
+    path: t('Ungrouped'),
+    depth: 1,
+    hasChildren: false,
+    expanded: false,
     group: null,
     count: matchedUngrouped.length,
     totalCount: allUngrouped.length,
@@ -483,7 +666,9 @@ watch([groups, loading], ([current, isLoading]) => {
   if (activeGroup.value === 'all' || activeGroup.value === 'ungrouped') return
   if (!current.some((group) => group.id === activeGroup.value)) {
     selectGroup('all')
+    return
   }
+  expandAncestorsOf(activeGroup.value)
 })
 function canManageRowGroup(row: ApplicationRow): boolean {
   return (
@@ -501,7 +686,9 @@ async function quickMoveToGroup(row: ApplicationRow, targetGroupId: string | nul
   try {
     await api.setApplicationGroup(workspace.slug, row.id, targetGroupId)
     if (version !== generation) return
-    const targetName = targetGroupId ? groupsById.value.get(targetGroupId)?.name : null
+    const targetName = targetGroupId
+      ? (groupTree.value.byId.get(targetGroupId)?.path ?? groupsById.value.get(targetGroupId)?.name)
+      : null
     notice.value = targetName
       ? t('Moved to {group}.', { group: targetName })
       : t('Removed from group.')
@@ -571,8 +758,31 @@ async function moveCandidateIntoGroup(row: ApplicationRow) {
 }
 const moveOptions = computed(() => [
   { value: '', label: t('Ungrouped') },
-  ...groups.value.map((group) => ({ value: group.id, label: group.name })),
+  ...orderedGroupNodes.value.map((node) => ({ value: node.id, label: node.path })),
 ])
+const groupTargetNode = computed(() =>
+  groupTarget.value ? (groupTree.value.byId.get(groupTarget.value.id) ?? null) : null,
+)
+const createParentOptions = computed(() => [
+  { value: '', label: t('Top level') },
+  ...orderedGroupNodes.value
+    .filter((node) => node.depth < MAX_GROUP_DEPTH)
+    .map((node) => ({ value: node.id, label: node.path })),
+])
+const moveGroupParentOptions = computed(() => {
+  const target = groupTargetNode.value
+  if (!target) return [{ value: '', label: t('Top level') }]
+  return [
+    { value: '', label: t('Top level') },
+    ...orderedGroupNodes.value
+      .filter(
+        (candidate) =>
+          !target.subtreeIds.has(candidate.id) &&
+          candidate.depth + 1 + target.maxDescendantOffset <= MAX_GROUP_DEPTH,
+      )
+      .map((candidate) => ({ value: candidate.id, label: candidate.path })),
+  ]
+})
 const canMove = computed(() => !moveNewGroupOpen.value || moveNewGroup.value.trim().length > 0)
 
 function connectionCommand(app: ApplicationSummary) {
@@ -727,6 +937,7 @@ watch(
   () => {
     generation++
     groups.value = []
+    expandedGroupIds.value = new Set()
     draggingRowId.value = null
     dragOverGroupKey.value = null
     quickMovingId.value = ''
@@ -736,6 +947,7 @@ watch(
     populateError.value = ''
     groupDialogOpen.value = false
     groupTarget.value = null
+    groupParentId.value = ''
     groupName.value = ''
     groupError.value = ''
     moveOpen.value = false
@@ -779,6 +991,18 @@ onBeforeUnmount(() => {
 function openCreateGroup() {
   groupDialogMode.value = 'create'
   groupTarget.value = null
+  groupParentId.value = ''
+  groupName.value = ''
+  groupError.value = ''
+  groupDialogOpen.value = true
+}
+function openCreateSubgroup(parent: ApplicationGroupSummary | null) {
+  if (!parent) return
+  const node = groupTree.value.byId.get(parent.id)
+  if ((node?.depth ?? 1) >= MAX_GROUP_DEPTH) return
+  groupDialogMode.value = 'create'
+  groupTarget.value = null
+  groupParentId.value = parent.id
   groupName.value = ''
   groupError.value = ''
   groupDialogOpen.value = true
@@ -787,6 +1011,16 @@ function openRenameGroup(group: ApplicationGroupSummary | null) {
   if (!group) return
   groupDialogMode.value = 'rename'
   groupTarget.value = group
+  groupParentId.value = group.parent_id ?? ''
+  groupName.value = group.name
+  groupError.value = ''
+  groupDialogOpen.value = true
+}
+function openMoveGroup(group: ApplicationGroupSummary | null) {
+  if (!group) return
+  groupDialogMode.value = 'move'
+  groupTarget.value = group
+  groupParentId.value = groupTree.value.byId.get(group.id)?.parentId ?? ''
   groupName.value = group.name
   groupError.value = ''
   groupDialogOpen.value = true
@@ -795,29 +1029,83 @@ function openDeleteGroup(group: ApplicationGroupSummary | null) {
   if (!group) return
   groupDialogMode.value = 'delete'
   groupTarget.value = group
+  groupParentId.value = group.parent_id ?? ''
   groupName.value = ''
   groupError.value = ''
   groupDialogOpen.value = true
+}
+async function applySubtreePolicy(group: ApplicationGroupSummary | null, enabled: boolean) {
+  const workspace = currentWorkspace.value,
+    version = generation
+  if (!workspace || !group || groupBusy.value) return
+  groupBusy.value = true
+  actionError.value = ''
+  try {
+    await api.setApplicationGroupSubtreePolicy(workspace.slug, group.id, enabled)
+    if (version !== generation) return
+    const label = groupTree.value.byId.get(group.id)?.path || group.name
+    notice.value = enabled
+      ? t('Enabled applications in {group}.', { group: label })
+      : t('Disabled applications in {group}.', { group: label })
+    await load()
+  } catch (cause) {
+    if (version === generation)
+      actionError.value =
+        cause instanceof ApiError ? cause.message : t('Unable to update folder policy.')
+  } finally {
+    groupBusy.value = false
+  }
 }
 async function submitGroupDialog() {
   const workspace = currentWorkspace.value,
     version = generation
   if (!workspace || groupBusy.value) return
+  if (
+    (groupDialogMode.value === 'create' || groupDialogMode.value === 'rename') &&
+    groupName.value.includes('/')
+  ) {
+    groupError.value = t("Group name cannot contain '/'.")
+    return
+  }
   groupBusy.value = true
   groupError.value = ''
   try {
     let createdGroupId: string | null = null
     if (groupDialogMode.value === 'create') {
-      const created = await api.createApplicationGroup(workspace.slug, groupName.value.trim())
+      const parentId = groupParentId.value || undefined
+      const created = await api.createApplicationGroup(
+        workspace.slug,
+        groupName.value.trim(),
+        parentId,
+      )
       createdGroupId = created.id
+      if (parentId) {
+        const next = new Set(expandedGroupIds.value)
+        next.add(parentId)
+        expandedGroupIds.value = next
+      }
       notice.value = t('Group created.')
     } else if (groupDialogMode.value === 'rename' && groupTarget.value) {
-      await api.renameApplicationGroup(workspace.slug, groupTarget.value.id, groupName.value.trim())
+      await api.updateApplicationGroup(workspace.slug, groupTarget.value.id, {
+        name: groupName.value.trim(),
+      })
       notice.value = t('Group renamed.')
+    } else if (groupDialogMode.value === 'move' && groupTarget.value) {
+      const nextParent = groupParentId.value || null
+      await api.updateApplicationGroup(workspace.slug, groupTarget.value.id, {
+        parent_id: nextParent,
+      })
+      if (nextParent) {
+        const next = new Set(expandedGroupIds.value)
+        next.add(nextParent)
+        expandedGroupIds.value = next
+      }
+      notice.value = t('Group moved.')
     } else if (groupTarget.value) {
       const deletedId = groupTarget.value.id
+      const fallbackParent = groupTree.value.byId.get(deletedId)?.parentId ?? 'all'
       await api.deleteApplicationGroup(workspace.slug, deletedId)
-      if (activeGroup.value === deletedId) selectGroup('all')
+      if (activeGroup.value === deletedId) selectGroup(fallbackParent)
       notice.value = t('Group deleted.')
     }
     if (version !== generation) return
@@ -825,6 +1113,8 @@ async function submitGroupDialog() {
     await load()
     if (createdGroupId && currentWorkspace.value?.slug === workspace.slug) {
       selectGroup(createdGroupId)
+    } else if (activeGroup.value !== 'all' && activeGroup.value !== 'ungrouped') {
+      expandAncestorsOf(activeGroup.value)
     }
   } catch (cause) {
     if (version === generation)
@@ -1242,17 +1532,35 @@ function consumeCreatedSignal(): boolean {
         :class="{
           'is-active': activeGroup === tab.key,
           'is-drop-target': dragOverGroupKey === tab.key,
+          'is-nested': tab.depth > 1,
         }"
+        :data-depth="tab.depth"
         @dragover.prevent="onGroupDragOver(tab.key)"
         @dragleave="onGroupDragLeave(tab.key)"
         @drop.prevent="onGroupDrop(tab.key)"
       >
+        <button
+          v-if="tab.hasChildren"
+          type="button"
+          class="catalog-group-expand"
+          :aria-label="t(tab.expanded ? 'Collapse {group}' : 'Expand {group}', { group: tab.name })"
+          :aria-expanded="tab.expanded"
+          @click.stop="toggleGroupExpand(tab.key)"
+        >
+          <BaseIcon
+            name="chevron"
+            :size="11"
+            class="transition-transform"
+            :class="{ 'rotate-90': tab.expanded }"
+          />
+        </button>
         <button
           type="button"
           role="tab"
           class="catalog-group-tab"
           :class="{ 'is-active': activeGroup === tab.key }"
           :aria-selected="activeGroup === tab.key"
+          :title="tab.path"
           @click="selectGroup(tab.key)"
         >
           <BaseIcon name="folder" :size="13" class="shrink-0 opacity-75" />
@@ -1270,7 +1578,7 @@ function consumeCreatedSignal(): boolean {
           />
         </button>
         <BasePopover
-          v-if="ownsWorkspace && tab.group"
+          v-if="(ownsWorkspace || canEditWorkspace) && tab.group"
           class="catalog-group-tab-more"
           :label="t('More actions for {group}', { group: tab.name })"
           align="end"
@@ -1284,13 +1592,48 @@ function consumeCreatedSignal(): boolean {
                 size="sm"
                 variant="ghost"
                 class="justify-start"
-                @click="openRenameGroup(tab.group)"
-                >{{ t('Rename group') }}</BaseButton
+                :disabled="tab.depth >= MAX_GROUP_DEPTH"
+                :title="
+                  tab.depth >= MAX_GROUP_DEPTH
+                    ? t('Maximum folder depth (8 levels) reached.')
+                    : undefined
+                "
+                @click="openCreateSubgroup(tab.group)"
+                >{{ t('New subgroup') }}</BaseButton
               >
               <BaseButton
                 size="sm"
                 variant="ghost"
-                class="justify-start !text-danger hover:!bg-danger/10"
+                class="justify-start"
+                @click="openRenameGroup(tab.group)"
+                >{{ t('Rename group') }}</BaseButton
+              >
+              <BaseButton
+                v-if="orderedGroupNodes.length > 1 || tab.depth > 1"
+                size="sm"
+                variant="ghost"
+                class="justify-start"
+                @click="openMoveGroup(tab.group)"
+                >{{ t('Move group') }}</BaseButton
+              >
+              <BaseButton
+                size="sm"
+                variant="ghost"
+                class="justify-start border-t border-line pt-1"
+                @click="applySubtreePolicy(tab.group, true)"
+                >{{ t('Enable all in folder') }}</BaseButton
+              >
+              <BaseButton
+                size="sm"
+                variant="ghost"
+                class="justify-start"
+                @click="applySubtreePolicy(tab.group, false)"
+                >{{ t('Disable all in folder') }}</BaseButton
+              >
+              <BaseButton
+                size="sm"
+                variant="ghost"
+                class="justify-start border-t border-line pt-1 !text-danger hover:!bg-danger/10"
                 @click="openDeleteGroup(tab.group)"
                 >{{ t('Delete group') }}</BaseButton
               >
@@ -1334,7 +1677,7 @@ function consumeCreatedSignal(): boolean {
       </div>
 
       <button
-        v-if="ownsWorkspace"
+        v-if="ownsWorkspace || canEditWorkspace"
         type="button"
         class="catalog-group-add-tab"
         :disabled="!!groupBusy"
@@ -1343,6 +1686,55 @@ function consumeCreatedSignal(): boolean {
         <BaseIcon name="plus" :size="13" />
         <span>{{ t('New group') }}</span>
       </button>
+    </div>
+    <div
+      v-if="
+        supportsGroups &&
+        currentWorkspace &&
+        !workspaceState.error &&
+        activeGroupNode &&
+        (activeGroupNode.depth > 1 || activeGroupChildren.length > 0)
+      "
+      class="catalog-folder-trail mb-3 flex flex-wrap items-center gap-2 text-xs text-muted"
+    >
+      <nav class="flex flex-wrap items-center gap-1" :aria-label="t('Folder path')">
+        <button
+          type="button"
+          class="rounded px-1.5 py-0.5 hover:bg-surface-2 hover:text-ink"
+          @click="selectGroup('all')"
+        >
+          {{ t('All') }}
+        </button>
+        <template v-for="anc in activeGroupAncestors" :key="anc.id">
+          <span aria-hidden="true">/</span>
+          <button
+            type="button"
+            class="rounded px-1.5 py-0.5 hover:bg-surface-2 hover:text-ink"
+            @click="selectGroup(anc.id)"
+          >
+            {{ anc.name }}
+          </button>
+        </template>
+        <span aria-hidden="true">/</span>
+        <span class="px-1.5 py-0.5 font-semibold text-ink">{{ activeGroupNode.name }}</span>
+      </nav>
+      <div
+        v-if="activeGroupChildren.length > 0"
+        class="flex flex-wrap items-center gap-1.5"
+        :aria-label="t('Subfolders')"
+      >
+        <span aria-hidden="true" class="text-line-strong">·</span>
+        <button
+          v-for="sub in activeGroupChildren"
+          :key="sub.id"
+          type="button"
+          class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-1 px-2 py-0.5 text-xs text-ink hover:bg-surface-2"
+          @click="selectGroup(sub.id)"
+        >
+          <BaseIcon name="folder" :size="11" class="opacity-75" />
+          <span>{{ sub.name }}</span>
+        </button>
+      </div>
     </div>
     <div
       v-if="(loading && !totalApplications) || workspaceState.loading"
@@ -1418,6 +1810,16 @@ function consumeCreatedSignal(): boolean {
           @click="openPopulateGroup(activeGroupObject)"
         >
           {{ t('Move existing applications') }}
+        </BaseButton>
+        <BaseButton
+          v-if="
+            (ownsWorkspace || canEditWorkspace) && (activeGroupNode?.depth ?? 1) < MAX_GROUP_DEPTH
+          "
+          size="sm"
+          variant="ghost"
+          @click="openCreateSubgroup(activeGroupObject)"
+        >
+          <BaseIcon name="folder" :size="14" />{{ t('New subgroup') }}
         </BaseButton>
       </div>
     </EmptyState>
@@ -1496,29 +1898,33 @@ function consumeCreatedSignal(): boolean {
                       :disabled="quickMovingId === row.id"
                     >
                       <template #trigger>
-                        <span class="row-group-chip" :class="{ 'is-assigned': !!rowGroup(row) }">
+                        <span
+                          class="row-group-chip"
+                          :class="{ 'is-assigned': !!rowGroup(row) }"
+                          :title="rowGroupNode(row)?.path"
+                        >
                           <BaseIcon name="folder" :size="11" />
-                          <span class="max-w-[110px] truncate">{{
-                            rowGroup(row)?.name || t('Ungrouped')
+                          <span class="max-w-[160px] truncate">{{
+                            rowGroupNode(row)?.path || rowGroup(row)?.name || t('Ungrouped')
                           }}</span>
                         </span>
                       </template>
                       <template #default="{ close }">
                         <div class="grid gap-0.5" @click="close(true)">
                           <BaseButton
-                            v-for="group in groups"
-                            :key="group.id"
+                            v-for="node in orderedGroupNodes"
+                            :key="node.id"
                             size="sm"
                             variant="ghost"
                             class="justify-between"
-                            @click="quickMoveToGroup(row, group.id)"
+                            @click="quickMoveToGroup(row, node.id)"
                           >
                             <span class="flex min-w-0 items-center gap-2">
                               <BaseIcon name="folder" :size="13" class="text-muted" />
-                              <span class="truncate">{{ group.name }}</span>
+                              <span class="truncate">{{ node.path }}</span>
                             </span>
                             <BaseIcon
-                              v-if="rowGroup(row)?.id === group.id"
+                              v-if="rowGroup(row)?.id === node.id"
                               name="check"
                               :size="13"
                               class="text-accent"
@@ -1884,27 +2290,58 @@ function consumeCreatedSignal(): boolean {
       :title="
         t(
           groupDialogMode === 'create'
-            ? 'New group'
+            ? groupParentId
+              ? 'New subgroup'
+              : 'New group'
             : groupDialogMode === 'rename'
               ? 'Rename group'
-              : 'Delete group',
+              : groupDialogMode === 'move'
+                ? 'Move group'
+                : 'Delete group',
         )
       "
       size="sm"
       ><div class="grid gap-4">
         <template v-if="groupDialogMode === 'delete'">
-          <p class="text-sm">{{ groupTarget?.name }}</p>
+          <p class="text-sm">{{ groupTargetNode?.path || groupTarget?.name }}</p>
           <p class="text-sm text-muted">
             {{ t('Deleting a group keeps its applications; they become ungrouped.') }}
           </p>
+          <p
+            v-if="groupTargetNode && groupTargetNode.childrenIds.length > 0"
+            class="text-sm text-muted"
+          >
+            {{ t('Subgroups move up one level.') }}
+          </p>
         </template>
-        <BaseInput
-          v-else
-          v-model="groupName"
-          :label="t('Group name')"
-          :required="true"
-          @keyup.enter="submitGroupDialog"
-        />
+        <template v-else-if="groupDialogMode === 'move'">
+          <p class="break-all text-sm font-medium">
+            {{ groupTargetNode?.path || groupTarget?.name }}
+          </p>
+          <BaseSelect
+            v-model="groupParentId"
+            :label="t('Parent group')"
+            :options="moveGroupParentOptions"
+            :aria-label="t('Parent group')"
+            compact
+          />
+        </template>
+        <template v-else>
+          <BaseSelect
+            v-if="groupDialogMode === 'create' && createParentOptions.length > 1"
+            v-model="groupParentId"
+            :label="t('Parent group')"
+            :options="createParentOptions"
+            :aria-label="t('Parent group')"
+            compact
+          />
+          <BaseInput
+            v-model="groupName"
+            :label="t('Group name')"
+            :required="true"
+            @keyup.enter="submitGroupDialog"
+          />
+        </template>
         <p v-if="groupError" role="alert" class="text-sm text-danger">{{ groupError }}</p>
       </div>
       <template #footer

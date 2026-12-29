@@ -49,6 +49,8 @@ impl ApplicationStore for FixtureApplicationDirectory {
             owner_user_id: None,
             owner_display_name: None,
             group_id: None,
+            group_path: None,
+            description: None,
             connection_sources: vec![ConnectionSource::Personal {
                 workspace_id: principal.workspace_id,
             }],

@@ -26,11 +26,12 @@ pub use agent_identity::{
     DpopReplayPolicy, JwtIssuerPolicy, JwtSessionGrant, JwtSessionIssueRequest, validate_dpop_jkt,
 };
 pub use application::{
-    APPLICATION_ACTION_TIMEOUT_MAX_MS, APPLICATION_CONFIG_MAX_BYTES, APPLICATION_ICONS,
-    APPLICATION_MAX_CREDENTIAL_SLOTS, APPLICATION_MAX_NETWORK_SLOTS, APPLICATION_MAX_OPERATIONS,
-    APPLICATION_NAME_MAX, APPLICATION_OPERATION_ID_MAX, APPLICATION_SCHEMA_MAX_BYTES,
-    APPLICATION_SCHEMA_MAX_DEPTH, APPLICATION_SCHEMA_MAX_PROPERTIES, APPLICATION_TYPE_ID_MAX,
-    Application, ApplicationConnectionCheck, ApplicationConnectionState, ApplicationCredentialSlot,
+    APPLICATION_ACTION_TIMEOUT_MAX_MS, APPLICATION_CONFIG_MAX_BYTES, APPLICATION_GROUP_MAX_DEPTH,
+    APPLICATION_GROUP_NAME_MAX, APPLICATION_ICONS, APPLICATION_MAX_CREDENTIAL_SLOTS,
+    APPLICATION_MAX_NETWORK_SLOTS, APPLICATION_MAX_OPERATIONS, APPLICATION_NAME_MAX,
+    APPLICATION_OPERATION_ID_MAX, APPLICATION_SCHEMA_MAX_BYTES, APPLICATION_SCHEMA_MAX_DEPTH,
+    APPLICATION_SCHEMA_MAX_PROPERTIES, APPLICATION_TYPE_ID_MAX, Application,
+    ApplicationConnectionCheck, ApplicationConnectionState, ApplicationCredentialSlot,
     ApplicationGroup, ApplicationGroupSummary, ApplicationNetworkSlot,
     ApplicationOperationDeclaration, ApplicationPolicy, ApplicationShare, ApplicationSummary,
     ApplicationType, ApplicationUi, AuthorizedConnection, ConnectionSource, NetworkBinding,

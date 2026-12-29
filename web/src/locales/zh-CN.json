@@ -1984,5 +1984,22 @@
   "Confirm & share": "确认风险并共享",
   "Confirm automatic TOTP on shared application": "确认在已共享应用上开启自动 TOTP",
   "This SSH application is already shared with one or more Shared Spaces. Enabling automatic TOTP lets members of those spaces open SSH sessions where the gateway automatically submits your TOTP codes on their behalf.": "该 SSH 应用已共享至一个或多个共享空间。开启自动 TOTP 后，这些空间的有效成员建立 SSH 连接时将由网关自动代填动态口令。",
-  "Confirm & save": "确认风险并保存"
+  "Confirm & save": "确认风险并保存",
+  "New subgroup": "新建子分组",
+  "Parent group": "上级分组",
+  "Top level": "顶层目录",
+  "Move group": "移动分组",
+  "Group moved.": "分组已移动。",
+  "Enable all in folder": "批量启用目录内应用",
+  "Disable all in folder": "批量停用目录内应用",
+  "Enabled applications in {group}.": "已启用「{group}」及其子目录中的应用。",
+  "Disabled applications in {group}.": "已停用「{group}」及其子目录中的应用。",
+  "Unable to update folder policy.": "无法批量更新目录内应用状态。",
+  "Expand {group}": "展开 {group}",
+  "Collapse {group}": "收起 {group}",
+  "Folder path": "目录路径",
+  "Subfolders": "子目录",
+  "Group name cannot contain '/'.": "分组名称不能包含“/”。",
+  "Maximum folder depth (8 levels) reached.": "已达到最大目录层级（8 层）。",
+  "Subgroups move up one level.": "其下级子分组将自动上移一层。"
 }

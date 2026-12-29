@@ -125,6 +125,7 @@ function fixture(
         requests.push({ path, body })
         const created: ApplicationGroupSummary = {
           id: 'group-' + (groupRecords[slug].length + 1),
+          parent_id: body.parent_id ?? null,
           name: String(body.name),
           application_count: 0,
           created_at: '2026-01-01T00:00:00Z',
@@ -133,18 +134,32 @@ function fixture(
         groupRecords[slug].push(created)
         return json(created, 201)
       }
+      if (
+        path.includes('/application-groups/') &&
+        path.endsWith('/policy') &&
+        init?.method === 'POST'
+      ) {
+        const body = JSON.parse(String(init?.body || '{}'))
+        requests.push({ path, body })
+        return json({ enabled: Boolean(body.enabled), updated_count: 2 })
+      }
       if (path.includes('/application-groups/') && init?.method === 'PATCH') {
         const body = JSON.parse(String(init?.body || '{}'))
         requests.push({ path, body })
         const id = path.split('/').pop() ?? ''
         const group = groupRecords[slug].find((entry) => entry.id === id)
         if (!group) throw new Error('unknown application group')
-        group.name = String(body.name)
+        if (typeof body.name === 'string') group.name = body.name
+        if (Object.hasOwn(body, 'parent_id')) group.parent_id = body.parent_id ?? null
         return json(group)
       }
       if (path.includes('/application-groups/') && init?.method === 'DELETE') {
         requests.push({ path, body: {} })
         const id = path.split('/').pop() ?? ''
+        const target = groupRecords[slug].find((entry) => entry.id === id)
+        for (const entry of groupRecords[slug]) {
+          if (entry.parent_id === id) entry.parent_id = target?.parent_id ?? null
+        }
         groupRecords[slug] = groupRecords[slug].filter((entry) => entry.id !== id)
         return new Response(null, { status: 204 })
       }
@@ -608,5 +623,146 @@ it('shows empty group quick-add and move-existing actions without a redundant gr
   moveHere!.click()
   await flushPromises()
   expect(fx.requests.find((r) => r.path.endsWith('/group'))?.body).toEqual({ group_id: 'g-fev' })
+  wrapper.unmount()
+})
+
+it('supports nested 8-level folder trees, expand/collapse, subgroup creation, reparenting, and bulk subtree enable/disable', async () => {
+  const chain: ApplicationGroupSummary[] = Array.from({ length: 8 }, (_, index) => ({
+    id: `g-lvl-${index + 1}`,
+    parent_id: index === 0 ? null : `g-lvl-${index}`,
+    name: index === 0 ? 'Prod' : index === 1 ? 'Orders' : `Level${index + 1}`,
+    application_count: 0,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }))
+  const fx = fixture({
+    pluginTypes: [pluginType()],
+    groups: [...chain, { ...group('g-staging', 'Staging'), parent_id: null }],
+    pluginApplications: [
+      groupedSummary('app-prod', 'prod-bastion', 'g-lvl-1'),
+      groupedSummary('app-orders', 'orders-cache', 'g-lvl-2'),
+      groupedSummary('app-deep', 'deep-cache', 'g-lvl-8'),
+    ],
+  })
+  const wrapper = await overview()
+
+  // 1. Nested subgroups start collapsed; selecting root `Prod` shows all 3 subtree applications.
+  expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text())).toEqual([
+    'All4',
+    'Prod3',
+    'Staging0',
+    'Ungrouped1',
+  ])
+  const prodTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('Prod'))!
+  await prodTab.trigger('click')
+  expect(wrapper.findAll('.application-card')).toHaveLength(3)
+  expect(wrapper.get('nav[aria-label="Folder path"]').text()).toContain('Prod')
+
+  // 2. Expand `Prod` -> `Orders` appears in the group tab list; clicking `Orders` filters to its 2 subtree apps.
+  await wrapper.get('button[aria-label="Expand Prod"]').trigger('click')
+  expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text())).toEqual([
+    'All4',
+    'Prod3',
+    'Orders2',
+    'Staging0',
+    'Ungrouped1',
+  ])
+  const ordersTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('Orders'))!
+  await ordersTab.trigger('click')
+  expect(wrapper.findAll('.application-card')).toHaveLength(2)
+  expect(wrapper.text()).toContain('orders-cache')
+  expect(wrapper.text()).toContain('deep-cache')
+  expect(wrapper.text()).not.toContain('prod-bastion')
+
+  // 3. Selecting depth-8 folder automatically expands ancestors and disables `New subgroup` at max depth 8.
+  const deepChip = wrapper.get('button[aria-label="Change group for deep-cache"]')
+  expect(deepChip.text()).toContain('Prod/Orders/Level3/Level4/Level5/Level6/Level7/Level8')
+  const deepTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('Level8'))
+  if (!deepTab) {
+    // Walk down via subfolder chip or select directly after expanding chain.
+    for (const label of [
+      'Expand Orders',
+      'Expand Level3',
+      'Expand Level4',
+      'Expand Level5',
+      'Expand Level6',
+      'Expand Level7',
+    ]) {
+      await wrapper.get(`button[aria-label="${label}"]`).trigger('click')
+    }
+  }
+  await wrapper.get('button[aria-label="More actions for Level8"]').trigger('click')
+  await flushPromises()
+  const newSubgroupAt8 = wrapper
+    .get('[role="region"][aria-label="More actions for Level8"]')
+    .findAll('button')
+    .find((button) => button.text() === 'New subgroup')!
+  expect(newSubgroupAt8.attributes('disabled')).toBeDefined()
+  await wrapper.get('button[aria-label="More actions for Level8"]').trigger('click')
+  await flushPromises()
+
+  // 4. Create a subgroup under `Staging` -> sends `{ name: 'Core', parent_id: 'g-staging' }`.
+  await wrapper.get('button[aria-label="More actions for Staging"]').trigger('click')
+  await flushPromises()
+  await wrapper
+    .get('[role="region"][aria-label="More actions for Staging"]')
+    .findAll('button')
+    .find((button) => button.text() === 'New subgroup')!
+    .trigger('click')
+  await flushPromises()
+  await field('Group name').setValue('Core')
+  click('Create')
+  await flushPromises()
+  expect(fx.requests.find((r) => r.path.endsWith('/application-groups'))?.body).toEqual({
+    name: 'Core',
+    parent_id: 'g-staging',
+  })
+
+  // 5. Reparent `Staging` under `Prod` via `Move group` -> sends `PATCH` `{ parent_id: 'g-lvl-1' }`.
+  await wrapper.get('button[aria-label="More actions for Staging"]').trigger('click')
+  await flushPromises()
+  await wrapper
+    .findAll('button')
+    .find((button) => button.text() === 'Move group')!
+    .trigger('click')
+  await flushPromises()
+  document.querySelector<HTMLButtonElement>('button[aria-label="Parent group"]')?.click()
+  await flushPromises()
+  const prodOption = [...document.querySelectorAll<HTMLElement>('[role=option]')].find(
+    (candidate) => candidate.textContent?.trim() === 'Prod',
+  )
+  expect(prodOption).toBeTruthy()
+  prodOption!.click()
+  await flushPromises()
+  click('Save')
+  await flushPromises()
+  expect(fx.requests.find((r) => r.path.endsWith('/application-groups/g-staging'))?.body).toEqual({
+    parent_id: 'g-lvl-1',
+  })
+
+  // 6. Bulk subtree disable & enable on `Prod` posts to `/application-groups/g-lvl-1/policy`.
+  await wrapper.get('button[aria-label="More actions for Prod"]').trigger('click')
+  await flushPromises()
+  await wrapper
+    .findAll('button')
+    .find((button) => button.text() === 'Disable all in folder')!
+    .trigger('click')
+  await flushPromises()
+  expect(
+    fx.requests.find((r) => r.path.endsWith('/application-groups/g-lvl-1/policy'))?.body,
+  ).toEqual({ enabled: false })
+  expect(wrapper.text()).toContain('Disabled applications in Prod.')
+
+  await wrapper.get('button[aria-label="More actions for Prod"]').trigger('click')
+  await flushPromises()
+  await wrapper
+    .findAll('button')
+    .find((button) => button.text() === 'Enable all in folder')!
+    .trigger('click')
+  await flushPromises()
+  expect(
+    fx.requests.filter((r) => r.path.endsWith('/application-groups/g-lvl-1/policy')).at(-1)?.body,
+  ).toEqual({ enabled: true })
+  expect(wrapper.text()).toContain('Enabled applications in Prod.')
   wrapper.unmount()
 })
