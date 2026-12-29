@@ -1037,6 +1037,15 @@ export interface UpdateCredentialInput {
   data?: Record<string, unknown>
 }
 
+export async function apiRequest<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  return request<T>(method, path, body, signal)
+}
+
 async function request<T>(
   method: string,
   path: string,

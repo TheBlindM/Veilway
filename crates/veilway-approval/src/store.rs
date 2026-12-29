@@ -153,6 +153,8 @@ pub struct ExperimentalApprovalSettingsView {
     pub model: String,
     pub has_api_key: bool,
     pub include_redacted_summary: bool,
+    #[serde(default)]
+    pub env_fallback_configured: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -192,6 +194,7 @@ pub struct NewOperationDecision<'a> {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationAuditFilter {
+    pub operation_id: Option<String>,
     pub application_id: Option<String>,
     pub session_id: Option<Uuid>,
     pub decision: Option<String>,
@@ -403,6 +406,8 @@ impl ApprovalStore {
             _ => None,
         };
         let has_api_key = decrypted_key.is_some();
+        let (env_u, env_m, _) = crate::ai_reviewer::resolve_ai_env_fallback();
+        let env_fallback_configured = env_u.is_some() && env_m.is_some();
         Ok((
             ExperimentalApprovalSettingsView {
                 enabled,
@@ -411,6 +416,7 @@ impl ApprovalStore {
                 model,
                 has_api_key,
                 include_redacted_summary,
+                env_fallback_configured,
             },
             decrypted_key,
         ))
@@ -502,6 +508,8 @@ impl ApprovalStore {
         .map_err(|_| DomainError::internal())?
         .map_err(db_err)?;
 
+        let (env_u, env_m, _) = crate::ai_reviewer::resolve_ai_env_fallback();
+        let env_fallback_configured = env_u.is_some() && env_m.is_some();
         Ok(ExperimentalApprovalSettingsView {
             enabled,
             ai_enabled,
@@ -509,6 +517,7 @@ impl ApprovalStore {
             model,
             has_api_key: next_key.is_some(),
             include_redacted_summary,
+            env_fallback_configured,
         })
     }
 
@@ -962,14 +971,16 @@ impl ApprovalStore {
                    AND (CAST($3 AS TEXT) IS NULL OR d.session_id = $3)
                    AND (CAST($4 AS TEXT) IS NULL OR d.decision = $4)
                    AND (CAST($5 AS TEXT) IS NULL OR d.protocol = $5)
+                   AND (CAST($6 AS TEXT) IS NULL OR d.id = $6)
                  ORDER BY d.occurred_at_unix DESC, d.sequence DESC
-                 LIMIT $6 OFFSET $7",
+                 LIMIT $7 OFFSET $8",
             )
             .bind(workspace_id.to_string())
             .bind(filter.application_id.as_deref())
             .bind(session_str.as_deref())
             .bind(filter.decision.as_deref())
             .bind(filter.protocol.as_deref())
+            .bind(filter.operation_id.as_deref().filter(|s| !s.trim().is_empty()))
             .bind(limit)
             .bind(offset)
             .fetch_all(&self.pool),

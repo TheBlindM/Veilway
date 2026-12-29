@@ -2069,6 +2069,8 @@ async function submit(asDraft = false, confirmedAutoTotpShare = false) {
           v-if="showExperimentalGuard"
           v-model="experimentalApproval"
           :type-id="type.type_id"
+          :workspace-slug="workspace.slug"
+          :application-id="editing?.id ?? persisted?.id"
           :database-hint="
             typeof draft.database === 'string' && draft.database.trim()
               ? draft.database.trim()

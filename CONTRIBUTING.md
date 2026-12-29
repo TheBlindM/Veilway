@@ -33,6 +33,7 @@ crates/
   veilway-connect/      Outbound dialer, address policy, HTTP/SOCKS proxies, and SSH jump chains
   veilway-persistence/  Embedded SQLite (sqlx) store, AES-256-GCM keyring, .vwrec recordings, LiveFeedHub
   veilway-mcp/          MCP catalog discovery and JSON-RPC surface
+  veilway-approval/     Isolated experimental L7 operation guards, templates, AI review, and online approval (ADR-0034)
   veilway-transport/    Axum HTTP/SSE/WS routes and native protocol engines (MySQL, Postgres, Redis, HTTP, SSH)
   veilway-server/       Gateway binary entrypoint and environment configuration
 web/                    Vue 3 + TypeScript + Tailwind CSS v4 management console

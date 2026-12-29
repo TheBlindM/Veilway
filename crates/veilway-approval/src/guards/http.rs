@@ -177,12 +177,18 @@ pub async fn evaluate_request(
     if !session.runtime.is_enabled() {
         return HttpGuardEvaluation::AbortSession("experimental_feature_disabled");
     }
+    let Ok(_buf_permit) = session.acquire_buffer_budget(raw_body.len().max(1024)) else {
+        return HttpGuardEvaluation::AbortSession("connection_budget_reached");
+    };
     let group = http_method_group(method.as_str()).unwrap_or("read");
-    let raw_summary = format!(
-        "{} {}{}",
-        method.as_str(),
-        uri.path(),
-        uri.query().map(|q| format!("?{q}")).unwrap_or_default()
+    let redacted_fallback_summary = crate::ai_reviewer::redact_operation_skeleton(
+        "http",
+        &format!(
+            "{} {}{}",
+            method.as_str(),
+            uri.path(),
+            uri.query().map(|q| format!("?{q}")).unwrap_or_default()
+        ),
     );
 
     if raw_body.len() > MAX_GUARDED_HTTP_BODY {
@@ -192,8 +198,8 @@ pub async fn evaluate_request(
                 operation: "http_request",
                 groups: &[group],
                 statement_kind: Some(method.as_str()),
-                summary_label: format!("{} {}", method.as_str(), uri.path()),
-                raw_operation: Some(&raw_summary),
+                summary_label: redacted_fallback_summary.clone(),
+                raw_operation: Some(&redacted_fallback_summary),
                 static_denial: Some("REQUEST_TOO_LARGE"),
                 denied_object: None,
                 reusable_ssh_command: false,
@@ -222,14 +228,36 @@ pub async fn evaluate_request(
         Err((code, obj)) => (Some(code), obj, None),
     };
 
+    let template_label = if let Some((rule, _, _)) = &approved_parts {
+        format!("{} {}", method.as_str(), rule.path)
+    } else {
+        crate::ai_reviewer::redact_operation_skeleton(
+            "http",
+            &format!("{} {}", method.as_str(), uri.path()),
+        )
+    };
+    let template_skeleton = if let Some(q) = uri.query().filter(|q| !q.is_empty()) {
+        let keys: Vec<String> = q
+            .split('&')
+            .filter_map(|kv| kv.split_once('=').map(|(k, _)| format!("{k}=?")))
+            .collect();
+        if keys.is_empty() {
+            template_label.clone()
+        } else {
+            format!("{template_label}?{}", keys.join("&"))
+        }
+    } else {
+        template_label.clone()
+    };
+
     let eval = match session
         .evaluate_and_record(GuardedOperationRequest {
             protocol: "http",
             operation: "http_request",
             groups: &[group],
             statement_kind: Some(method.as_str()),
-            summary_label: format!("{} {}", method.as_str(), uri.path()),
-            raw_operation: Some(&raw_summary),
+            summary_label: template_label,
+            raw_operation: Some(&template_skeleton),
             static_denial,
             denied_object,
             reusable_ssh_command: false,

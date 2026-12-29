@@ -114,7 +114,6 @@ impl AdminAuth {
 }
 
 pub async fn config(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let experimental_approval_enabled = state.approval.is_enabled();
     match &state.admin_auth {
         AdminAuth::Local(_) => {
             let allow_registration = state.store.is_registration_allowed().await.unwrap_or(false);
@@ -124,11 +123,11 @@ pub async fn config(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
                 .await
                 .map_err(|e| ApiError::new(e, "auth-config"))?;
             Ok(Json(
-                json!({"mode":"local","login_url":null,"needs_setup":needs_setup,"allow_registration":allow_registration,"experimental_approval_enabled":experimental_approval_enabled}),
+                json!({"mode":"local","login_url":null,"needs_setup":needs_setup,"allow_registration":allow_registration}),
             ))
         }
         AdminAuth::Oidc(_) => Ok(Json(
-            json!({"mode":"oidc","login_url":"/api/v1/auth/login","allow_registration":false,"experimental_approval_enabled":experimental_approval_enabled}),
+            json!({"mode":"oidc","login_url":"/api/v1/auth/login","allow_registration":false}),
         )),
     }
 }
@@ -431,8 +430,7 @@ pub async fn session(
             let Some(session) = session else {
                 return Ok(Json(json!({
                     "mode":"oidc",
-                    "authenticated":false,
-                    "experimental_approval_enabled":state.approval.is_enabled()
+                    "authenticated":false
                 })));
             };
             let token = cookie_token(&headers, &auth.cookie_name("admin"))

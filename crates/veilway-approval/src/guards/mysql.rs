@@ -432,6 +432,43 @@ async fn initialize_mysql_session(
     Ok(MysqlCatalog { columns })
 }
 
+pub async fn verify_mysql_guarded_upstream(
+    upstream: &mut Box<dyn ConnectionStream>,
+    policy: &SqlGuardPolicy,
+) -> Result<(), &'static str> {
+    timeout(INIT_TIMEOUT, initialize_mysql_session(upstream, policy))
+        .await
+        .map_err(|_| "mysql_session_timeout")??;
+    Ok(())
+}
+
+pub async fn discover_mysql_catalog(
+    upstream: &mut Box<dyn ConnectionStream>,
+    database: &str,
+) -> Result<Vec<crate::policy::SqlTableRule>, &'static str> {
+    let probe_policy = SqlGuardPolicy {
+        database: database.to_owned(),
+        tables: Vec::new(),
+        allow_catalog: true,
+        limits: crate::policy::QueryLimits::default(),
+    };
+    let catalog = timeout(
+        INIT_TIMEOUT,
+        initialize_mysql_session(upstream, &probe_policy),
+    )
+    .await
+    .map_err(|_| "mysql_session_timeout")??;
+    let mut by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (tbl, col) in catalog.columns.keys() {
+        by_table.entry(tbl.clone()).or_default().push(col.clone());
+    }
+    Ok(by_table
+        .into_iter()
+        .take(256)
+        .map(|(name, columns)| crate::policy::SqlTableRule { name, columns })
+        .collect())
+}
+
 async fn send_local_result_set(
     client: &mut DuplexStream,
     col_names: &[&str],
@@ -666,11 +703,31 @@ pub async fn serve(
                         sql, table, params, ..
                     } = plan
                     else {
+                        let _ = session
+                            .complete_operation(
+                                eval.operation_id,
+                                "not_sent",
+                                0,
+                                0,
+                                started.elapsed(),
+                                false,
+                            )
+                            .await;
                         let err = make_mysql_err_packet(eval.operation_id, "QUERY_UNSUPPORTED");
                         let _ = write_raw_packet(&mut client, 1, &err).await;
                         continue;
                     };
                     if prepared_stmts.len() >= 64 {
+                        let _ = session
+                            .complete_operation(
+                                eval.operation_id,
+                                "not_sent",
+                                0,
+                                0,
+                                started.elapsed(),
+                                false,
+                            )
+                            .await;
                         let err = make_mysql_err_packet(eval.operation_id, "QUERY_LIMIT");
                         let _ = write_raw_packet(&mut client, 1, &err).await;
                         continue;
@@ -679,12 +736,42 @@ pub async fn serve(
                     req.push(0x16);
                     req.extend_from_slice(sql.as_bytes());
                     if write_raw_packet(&mut upstream, 0, &req).await.is_err() {
+                        let _ = session
+                            .complete_operation(
+                                eval.operation_id,
+                                "upstream_error",
+                                0,
+                                0,
+                                started.elapsed(),
+                                true,
+                            )
+                            .await;
                         return "relay_error";
                     }
                     let Ok((s1, mut ok_pkt)) = read_raw_packet(&mut upstream, 4096).await else {
+                        let _ = session
+                            .complete_operation(
+                                eval.operation_id,
+                                "upstream_error",
+                                0,
+                                0,
+                                started.elapsed(),
+                                true,
+                            )
+                            .await;
                         return "relay_error";
                     };
                     if s1 != 1 || ok_pkt[0] != 0x00 || ok_pkt.len() < 12 {
+                        let _ = session
+                            .complete_operation(
+                                eval.operation_id,
+                                "upstream_error",
+                                0,
+                                0,
+                                started.elapsed(),
+                                false,
+                            )
+                            .await;
                         let err = make_mysql_err_packet(eval.operation_id, "UPSTREAM_ERROR");
                         let _ = write_raw_packet(&mut client, 1, &err).await;
                         continue;
@@ -992,6 +1079,19 @@ pub async fn serve(
                 let op_timeout = Duration::from_millis(u64::from(policy.limits.timeout_ms));
                 let max_rows = policy.limits.rows as usize;
                 let max_bytes = policy.limits.response_bytes as usize;
+                let Ok(_buf_permit) = session.acquire_buffer_budget(max_bytes) else {
+                    let _ = session
+                        .complete_operation(
+                            eval.operation_id,
+                            "budget_exhausted",
+                            0,
+                            0,
+                            started.elapsed(),
+                            true,
+                        )
+                        .await;
+                    return "connection_budget_reached";
+                };
                 let rs = timeout(op_timeout, async {
                     write_raw_packet(&mut upstream, 0, &rewritten).await?;
                     read_query_result_set(&mut upstream, max_rows, max_bytes).await
@@ -1004,6 +1104,16 @@ pub async fn serve(
                                 .await
                                 .is_err()
                             {
+                                let _ = session
+                                    .complete_operation(
+                                        eval.operation_id,
+                                        "interrupted",
+                                        result_set.row_count,
+                                        result_set.total_bytes as u64,
+                                        started.elapsed(),
+                                        true,
+                                    )
+                                    .await;
                                 return "client_closed";
                             }
                         }
@@ -1018,7 +1128,34 @@ pub async fn serve(
                             )
                             .await;
                     }
-                    _ => return "relay_error",
+                    Ok(Err("result_limit")) => {
+                        let err = make_mysql_err_packet(eval.operation_id, "RESULT_LIMIT");
+                        let _ = write_raw_packet(&mut client, 1, &err).await;
+                        let _ = session
+                            .complete_operation(
+                                eval.operation_id,
+                                "result_limit",
+                                0,
+                                0,
+                                started.elapsed(),
+                                true,
+                            )
+                            .await;
+                        return "closed";
+                    }
+                    _ => {
+                        let _ = session
+                            .complete_operation(
+                                eval.operation_id,
+                                "upstream_error",
+                                0,
+                                0,
+                                started.elapsed(),
+                                true,
+                            )
+                            .await;
+                        return "relay_error";
+                    }
                 }
             }
             // COM_STMT_CLOSE (0x19)

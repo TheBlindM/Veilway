@@ -350,6 +350,19 @@ pub async fn serve(
 
         let outbound = encode_resp_command(&args);
         let max_bytes = policy.limits.response_bytes as usize;
+        let Ok(_buf_permit) = session.acquire_buffer_budget(max_bytes) else {
+            let _ = session
+                .complete_operation(
+                    eval.operation_id,
+                    "budget_exhausted",
+                    0,
+                    0,
+                    started.elapsed(),
+                    true,
+                )
+                .await;
+            return "connection_budget_reached";
+        };
         let max_rows = (policy.limits.rows as usize).saturating_mul(2).max(16);
         let op_timeout = Duration::from_millis(u64::from(policy.limits.timeout_ms));
         let mut reply_buf = Vec::with_capacity(256);

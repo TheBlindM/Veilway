@@ -1,5 +1,4 @@
-import { captureAuthentication, expireAuthentication } from '../../lib/auth-session'
-import { ApiError, type ApplicationDetail } from '../../lib/api'
+import { apiRequest, type ApplicationDetail } from '../../lib/api'
 
 export interface ExperimentalApprovalSettings {
   enabled: boolean
@@ -8,6 +7,7 @@ export interface ExperimentalApprovalSettings {
   model: string
   has_api_key: boolean
   include_redacted_summary: boolean
+  env_fallback_configured?: boolean
 }
 
 export interface UpdateExperimentalApprovalSettingsInput {
@@ -287,54 +287,24 @@ export function defaultGuardPolicyForType(typeId: string, databaseHint = ''): Gu
   }
 }
 
-async function approvalRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const auth = captureAuthentication(method)
-  const headers: Record<string, string> = { ...auth.headers }
-  if (body !== undefined) headers['content-type'] = 'application/json'
-  const res = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    cache: 'no-store',
-    redirect: 'error',
-    headers,
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (res.status === 401) {
-    expireAuthentication(auth)
-  }
-  if (!res.ok) {
-    const payload = await res.json().catch(() => ({}))
-    throw new ApiError(
-      payload?.error?.code || 'INTERNAL',
-      payload?.error?.message || `Request failed with status ${res.status}`,
-      res.status,
-      payload?.error?.request_id,
-      payload?.error?.details,
-    )
-  }
-  if (res.status === 204) return undefined as T
-  return (await res.json()) as T
-}
-
 export const experimentalApprovalApi = {
   getSettings(): Promise<ExperimentalApprovalSettings> {
-    return approvalRequest('GET', '/api/v1/system-settings/experimental-approval')
+    return apiRequest('GET', '/api/v1/system-settings/experimental-approval')
   },
   updateSettings(
     input: UpdateExperimentalApprovalSettingsInput,
   ): Promise<ExperimentalApprovalSettings> {
-    return approvalRequest('PUT', '/api/v1/system-settings/experimental-approval', input)
+    return apiRequest('PUT', '/api/v1/system-settings/experimental-approval', input)
   },
   testAi(input: {
     endpoint_url?: string
     model?: string
     api_key?: string
   }): Promise<AiConnectivityTestResult> {
-    return approvalRequest('POST', '/api/v1/system-settings/experimental-approval/test-ai', input)
+    return apiRequest('POST', '/api/v1/system-settings/experimental-approval/test-ai', input)
   },
   listTemplates(): Promise<{ templates: PermissionTemplate[] }> {
-    return approvalRequest('GET', '/api/v1/experimental/approval/templates')
+    return apiRequest('GET', '/api/v1/experimental/approval/templates')
   },
   publishTemplate(input: {
     template_id?: string
@@ -342,7 +312,7 @@ export const experimentalApprovalApi = {
     family: string
     rules: PermissionRules
   }): Promise<PermissionTemplate> {
-    return approvalRequest('POST', '/api/v1/experimental/approval/templates', input)
+    return apiRequest('POST', '/api/v1/experimental/approval/templates', input)
   },
   updateApplicationTemplateBinding(
     slug: string,
@@ -360,20 +330,30 @@ export const experimentalApprovalApi = {
           expected_config_version?: number
         },
   ): Promise<ApplicationDetail> {
-    return approvalRequest(
+    return apiRequest(
       'POST',
       `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(applicationId)}/template`,
       input,
     )
   },
+  discoverCatalog(
+    slug: string,
+    applicationId: string,
+  ): Promise<{ database: string; tables: SqlTableRule[] }> {
+    return apiRequest(
+      'POST',
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(applicationId)}/catalog`,
+      {},
+    )
+  },
   listPending(): Promise<{ items: PendingApprovalItem[] }> {
-    return approvalRequest('GET', '/api/v1/experimental/approval/pending')
+    return apiRequest('GET', '/api/v1/experimental/approval/pending')
   },
   decidePending(
     id: string,
     decision: 'allow_once' | 'allow_10m' | 'deny',
   ): Promise<{ accepted: boolean; id: string; decision: string }> {
-    return approvalRequest(
+    return apiRequest(
       'POST',
       `/api/v1/experimental/approval/pending/${encodeURIComponent(id)}/decide`,
       { decision },
@@ -382,6 +362,7 @@ export const experimentalApprovalApi = {
   listOperations(
     slug: string,
     params: {
+      operation_id?: string
       application_id?: string
       session_id?: string
       decision?: string
@@ -395,7 +376,7 @@ export const experimentalApprovalApi = {
       if (v !== undefined && v !== '') qs.set(k, String(v))
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return approvalRequest(
+    return apiRequest(
       'GET',
       `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/operations${suffix}`,
     )

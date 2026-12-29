@@ -87,6 +87,25 @@ pub struct AiTestResult {
     pub message: String,
 }
 
+fn non_empty_env(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(val) = std::env::var(name)
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Read optional `VEILWAY_REVIEW_*` environment fallbacks when UI settings are left empty.
+pub fn resolve_ai_env_fallback() -> (Option<String>, Option<String>, Option<Zeroizing<String>>) {
+    let url = non_empty_env(&["VEILWAY_REVIEW_URL", "VEILWAY_REVIEW_ENDPOINT"]);
+    let model = non_empty_env(&["VEILWAY_REVIEW_MODEL"]);
+    let key = non_empty_env(&["VEILWAY_REVIEW_KEY", "VEILWAY_REVIEW_API_KEY"]).map(Zeroizing::new);
+    (url, model, key)
+}
+
 impl AiReviewer {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
@@ -161,24 +180,24 @@ impl AiReviewer {
         session_denied: u32,
         raw_operation: Option<&str>,
     ) -> AiVerdict {
+        if !config.ai_enabled {
+            return AiVerdict::Off;
+        }
+        let (env_url, env_model, env_key) = resolve_ai_env_fallback();
         let effective_url = if !config.endpoint_url.trim().is_empty() {
             config.endpoint_url.trim().to_owned()
-        } else if let Ok(env_url) = std::env::var("VEILWAY_REVIEW_URL") {
-            env_url.trim().to_owned()
+        } else if let Some(u) = env_url {
+            u
         } else {
             return AiVerdict::Unavailable;
         };
         let effective_model = if !config.model.trim().is_empty() {
             config.model.trim().to_owned()
-        } else if let Ok(env_model) = std::env::var("VEILWAY_REVIEW_MODEL") {
-            env_model.trim().to_owned()
+        } else if let Some(m) = env_model {
+            m
         } else {
             return AiVerdict::Unavailable;
         };
-        let env_key = std::env::var("VEILWAY_REVIEW_KEY")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(Zeroizing::new);
         let effective_key = api_key.or(env_key.as_ref());
 
         if self.is_circuit_open() {
@@ -358,7 +377,20 @@ pub fn redact_operation_skeleton(protocol: &str, raw: &str) -> String {
         let clean_path: Vec<String> = path
             .split('/')
             .map(|seg| {
-                if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+                if seg.is_empty() {
+                    return String::new();
+                }
+                let is_api_version = seg.len() <= 4
+                    && (seg.starts_with('v') || seg.starts_with('V'))
+                    && seg[1..].bytes().all(|b| b.is_ascii_digit());
+                let is_template_var =
+                    seg.starts_with(':') || (seg.starts_with('{') && seg.ends_with('}'));
+                let is_hex_or_uuid = seg.len() >= 8
+                    && seg
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_');
+                let has_digits = !is_api_version && seg.bytes().any(|b| b.is_ascii_digit());
+                if is_template_var || is_hex_or_uuid || has_digits {
                     ":id".into()
                 } else {
                     seg.into()

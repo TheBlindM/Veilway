@@ -484,7 +484,7 @@ async fn run_command_through_guard(
                 raw_operation: Some(&summary),
                 static_denial,
                 denied_object,
-                reusable_ssh_command: true,
+                reusable_ssh_command: policy.mode != "fixed",
             },
             policy_requires_approval,
             policy.controlled.as_ref().is_some_and(|ctrl| ctrl.ai),
@@ -511,6 +511,8 @@ async fn run_command_through_guard(
     let Some(cmd_to_run) = canonical_cmd else {
         return Ok(126);
     };
+    let _buf_permit =
+        session.acquire_buffer_budget(max_output_bytes.min(16 * 1024 * 1024) as usize)?;
 
     match execute_upstream_command(
         connection,

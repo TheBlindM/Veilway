@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
+import BaseInput from '../../components/base/BaseInput.vue'
 import BaseSelect from '../../components/base/BaseSelect.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import { formatDateTime, t } from '../../lib/i18n'
@@ -15,6 +16,8 @@ const loading = ref(false)
 const error = ref('')
 const decisionFilter = ref('')
 const protocolFilter = ref('')
+const sessionIdFilter = ref('')
+const operationIdFilter = ref('')
 
 function formatDeniedObject(obj?: DeniedObjectView): string {
   if (!obj) return ''
@@ -52,6 +55,10 @@ async function load() {
         experimentalApprovalApi.listOperations(slug, {
           ...(decisionFilter.value ? { decision: decisionFilter.value } : {}),
           ...(protocolFilter.value ? { protocol: protocolFilter.value } : {}),
+          ...(sessionIdFilter.value.trim() ? { session_id: sessionIdFilter.value.trim() } : {}),
+          ...(operationIdFilter.value.trim()
+            ? { operation_id: operationIdFilter.value.trim() }
+            : {}),
           limit: 50,
         }),
       ),
@@ -67,7 +74,14 @@ async function load() {
 }
 
 watch(
-  () => [props.workspaceSlugs.join(','), decisionFilter.value, protocolFilter.value] as const,
+  () =>
+    [
+      props.workspaceSlugs.join(','),
+      decisionFilter.value,
+      protocolFilter.value,
+      sessionIdFilter.value.trim(),
+      operationIdFilter.value.trim(),
+    ] as const,
   () => {
     void load()
   },
@@ -89,6 +103,18 @@ defineExpose({ load, loading })
         <BaseTag tone="neutral">Beta</BaseTag>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <BaseInput
+          v-model="sessionIdFilter"
+          class="w-40"
+          :aria-label="t('Session ID')"
+          :placeholder="t('Session ID')"
+        />
+        <BaseInput
+          v-model="operationIdFilter"
+          class="w-40"
+          :aria-label="t('Operation ID')"
+          :placeholder="t('Operation ID')"
+        />
         <BaseSelect
           v-model="decisionFilter"
           compact
@@ -152,6 +178,9 @@ defineExpose({ load, loading })
             </div>
             <div class="flex flex-wrap items-center gap-2 text-muted">
               <span>{{ formatDateTime(rec.occurred_at) }}</span>
+              <span>· {{ t('Operation ID') }}: {{ shortId(rec.id) }}</span>
+              <span>· {{ t('Session ID') }}: {{ shortId(rec.session_id) }}</span>
+              <span>· {{ t('Policy v{version}', { version: rec.policy_revision }) }}</span>
               <span>· {{ t('Outcome') }}: {{ rec.outcome }}</span>
               <span v-if="rec.template_id"
                 >· {{ rec.template_id }}@v{{ rec.template_version }}</span

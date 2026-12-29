@@ -100,7 +100,12 @@ export function establishOidcSession(
 export function clearSession() {
   generation += 1
   csrfToken = null
-  Object.assign(state, { authenticated: false, user: null, expiresAt: null })
+  Object.assign(state, {
+    authenticated: false,
+    user: null,
+    expiresAt: null,
+    experimentalApprovalEnabled: false,
+  })
 }
 
 export function captureAuthentication(method: string) {
@@ -196,9 +201,6 @@ export function discoverAuthentication(force = false): Promise<void> {
       state.needsSetup = mode === 'local' ? (config.needs_setup as boolean) : false
       state.allowRegistration =
         typeof config.allow_registration === 'boolean' ? config.allow_registration : false
-      if (typeof config.experimental_approval_enabled === 'boolean') {
-        state.experimentalApprovalEnabled = config.experimental_approval_enabled
-      }
       const session = parseSession(await (await authFetch('/api/v1/auth/session')).json(), mode)
       if (started !== generation) return
       state.expired = false

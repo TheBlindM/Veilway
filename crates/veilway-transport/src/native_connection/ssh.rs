@@ -436,11 +436,13 @@ impl SshHostKey {
         serde_json::json!({"username": "veilway", "host_key": self.public_key})
     }
 
+    #[cfg(feature = "experimental-approval")]
     pub(super) fn server_config(&self) -> Arc<server::Config> {
         self.config.clone()
     }
 }
 
+#[cfg(feature = "experimental-approval")]
 pub(super) async fn connect_guarded(
     state: &AppState,
     app: &Application,

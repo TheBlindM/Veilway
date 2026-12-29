@@ -28,8 +28,8 @@ veilway-credential = { path = "crates/veilway-credential" }
 veilway-connect = { path = "crates/veilway-connect" }
 veilway-persistence = { path = "crates/veilway-persistence" }
 veilway-mcp = { path = "crates/veilway-mcp" }
-veilway-approval = { path = "crates/veilway-approval" }
-veilway-transport = { path = "crates/veilway-transport" }
+veilway-approval = { path = "crates/veilway-approval", default-features = false }
+veilway-transport = { path = "crates/veilway-transport", default-features = false }
 
 # Async runtime
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "process", "io-util", "io-std", "fs"] }

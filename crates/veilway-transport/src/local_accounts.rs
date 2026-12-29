@@ -323,12 +323,10 @@ pub async fn session(
     a: &LocalAuth,
     h: &HeaderMap,
 ) -> Result<Json<Value>, DomainError> {
-    let experimental_approval_enabled = s.approval.is_enabled();
     let Some(record) = a.authenticate(s, h).await? else {
-        return Ok(Json(
-            json!({"mode":"local","authenticated":false,"experimental_approval_enabled":experimental_approval_enabled}),
-        ));
+        return Ok(Json(json!({"mode":"local","authenticated":false})));
     };
+    let experimental_approval_enabled = s.approval.is_enabled();
     let u = s
         .store
         .local_user(

@@ -159,6 +159,23 @@ impl UpstreamSecurity {
     }
 }
 
+#[cfg(feature = "experimental-approval")]
+pub(super) async fn connect_for_catalog(
+    upstream: super::tcp::Upstream<'_>,
+) -> Result<super::tcp::Stream, veilway_domain::DomainError> {
+    let identity = super::upstream::identity(upstream.state, upstream.application).await?;
+    let auth = authenticate(
+        upstream.target,
+        &upstream.application.config,
+        identity,
+        None,
+        upstream.dialer,
+    )
+    .await
+    .map_err(|error| super::protocol_failure(error, "MySQL login or handshake failed"))?;
+    Ok(auth.stream)
+}
+
 struct LocalLogin {
     flags: Flags,
     collation: u8,
@@ -380,7 +397,7 @@ impl super::tcp::Protocol for MySql {
         upstream: super::tcp::Upstream<'_>,
     ) -> Result<(), veilway_domain::DomainError> {
         let identity = super::upstream::identity(upstream.state, upstream.application).await?;
-        authenticate(
+        let mut auth = authenticate(
             upstream.target,
             &upstream.application.config,
             identity,
@@ -389,6 +406,23 @@ impl super::tcp::Protocol for MySql {
         )
         .await
         .map_err(|error| super::protocol_failure(error, "MySQL login or handshake failed"))?;
+        #[cfg(feature = "experimental-approval")]
+        if crate::experimental_approval::is_guarded_application(upstream.application)
+            && let Some(cfg) = veilway_approval::parse_application_guard(
+                &upstream.application.type_id,
+                &upstream.application.config,
+            )?
+            && let Some(veilway_approval::GuardPolicy::MysqlQueryOnly(policy)) = cfg.policy
+        {
+            veilway_approval::verify_mysql_guarded_upstream(&mut auth.stream, &policy)
+                .await
+                .map_err(|reason| {
+                    veilway_domain::DomainError::validation(format!(
+                        "Guarded MySQL verification failed ({reason}): requires MySQL 8.0+, utf8mb4, READ ONLY transaction support, and matching schema columns"
+                    ))
+                })?;
+        }
+        let _ = &mut auth;
         Ok(())
     }
 

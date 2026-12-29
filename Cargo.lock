@@ -4860,7 +4860,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "veilway-approval",
  "veilway-connect",
  "veilway-credential",
  "veilway-domain",

@@ -46,14 +46,18 @@ use veilway_persistence::{Keyring, live_feed::LiveFeedHub};
 
 pub use ai_reviewer::{
     AiReviewer, AiReviewerConfig, AiTestResult, AiVerdict, redact_operation_skeleton,
-    resolve_automatic_decision,
+    resolve_ai_env_fallback, resolve_automatic_decision,
 };
 pub use guards::http::{
     HttpGuardEvaluation, denied_json_body as http_denied_json_body,
     filter_response_body as filter_http_response_body,
 };
-pub use guards::mysql::is_supported_mysql_version;
-pub use guards::postgres::is_supported_postgres_version_num;
+pub use guards::mysql::{
+    discover_mysql_catalog, is_supported_mysql_version, verify_mysql_guarded_upstream,
+};
+pub use guards::postgres::{
+    discover_postgres_catalog, is_supported_postgres_version_num, verify_postgres_guarded_upstream,
+};
 pub use policy::{
     ApprovalPrincipal, ControlledAction, ControlledShellPolicy, DeniedObject,
     ExperimentalApprovalConfig, GuardPolicy, HttpGuardPolicy, HttpRouteRule, PermissionRules,
@@ -73,6 +77,8 @@ pub use store::{
 };
 
 const MAX_GUARDED_SESSIONS: usize = 128;
+/// Shared 64 MiB byte-buffer ceiling across all active guarded operations (1 KiB per permit).
+const MAX_GUARDED_BUFFER_KIB: usize = 65_536;
 
 pub type LiveAccessRecheckFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<&'static str>> + Send>> + Send + Sync>;
@@ -86,6 +92,7 @@ pub struct ApprovalRuntime {
     ai_reviewer: AiReviewer,
     queue: ApprovalQueue,
     session_semaphore: Arc<Semaphore>,
+    buffer_semaphore: Arc<Semaphore>,
 }
 
 impl Default for ApprovalRuntime {
@@ -98,30 +105,54 @@ impl Default for ApprovalRuntime {
             ai_reviewer: AiReviewer::new(),
             queue: ApprovalQueue::new(None),
             session_semaphore: Arc::new(Semaphore::new(MAX_GUARDED_SESSIONS)),
+            buffer_semaphore: Arc::new(Semaphore::new(MAX_GUARDED_BUFFER_KIB)),
         }
     }
 }
 
+fn sqlite_file_exists(db_url: &str) -> bool {
+    let base = db_url.split('?').next().unwrap_or(db_url);
+    if matches!(base, "sqlite::memory:" | "sqlite://:memory:") {
+        return true;
+    }
+    let path = base
+        .strip_prefix("sqlite://")
+        .or_else(|| base.strip_prefix("sqlite:"))
+        .unwrap_or(base);
+    if path.starts_with("file:") {
+        return true;
+    }
+    std::path::Path::new(path).exists()
+}
+
 impl ApprovalRuntime {
-    /// Eagerly open and migrate the sidecar SQLite database (`<VEILWAY_DATA_DIR>/experimental_approval.db`
-    /// or `sqlite::memory:`), loading the persisted global Beta toggle into an atomic fast-path flag.
+    /// Open the sidecar SQLite runtime (`<VEILWAY_DATA_DIR>/experimental_approval.db` or
+    /// `sqlite::memory:`). When pointing at a non-existent sidecar file on a fresh deployment,
+    /// defers creating the `.db` file until experimental settings or APIs are actually used.
     pub async fn open(
         db_url: &str,
         keyring: Option<Keyring>,
         live_feed: Option<Arc<LiveFeedHub>>,
     ) -> Result<Arc<Self>, DomainError> {
-        let store = ApprovalStore::connect_and_migrate(db_url, keyring.clone()).await?;
-        let (settings, _) = store.load_settings().await?;
         let cell = OnceCell::new();
-        let _ = cell.set(store);
+        let enabled = if sqlite_file_exists(db_url) {
+            let store = ApprovalStore::connect_and_migrate(db_url, keyring.clone()).await?;
+            let (settings, _) = store.load_settings().await?;
+            let flag = settings.enabled;
+            let _ = cell.set(store);
+            flag
+        } else {
+            false
+        };
         Ok(Arc::new(Self {
-            enabled: AtomicBool::new(settings.enabled),
+            enabled: AtomicBool::new(enabled),
             db_url: db_url.to_owned(),
             keyring,
             store_cell: cell,
             ai_reviewer: AiReviewer::new(),
             queue: ApprovalQueue::new(live_feed),
             session_semaphore: Arc::new(Semaphore::new(MAX_GUARDED_SESSIONS)),
+            buffer_semaphore: Arc::new(Semaphore::new(MAX_GUARDED_BUFFER_KIB)),
         }))
     }
 
@@ -139,6 +170,7 @@ impl ApprovalRuntime {
             ai_reviewer: AiReviewer::new(),
             queue: ApprovalQueue::new(live_feed),
             session_semaphore: Arc::new(Semaphore::new(MAX_GUARDED_SESSIONS)),
+            buffer_semaphore: Arc::new(Semaphore::new(MAX_GUARDED_BUFFER_KIB)),
         })
     }
 
@@ -192,16 +224,26 @@ impl ApprovalRuntime {
     ) -> Result<AiTestResult, DomainError> {
         let store = self.store().await?;
         let (saved, stored_key) = store.load_settings().await?;
+        let (env_url, env_model, env_key) = resolve_ai_env_fallback();
         let url = endpoint_override
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&saved.endpoint_url);
+            .or_else(|| {
+                (!saved.endpoint_url.trim().is_empty()).then_some(saved.endpoint_url.as_str())
+            })
+            .or(env_url.as_deref())
+            .unwrap_or("");
         let model = model_override
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&saved.model);
+            .or_else(|| (!saved.model.trim().is_empty()).then_some(saved.model.as_str()))
+            .or(env_model.as_deref())
+            .unwrap_or("");
         let override_zero = api_key_override
             .filter(|s| !s.trim().is_empty())
             .map(|s| zeroize::Zeroizing::new(s.trim().to_owned()));
-        let key_ref = override_zero.as_ref().or(stored_key.as_ref());
+        let key_ref = override_zero
+            .as_ref()
+            .or(stored_key.as_ref())
+            .or(env_key.as_ref());
         Ok(self
             .ai_reviewer
             .test_connectivity(url, model, key_ref)
@@ -283,7 +325,7 @@ impl ApprovalRuntime {
         app: &Application,
         session_id: Uuid,
         workspace_id: WorkspaceId,
-        fallback_app_owner: ApprovalPrincipal,
+        fallback_app_owner: Option<ApprovalPrincipal>,
         initiator: ApprovalPrincipal,
         device_id: String,
         scope_kind: ConnectionScopeKind,
@@ -306,13 +348,29 @@ impl ApprovalRuntime {
         let policy = guard_cfg.policy.clone().ok_or("experimental_guard_error")?;
         let family = policy.family();
 
+        let recorded_owner = store.policy_owner(app.id, app.config_version).await;
         let app_owner = if let Some(explicit) = &guard_cfg.owner {
             explicit.clone()
-        } else if let Some(recorded) = store.policy_owner(app.id, app.config_version).await {
+        } else if let Some(recorded) = recorded_owner.clone() {
             recorded
+        } else if let Some(fallback) = fallback_app_owner {
+            fallback
         } else {
-            fallback_app_owner
+            return Err("experimental_guard_error");
         };
+
+        if recorded_owner.is_none() {
+            store
+                .record_policy_version(
+                    app.id,
+                    app.config_version,
+                    app.workspace_id,
+                    &app_owner,
+                    &guard_cfg,
+                )
+                .await
+                .map_err(|_| "experimental_guard_error")?;
+        }
 
         let mut effective_rules = guard_cfg.rules.clone();
         let mut resolved_tpl: Option<(String, u32)> = None;
@@ -473,6 +531,18 @@ pub struct GuardedOperationOutcome {
 }
 
 impl GuardedSessionContext {
+    pub fn acquire_buffer_budget(
+        &self,
+        bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, &'static str> {
+        let kib = bytes.max(1024).div_ceil(1024).min(MAX_GUARDED_BUFFER_KIB) as u32;
+        self.runtime
+            .buffer_semaphore
+            .clone()
+            .try_acquire_many_owned(kib)
+            .map_err(|_| "connection_budget_reached")
+    }
+
     pub async fn evaluate_and_record(
         &self,
         req: GuardedOperationRequest<'_>,
@@ -518,9 +588,8 @@ impl GuardedSessionContext {
                 .copied();
             let mandatory_approval = approval_group.is_some() || extra_mandatory_approval;
             let global_ai = self.store.ai_config().await.ok();
-            let ai_requested = self.effective_rules.ai
-                || extra_ai
-                || global_ai.as_ref().is_some_and(|(cfg, _)| cfg.ai_enabled);
+            let global_ai_enabled = global_ai.as_ref().is_some_and(|(cfg, _)| cfg.ai_enabled);
+            let ai_requested = global_ai_enabled && (self.effective_rules.ai || extra_ai);
 
             if mandatory_approval || ai_requested {
                 let target_group = approval_group.unwrap_or(primary_group);

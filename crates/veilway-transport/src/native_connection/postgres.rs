@@ -296,6 +296,17 @@ pub(super) async fn error(
     stream.flush().await
 }
 
+#[cfg(feature = "experimental-approval")]
+pub(super) async fn connect_for_catalog(
+    connection: super::tcp::Upstream<'_>,
+) -> Result<super::tcp::Stream, veilway_domain::DomainError> {
+    let identity = super::upstream::identity(connection.state, connection.application).await?;
+    let connected = upstream(connection.target, None, identity, connection.dialer)
+        .await
+        .map_err(|error| super::protocol_failure(error, "PostgreSQL login or handshake failed"))?;
+    Ok(connected.stream)
+}
+
 #[derive(Default)]
 pub(super) struct Postgres {
     response: Vec<u8>,
@@ -330,11 +341,28 @@ impl super::tcp::Protocol for Postgres {
         connection: super::tcp::Upstream<'_>,
     ) -> Result<(), veilway_domain::DomainError> {
         let identity = super::upstream::identity(connection.state, connection.application).await?;
-        upstream(connection.target, None, identity, connection.dialer)
+        let mut connected = upstream(connection.target, None, identity, connection.dialer)
             .await
             .map_err(|error| {
                 super::protocol_failure(error, "PostgreSQL login or handshake failed")
             })?;
+        #[cfg(feature = "experimental-approval")]
+        if crate::experimental_approval::is_guarded_application(connection.application)
+            && let Some(cfg) = veilway_approval::parse_application_guard(
+                &connection.application.type_id,
+                &connection.application.config,
+            )?
+            && let Some(veilway_approval::GuardPolicy::PostgresQueryOnly(policy)) = cfg.policy
+        {
+            veilway_approval::verify_postgres_guarded_upstream(&mut connected.stream, &policy)
+                .await
+                .map_err(|reason| {
+                    veilway_domain::DomainError::validation(format!(
+                        "Guarded PostgreSQL verification failed ({reason}): requires PostgreSQL 13+, READ ONLY transaction support, and matching schema columns"
+                    ))
+                })?;
+        }
+        let _ = &mut connected;
         Ok(())
     }
 

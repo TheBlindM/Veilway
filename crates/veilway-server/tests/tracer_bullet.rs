@@ -101,7 +101,7 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
         ),
         admin_auth: agent_identity::local_admin_auth(),
         ssh_challenges: Default::default(),
-        approval: veilway_approval::ApprovalRuntime::lazy_in_memory(
+        approval: veilway_transport::experimental_approval::ApprovalRuntime::lazy_in_memory(
             store.cloned_keyring(),
             Some(store.live_feed_hub()),
         ),

@@ -1,3 +1,4 @@
+#![cfg(feature = "experimental-approval")]
 //! End-to-end transport & tunnel seam tests for Batch 4 Isolated Experimental Operation Guard
 //! & Online Approval (`ADR-0034`):
 //! - Zero main-DB trigger & zero main-DB experimental table invariant;
@@ -772,7 +773,17 @@ async fn zero_main_db_triggers_fast_path_fail_closed_and_sidecar_lock_isolation(
     )
     .await;
     assert_eq!(st_cfg, 200);
-    assert_eq!(auth_cfg["experimental_approval_enabled"], json!(false));
+    assert!(
+        auth_cfg.get("experimental_approval_enabled").is_none(),
+        "unauthenticated /api/v1/auth/config must not expose experimental_approval_enabled"
+    );
+
+    let (_, anon_sess) =
+        admin_http(&harness.router, "GET", "/api/v1/auth/session", "", "", None).await;
+    assert!(
+        anon_sess.get("experimental_approval_enabled").is_none(),
+        "anonymous /api/v1/auth/session must not expose experimental_approval_enabled"
+    );
 
     let (_, auth_sess) = admin_http(
         &harness.router,
@@ -1281,6 +1292,18 @@ async fn end_to_end_guarded_mysql_8_0_rds_redis_http_and_ssh_tunnels() {
     )
     .await;
     assert_eq!(st_mysql_chk, 200);
+    let (st_mysql_cat, mysql_cat) = admin_http(
+        &harness.router,
+        "POST",
+        &format!("/api/v1/experimental/approval/workspaces/{personal_slug}/applications/{mysql_app_id}/catalog"),
+        &cookie,
+        &csrf,
+        None,
+    )
+    .await;
+    assert_eq!(st_mysql_cat, 200);
+    assert_eq!(mysql_cat["database"], json!("billing"));
+    assert_eq!(mysql_cat["tables"][0]["name"], json!("invoices"));
 
     let mut mysql_ws = RawWsClient::try_connect(
         harness.addr,

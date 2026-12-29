@@ -20,6 +20,8 @@ import {
 const props = defineProps<{
   typeId: string
   databaseHint?: string
+  workspaceSlug?: string
+  applicationId?: string
   modelValue: ExperimentalApprovalConfig | null
 }>()
 
@@ -28,6 +30,39 @@ const emit = defineEmits<{
 }>()
 
 const templates = ref<PermissionTemplate[]>([])
+const loadingCatalog = ref(false)
+const catalogMessage = ref('')
+const catalogError = ref('')
+
+async function loadDatabaseCatalog() {
+  if (!props.workspaceSlug || !props.applicationId) return
+  if (
+    local.value.policy?.kind !== 'mysql_query_only' &&
+    local.value.policy?.kind !== 'postgres_query_only'
+  ) {
+    return
+  }
+  loadingCatalog.value = true
+  catalogMessage.value = ''
+  catalogError.value = ''
+  try {
+    const res = await experimentalApprovalApi.discoverCatalog(
+      props.workspaceSlug,
+      props.applicationId,
+    )
+    local.value.policy.database = res.database || local.value.policy.database
+    if (res.tables.length) {
+      local.value.policy.tables = res.tables
+    }
+    publishChange()
+    catalogMessage.value = t('Loaded {count} tables from database.', { count: res.tables.length })
+  } catch (e) {
+    catalogError.value =
+      e instanceof Error ? e.message : t('Failed to load database schema catalog.')
+  } finally {
+    loadingCatalog.value = false
+  }
+}
 
 function ensureConfig(): ExperimentalApprovalConfig {
   if (props.modelValue && props.modelValue.policy) {
@@ -298,12 +333,27 @@ onMounted(async () => {
           "
         />
         <div class="grid gap-2">
-          <div class="flex items-center justify-between">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-semibold text-ink">{{ t('Allowed tables & columns') }}</span>
-            <BaseButton type="button" size="sm" variant="secondary" @click="addSqlTable">
-              {{ t('Add table') }}
-            </BaseButton>
+            <div class="flex items-center gap-2">
+              <BaseButton
+                v-if="workspaceSlug && applicationId"
+                type="button"
+                size="sm"
+                variant="secondary"
+                data-testid="load-sql-catalog-btn"
+                :loading="loadingCatalog"
+                @click="loadDatabaseCatalog"
+              >
+                {{ t('Load tables from database') }}
+              </BaseButton>
+              <BaseButton type="button" size="sm" variant="secondary" @click="addSqlTable">
+                {{ t('Add table') }}
+              </BaseButton>
+            </div>
           </div>
+          <p v-if="catalogMessage" class="text-xs text-accent">{{ catalogMessage }}</p>
+          <p v-if="catalogError" role="alert" class="text-xs text-danger">{{ catalogError }}</p>
           <div
             v-for="(tbl, idx) in local.policy.tables"
             :key="idx"

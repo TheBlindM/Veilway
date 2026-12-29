@@ -24,6 +24,7 @@ const apiKeyInput = ref('')
 const hasApiKey = ref(false)
 const clearSavedKey = ref(false)
 const includeRedactedSummary = ref(false)
+const envFallbackConfigured = ref(false)
 
 const message = ref('')
 const error = ref('')
@@ -36,6 +37,7 @@ function applyView(view: ExperimentalApprovalSettings) {
   model.value = view.model
   hasApiKey.value = view.has_api_key
   includeRedactedSummary.value = view.include_redacted_summary
+  envFallbackConfigured.value = Boolean(view.env_fallback_configured)
   apiKeyInput.value = ''
   clearSavedKey.value = false
   setExperimentalApprovalEnabled(view.enabled)
@@ -217,7 +219,9 @@ onMounted(() => {
           variant="secondary"
           data-testid="test-ai-connectivity"
           :loading="testing"
-          :disabled="loading || saving || !endpointUrl.trim() || !model.trim()"
+          :disabled="
+            loading || saving || ((!endpointUrl.trim() || !model.trim()) && !envFallbackConfigured)
+          "
           @click="runAiTest"
         >
           {{ t('Test AI connectivity') }}

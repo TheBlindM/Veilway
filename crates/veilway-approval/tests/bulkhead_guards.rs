@@ -152,7 +152,7 @@ async fn sidecar_sqlite_encrypts_api_key_and_denied_objects_and_bounds_write_loc
             &app,
             Uuid::new_v4(),
             app.workspace_id,
-            owner.clone(),
+            Some(owner.clone()),
             owner.clone(),
             "dev-1".into(),
             ConnectionScopeKind::Personal,
@@ -386,7 +386,7 @@ async fn mysql_8_0_relaxed_flavors_and_wire_guard_blocks_denied_column_before_up
             &app,
             Uuid::new_v4(),
             app.workspace_id,
-            owner.clone(),
+            Some(owner.clone()),
             owner,
             "dev-mysql".into(),
             ConnectionScopeKind::Personal,
@@ -545,7 +545,7 @@ async fn postgres_13_and_redis_and_http_and_ssh_guards_enforce_allowlists_before
             &pg_app,
             Uuid::new_v4(),
             pg_app.workspace_id,
-            owner.clone(),
+            Some(owner.clone()),
             owner.clone(),
             "dev-pg".into(),
             ConnectionScopeKind::Personal,
@@ -672,7 +672,7 @@ async fn postgres_13_and_redis_and_http_and_ssh_guards_enforce_allowlists_before
             &redis_app,
             Uuid::new_v4(),
             redis_app.workspace_id,
-            owner.clone(),
+            Some(owner.clone()),
             owner.clone(),
             "dev-redis".into(),
             ConnectionScopeKind::Personal,
@@ -756,7 +756,7 @@ async fn postgres_13_and_redis_and_http_and_ssh_guards_enforce_allowlists_before
             &http_app,
             Uuid::new_v4(),
             http_app.workspace_id,
-            owner.clone(),
+            Some(owner.clone()),
             owner,
             "dev-http".into(),
             ConnectionScopeKind::Personal,
@@ -1095,7 +1095,30 @@ async fn versioned_templates_unbind_preservation_and_ai_privacy_circuit_breaker(
         "open circuit breaker must make ZERO network requests"
     );
 
-    // Also verify ApprovalDecisionChoice serde roundtrip.
+    // Also verify ApprovalDecisionChoice serde roundtrip, HTTP path literal redaction, and ai_enabled=false gate.
     let choice: ApprovalDecisionChoice = serde_json::from_str("\"allow_10m\"").unwrap();
     assert_eq!(choice, ApprovalDecisionChoice::Allow10m);
+    let http_skel = redact_operation_skeleton(
+        "http",
+        "GET /v1/orders/550e8400-e29b-41d4-a716-446655440000/items/ord_9988?api_key=secret",
+    );
+    assert_eq!(http_skel, "GET /v1/orders/:id/items/:id?api_key=?");
+    let verdict_off = reviewer
+        .classify(
+            &AiReviewerConfig {
+                ai_enabled: false,
+                endpoint_url: format!("http://{ai_addr}/v1/chat/completions"),
+                model: "gpt-4o-mini".into(),
+                include_redacted_summary: true,
+            },
+            None,
+            "mysql",
+            "query",
+            false,
+            0,
+            0,
+            Some(sensitive_sql),
+        )
+        .await;
+    assert_eq!(verdict_off, AiVerdict::Off);
 }

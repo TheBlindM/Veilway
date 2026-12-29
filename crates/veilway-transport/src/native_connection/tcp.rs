@@ -78,6 +78,7 @@ pub(super) trait Protocol: Send + Sync {
         false
     }
 
+    #[cfg(feature = "experimental-approval")]
     fn redis_forwarded_hello(&self) -> bool {
         false
     }

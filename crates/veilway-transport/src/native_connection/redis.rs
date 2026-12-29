@@ -207,6 +207,7 @@ impl super::tcp::Protocol for Redis {
         "redis"
     }
 
+    #[cfg(feature = "experimental-approval")]
     fn redis_forwarded_hello(&self) -> bool {
         self.forwarded_hello
     }

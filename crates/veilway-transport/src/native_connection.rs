@@ -286,9 +286,66 @@ fn protocol_failure(error: io::Error, message: &'static str) -> DomainError {
     DomainError::new(ErrorCode::UpstreamUnavailable, phase)
 }
 
+#[cfg(feature = "experimental-approval")]
+pub(crate) async fn discover_sql_catalog(
+    state: &AppState,
+    app: &Application,
+) -> Result<(String, Vec<veilway_approval::SqlTableRule>), DomainError> {
+    let target = target(app)?;
+    let limits = ConnectionLimits::for_application(app);
+    let database = app
+        .config
+        .get("experimental_approval")
+        .and_then(|v| v.get("policy"))
+        .and_then(|v| v.get("database"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(target.database.as_deref())
+        .ok_or_else(|| DomainError::validation("Database name is required to load schema catalog"))?
+        .to_owned();
+    let db_clone = database.clone();
+    let tables = tokio::time::timeout(limits.authentication, async move {
+        let dialer = native_routing::dialer(state, app.workspace_id).await?;
+        let up = tcp::Upstream {
+            state,
+            application: app,
+            target: &target,
+            dialer: &dialer,
+        };
+        match app.type_id.as_str() {
+            mysql::TYPE => {
+                let mut stream = mysql::connect_for_catalog(up).await?;
+                veilway_approval::discover_mysql_catalog(&mut stream, &db_clone)
+                    .await
+                    .map_err(|reason| {
+                        DomainError::validation(format!(
+                            "Guarded MySQL catalog discovery failed ({reason})"
+                        ))
+                    })
+            }
+            postgres::TYPE => {
+                let mut stream = postgres::connect_for_catalog(up).await?;
+                veilway_approval::discover_postgres_catalog(&mut stream, &db_clone)
+                    .await
+                    .map_err(|reason| {
+                        DomainError::validation(format!(
+                            "Guarded PostgreSQL catalog discovery failed ({reason})"
+                        ))
+                    })
+            }
+            _ => Err(DomainError::validation(
+                "Schema catalog discovery is only supported for MySQL and PostgreSQL applications",
+            )),
+        }
+    })
+    .await
+    .map_err(|_| unavailable().at_connection_stage(ConnectionStage::Timeout))??;
+    Ok((database, tables))
+}
+
 pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), DomainError> {
-    if veilway_approval::is_guarded_application(app) && !state.approval.is_enabled() {
-        return Err(veilway_approval::fail_closed_disabled_error());
+    if crate::experimental_approval::is_guarded_application(app) && !state.approval.is_enabled() {
+        return Err(crate::experimental_approval::fail_closed_disabled_error());
     }
     if app.type_id == ssh::TYPE {
         return ssh::check(state, app).await;
@@ -366,10 +423,13 @@ pub(crate) async fn describe(
             "Native connection application is unavailable",
         )));
     }
-    if veilway_approval::is_guarded_application(&access.application) && !state.approval.is_enabled()
+    if crate::experimental_approval::is_guarded_application(&access.application)
+        && !state.approval.is_enabled()
     {
-        return Err(fail(veilway_approval::fail_closed_disabled_error())
-            .with_details(json!({"reason": "experimental_feature_disabled"})));
+        return Err(
+            fail(crate::experimental_approval::fail_closed_disabled_error())
+                .with_details(json!({"reason": "experimental_feature_disabled"})),
+        );
     }
     state
         .store
@@ -436,10 +496,13 @@ pub(crate) async fn open(
             "Native connection application is unavailable",
         )));
     }
-    if veilway_approval::is_guarded_application(&access.application) && !state.approval.is_enabled()
+    if crate::experimental_approval::is_guarded_application(&access.application)
+        && !state.approval.is_enabled()
     {
-        return Err(fail(veilway_approval::fail_closed_disabled_error())
-            .with_details(json!({"reason": "experimental_feature_disabled"})));
+        return Err(
+            fail(crate::experimental_approval::fail_closed_disabled_error())
+                .with_details(json!({"reason": "experimental_feature_disabled"})),
+        );
     }
     let versions = state
         .store
@@ -749,7 +812,12 @@ async fn run(
             if let Some(reason) = access_ref.invalidated().await {
                 return reason;
             }
-            let guarded_session = if veilway_approval::is_guarded_application(app_ref) {
+            #[cfg(not(feature = "experimental-approval"))]
+            if crate::experimental_approval::is_guarded_application(app_ref) {
+                return "experimental_feature_disabled";
+            }
+            #[cfg(feature = "experimental-approval")]
+            let guarded_session = if crate::experimental_approval::is_guarded_application(app_ref) {
                 if !state_ref.approval.is_enabled() {
                     return "experimental_feature_disabled";
                 }
@@ -757,7 +825,7 @@ async fn run(
                     crate::admin_auth::AdminAuth::Local(_) => {
                         let init = veilway_approval::ApprovalPrincipal::local(user_id);
                         let own = veilway_approval::ApprovalPrincipal::local(owner);
-                        (init, own)
+                        (init, Some(own))
                     }
                     crate::admin_auth::AdminAuth::Oidc(_) => {
                         let Ok(inst) = state_ref
@@ -771,8 +839,7 @@ async fn run(
                             inst.installation.approved_by.issuer,
                             inst.installation.approved_by.subject,
                         );
-                        let own = init.clone();
-                        (init, own)
+                        (init, None)
                     }
                 };
                 let scope_kind = match source_ref {
@@ -830,6 +897,7 @@ async fn run(
                         activity_ref.set_authenticating(true);
                     }
                     let responder = login.as_ref().map(|l| l.responder(state_ref, access_ref));
+                    #[cfg(feature = "experimental-approval")]
                     if let Some((guarded_ctx, guard_policy)) = guarded_session {
                         let veilway_approval::GuardPolicy::SshRestricted(ssh_policy) = guard_policy
                         else {
@@ -872,7 +940,7 @@ async fn run(
                                 };
                                 record_established(state_ref, session, audit_deadline).await?;
                                 if let Some(login) = &login {
-                                    login.success();
+                                    login.success(state_ref);
                                 }
                                 activity_ref.set_authenticating(false);
                                 *established_ref = true;
@@ -886,11 +954,17 @@ async fn run(
                         ));
                         let outcome = match &login {
                             None => serving.await,
-                            Some(login) => tokio::select! {
-                                biased;
-                                _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
-                                reason = &mut serving => reason,
-                            },
+                            Some(login) => {
+                                let reason = tokio::select! {
+                                    biased;
+                                    _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
+                                    reason = &mut serving => reason,
+                                };
+                                if reason.starts_with("ssh_interaction_") {
+                                    login.record_totp_rejection(state_ref);
+                                }
+                                reason
+                            }
                         };
                         if let Some(cleanup_tx) = ssh_cleanup {
                             let _ = cleanup_tx.send(());
@@ -957,6 +1031,7 @@ async fn run(
                 Adapter::Tcp(adapter, verifier) => (adapter, verifier),
                 Adapter::Ssh(_) => unreachable!("SSH is handled above"),
                 Adapter::Http(verifier) => {
+                    #[cfg(feature = "experimental-approval")]
                     if let Some((guarded_ctx, guard_policy)) = guarded_session {
                         let veilway_approval::GuardPolicy::HttpRoutes(http_policy) = guard_policy
                         else {
@@ -969,310 +1044,22 @@ async fn run(
                             return "audit_write_failed";
                         }
                         *established_ref = true;
-                        return veilway_approval::ApprovalRuntime::run_isolated(async {
-                            let http_emitter = activity_emitter.clone();
-                            let http_policy = std::sync::Arc::new(http_policy);
-                            let (abort_tx, mut abort_rx) =
-                                tokio::sync::watch::channel::<Option<&'static str>>(None);
-                            let service = hyper::service::service_fn(
-                                |request: hyper::Request<hyper::body::Incoming>| {
-                                    let http_emitter = http_emitter.clone();
-                                    let verifier = verifier.clone();
-                                    let guarded_ctx = guarded_ctx.clone();
-                                    let http_policy = http_policy.clone();
-                                    let abort_tx = abort_tx.clone();
-                                    async move {
-                                        let request_id = InvocationId::new();
-                                        let mut request_audit = http::RequestAudit::start(
-                                            http_emitter.clone(),
-                                            app_ref,
-                                            request.method(),
-                                            request.uri(),
-                                        );
-                                        if http_emitter.mode() == BackpressureMode::Strict
-                                            && http_emitter.wait_strict_capacity().await.is_err()
-                                        {
-                                            request_audit.rejected(ErrorCode::Internal);
-                                            let _ = request_audit.finish().await;
-                                            return Ok::<_, std::convert::Infallible>(
-                                                axum::response::IntoResponse::into_response(
-                                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                                ),
-                                            );
-                                        }
-                                        if !verifier.matches_http(request.headers()) {
-                                            request_audit.rejected(ErrorCode::AuthRequired);
-                                            if request_audit.finish().await.is_err() {
-                                                return Ok::<_, std::convert::Infallible>(
-                                                    axum::response::IntoResponse::into_response(
-                                                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                                    ),
-                                                );
-                                            }
-                                            return Ok::<_, std::convert::Infallible>(
-                                                axum::response::IntoResponse::into_response((
-                                                    axum::http::StatusCode::UNAUTHORIZED,
-                                                    [(
-                                                        axum::http::header::WWW_AUTHENTICATE,
-                                                        "Bearer",
-                                                    )],
-                                                )),
-                                            );
-                                        }
-                                        let max_request = app_ref.config["max_request_bytes"]
-                                            .as_u64()
-                                            .unwrap_or(8 * 1024 * 1024)
-                                            as usize;
-                                        let max_response = app_ref.config["max_response_bytes"]
-                                            .as_u64()
-                                            .unwrap_or(32 * 1024 * 1024)
-                                            as usize;
-                                        let (parts, incoming_body) = request.into_parts();
-                                        let raw_body = match http::collect_request_body(
-                                            incoming_body,
-                                            max_request,
-                                            &mut request_audit,
-                                        )
-                                        .await
-                                        {
-                                            Ok(bytes) => bytes,
-                                            Err(reason) => {
-                                                request_audit.metadata.status = Some(
-                                                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
-                                                        .as_u16(),
-                                                );
-                                                let _ = request_audit.finish().await;
-                                                return Ok::<_, std::convert::Infallible>(
-                                                    axum::response::IntoResponse::into_response((
-                                                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                                                        axum::Json(
-                                                            veilway_approval::http_denied_json_body(
-                                                                uuid::Uuid::nil(),
-                                                                reason,
-                                                            ),
-                                                        ),
-                                                    )),
-                                                );
-                                            }
-                                        };
-                                        let eval = veilway_approval::guards::http::evaluate_request(
-                                            &guarded_ctx,
-                                            &http_policy,
-                                            &parts.method,
-                                            &parts.uri,
-                                            &parts.headers,
-                                            &raw_body,
-                                        )
-                                        .await;
-                                        let (
-                                            operation_id,
-                                            canonical_uri,
-                                            canonical_body,
-                                            response_fields,
-                                        ) = match eval {
-                                            veilway_approval::HttpGuardEvaluation::Allowed {
-                                                operation_id,
-                                                canonical_uri,
-                                                canonical_body,
-                                                response_fields,
-                                            } => (
-                                                operation_id,
-                                                canonical_uri,
-                                                canonical_body,
-                                                response_fields,
-                                            ),
-                                            veilway_approval::HttpGuardEvaluation::Denied {
-                                                operation_id,
-                                                status,
-                                                reason,
-                                            } => {
-                                                request_audit.set_outcome("policy_blocked");
-                                                request_audit.metadata.status =
-                                                    Some(status.as_u16());
-                                                if request_audit.finish().await.is_err() {
-                                                    return Ok::<_, std::convert::Infallible>(
-                                                        axum::response::IntoResponse::into_response(
-                                                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                                        ),
-                                                    );
-                                                }
-                                                return Ok::<_, std::convert::Infallible>(
-                                                    axum::response::IntoResponse::into_response((
-                                                        status,
-                                                        axum::Json(
-                                                            veilway_approval::http_denied_json_body(
-                                                                operation_id,
-                                                                reason,
-                                                            ),
-                                                        ),
-                                                    )),
-                                                );
-                                            }
-                                            veilway_approval::HttpGuardEvaluation::AbortSession(
-                                                stop_reason,
-                                            ) => {
-                                                let _ = abort_tx.send(Some(stop_reason));
-                                                request_audit.set_outcome("access_revoked");
-                                                let _ = request_audit.finish().await;
-                                                return Ok::<_, std::convert::Infallible>(
-                                                    axum::response::IntoResponse::into_response((
-                                                        axum::http::StatusCode::FORBIDDEN,
-                                                        axum::Json(
-                                                            veilway_approval::http_denied_json_body(
-                                                                uuid::Uuid::nil(),
-                                                                stop_reason,
-                                                            ),
-                                                        ),
-                                                    )),
-                                                );
-                                            }
-                                        };
-
-                                        let op_started = tokio::time::Instant::now();
-                                        let forwarded = async {
-                                            if access_ref.invalidated().await.is_some() {
-                                                request_audit.set_outcome("access_revoked");
-                                                return Err(DomainError::capability_denied(
-                                                    "HTTP application access expired",
-                                                ));
-                                            }
-                                            let mut material = state_ref
-                                                .resolved_application_secrets(app_ref)
-                                                .await?;
-                                            let plan = http::RequestPlan::build_with_audit(
-                                                app_ref,
-                                                &target_ref.endpoint,
-                                                &parts.method,
-                                                &canonical_uri,
-                                                &parts.headers,
-                                                material.remove("primary"),
-                                                |outcome| {
-                                                    request_audit.set_outcome(outcome);
-                                                },
-                                            )?;
-                                            let dialer = native_routing::dialer(
-                                                state_ref,
-                                                app_ref.workspace_id,
-                                            )
-                                            .await?;
-                                            let stream = tokio::time::timeout(
-                                                limits.authentication,
-                                                http::connect(
-                                                    app_ref,
-                                                    target_ref,
-                                                    &dialer,
-                                                    material.remove("tls_client"),
-                                                ),
-                                            )
-                                            .await
-                                            .map_err(|_| {
-                                                unavailable()
-                                                    .at_connection_stage(ConnectionStage::Timeout)
-                                            })??;
-                                            http::forward_guarded(
-                                                parts.method,
-                                                canonical_body,
-                                                plan,
-                                                stream,
-                                                max_response,
-                                                limits
-                                                    .lifetime
-                                                    .expect("HTTP has a default session lifetime"),
-                                                &response_fields,
-                                                &mut request_audit,
-                                            )
-                                            .await
-                                        }
-                                        .await;
-
-                                        let response = match forwarded {
-                                            Ok((resp, out_bytes)) => {
-                                                if let Err(stop) = guarded_ctx
-                                                    .complete_operation(
-                                                        operation_id,
-                                                        "ok",
-                                                        1,
-                                                        out_bytes,
-                                                        op_started.elapsed(),
-                                                        false,
-                                                    )
-                                                    .await
-                                                {
-                                                    let _ = abort_tx.send(Some(stop));
-                                                }
-                                                resp
-                                            }
-                                            Err(error) => {
-                                                request_audit.rejected(error.code);
-                                                let outcome_label =
-                                                    if error.code == ErrorCode::CapabilityDenied {
-                                                        "response_denied"
-                                                    } else {
-                                                        "upstream_error"
-                                                    };
-                                                if let Err(stop) = guarded_ctx
-                                                    .complete_operation(
-                                                        operation_id,
-                                                        outcome_label,
-                                                        0,
-                                                        0,
-                                                        op_started.elapsed(),
-                                                        true,
-                                                    )
-                                                    .await
-                                                {
-                                                    let _ = abort_tx.send(Some(stop));
-                                                }
-                                                let failure =
-                                                    ApiError::new(error, request_id.to_string());
-                                                let mut details = failure
-                                                    .details
-                                                    .as_deref()
-                                                    .cloned()
-                                                    .unwrap_or_else(|| json!({}));
-                                                details["connection_id"] = json!(session);
-                                                axum::response::IntoResponse::into_response(
-                                                    failure.with_details(details),
-                                                )
-                                            }
-                                        };
-                                        if request_audit.finish().await.is_err() {
-                                            return Ok::<_, std::convert::Infallible>(
-                                                axum::response::IntoResponse::into_response(
-                                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                                ),
-                                            );
-                                        }
-                                        Ok::<_, std::convert::Infallible>(response)
-                                    }
-                                },
-                            );
-                            let http_conn = hyper::server::conn::http1::Builder::new()
-                                .max_buf_size(32 * 1024)
-                                .timer(hyper_util::rt::TokioTimer::new())
-                                .header_read_timeout(limits.authentication)
-                                .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service);
-                            tokio::select! {
-                                biased;
-                                () = activity_emitter.wait_failed() => "audit_write_failed",
-                                Ok(()) = abort_rx.changed() => {
-                                    let reason_opt = *abort_rx.borrow();
-                                    reason_opt.unwrap_or("closed")
-                                }
-                                res = http_conn => {
-                                    if let Some(reason) = *abort_rx.borrow() {
-                                        reason
-                                    } else {
-                                        match res {
-                                            Ok(_) if activity_emitter.has_failed() => "audit_write_failed",
-                                            Ok(_) => "closed",
-                                            Err(_) if activity_emitter.has_failed() => "audit_write_failed",
-                                            Err(_) => "http_transport_error",
-                                        }
-                                    }
-                                }
-                            }
-                        })
+                        return veilway_approval::ApprovalRuntime::run_isolated(
+                            http::serve_guarded(
+                                &mut client,
+                                state_ref,
+                                app_ref,
+                                target_ref,
+                                verifier,
+                                access_ref,
+                                limits.authentication,
+                                limits.lifetime,
+                                session,
+                                activity_emitter,
+                                guarded_ctx,
+                                http_policy,
+                            ),
+                        )
                         .await;
                     }
                     let http_emitter = activity_emitter.clone();
@@ -1492,6 +1279,7 @@ async fn run(
                     {
                         return reason;
                     }
+                    #[cfg(feature = "experimental-approval")]
                     if let Some((guarded_ctx, guard_policy)) = guarded_session {
                         let outcome = match guard_policy {
                             veilway_approval::GuardPolicy::MysqlQueryOnly(p)

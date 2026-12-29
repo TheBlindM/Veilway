@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["experimental-approval"]
-experimental-approval = ["veilway-approval/experimental-approval"]
+experimental-approval = ["dep:veilway-approval", "veilway-approval?/experimental-approval"]
 
 [dependencies]
 veilway-domain.workspace = true
@@ -18,7 +18,7 @@ veilway-credential = { workspace = true, features = ["http"] }
 veilway-connect.workspace = true
 veilway-persistence.workspace = true
 veilway-mcp.workspace = true
-veilway-approval.workspace = true
+veilway-approval = { workspace = true, optional = true }
 
 axum = { workspace = true, features = ["ws"] }
 tower.workspace = true

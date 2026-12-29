@@ -144,7 +144,7 @@ async fn run() -> anyhow::Result<()> {
         "sqlite://{}?mode=rwc",
         data_dir.join("experimental_approval.db").display()
     );
-    let approval = veilway_approval::ApprovalRuntime::open(
+    let approval = veilway_transport::experimental_approval::ApprovalRuntime::open(
         &approval_db_url,
         store.cloned_keyring(),
         Some(store.live_feed_hub()),

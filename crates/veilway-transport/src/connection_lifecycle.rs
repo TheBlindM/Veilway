@@ -108,6 +108,7 @@ impl<'a> ConnectionAccess<'a> {
             .unwrap_or(Some("access_recheck_timeout"))
     }
 
+    #[cfg(feature = "experimental-approval")]
     pub(crate) fn live_rechecker(&self) -> veilway_approval::LiveAccessRecheckFn {
         let state = self.state.clone();
         let grants = self.grants.clone();
