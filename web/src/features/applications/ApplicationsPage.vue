@@ -33,6 +33,7 @@ import BasePopover from '../../components/base/BasePopover.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
 import BaseSelect from '../../components/base/BaseSelect.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
+import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import LatencyMeter from '../../components/base/LatencyMeter.vue'
 import ApplicationIcon from './ApplicationIcon.vue'
@@ -41,6 +42,7 @@ import ApplicationModal from './ApplicationModal.vue'
 import ApplicationOverview from './ApplicationOverview.vue'
 import NewApplicationModal from './NewApplicationModal.vue'
 import ApplicationShareModal from './ApplicationShareModal.vue'
+import ResourceSyncSourcesModal from '../resource-sync/ResourceSyncSourcesModal.vue'
 import SshCheckDialog from '../ssh/SshCheckDialog.vue'
 import { useApplicationLatencies } from './useApplicationLatencies'
 import { useApplications, type ApplicationSaveOutcome } from './useApplications'
@@ -110,6 +112,8 @@ const query = ref(''),
 const loading = ref(false)
 const newApplicationOpen = ref(false)
 const newApplicationGroup = ref<ApplicationGroupSummary | null>(null)
+const showResourceSyncModal = ref(false)
+const loadedResourceSyncCount = ref<number | null>(null)
 const duplicateOpen = ref(false)
 const duplicateBusy = ref(false)
 const duplicatePrefill = ref<ApplicationTemplate | null>(null)
@@ -312,7 +316,14 @@ const rows = computed<ApplicationRow[]>(() =>
   directory.value.map((summary) => {
     const endpoint = canEditWorkspace.value ? applicationEndpoint(summary) : null
     const upstream = endpoint?.full ?? ''
-    const search = [summary.name, summary.type_id, upstream, ...summary.operations].join(' ')
+    const search = [
+      summary.name,
+      summary.type_id,
+      summary.group_path ?? '',
+      summary.sync_source_name ?? '',
+      upstream,
+      ...summary.operations,
+    ].join(' ')
     return {
       id: summary.id,
       name: summary.name,
@@ -323,6 +334,14 @@ const rows = computed<ApplicationRow[]>(() =>
     }
   }),
 )
+const activeResourceSyncCount = computed(() => {
+  if (loadedResourceSyncCount.value !== null) return loadedResourceSyncCount.value
+  const ids = new Set<string>()
+  for (const app of directory.value) {
+    if (app.sync_source_id) ids.add(app.sync_source_id)
+  }
+  return ids.size
+})
 /** Persisted connection-check result. Drives latency probe eligibility without feedback loops. */
 function savedCheckResult(row: ApplicationRow): 'verified' | 'failed' | undefined {
   if (!row.summary.policy.enabled || !applicationType(row.summary)) return
@@ -957,6 +976,8 @@ watch(
     moveError.value = ''
     newApplicationOpen.value = false
     newApplicationGroup.value = null
+    showResourceSyncModal.value = false
+    loadedResourceSyncCount.value = null
     duplicateOpen.value = false
     duplicateBusy.value = false
     duplicatePrefill.value = null
@@ -1319,6 +1340,23 @@ function consumeCreatedSignal(): boolean {
         @click="refreshList"
         ><BaseIcon v-if="!loading" name="refresh" :size="16" />{{ t('Refresh') }}</BaseButton
       >
+      <BaseButton
+        v-if="currentWorkspace && supportsGroups && canEditWorkspace"
+        variant="secondary"
+        data-open-resource-sync
+        :disabled="!!applicationBusyId"
+        @click="showResourceSyncModal = true"
+      >
+        <BaseIcon name="refresh" :size="15" />
+        <span>{{ t('Resource sync') }}</span>
+        <span
+          v-if="activeResourceSyncCount > 0"
+          data-resource-sync-count
+          class="rounded-full bg-surface-2 px-1.5 py-0.5 text-xs font-semibold tabular-nums text-ink"
+        >
+          {{ activeResourceSyncCount }}
+        </span>
+      </BaseButton>
       <BaseButton
         v-if="currentWorkspace && canEditWorkspace"
         :disabled="!!applicationBusyId"
@@ -1884,6 +1922,29 @@ function consumeCreatedSignal(): boolean {
                   <span>{{
                     t(applicationType(row.summary)?.display_name || row.summary.type_id)
                   }}</span>
+                  <template v-if="row.summary.sync_source_name">
+                    <span aria-hidden="true">·</span>
+                    <span
+                      data-sync-badge
+                      class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-subtle-ink"
+                    >
+                      {{ t('Synced · {source}', { source: row.summary.sync_source_name }) }}
+                    </span>
+                  </template>
+                  <template v-if="row.summary.upstream_unavailable">
+                    <span aria-hidden="true">·</span>
+                    <BaseTag
+                      data-upstream-unavailable
+                      tone="danger"
+                      :title="
+                        t(
+                          'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                        )
+                      "
+                    >
+                      {{ t('Upstream unavailable') }}
+                    </BaseTag>
+                  </template>
                   <template v-if="row.summary.shared && row.summary.owner_display_name">
                     <span aria-hidden="true">·</span>
                     <span>{{ row.summary.owner_display_name }}</span>
@@ -2028,6 +2089,38 @@ function consumeCreatedSignal(): boolean {
               }}
             </span>
             <div class="application-row-actions">
+              <button
+                v-if="canEditWorkspace && !row.summary.shared"
+                type="button"
+                role="switch"
+                data-application-enable-switch
+                :aria-checked="row.summary.policy.enabled"
+                :aria-label="
+                  t(row.summary.policy.enabled ? 'Disable {application}' : 'Enable {application}', {
+                    application: row.name,
+                  })
+                "
+                :disabled="!!applicationBusyId || Boolean(row.summary.upstream_unavailable)"
+                :title="
+                  row.summary.upstream_unavailable
+                    ? t(
+                        'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                      )
+                    : t(row.summary.policy.enabled ? 'Disable application' : 'Enable application')
+                "
+                class="relative h-5 w-9 shrink-0 rounded-full border border-line transition-[background-color,border-color] duration-150 disabled:cursor-not-allowed disabled:opacity-45"
+                :class="row.summary.policy.enabled ? 'bg-accent' : 'bg-surface-3'"
+                @click="toggleApplication(row.summary)"
+              >
+                <span
+                  class="absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full shadow-sm transition-transform duration-150"
+                  :class="
+                    row.summary.policy.enabled
+                      ? 'translate-x-4 bg-on-accent'
+                      : 'translate-x-0 bg-ink'
+                  "
+                />
+              </button>
               <template v-if="hasAbnormalRecoveryAction(row)">
                 <BaseButton
                   size="sm"
@@ -2189,6 +2282,14 @@ function consumeCreatedSignal(): boolean {
                       size="sm"
                       variant="ghost"
                       class="justify-start"
+                      :disabled="Boolean(row.summary.upstream_unavailable)"
+                      :title="
+                        row.summary.upstream_unavailable
+                          ? t(
+                              'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                            )
+                          : undefined
+                      "
                       @click="toggleApplication(row.summary)"
                       >{{ t(row.summary.policy.enabled ? 'Disable' : 'Enable') }}</BaseButton
                     >
@@ -2431,5 +2532,12 @@ function consumeCreatedSignal(): boolean {
       </template>
     </BaseModal>
     <SshCheckDialog :pending="applicationPendingCheck" @cancel="cancelApplicationCheck" />
+    <ResourceSyncSourcesModal
+      v-if="currentWorkspace && showResourceSyncModal"
+      v-model="showResourceSyncModal"
+      :workspace="currentWorkspace"
+      @sources-changed="loadedResourceSyncCount = $event"
+      @synced="load"
+    />
   </div>
 </template>

@@ -566,6 +566,10 @@ export interface ApplicationSummary {
   /// Canonical `/`-separated folder path within the workspace that owns the group.
   group_path?: string
   shared?: boolean
+  sync_source_id?: string | null
+  sync_source_name?: string | null
+  sync_provider_kind?: string | null
+  upstream_unavailable?: boolean
 }
 
 /// A workspace-scoped folder that organizes applications in the console (up to 8 levels).
@@ -692,6 +696,10 @@ export interface ApplicationDetail {
   connection_state: ApplicationConnectionState
   legacy_kind?: string | null
   owner_user_id?: string | null
+  sync_source_id?: string | null
+  sync_source_name?: string | null
+  sync_provider_kind?: string | null
+  upstream_unavailable?: boolean
   created_at: string
   updated_at: string
 }
@@ -779,7 +787,8 @@ export interface DeviceRuntimeSession {
   ended_at: number | null
 }
 
-export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca' | 'totp'
+export type CredentialKind =
+  'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca' | 'totp' | 'access_key'
 
 export type SecretBackendType = 'vault' | 'openbao'
 
@@ -906,6 +915,108 @@ export type CredentialData =
       digits: 6 | 7 | 8
       period: number
     }
+  | {
+      type: 'access_key'
+      access_key_id: string
+      secret_access_key: string
+    }
+
+export type ResourceSyncProviderKind = 'jumpserver'
+export type ResourceSyncErrorCode =
+  | 'auth_failed'
+  | 'mfa_required'
+  | 'org_forbidden'
+  | 'credential_disabled'
+  | 'config_changed'
+  | 'upstream_unreachable'
+  | 'protocol_error'
+  | 'limit_exceeded'
+
+export interface ResourceSyncOrganization {
+  id: string
+  name: string
+}
+
+export interface ResourceSyncSource {
+  id: string
+  workspace_id: string
+  name: string
+  provider_kind: ResourceSyncProviderKind
+  api_base_url: string
+  allow_insecure_http: boolean
+  tls_ca_pem?: string | null
+  gateway_host: string
+  gateway_port: number
+  gateway_host_key_sha256: string
+  ssh_credential_id: string
+  totp_credential_id?: string | null
+  access_key_credential_id?: string | null
+  organization_id?: string | null
+  organization_name?: string | null
+  root_group_name?: string | null
+  default_enabled: boolean
+  schedule_enabled: boolean
+  schedule_interval_minutes?: number | null
+  synced_application_count: number
+  unavailable_application_count: number
+  last_synced_at?: string | null
+  next_run_at?: string | null
+  sync_in_progress: boolean
+  last_error_code?: ResourceSyncErrorCode | null
+  last_error_message?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateResourceSyncSourceInput {
+  name: string
+  provider_kind: ResourceSyncProviderKind
+  api_base_url: string
+  allow_insecure_http?: boolean
+  confirm_insecure_http_risk?: boolean
+  tls_ca_pem?: string | null
+  gateway_host: string
+  gateway_port: number
+  gateway_host_key_sha256?: string | null
+  ssh_credential_id: string
+  totp_credential_id?: string | null
+  access_key_credential_id?: string | null
+  organization_id?: string | null
+  organization_name?: string | null
+  root_group_name?: string | null
+  default_enabled?: boolean
+  schedule_enabled?: boolean
+  schedule_interval_minutes?: number | null
+}
+
+export type UpdateResourceSyncSourceInput = Partial<CreateResourceSyncSourceInput>
+
+export type ResourceSyncAuthInput =
+  | { mode: 'access_key'; credential_id?: string }
+  | { mode: 'bearer_token'; token: string }
+  | {
+      mode: 'web_password'
+      username: string
+      password: string
+      otp_code?: string
+      use_bound_totp?: boolean
+    }
+
+export interface RunResourceSyncInput {
+  auth: ResourceSyncAuthInput
+  organization_id?: string | null
+  organization_name?: string | null
+}
+
+export interface ResourceSyncRunResult {
+  source: ResourceSyncSource
+  created_count: number
+  updated_count: number
+  unchanged_count: number
+  deactivated_count: number
+  restored_count: number
+  groups_created_count: number
+}
 
 export interface CreateCredentialInput {
   name: string
@@ -1290,6 +1401,53 @@ export const api = {
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/totp-code`,
       {},
+    ),
+  listResourceSyncSources: (slug: string) =>
+    request<ResourceSyncSource[]>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources`,
+    ),
+  getResourceSyncSource: (slug: string, id: string) =>
+    request<ResourceSyncSource>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}`,
+    ),
+  createResourceSyncSource: (slug: string, input: CreateResourceSyncSourceInput) =>
+    request<ResourceSyncSource>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources`,
+      input,
+    ),
+  updateResourceSyncSource: (slug: string, id: string, input: UpdateResourceSyncSourceInput) =>
+    request<ResourceSyncSource>(
+      'PATCH',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}`,
+      input,
+    ),
+  deleteResourceSyncSource: (slug: string, id: string, mode: 'detach' | 'delete_applications') =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}?mode=${encodeURIComponent(mode)}`,
+    ),
+  discoverResourceSyncOrganizations: async (
+    slug: string,
+    id: string,
+    auth: ResourceSyncAuthInput,
+  ): Promise<ResourceSyncOrganization[]> => {
+    const res = await request<
+      ResourceSyncOrganization[] | { organizations: ResourceSyncOrganization[] }
+    >(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}/organizations`,
+      auth,
+    )
+    return Array.isArray(res) ? res : (res?.organizations ?? [])
+  },
+  runResourceSync: (slug: string, id: string, input: RunResourceSyncInput) =>
+    request<ResourceSyncRunResult>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}/sync`,
+      input,
     ),
   listWorkspaceMembers: (slug: string) =>
     request<WorkspaceMember[]>('GET', `/api/v1/workspaces/${encodeURIComponent(slug)}/members`),

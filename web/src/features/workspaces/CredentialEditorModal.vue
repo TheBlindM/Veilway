@@ -31,7 +31,15 @@ const props = withDefaults(
   }>(),
   {
     editing: null,
-    acceptedKinds: () => ['password', 'keypair', 'token', 'totp', 'certificate', 'ssh_ca'],
+    acceptedKinds: () => [
+      'password',
+      'keypair',
+      'token',
+      'totp',
+      'access_key',
+      'certificate',
+      'ssh_ca',
+    ],
     initialName: '',
     initialUsername: '',
     submitLabel: 'Create',
@@ -77,6 +85,10 @@ const formTotpAlgorithm = ref<TotpAlgorithm>('SHA1')
 const formTotpDigits = ref<TotpDigits>(6)
 const formTotpPeriod = ref(30)
 
+// Access key fields
+const formAccessKeyId = ref('')
+const formSecretAccessKey = ref('')
+
 const isPersonalScope = computed(
   () => authState.mode !== 'local' || props.slug === personalWorkspace.value?.slug,
 )
@@ -87,12 +99,13 @@ const kindOptions = computed(() =>
     { value: 'keypair', label: t('Keypair') },
     { value: 'token', label: t('Token') },
     { value: 'totp', label: t('TOTP') },
+    { value: 'access_key', label: t('Access key') },
     { value: 'certificate', label: t('Certificate') },
     { value: 'ssh_ca', label: t('SSH CA (Vault)') },
   ].filter(
     (option) =>
       props.acceptedKinds.includes(option.value as CredentialKind) &&
-      (option.value !== 'totp' || isPersonalScope.value),
+      ((option.value !== 'totp' && option.value !== 'access_key') || isPersonalScope.value),
   ),
 )
 
@@ -117,6 +130,8 @@ function resetCreateForm() {
   formTotpAlgorithm.value = 'SHA1'
   formTotpDigits.value = 6
   formTotpPeriod.value = 30
+  formAccessKeyId.value = ''
+  formSecretAccessKey.value = ''
   createError.value = ''
 }
 
@@ -232,6 +247,16 @@ async function handleCreate() {
       createError.value =
         cause instanceof Error ? t(cause.message) : t('TOTP secret must be valid Base32.')
       return
+    }
+  } else if (writeMaterial && formKind.value === 'access_key') {
+    if (!formAccessKeyId.value.trim() || !formSecretAccessKey.value.trim()) {
+      createError.value = t('Access key ID and secret access key are required.')
+      return
+    }
+    data = {
+      type: 'access_key',
+      access_key_id: formAccessKeyId.value.trim(),
+      secret_access_key: formSecretAccessKey.value.trim(),
     }
   } else if (writeMaterial && formKind.value === 'certificate') {
     if (!formClientCert.value.trim() || !formCertPrivateKey.value.trim()) {
@@ -422,6 +447,28 @@ async function handleCreate() {
               v-model:period="formTotpPeriod"
               required
               @parsed-uri="handleParsedTotpUri"
+            />
+          </template>
+
+          <!-- Access Key Type Fields -->
+          <template v-else-if="formKind === 'access_key'">
+            <BaseInput
+              v-model="formAccessKeyId"
+              data-access-key-id
+              :label="t('Access Key ID')"
+              placeholder="AKIA..."
+              :maxlength="256"
+              :hint="t('Supports Vault references: secret://backend/mount/path#field')"
+              required
+            />
+            <BaseInput
+              v-model="formSecretAccessKey"
+              data-secret-access-key
+              :label="t('Secret Access Key')"
+              type="password"
+              placeholder="••••••••••••"
+              :hint="t('Supports Vault references: secret://backend/mount/path#field')"
+              required
             />
           </template>
 

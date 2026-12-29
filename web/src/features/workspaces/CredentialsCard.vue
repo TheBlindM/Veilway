@@ -79,6 +79,7 @@ const kindOrder: CredentialKind[] = [
   'keypair',
   'token',
   'totp',
+  'access_key',
   'certificate',
   'ssh_ca',
 ]
@@ -369,6 +370,8 @@ function kindLabel(kind: CredentialKind): string {
       return t('Token')
     case 'totp':
       return t('TOTP')
+    case 'access_key':
+      return t('Access key')
     case 'certificate':
       return t('Certificate')
     case 'ssh_ca':
@@ -381,6 +384,7 @@ function kindIcon(kind: CredentialKind): 'lock' | 'key' | 'terminal' | 'shield' 
     case 'password':
       return 'lock'
     case 'keypair':
+    case 'access_key':
       return 'key'
     case 'token':
       return 'terminal'
@@ -876,6 +880,12 @@ defineExpose({
 }
 .credential-kind-icon[data-kind='ssh_ca'] {
   --kind-color: #0284c7;
+}
+.credential-kind-icon[data-kind='totp'] {
+  --kind-color: #059669;
+}
+.credential-kind-icon[data-kind='access_key'] {
+  --kind-color: #d97706;
 }
 .credential-kind-icon.is-disabled {
   --kind-color: var(--color-muted);
