@@ -52,6 +52,9 @@ async fn run() -> anyhow::Result<()> {
     let admin_auth = config.admin_auth.clone();
     // Persistence + migrations.
     let pool = connect_and_migrate(&config.database_url).await?;
+    let _gateway_lock = veilway_persistence::lock_gateway(&pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     let directory = std::env::var_os("VEILWAY_DATA_DIR").map(std::path::PathBuf::from);
     let has_encrypted = DatabaseStore::new(pool.clone())
         .has_encrypted_material()
@@ -75,6 +78,13 @@ async fn run() -> anyhow::Result<()> {
     store.verify_totp_key().await?;
     store.verify_execution_log_key().await?;
     store.verify_secret_backend_key().await?;
+    let reconciled_recordings = store.reconcile_recording_sizes().await?;
+    if reconciled_recordings > 0 {
+        tracing::info!(
+            recordings = reconciled_recordings,
+            "reconciled unclosed session recordings against disk sizes"
+        );
+    }
     let interrupted = store.mark_interrupted_connection_sessions().await?;
     if interrupted > 0 {
         tracing::info!(
@@ -129,6 +139,18 @@ async fn run() -> anyhow::Result<()> {
     ));
 
     let proxy_credential = provider.clone();
+    std::fs::create_dir_all(&data_dir)?;
+    let approval_db_url = format!(
+        "sqlite://{}?mode=rwc",
+        data_dir.join("experimental_approval.db").display()
+    );
+    let approval = veilway_transport::experimental_approval::ApprovalRuntime::open(
+        &approval_db_url,
+        store.cloned_keyring(),
+        Some(store.live_feed_hub()),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{}", e.message))?;
 
     let state = AppState {
         store: store.clone(),
@@ -138,6 +160,8 @@ async fn run() -> anyhow::Result<()> {
         proxy_credential,
         admin_auth,
         agent_auth: config.agent_auth,
+        ssh_challenges: Default::default(),
+        approval,
     };
 
     // SPA static dir: VEILWAY_WEB_DIST, else ./web/dist when it exists.
@@ -157,6 +181,8 @@ async fn run() -> anyhow::Result<()> {
             .unwrap_or_else(|| std::path::Path::new(".veilway")),
     )?;
     let shutdown = GatewayShutdown::default();
+    let sync_scheduler =
+        veilway_transport::spawn_resource_sync_scheduler(state.clone(), shutdown.clone());
     let app = veilway_transport::build_router_with_shutdown(state, web_dist, shutdown.clone())
         .layer(axum::Extension(ssh_host_key));
 
@@ -184,19 +210,21 @@ async fn run() -> anyhow::Result<()> {
         () = shutdown_signal() => {},
         result = &mut server => {
             cleanup.abort();
+            sync_scheduler.abort();
             return result.map_err(Into::into);
         },
     }
     let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
     shutdown.begin();
     match tokio::time::timeout_at(deadline, async {
-        tokio::join!(server, shutdown.wait_for_tunnels(), cleanup)
+        tokio::join!(server, shutdown.wait_for_tunnels(), cleanup, sync_scheduler)
     })
     .await
     {
-        Ok((http, (), cleanup)) => {
+        Ok((http, (), cleanup, sync_scheduler)) => {
             http?;
             cleanup?;
+            sync_scheduler?;
         }
         Err(_) => tracing::warn!("Gateway shutdown deadline reached before all work drained"),
     }

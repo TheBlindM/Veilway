@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../../lib/i18n'
 import LocaleSwitcher from '../../components/base/LocaleSwitcher.vue'
-import { computed, onMounted, onBeforeUnmount, ref, useId } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, useId } from 'vue'
 import BaseCard from '../../components/base/BaseCard.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
 import BasePageHeader from '../../components/base/BasePageHeader.vue'
@@ -11,6 +11,10 @@ import { authState } from '../../lib/auth-session'
 import { api } from '../../lib/api'
 import { RouterLink } from 'vue-router'
 import SecretBackendsCard from './SecretBackendsCard.vue'
+
+const ApprovalSettingsCard = defineAsyncComponent(
+  () => import('../experimental-approval/ApprovalSettingsCard.vue'),
+)
 
 const { preference, resolved, setTheme } = useTheme()
 const themeGroup = useId()
@@ -37,6 +41,7 @@ const sections = computed(() => [
   ...(isAdmin.value
     ? [
         { id: 'settings-secret-backends', label: 'Secret backends' },
+        { id: 'settings-experimental-approval', label: 'Operation guard (Beta)' },
         { id: 'settings-platform', label: 'Platform settings' },
       ]
     : []),
@@ -198,6 +203,7 @@ onBeforeUnmount(() => sectionObserver?.disconnect())
           <LocaleSwitcher />
         </BaseCard>
         <SecretBackendsCard v-if="isAdmin" />
+        <ApprovalSettingsCard v-if="isAdmin" id="settings-experimental-approval" />
         <BaseCard v-if="isAdmin" id="settings-platform" :title="t('User registration')">
           <div class="space-y-4">
             <BaseSwitch

@@ -157,6 +157,11 @@ async fn app_with_agent_auth(
         audit,
         proxy_credential,
         admin_auth,
+        ssh_challenges: Default::default(),
+        approval: veilway_transport::experimental_approval::ApprovalRuntime::lazy_in_memory(
+            store.cloned_keyring(),
+            Some(store.live_feed_hub()),
+        ),
     };
     (
         agent_identity::with_test_issuer(
@@ -853,4 +858,434 @@ async fn enrolled_installation_mcp_exposes_only_application_discovery_and_retire
         assert_eq!(status, 404, "POST {retired_post} must be unmounted: {body}");
         assert!(!body.to_string().contains("unmounted-reveal-secret-canary"));
     }
+}
+
+#[tokio::test]
+async fn hierarchical_groups_subtree_policy_and_mcp_list_filtering() {
+    let (app, store) = app().await;
+    let admin = Some(ADMIN_SESSION);
+
+    let call_admin = |method: &str, uri: &str, body: Value| {
+        let app = app.clone();
+        let method = method.to_owned();
+        let uri = uri.to_owned();
+        async move {
+            let resp =
+                agent_identity::request_with_headers(&app, &method, &uri, admin, body, &[]).await;
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, parsed)
+        }
+    };
+
+    let (status, session_info) = get(&app, "/api/v1/auth/session", admin).await;
+    assert_eq!(status, 200, "{session_info}");
+    let user_id = session_info["user"]["id"].as_str().unwrap().to_owned();
+    let personal_slug = format!("ws-{user_id}");
+    let groups_uri = format!("/api/v1/workspaces/{personal_slug}/application-groups");
+
+    // 1. Reject '/' in group names and enforce 8-level max depth + cycle detection via HTTP API.
+    let (status, _) = call_admin("POST", &groups_uri, json!({"name": "Prod/Orders"})).await;
+    assert_eq!(status, 400);
+
+    let mut chain_ids = Vec::new();
+    let mut parent: Option<String> = None;
+    for lvl in 1..=8 {
+        let payload = match &parent {
+            Some(pid) => json!({"name": format!("d{lvl}"), "parent_id": pid}),
+            None => json!({"name": format!("d{lvl}")}),
+        };
+        let (status, created) = call_admin("POST", &groups_uri, payload).await;
+        assert_eq!(status, 201, "{created}");
+        assert_eq!(created["depth"], lvl);
+        let id = created["id"].as_str().unwrap().to_owned();
+        parent = Some(id.clone());
+        chain_ids.push(id);
+    }
+    let (status, _) = call_admin(
+        "POST",
+        &groups_uri,
+        json!({"name": "d9", "parent_id": chain_ids[7]}),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Reject moving d1 into its descendant d4 (cycle!).
+    let (status, _) = call_admin(
+        "PATCH",
+        &format!("{groups_uri}/{}", chain_ids[0]),
+        json!({"parent_id": chain_ids[3]}),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Reparent d8 back to root via explicit `"parent_id": null`.
+    let (status, reparented) = call_admin(
+        "PATCH",
+        &format!("{groups_uri}/{}", chain_ids[7]),
+        json!({"parent_id": Value::Null}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reparented}");
+    assert_eq!(reparented["depth"], 1);
+    assert!(reparented["parent_id"].is_null());
+
+    // 2. Build `Prod -> Prod/Orders -> Prod/Orders/Core` and sibling `ProdBackup`.
+    let (_, prod) = call_admin("POST", &groups_uri, json!({"name": "Prod"})).await;
+    let prod_id = prod["id"].as_str().unwrap().to_owned();
+    let (_, orders) = call_admin(
+        "POST",
+        &groups_uri,
+        json!({"name": "Orders", "parent_id": prod_id}),
+    )
+    .await;
+    let orders_id = orders["id"].as_str().unwrap().to_owned();
+    let (_, core) = call_admin(
+        "POST",
+        &groups_uri,
+        json!({"name": "Core", "parent_id": orders_id}),
+    )
+    .await;
+    let core_id = core["id"].as_str().unwrap().to_owned();
+    let (_, prod_backup) = call_admin("POST", &groups_uri, json!({"name": "ProdBackup"})).await;
+    let prod_backup_id = prod_backup["id"].as_str().unwrap().to_owned();
+
+    // Seed three connected applications in the owner's personal scope.
+    let ws = store.get_workspace_by_slug(&personal_slug).await.unwrap();
+    let owner_uid: veilway_domain::UserId = user_id.parse().unwrap();
+    let seed_connected_app = |name: &str, type_id: &str, description: Option<&str>| {
+        let store = store.clone();
+        let name = name.to_owned();
+        let type_id = type_id.to_owned();
+        let description = description.map(str::to_owned);
+        async move {
+            let id = veilway_domain::ConnectorId::new();
+            let now = OffsetDateTime::now_utc();
+            let mut cfg = json!({"host": "127.0.0.1", "port": 22, "user": "ops", "authentication": "password"});
+            if let Some(desc) = description {
+                cfg["description"] = json!(desc);
+            }
+            let app_record = veilway_domain::Application {
+                id,
+                workspace_id: ws.id,
+                name,
+                type_id,
+                config_schema_version: 1,
+                config: cfg,
+                credential_bindings: Default::default(),
+                network_bindings: Default::default(),
+                operations: vec!["ssh.connect".into()],
+                policy: veilway_domain::ApplicationPolicy {
+                    enabled: true,
+                    max_duration_seconds: 60,
+                },
+                config_version: 1,
+                connection_state: veilway_domain::ApplicationConnectionState::Connected {
+                    checked_config_version: 1,
+                    checked_at: now,
+                    latency_ms: Some(1),
+                    message: None,
+                },
+                legacy_kind: None,
+                owner_user_id: Some(owner_uid),
+                created_by: Some(owner_uid),
+                created_at: now,
+                updated_at: now,
+            };
+            store
+                .create_application(&app_record, Some(owner_uid), None)
+                .await
+                .unwrap();
+            id
+        }
+    };
+
+    let app_orders = seed_connected_app(
+        "orders-ssh",
+        "ssh-tunnel",
+        Some("Primary order settlement gateway"),
+    )
+    .await;
+    let app_core = seed_connected_app("core-mysql", "mysql-tunnel", None).await;
+    let app_backup = seed_connected_app("backup-ssh", "ssh-tunnel", None).await;
+
+    assert_eq!(
+        call_admin(
+            "PUT",
+            &format!("/api/v1/workspaces/{personal_slug}/applications/{app_orders}/group"),
+            json!({"group_id": orders_id}),
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(
+        call_admin(
+            "PUT",
+            &format!("/api/v1/workspaces/{personal_slug}/applications/{app_core}/group"),
+            json!({"group_id": core_id}),
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(
+        call_admin(
+            "PUT",
+            &format!("/api/v1/workspaces/{personal_slug}/applications/{app_backup}/group"),
+            json!({"group_id": prod_backup_id}),
+        )
+        .await
+        .0,
+        204
+    );
+
+    // 3. Enroll owner's device installation and test MCP `applications.list` filtering.
+    let device_post = |path: &str, body: Value, credential: Option<&str>| {
+        let app = app.clone();
+        let path = path.to_owned();
+        let credential = credential.map(str::to_owned);
+        async move {
+            let mut nonce: Option<String> = None;
+            for _ in 0..2 {
+                let proof = agent_identity::proof(
+                    "POST",
+                    &format!("https://gateway.test{path}"),
+                    credential.as_deref(),
+                    nonce.as_deref(),
+                );
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&path)
+                    .header("host", "gateway.test")
+                    .header("content-type", "application/json")
+                    .header("dpop", proof);
+                if let Some(code) = &credential {
+                    req = req.header("authorization", format!("DPoP {code}"));
+                }
+                let response = app
+                    .clone()
+                    .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status().as_u16();
+                nonce = response
+                    .headers()
+                    .get("dpop-nonce")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if nonce.is_none() {
+                    return (status, parsed);
+                }
+            }
+            panic!("device DPoP request exceeded nonce challenge limit");
+        }
+    };
+
+    let (_, enrollment_req) = device_post(
+        "/api/v1/device-enrollments",
+        json!({
+            "user_id": user_id,
+            "device_name": "Tree Test Workstation",
+            "client_name": "codex",
+            "registration_id": uuid::Uuid::new_v4().to_string(),
+            "public_key_jwk": agent_identity::public_jwk()
+        }),
+        None,
+    )
+    .await;
+    let (_, preview) = post(
+        &app,
+        "/api/v1/device-enrollments/lookup",
+        admin,
+        json!({"user_code": enrollment_req["user_code"]}),
+    )
+    .await;
+    post(
+        &app,
+        &format!(
+            "/api/v1/device-enrollments/{}/approve",
+            enrollment_req["enrollment_id"].as_str().unwrap()
+        ),
+        admin,
+        json!({"expected_version": preview["version"]}),
+    )
+    .await;
+    let (_, enrolled) = device_post(
+        "/api/v1/device-enrollments/token",
+        json!({"enrollment_id": enrollment_req["enrollment_id"]}),
+        enrollment_req["device_code"].as_str(),
+    )
+    .await;
+    let installation_id = enrolled["installation"]["id"].as_str().unwrap();
+    let (_, token_resp) = device_post(
+        "/api/v1/auth/token",
+        json!({
+            "installation_id": installation_id,
+            "user_id": user_id,
+            "client_type": "codex"
+        }),
+        None,
+    )
+    .await;
+    let mcp_token = token_resp["session_token"].as_str().unwrap();
+
+    // Segment-boundary `group_prefix`: `"Prod"` matches `Prod/Orders` and `Prod/Orders/Core`, NOT `ProdBackup`.
+    let (status, mcp_res) = post(
+        &app,
+        "/mcp",
+        Some(mcp_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "applications.list",
+                "arguments": {"group_prefix": "/Prod/"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{mcp_res}");
+    let structured = &mcp_res["result"]["structuredContent"]["applications"];
+    let matched_names: Vec<_> = structured
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap(),
+                item["group_path"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        matched_names,
+        vec![
+            ("core-mysql", "Prod/Orders/Core"),
+            ("orders-ssh", "Prod/Orders"),
+        ]
+    );
+
+    // Search by `config.description` via `query`.
+    let (_, query_res) = post(
+        &app,
+        "/mcp",
+        Some(mcp_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "applications.list",
+                "arguments": {"query": "settlement gateway"}
+            }
+        }),
+    )
+    .await;
+    let queried = query_res["result"]["structuredContent"]["applications"]
+        .as_array()
+        .unwrap();
+    assert_eq!(queried.len(), 1);
+    assert_eq!(queried[0]["name"], "orders-ssh");
+
+    // 4. Subtree bulk disable (`POST .../application-groups/{prod_id}/policy`) fires instant live revocation
+    //    and records `application_group.subtree_disabled`, leaving `ProdBackup` online!
+    let agent_id: veilway_domain::AgentId = installation_id.parse().unwrap();
+    let mut watch_orders = store
+        .watch_native_revocation(app_orders, agent_id, None)
+        .into_receiver();
+    let mut watch_core = store
+        .watch_native_revocation(app_core, agent_id, None)
+        .into_receiver();
+    let mut watch_backup = store
+        .watch_native_revocation(app_backup, agent_id, None)
+        .into_receiver();
+
+    let (status, disable_body) = call_admin(
+        "POST",
+        &format!("{groups_uri}/{prod_id}/policy"),
+        json!({"enabled": false}),
+    )
+    .await;
+    assert_eq!(status, 200, "{disable_body}");
+    assert_eq!(disable_body["updated_count"], 2);
+    assert_eq!(watch_orders.try_recv(), Ok("application_disabled"));
+    assert_eq!(watch_core.try_recv(), Ok("application_disabled"));
+    assert!(watch_backup.try_recv().is_err());
+
+    // Disabled subtree applications immediately vanish from `applications.list`.
+    let (_, after_disable) = post(
+        &app,
+        "/mcp",
+        Some(mcp_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "applications.list", "arguments": {}}
+        }),
+    )
+    .await;
+    let remaining: Vec<_> = after_disable["result"]["structuredContent"]["applications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, vec!["backup-ssh"]);
+
+    // Bulk re-enable restores subtree applications and records `application_group.subtree_enabled`.
+    let (status, enable_body) = call_admin(
+        "POST",
+        &format!("{groups_uri}/{prod_id}/policy"),
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{enable_body}");
+    assert_eq!(enable_body["updated_count"], 2);
+
+    let events = store
+        .list_workspace_admin_events(ws.id, 20, 0)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.action == "application_group.subtree_disabled")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.action == "application_group.subtree_enabled")
+    );
+
+    // 5. Deleting intermediate `Orders` reparents `Core` up to `Prod/Core` without deleting apps.
+    let (status, _) = call_admin("DELETE", &format!("{groups_uri}/{orders_id}"), Value::Null).await;
+    assert_eq!(status, 204);
+
+    let (_, after_delete_list) = post(
+        &app,
+        "/mcp",
+        Some(mcp_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "applications.list", "arguments": {"type_id": "mysql-tunnel"}}
+        }),
+    )
+    .await;
+    let mysql_apps = after_delete_list["result"]["structuredContent"]["applications"]
+        .as_array()
+        .unwrap();
+    assert_eq!(mysql_apps.len(), 1);
+    assert_eq!(mysql_apps[0]["group_path"], "Prod/Core");
 }

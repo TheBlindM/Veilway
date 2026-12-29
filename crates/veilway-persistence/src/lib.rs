@@ -11,7 +11,10 @@ pub mod connection_audit;
 pub mod execution_logs;
 pub mod live_feed;
 pub mod onboarding;
+pub mod resource_sync;
+pub mod revocations;
 pub use audit_context::AuditFilter;
+pub use revocations::NativeRevocationWatch;
 pub mod applications;
 mod capability_quota;
 pub mod credential_encryption;
@@ -24,6 +27,7 @@ pub mod workspace_members;
 
 pub use admin_auth::{AdminAuthEvent, AdminLogin, AdminMutationContext, AdminSession};
 pub use credential_encryption::{Keyring, MASTER_KEY_ENV, MASTER_KEY_OLD_ENV, MasterKey};
+pub use migration_lock::lock_gateway;
 pub use store::DatabaseStore;
 /// Compatibility name for existing local deployments and integration tests.
 pub type SqliteStore = DatabaseStore;

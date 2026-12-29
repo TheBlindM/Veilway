@@ -18,8 +18,10 @@ pub enum CredentialKind {
     Password,
     Keypair,
     Token,
+    Totp,
     Certificate,
     SshCa,
+    AccessKey,
 }
 
 impl std::fmt::Display for CredentialKind {
@@ -28,14 +30,45 @@ impl std::fmt::Display for CredentialKind {
             Self::Password => write!(f, "password"),
             Self::Keypair => write!(f, "keypair"),
             Self::Token => write!(f, "token"),
+            Self::Totp => write!(f, "totp"),
             Self::Certificate => write!(f, "certificate"),
             Self::SshCa => write!(f, "ssh_ca"),
+            Self::AccessKey => write!(f, "access_key"),
+        }
+    }
+}
+
+impl std::str::FromStr for CredentialKind {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "password" => Ok(Self::Password),
+            "keypair" => Ok(Self::Keypair),
+            "token" => Ok(Self::Token),
+            "totp" => Ok(Self::Totp),
+            "certificate" => Ok(Self::Certificate),
+            "ssh_ca" => Ok(Self::SshCa),
+            "access_key" => Ok(Self::AccessKey),
+            _ => Err(DomainError::validation("unsupported credential kind")),
         }
     }
 }
 
 fn default_ssh_ca_mount() -> String {
     "ssh".into()
+}
+
+fn default_totp_algorithm() -> String {
+    "SHA1".into()
+}
+
+fn default_totp_digits() -> u32 {
+    6
+}
+
+fn default_totp_period() -> u32 {
+    30
 }
 
 /// In-memory cleartext data for a credential when creating, updating, or revealing.
@@ -58,6 +91,15 @@ pub enum CredentialData {
     Token {
         secret: String,
     },
+    Totp {
+        secret: String,
+        #[serde(default = "default_totp_algorithm")]
+        algorithm: String,
+        #[serde(default = "default_totp_digits")]
+        digits: u32,
+        #[serde(default = "default_totp_period")]
+        period: u32,
+    },
     Certificate {
         client_cert: String,
         private_key: String,
@@ -71,6 +113,11 @@ pub enum CredentialData {
         role: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ca_key_sha256: Option<String>,
+    },
+    #[serde(rename = "access_key")]
+    AccessKey {
+        access_key_id: String,
+        secret_access_key: String,
     },
 }
 
@@ -89,8 +136,10 @@ impl CredentialData {
             Self::Password { .. } => CredentialKind::Password,
             Self::Keypair { .. } => CredentialKind::Keypair,
             Self::Token { .. } => CredentialKind::Token,
+            Self::Totp { .. } => CredentialKind::Totp,
             Self::Certificate { .. } => CredentialKind::Certificate,
             Self::SshCa { .. } => CredentialKind::SshCa,
+            Self::AccessKey { .. } => CredentialKind::AccessKey,
         }
     }
 
@@ -118,6 +167,7 @@ impl CredentialData {
                 }
             }
             Self::Token { secret } => push_ref(secret),
+            Self::Totp { .. } => {}
             Self::Certificate {
                 client_cert,
                 private_key,
@@ -133,6 +183,13 @@ impl CredentialData {
                 if !backends.contains(backend) {
                     backends.push(backend.clone());
                 }
+            }
+            Self::AccessKey {
+                access_key_id,
+                secret_access_key,
+            } => {
+                push_ref(access_key_id);
+                push_ref(secret_access_key);
             }
         }
         backends
@@ -204,6 +261,14 @@ impl CredentialData {
                 }
                 check_ref_syntax(secret)?;
             }
+            Self::Totp {
+                secret,
+                algorithm,
+                digits,
+                period,
+            } => {
+                decode_totp_credential(secret, algorithm, *digits, *period)?;
+            }
             Self::Certificate {
                 client_cert,
                 private_key,
@@ -243,9 +308,113 @@ impl CredentialData {
                     crate::validate_host_key_pin(pin)?;
                 }
             }
+            Self::AccessKey {
+                access_key_id,
+                secret_access_key,
+            } => {
+                let trimmed_id = access_key_id.trim();
+                if trimmed_id.is_empty()
+                    || trimmed_id.chars().count() > 256
+                    || access_key_id.chars().any(char::is_control)
+                {
+                    return Err(DomainError::validation(
+                        "access_key_id must be between 1 and 256 characters without control characters",
+                    ));
+                }
+                check_ref_syntax(access_key_id)?;
+                let trimmed_secret = secret_access_key.trim();
+                if trimmed_secret.is_empty()
+                    || trimmed_secret.chars().count() > 4096
+                    || secret_access_key.chars().any(char::is_control)
+                {
+                    return Err(DomainError::validation(
+                        "secret_access_key must be between 1 and 4096 characters without control characters",
+                    ));
+                }
+                check_ref_syntax(secret_access_key)?;
+            }
         }
         Ok(())
     }
+}
+
+/// Validate and Base32-decode a TOTP setup key and RFC 6238 parameters (`ADR-0032`).
+pub fn decode_totp_credential(
+    secret: &str,
+    algorithm: &str,
+    digits: u32,
+    period: u32,
+) -> Result<Vec<u8>, DomainError> {
+    if !matches!(algorithm, "SHA1" | "SHA256" | "SHA512") {
+        return Err(DomainError::validation(
+            "TOTP algorithm must be SHA1, SHA256, or SHA512",
+        ));
+    }
+    if !(6..=8).contains(&digits) {
+        return Err(DomainError::validation("TOTP digits must be 6, 7, or 8"));
+    }
+    if !(15..=120).contains(&period) {
+        return Err(DomainError::validation(
+            "TOTP period must be between 15 and 120 seconds",
+        ));
+    }
+    if secret.len() > 512
+        || secret.bytes().any(|b| {
+            !matches!(
+                b,
+                b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7' | b'=' | b' ' | b'\t' | b'\r' | b'\n'
+            )
+        })
+    {
+        return Err(DomainError::validation("TOTP secret must be valid Base32"));
+    }
+    let normalized: Vec<u8> = secret
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    let unpadded_len = normalized
+        .iter()
+        .rposition(|&b| b != b'=')
+        .map_or(0, |idx| idx + 1);
+    let unpadded = &normalized[..unpadded_len];
+    if !(16..=205).contains(&unpadded.len()) || unpadded.contains(&b'=') {
+        return Err(DomainError::validation(
+            "TOTP secret must contain between 16 and 205 Base32 characters",
+        ));
+    }
+    if normalized.len() != unpadded.len() && normalized.len() != unpadded.len().div_ceil(8) * 8 {
+        return Err(DomainError::validation(
+            "TOTP secret has invalid Base32 padding",
+        ));
+    }
+    let map_sym = |b: u8| -> Result<u8, DomainError> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'2'..=b'7' => Ok(b - b'2' + 26),
+            _ => Err(DomainError::validation("TOTP secret must be valid Base32")),
+        }
+    };
+    let unused = (unpadded.len() * 5) % 8;
+    let last_val = map_sym(*unpadded.last().expect("len >= 16"))?;
+    if unused > 4 || (unused > 0 && (last_val & ((1 << unused) - 1)) != 0) {
+        return Err(DomainError::validation(
+            "TOTP secret has invalid trailing Base32 bits",
+        ));
+    }
+    let mut out = Vec::with_capacity(unpadded.len() * 5 / 8);
+    let mut buffer = 0u16;
+    let mut bits = 0u32;
+    for &sym in unpadded {
+        let val = map_sym(sym)?;
+        buffer = (buffer << 5) | u16::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// Recognize a single OpenSSH public key line without parsing private material.
@@ -443,5 +612,47 @@ mod tests {
         let json = serde_json::to_string(&pass).unwrap();
         let decoded: CredentialData = serde_json::from_str(&json).unwrap();
         assert_eq!(pass, decoded);
+
+        let ak = CredentialData::AccessKey {
+            access_key_id: "81ffe42f-3485-433b-a799-ad66133b0a20".into(),
+            secret_access_key: "secret://vault/kv/jms#secret".into(),
+        };
+        assert_eq!(ak.kind(), CredentialKind::AccessKey);
+        assert_eq!(ak.kind().to_string(), "access_key");
+        assert_eq!(
+            "access_key".parse::<CredentialKind>().unwrap(),
+            CredentialKind::AccessKey
+        );
+        assert!(ak.validate().is_ok());
+        assert_eq!(ak.referenced_secret_backends(), vec!["vault".to_string()]);
+        let ak_json = serde_json::to_string(&ak).unwrap();
+        assert!(ak_json.contains(r#""type":"access_key""#));
+        let ak_decoded: CredentialData = serde_json::from_str(&ak_json).unwrap();
+        assert_eq!(ak, ak_decoded);
+
+        for invalid in [
+            CredentialData::AccessKey {
+                access_key_id: "   ".into(),
+                secret_access_key: "secret".into(),
+            },
+            CredentialData::AccessKey {
+                access_key_id: "a".repeat(257),
+                secret_access_key: "secret".into(),
+            },
+            CredentialData::AccessKey {
+                access_key_id: "has\nnewline".into(),
+                secret_access_key: "secret".into(),
+            },
+            CredentialData::AccessKey {
+                access_key_id: "valid-id".into(),
+                secret_access_key: "   ".into(),
+            },
+            CredentialData::AccessKey {
+                access_key_id: "valid-id".into(),
+                secret_access_key: "s".repeat(4097),
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
     }
 }

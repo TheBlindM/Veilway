@@ -103,10 +103,16 @@ pub async fn authorize(s: &AppState, r: &mut Request, user: UserId) -> Result<()
         // these routes never name a workspace and never widen its role.
         || path == "/api/v1/account"
         || path.starts_with("/api/v1/account/")
+        || (path.starts_with("/api/v1/experimental/approval/")
+            && !path.starts_with("/api/v1/experimental/approval/settings"))
         || account.platform_admin
             && (path.starts_with("/api/v1/users")
                 || path.starts_with("/api/v1/settings")
-                || path.starts_with("/api/v1/secret-backends"))
+                || path.starts_with("/api/v1/secret-backends")
+                || path == "/api/v1/system-settings/experimental-approval"
+                || path == "/api/v1/system-settings/experimental-approval/test-ai"
+                || path == "/api/v1/experimental/approval/settings"
+                || path == "/api/v1/experimental/approval/settings/test-ai")
     {
         return Ok(());
     }

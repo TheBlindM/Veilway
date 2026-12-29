@@ -207,6 +207,11 @@ impl super::tcp::Protocol for Redis {
         "redis"
     }
 
+    #[cfg(feature = "experimental-approval")]
+    fn redis_forwarded_hello(&self) -> bool {
+        self.forwarded_hello
+    }
+
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({"password_required": true, "tls": "disabled", "resp_versions": [2, 3]})
     }

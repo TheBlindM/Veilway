@@ -87,6 +87,7 @@ impl DatabaseStore {
         context: ExecutionContext<'_>,
     ) -> Result<Decision, ExecutionDenied> {
         let unselected = |error| ExecutionDenied::new(error, None);
+        let _writer = self.writer.lock().await;
         let mut tx = self
             .pool
             .begin()

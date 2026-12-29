@@ -19,17 +19,21 @@ pub mod configuration_events;
 mod connection_audit;
 mod connection_budget;
 mod connection_lifecycle;
+mod credential_totp;
 pub mod device_enrollments;
 pub mod error;
 pub mod execution_logs;
+pub mod experimental_approval;
 mod live_feed;
 pub mod local_accounts;
 pub mod mcp_route;
 mod native_connection;
 mod native_routing;
 pub mod onboarding;
+pub mod resource_sync;
 pub mod secret_backends;
 mod shutdown;
+pub mod ssh_challenges;
 pub mod state;
 pub mod totp;
 pub mod user_management;
@@ -45,6 +49,7 @@ use tower_http::request_id::{PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
 pub use native_connection::ssh::SshHostKey;
+pub use resource_sync::{run_due_resource_syncs_once, spawn_resource_sync_scheduler};
 
 /// Build the application router around a shared [`AppState`].
 pub fn build_router(state: AppState) -> Router {
@@ -159,7 +164,11 @@ pub fn build_router_with_shutdown(
         )
         .route(
             "/workspaces/{slug}/application-groups/{id}",
-            patch(application_groups::rename).delete(application_groups::delete),
+            patch(application_groups::update).delete(application_groups::delete),
+        )
+        .route(
+            "/workspaces/{slug}/application-groups/{id}/policy",
+            post(application_groups::set_subtree_policy),
         )
         .route(
             "/workspaces/{slug}/applications/{id}/group",
@@ -260,6 +269,10 @@ pub fn build_router_with_shutdown(
             post(admin::promote_credential),
         )
         .route(
+            "/workspaces/{slug}/credentials/{id}/totp-code",
+            post(credential_totp::show_current_code),
+        )
+        .route(
             "/users",
             get(user_management::list_users).post(user_management::create_user),
         )
@@ -335,6 +348,26 @@ pub fn build_router_with_shutdown(
             "/onboarding/batches/{id}/discard",
             post(onboarding::discard),
         )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources",
+            get(resource_sync::list).post(resource_sync::create),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}",
+            get(resource_sync::get)
+                .patch(resource_sync::update)
+                .delete(resource_sync::delete),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}/organizations",
+            post(resource_sync::discover_organizations),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}/sync",
+            post(resource_sync::sync),
+        )
+        .merge(ssh_challenges::routes())
+        .merge(experimental_approval::routes())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             connection_lifecycle::notify_control_commit,

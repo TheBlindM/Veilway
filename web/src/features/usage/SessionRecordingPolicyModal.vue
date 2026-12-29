@@ -40,7 +40,14 @@ const backpressureMode = ref<'best_effort' | 'strict'>('best_effort')
 const retentionDays = ref('7')
 const maxBodyBytes = ref(16384)
 const maxSummaryBytes = ref('4096')
+const recordingQuotaMib = ref('1024')
 const minimumRole = ref<'owner' | 'editor' | 'member'>('owner')
+const loadedScope = ref('')
+
+const validQuota = computed(() => {
+  const parsed = Number(recordingQuotaMib.value)
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 1048576
+})
 
 const showScopeSelector = computed(
   () => props.scope === ALL_SCOPES_VALUE && workspaceState.workspaces.length > 0,
@@ -75,6 +82,7 @@ async function loadPolicy() {
   const targetScope = effectiveScope.value
   if (!targetScope) return
   const attempt = ++loadGeneration
+  loadedScope.value = ''
   loading.value = true
   error.value = ''
   saved.value = ''
@@ -88,7 +96,9 @@ async function loadPolicy() {
     retentionDays.value = String(policy.retention_days)
     maxBodyBytes.value = policy.max_body_bytes
     maxSummaryBytes.value = String(policy.max_summary_bytes ?? 4096)
+    recordingQuotaMib.value = String(policy.recording_quota_mib ?? 1024)
     minimumRole.value = policy.minimum_role
+    loadedScope.value = targetScope
   } catch (cause) {
     if (attempt === loadGeneration) {
       error.value =
@@ -101,7 +111,14 @@ async function loadPolicy() {
 
 async function savePolicy() {
   const targetScope = effectiveScope.value
-  if (!targetScope || !canEditPolicy.value) return
+  if (
+    !targetScope ||
+    !canEditPolicy.value ||
+    loadedScope.value !== targetScope ||
+    !validQuota.value
+  ) {
+    return
+  }
   saving.value = true
   error.value = ''
   saved.value = ''
@@ -115,6 +132,7 @@ async function savePolicy() {
       record_terminal_output: recordTerminalOutput.value,
       backpressure_mode: backpressureMode.value,
       max_summary_bytes: Number(maxSummaryBytes.value),
+      recording_quota_mib: Number(recordingQuotaMib.value),
     }
     await api.updateExecutionLogPolicy(targetScope, body)
     saved.value = t('Recording policy saved.')
@@ -224,6 +242,23 @@ watch(
           />
         </div>
 
+        <div class="space-y-1.5">
+          <BaseInput
+            v-model="recordingQuotaMib"
+            type="number"
+            :disabled="!canEditPolicy"
+            :label="t('Recording quota per scope (MiB)')"
+            min="1"
+            max="1048576"
+          />
+          <p v-if="!validQuota" class="text-xs text-danger">
+            {{ t('Recording quota must be an integer between 1 and 1,048,576 MiB.') }}
+          </p>
+          <p v-else class="text-xs text-muted">
+            {{ t('Shared by protocol activity logs and SSH terminal recordings in this scope.') }}
+          </p>
+        </div>
+
         <BaseSelect
           v-model="backpressureMode"
           :disabled="!canEditPolicy"
@@ -279,7 +314,7 @@ watch(
       <BaseButton
         variant="primary"
         :loading="saving"
-        :disabled="loading || !canEditPolicy"
+        :disabled="loading || !canEditPolicy || loadedScope !== effectiveScope || !validQuota"
         @click="savePolicy"
       >
         {{ t('Save policy') }}

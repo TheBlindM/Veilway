@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { once } from "node:events";
-import { createServer } from "node:http";
-import { connect } from "node:net";
+import http, { createServer } from "node:http";
+import { Socket, connect } from "node:net";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
@@ -234,5 +234,179 @@ test("open tunnels include protocol-specific secretless usage guidance without e
       assert.ok(extractedSecret.length >= 20);
       assert.ok(!opened.usage.includes(extractedSecret), `${spec.protocol} usage must never leak local secret`);
     }
+  }
+});
+
+test("revocation closes the local TCP socket before emitting stderr diagnostics or signing runtime-end HTTP requests", async (t) => {
+  const connectionId = randomUUID();
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on("headers", (headers) => headers.push(`Veilway-Connection-Id: ${connectionId}`));
+  let serverWs;
+  const { stderr, listener } = await fixture(t, (request, socket, head) => {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      serverWs = ws;
+      ws.send(Buffer.concat([Buffer.of(0), Buffer.from("ready")]));
+    });
+  });
+
+  const events = [];
+  const origDestroy = Socket.prototype.destroy;
+  t.mock.method(Socket.prototype, "destroy", function (...args) {
+    if (this.localPort === listener.port && !events.includes("local_socket_destroy")) {
+      events.push("local_socket_destroy");
+    }
+    return origDestroy.apply(this, args);
+  });
+  const origStderr = stderr.mock.original;
+  stderr.mock.mockImplementation((chunk, ...rest) => {
+    if (String(chunk).includes("Application access revoked")) {
+      events.push("stderr_diagnostic");
+    }
+    return true;
+  });
+  void origStderr;
+  const origRequest = http.request;
+  let endResolve;
+  const endReceived = new Promise((resolve) => { endResolve = resolve; });
+  t.mock.method(http, "request", function (...args) {
+    const req = origRequest.apply(this, args);
+    if (typeof req.path === "string" && req.path.endsWith("/end")) {
+      events.push("runtime_end_request");
+      req.once("response", () => endResolve());
+    }
+    return req;
+  });
+
+  const peer = connect(listener.port, listener.host);
+  const firstChunk = await once(peer, "data", { signal: AbortSignal.timeout(4000) });
+  assert.equal(firstChunk[0].toString("utf8"), "ready");
+
+  const peerClosed = once(peer, "close", { signal: AbortSignal.timeout(4000) });
+  // Even after upstream EOF ([1]) on a half-open local socket, a 1011 revocation
+  // must destroy the local socket immediately before diagnostics or /end signing.
+  serverWs.send(Buffer.of(1));
+  await once(peer, "end", { signal: AbortSignal.timeout(4000) });
+  serverWs.close(1011, "access_revoked");
+  await peerClosed;
+  await endReceived;
+
+  assert.deepEqual(events, [
+    "local_socket_destroy",
+    "stderr_diagnostic",
+    "runtime_end_request",
+  ]);
+});
+
+test("interactive SSH tunnels configure private-dir ControlMaster reuse and print browser verification hint", async (t) => {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const installationId = randomUUID();
+  const sessionId = randomUUID();
+  const connectionId = randomUUID();
+  const interactiveAppId = randomUUID();
+  const plainAppId = randomUUID();
+  const sshHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on("headers", (headers) => {
+    headers.push(`Veilway-Connection-Id: ${connectionId}`);
+    headers.push("Veilway-SSH-Interactive: 1");
+  });
+
+  const server = createServer((request, response) => {
+    request.resume();
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/auth/token") {
+      response.end(JSON.stringify({
+        installation_id: installationId,
+        runtime_session_id: sessionId,
+        token_type: "DPoP",
+        session_token: "fixture.session.token",
+        audience: "fixture",
+      }));
+      return;
+    }
+    if (request.url === `/api/v1/applications/${interactiveAppId}/connection`) {
+      response.end(JSON.stringify({
+        application_id: interactiveAppId,
+        protocol: "ssh",
+        source: { kind: "personal" },
+        parameters: {
+          host_key: sshHostKey,
+          interactive_auth: "require_input",
+          interactive_timeout_seconds: 90,
+          ssh_reuse: true,
+        },
+      }));
+      return;
+    }
+    if (request.url === `/api/v1/applications/${plainAppId}/connection`) {
+      response.end(JSON.stringify({
+        application_id: plainAppId,
+        protocol: "ssh",
+        source: { kind: "personal" },
+        parameters: {
+          host_key: sshHostKey,
+          interactive_auth: "off",
+          interactive_timeout_seconds: 120,
+          ssh_reuse: false,
+        },
+      }));
+      return;
+    }
+    response.end("{}");
+  });
+  server.on("upgrade", (request, socket, head) => {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.send(Buffer.of(1));
+      setTimeout(() => ws.close(1011, "ssh_interaction_cancelled"), 40);
+    });
+  });
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  const tunnels = manageTunnels({
+    context: async () => ({
+      config: { publicOrigin: origin, installationId, privateKey },
+    }),
+  });
+  t.after(async () => {
+    await tunnels.closeAll();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const interactive = await tunnels.open(interactiveAppId);
+  const interactiveConfig = await readFile(interactive.parameters.ssh_config_path, "utf8");
+
+  if (process.platform !== "win32") {
+    assert.equal(interactive.parameters.ssh_reuse, true);
+    assert.match(interactiveConfig, /ControlMaster auto/);
+    assert.match(interactiveConfig, /ControlPersist 30/);
+    const cmMatch = /ControlPath "([^"]+)\/cm-%C"/.exec(interactiveConfig);
+    assert.ok(cmMatch, "expected private ControlPath in ssh_config");
+    assert.equal((await stat(cmMatch[1])).mode & 0o777, 0o700);
+
+    const plain = await tunnels.open(plainAppId);
+    const plainConfig = await readFile(plain.parameters.ssh_config_path, "utf8");
+    assert.match(plainConfig, /ControlMaster no/);
+    await tunnels.close(plain.handle);
+
+    // Closing the interactive tunnel removes any short ControlMaster directory too.
+    await collect(interactive);
+    await observedFailure(tunnels, "ssh_interaction_cancelled");
+    const logs = stderr.mock.calls.map((c) => c.arguments.join("")).join("");
+    assert.ok(
+      logs.includes(`${origin}/ssh-verification#connection=${connectionId}`),
+      `expected browser verification notice in stderr, got: ${logs}`,
+    );
+    await tunnels.close(interactive.handle);
+    await assert.rejects(stat(cmMatch[1]), { code: "ENOENT" });
   }
 });

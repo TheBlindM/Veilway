@@ -654,6 +654,28 @@ dialog:not([open]) {
     background: var(--color-accent-dim);
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 18%, transparent);
   }
+  .catalog-group-tab-wrap.is-nested {
+    border-left: 2px solid var(--color-line-strong);
+    padding-inline-start: 2px;
+  }
+  .catalog-group-expand {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 24px;
+    margin-inline-start: 4px;
+    margin-inline-end: -6px;
+    border-radius: 5px;
+    color: var(--color-muted);
+    transition:
+      color 140ms,
+      background-color 140ms;
+  }
+  .catalog-group-expand:hover {
+    background: var(--color-surface-2);
+    color: var(--color-ink);
+  }
   .catalog-group-tab {
     display: inline-flex;
     align-items: center;

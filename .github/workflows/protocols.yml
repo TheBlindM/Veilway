@@ -1,0 +1,29 @@
+name: Experimental Protocol Guards & Feature Matrix
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  experimental-protocol-guards:
+    name: Experimental L7 Guards & Feature-Gate Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify compile-time Fail-Closed build without experimental-approval feature
+        run: |
+          cargo check -p veilway-transport --no-default-features --locked
+          cargo check -p veilway-server --no-default-features --locked
+      - name: Run isolated veilway-approval protocol guard & sidecar bulkhead tests
+        run: |
+          cargo test -p veilway-approval --locked -- --nocapture
+          cargo test -p veilway-transport --test experimental_approval --locked -- --nocapture

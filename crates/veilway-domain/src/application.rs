@@ -27,6 +27,8 @@ pub const APPLICATION_CONFIG_MAX_BYTES: usize = 64 * 1024;
 pub const APPLICATION_NAME_MAX: usize = 80;
 /// Maximum length of an application group name.
 pub const APPLICATION_GROUP_NAME_MAX: usize = 64;
+/// Maximum nesting depth of hierarchical application groups (`root` = 1).
+pub const APPLICATION_GROUP_MAX_DEPTH: u32 = 8;
 /// Maximum length of a globally unique application type id.
 pub const APPLICATION_TYPE_ID_MAX: usize = 128;
 /// Maximum length of an operation id inside an application type.
@@ -131,6 +133,11 @@ impl ApplicationCredentialSlot {
         if self.accepted_kinds.is_empty() || self.accepted_kinds.len() > 4 {
             return Err(DomainError::validation(
                 "credential slot must accept between 1 and 4 credential kinds",
+            ));
+        }
+        if self.accepted_kinds.contains(&CredentialKind::AccessKey) {
+            return Err(DomainError::validation(
+                "access_key credentials cannot be bound to application credential slots",
             ));
         }
         let distinct: BTreeSet<CredentialKind> = self.accepted_kinds.iter().copied().collect();
@@ -802,6 +809,22 @@ pub struct ApplicationSummary {
     /// the application record stays independent of the console's organization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// Canonical `/`-separated folder path within the workspace that owns the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_path: Option<String>,
+    /// Resource sync source provenance (populated solely inside the owning workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_unavailable: bool,
+    /// In-memory description extracted for same-workspace MCP `applications.list`
+    /// filtering; never serialized onto public directory responses.
+    #[serde(skip)]
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connection_sources: Vec<ConnectionSource>,
 }
@@ -821,6 +844,16 @@ impl ApplicationSummary {
             owner_user_id: application.owner_user_id,
             owner_display_name: None,
             group_id: None,
+            group_path: None,
+            sync_source_id: None,
+            sync_source_name: None,
+            sync_provider_kind: None,
+            upstream_unavailable: false,
+            description: application
+                .config
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             connection_sources: Vec::new(),
         }
     }
@@ -833,17 +866,24 @@ impl ApplicationSummary {
 pub struct ApplicationGroup {
     pub id: ApplicationGroupId,
     pub workspace_id: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<ApplicationGroupId>,
     pub name: String,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
 
-/// Group listing entry with the number of applications assigned to it.
+/// Group listing entry with hierarchy metadata and direct/subtree counts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplicationGroupSummary {
     pub id: ApplicationGroupId,
+    #[serde(default)]
+    pub parent_id: Option<ApplicationGroupId>,
     pub name: String,
+    pub path: String,
+    pub depth: u32,
     pub application_count: u64,
+    pub subtree_application_count: u64,
     // RFC 3339 on the wire, matching every other admin response.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -867,7 +907,8 @@ fn validate_text(value: &str, max: usize, label: &str) -> Result<(), DomainError
 
 /// Validate an application group name and return its trimmed form. Group names
 /// are human labels scoped to one workspace, so they are trimmed rather than
-/// rejected for surrounding whitespace.
+/// rejected for surrounding whitespace. `/` is forbidden so canonical folder
+/// paths (`"生产环境/订单域/核心节点"`) are unambiguous.
 pub fn validate_application_group_name(value: &str) -> Result<String, DomainError> {
     let trimmed = value.trim();
     if trimmed.is_empty()
@@ -877,6 +918,9 @@ pub fn validate_application_group_name(value: &str) -> Result<String, DomainErro
         return Err(DomainError::validation(format!(
             "group name must be between 1 and {APPLICATION_GROUP_NAME_MAX} characters without control characters"
         )));
+    }
+    if trimmed.contains('/') {
+        return Err(DomainError::validation("group name must not contain '/'"));
     }
     Ok(trimmed.to_string())
 }
@@ -1841,5 +1885,17 @@ mod tests {
         });
         assert!(schema_pointer_exists(&schema, "/nested/port"));
         assert!(!schema_pointer_exists(&schema, "/nested/other"));
+    }
+
+    #[test]
+    fn group_names_trim_whitespace_and_reject_slashes() {
+        assert_eq!(
+            validate_application_group_name("  生产环境  ").unwrap(),
+            "生产环境"
+        );
+        assert!(validate_application_group_name("   ").is_err());
+        assert!(validate_application_group_name("Prod/Orders").is_err());
+        assert!(validate_application_group_name("/root").is_err());
+        assert!(validate_application_group_name("trailing/").is_err());
     }
 }

@@ -231,6 +231,41 @@ impl DatabaseStore {
             .filter(|record| record.expires_at > now()))
     }
 
+    /// Check whether a specific authenticated management browser session (either
+    /// `veilway:local` or an enterprise OIDC issuer) is still active and unrevoked.
+    pub async fn admin_session_active(
+        &self,
+        session_id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool, DomainError> {
+        text_field(session_id, 128)?;
+        text_field(issuer, 2048)?;
+        text_field(subject, 255)?;
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM admin_sessions
+             WHERE id = $1 AND issuer = $2 AND subject = $3
+               AND revoked_at IS NULL AND expires_at > $4",
+        )
+        .bind(session_id)
+        .bind(issuer)
+        .bind(subject)
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+        if issuer == "veilway:local" {
+            let Ok(uid) = subject.parse::<veilway_domain::UserId>() else {
+                return Ok(false);
+            };
+            return Ok(self.local_user(uid).await.is_ok_and(|u| u.active));
+        }
+        Ok(true)
+    }
+
     pub async fn revoke_admin_session(&self, token_hash: &str) -> Result<(), DomainError> {
         hash(token_hash)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;

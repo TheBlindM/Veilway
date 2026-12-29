@@ -4,9 +4,15 @@
 
 mod address_policy;
 mod ssh_forwarding;
+mod ssh_interaction;
 pub use address_policy::ConnectionAddressPolicy;
 use ssh_forwarding::ForwardedChannels;
 pub use ssh_forwarding::{SshForwardedChannel, SshForwardedKind};
+pub use ssh_interaction::{
+    MAX_INTERACTIVE_ANSWER_BYTES, MAX_INTERACTIVE_PROMPTS, MAX_INTERACTIVE_ROUNDS,
+    MAX_INTERACTIVE_TEXT_BYTES, SshAnswer, SshChallenge, SshChallengeResponder, SshInteraction,
+    SshInteractionError, SshLoginError, SshPrompt,
+};
 
 use base64::Engine;
 use russh::{
@@ -415,7 +421,7 @@ async fn connect_pinned(
         forwarded: forwarded.clone(),
     };
     let (stream, abort) = AbortableStream::new(stream);
-    let handle = client::connect_stream(Arc::new(config), stream, handler)
+    let handle = Box::pin(client::connect_stream(Arc::new(config), stream, handler))
         .await
         .map_err(|_| {
             if mismatched.load(std::sync::atomic::Ordering::Relaxed) {
@@ -478,6 +484,7 @@ const CONTROL_SSH_INACTIVITY: Option<Duration> = Some(Duration::from_secs(120));
 #[derive(Clone, Copy)]
 enum SshConnectionMode {
     Control,
+    InteractiveCheck(Duration),
     Tunnel,
 }
 
@@ -485,6 +492,10 @@ impl SshConnectionMode {
     fn client_config(self) -> client::Config {
         match self {
             Self::Control => ssh_client_config(),
+            Self::InteractiveCheck(interactive_timeout) => ssh_client_config_with_timeouts(
+                Some(interactive_timeout.max(Duration::from_secs(120)) + Duration::from_secs(15)),
+                None,
+            ),
             Self::Tunnel => client::Config {
                 keepalive_max: 10,
                 ..ssh_client_config_with_timeouts(None, Some(Duration::from_secs(5)))
@@ -556,10 +567,34 @@ fn format_ssh_auth_failure(
 /// jump sessions held by the routed stream, including cancellation paths.
 pub struct SshConnection {
     handle: Option<client::Handle<PinnedHostKey>>,
-    redaction_values: Vec<String>,
+    redaction_values: Vec<zeroize::Zeroizing<String>>,
     disconnected: watch::Receiver<()>,
     forwarded: Arc<ForwardedChannels>,
     _abort: StreamAbort,
+}
+
+struct PendingSshLogin {
+    connection: SshConnection,
+    authentication: SshAuthentication,
+    primary_secret: Option<zeroize::Zeroizing<String>>,
+    result: client::AuthResult,
+}
+
+impl PendingSshLogin {
+    fn without_interaction(self) -> Result<SshConnection, DomainError> {
+        if let client::AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } = self.result
+        {
+            return Err(unavailable(format_ssh_auth_failure(
+                self.authentication,
+                &remaining_methods,
+                partial_success,
+            )));
+        }
+        Ok(self.connection)
+    }
 }
 
 impl SshConnection {
@@ -570,6 +605,24 @@ impl SshConnection {
         authentication: SshAuthentication,
         secret: &str,
     ) -> Result<Self, DomainError> {
+        Box::pin(Self::begin_login(
+            handshake,
+            pin,
+            user,
+            authentication,
+            secret,
+        ))
+        .await?
+        .without_interaction()
+    }
+
+    async fn begin_login(
+        handshake: impl Future<Output = Result<PinnedSession, DomainError>>,
+        pin: &str,
+        user: &str,
+        authentication: SshAuthentication,
+        secret: &str,
+    ) -> Result<PendingSshLogin, DomainError> {
         validate_host_key_pin(pin)?;
         validate_ssh_user(user)?;
         if secret.is_empty() || secret.len() > 65_536 {
@@ -577,16 +630,16 @@ impl SshConnection {
                 "SSH credential is missing or exceeds limit",
             ));
         }
-        let mut redaction_values = vec![secret.to_owned()];
+        let mut redaction_values = vec![zeroize::Zeroizing::new(secret.to_owned())];
         let mut certificate = None;
         let key = if authentication == SshAuthentication::PrivateKey {
             let (key, components) = decode_private_key(secret).await?;
-            redaction_values.extend(components);
+            redaction_values.extend(components.into_iter().map(zeroize::Zeroizing::new));
             Some(key)
         } else if authentication == SshAuthentication::Certificate {
             let (key, cert, components) = decode_certificate(secret, user).await?;
             certificate = Some(cert);
-            redaction_values.extend(components);
+            redaction_values.extend(components.into_iter().map(zeroize::Zeroizing::new));
             Some(key)
         } else {
             // A configuration mismatch must never send private material as a
@@ -601,6 +654,8 @@ impl SshConnection {
             }
             None
         };
+        let primary_secret = (authentication == SshAuthentication::Password)
+            .then(|| zeroize::Zeroizing::new(secret.to_owned()));
         let (handle, abort, disconnected, forwarded) = handshake.await?;
         let mut connection = Self {
             handle: Some(handle),
@@ -613,7 +668,7 @@ impl SshConnection {
             .handle
             .as_mut()
             .ok_or_else(DomainError::internal)?;
-        let auth = if let Some(cert) = certificate {
+        let result = if let Some(cert) = certificate {
             let key = key.ok_or_else(DomainError::internal)?;
             handle
                 .authenticate_openssh_cert(user, Arc::new(key), cert)
@@ -643,18 +698,12 @@ impl SshConnection {
             handle.authenticate_password(user, secret).await
         }
         .map_err(|_| unavailable("SSH authentication failed"))?;
-        if let client::AuthResult::Failure {
-            remaining_methods,
-            partial_success,
-        } = auth
-        {
-            return Err(unavailable(format_ssh_auth_failure(
-                authentication,
-                &remaining_methods,
-                partial_success,
-            )));
-        }
-        Ok(connection)
+        Ok(PendingSshLogin {
+            connection,
+            authentication,
+            primary_secret,
+            result,
+        })
     }
 
     pub async fn open_session(&self) -> Result<russh::Channel<client::Msg>, DomainError> {
@@ -745,7 +794,7 @@ impl SshConnection {
         let mut output = output.to_owned();
         for secret in &self.redaction_values {
             if !secret.is_empty() {
-                output = output.replace(secret, "[REDACTED]");
+                output = output.replace(secret.as_str(), "[REDACTED]");
             }
         }
         output
@@ -855,9 +904,10 @@ impl OutputPattern<'_> {
 }
 
 impl<'a> SshOutputFilter<'a> {
-    fn new(secrets: &'a [String]) -> Self {
+    fn new<S: AsRef<str>>(secrets: &'a [S]) -> Self {
         let patterns = secrets
             .iter()
+            .map(AsRef::as_ref)
             .filter(|value| !value.is_empty())
             .map(|value| {
                 let bytes = value.as_bytes();
@@ -1189,11 +1239,11 @@ impl ConnectionDialer {
         let result = Arc::new(std::sync::Mutex::new(None));
         let stream = self.connect_inner(plan, SshConnectionMode::Control).await?;
         let (stream, _abort) = AbortableStream::new(stream);
-        let _ = client::connect_stream(
+        let _ = Box::pin(client::connect_stream(
             Arc::new(ssh_client_config()),
             stream,
             DiscoveredHostKey(result.clone()),
-        )
+        ))
         .await;
         let fingerprint = result
             .lock()
@@ -1258,6 +1308,51 @@ impl ConnectionDialer {
             SshConnectionMode::Tunnel,
         )
         .await
+    }
+
+    /// Connect to the target SSH host with optional `keyboard-interactive` continuation.
+    /// Route resolution, host-key pin check, and primary authentication run within
+    /// `options.connect_timeout`; any subsequent `keyboard-interactive` exchange runs
+    /// within `options.interactive_timeout` before opening any session channel.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_ssh_with_interaction(
+        &self,
+        target: &NetworkEndpoint,
+        route: &ConnectionRoute,
+        pin: &str,
+        user: &str,
+        authentication: SshAuthentication,
+        secret: &str,
+        for_tunnel: bool,
+        options: SshInteraction<'_>,
+    ) -> Result<SshConnection, SshLoginError> {
+        validate_host_key_pin(pin)?;
+        validate_ssh_user(user)?;
+        let mode = if for_tunnel {
+            SshConnectionMode::Tunnel
+        } else {
+            SshConnectionMode::InteractiveCheck(options.interactive_timeout)
+        };
+        let pending = tokio::time::timeout(options.connect_timeout, async {
+            let plan = self.prepare(target, route).await?;
+            Box::pin(SshConnection::begin_login(
+                connect_pinned_with_retry(|| self.connect_inner(&plan, mode), pin, mode),
+                pin,
+                user,
+                authentication,
+                secret,
+            ))
+            .await
+            .map_err(|error| error.at_connection_stage(ConnectionStage::Authentication))
+        })
+        .await
+        .map_err(|_| {
+            SshLoginError::Connection(
+                unavailable("SSH connection route timed out")
+                    .at_connection_stage(ConnectionStage::Timeout),
+            )
+        })??;
+        pending.finish(user, options).await
     }
 
     #[allow(clippy::too_many_arguments)]

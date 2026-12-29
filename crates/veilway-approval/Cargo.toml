@@ -1,0 +1,45 @@
+[package]
+name = "veilway-approval"
+description = "Isolated experimental L7 operation guards, versioned permission templates, AI risk reviewer, and online approval runtime (ADR-0034)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["experimental-approval"]
+experimental-approval = []
+
+[dependencies]
+veilway-domain.workspace = true
+veilway-connect.workspace = true
+veilway-persistence.workspace = true
+
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+url.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+rand.workspace = true
+zeroize = "1"
+mysql_common = { version = "0.32.4", default-features = false }
+postgres-protocol = "0.6"
+russh.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+axum = { workspace = true, features = ["ws"] }
+futures-util = "0.3"
+async-trait = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -200,9 +200,17 @@ pub(crate) async fn activities(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TerminalRecordingQuery {
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
 pub(crate) async fn terminal_recording(
     State(state): State<AppState>,
     Path((slug, session_id, recording_id)): Path<(String, uuid::Uuid, uuid::Uuid)>,
+    Query(query): Query<TerminalRecordingQuery>,
     actor: Option<Extension<HumanActor>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -214,11 +222,15 @@ pub(crate) async fn terminal_recording(
         .map_err(fail)?;
     let payload: TerminalRecordingPayload = state
         .store
-        .read_terminal_recording(
+        .read_terminal_recording_window(
             workspace.id,
             session_id,
             recording_id,
             actor.map(|value| value.0.0),
+            query.offset.unwrap_or(0),
+            query
+                .limit
+                .unwrap_or(veilway_persistence::session_recording::DEFAULT_TERMINAL_WINDOW_FRAMES),
         )
         .await
         .map_err(fail)?;

@@ -625,3 +625,297 @@ it('omits the redundant Source filter, merges All scopes sessions routed to thei
   wrapper.unmount()
   workspace.clearWorkspaces()
 })
+
+it('validates scoped recording quota in policy modal and paginates activity and terminal replay segments with permission errors', async () => {
+  const sessionId = '88888888-8888-4888-8888-888888888888'
+  const recordingId = '99999999-9999-4999-8999-999999999999'
+  let savedPolicyBody: Record<string, unknown> | null = null
+  let denySecondTerminalSegment = false
+
+  const record = {
+    protocol: 'ssh',
+    device_id: 'dev-1',
+    started_at: '2026-12-17T08:00:00Z',
+    established_at: '2026-12-17T08:00:01Z',
+    ended_at: '2026-12-17T08:10:00Z',
+    close_reason: 'closed',
+    duration_ms: 599000,
+    bytes_in: 1024,
+    bytes_out: 65536,
+    status: 'closed',
+    activity_count: 250,
+    dropped_events: 0,
+    observer_degraded: false,
+    has_recording: true,
+    recording_bytes: 32768,
+    recordings: [
+      {
+        id: recordingId,
+        session_id: sessionId,
+        kind: 'terminal',
+        channel_label: 'shell#1',
+        format: 'terminal_v1',
+        size_bytes: 32768,
+        item_count: 600,
+        duration_ms: 12000,
+        started_at: '2026-12-17T08:00:01Z',
+        ended_at: '2026-12-17T08:00:13Z',
+        expires_at: 1900000000,
+      },
+    ],
+    context: {
+      user_id: 'u-1',
+      user_name: 'Alice',
+      device_name: 'MacBook Pro',
+      runtime_session_id: null,
+      client_type: 'codex',
+      application_id: 'app-ssh-seg',
+      application_name: 'Segmented Bastion',
+      application_type: 'ssh-tunnel',
+      operation: 'ssh.connect',
+      connection: {
+        id: sessionId,
+        config_version: 1,
+        resource_owner_user_id: 'u-1',
+        source: { kind: 'personal', workspace_id: 'w-personal' },
+      },
+    },
+  }
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/v1/workspaces/personal/execution-log-policy') {
+        if (init?.method === 'PUT') {
+          savedPolicyBody = JSON.parse(String(init.body ?? '{}'))
+          return new Response(JSON.stringify(savedPolicyBody), { status: 200 })
+        }
+        return new Response(
+          JSON.stringify({
+            enabled: true,
+            retention_days: 7,
+            max_body_bytes: 16384,
+            minimum_role: 'owner',
+            record_protocol_activity: true,
+            record_terminal_output: true,
+            backpressure_mode: 'best_effort',
+            max_summary_bytes: 4096,
+            recording_quota_mib: 1024,
+          }),
+          { status: 200 },
+        )
+      }
+      if (path.includes('/connection-sessions?')) {
+        return new Response(JSON.stringify([record]), { status: 200 })
+      }
+      if (path.endsWith(`/connection-sessions/${sessionId}`)) {
+        return new Response(JSON.stringify(record), { status: 200 })
+      }
+      if (path.includes(`/connection-sessions/${sessionId}/activities`)) {
+        const url = new URL(path, 'http://localhost')
+        const offset = Number(url.searchParams.get('offset') ?? '0')
+        const events =
+          offset === 0
+            ? [
+                {
+                  seq: 1,
+                  occurred_at_ms: 1797484802000,
+                  protocol: 'ssh',
+                  kind: 'ssh_exec',
+                  channel_id: 1,
+                  command: 'echo page-one-first',
+                  truncated: false,
+                  pty: false,
+                  exit_status: 0,
+                  bytes_out: 18,
+                  latency_ms: 10,
+                },
+              ]
+            : [
+                {
+                  seq: 201,
+                  occurred_at_ms: 1797484902000,
+                  protocol: 'ssh',
+                  kind: 'ssh_exec',
+                  channel_id: 2,
+                  command: 'echo page-two-item',
+                  truncated: false,
+                  pty: false,
+                  exit_status: 0,
+                  bytes_out: 18,
+                  latency_ms: 12,
+                },
+              ]
+        return new Response(
+          JSON.stringify({
+            session_id: sessionId,
+            total: 250,
+            offset,
+            limit: 200,
+            expires_at: 1900000000,
+            events,
+          }),
+          { status: 200 },
+        )
+      }
+      if (path.includes(`/recordings/${recordingId}`)) {
+        const url = new URL(path, 'http://localhost')
+        const offset = Number(url.searchParams.get('offset') ?? '0')
+        if (offset >= 500 && denySecondTerminalSegment) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 'CAPABILITY_DENIED', message: 'restricted', request_id: 'req-1' },
+            }),
+            { status: 403 },
+          )
+        }
+        const header = {
+          type: 'header',
+          cols: 120,
+          rows: 40,
+          term: 'xterm-256color',
+          timestamp: 1797484801,
+        }
+        if (offset === 0) {
+          return new Response(
+            JSON.stringify({
+              recording: record.recordings[0],
+              offset: 0,
+              limit: 500,
+              total_frames: 600,
+              has_more: true,
+              next_offset: 500,
+              header,
+              frames: [
+                header,
+                { type: 'output', t: 0.5, stream: 1, data: 'segment-one-output\r\n' },
+              ],
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            recording: record.recordings[0],
+            offset: 500,
+            limit: 500,
+            total_frames: 600,
+            has_more: false,
+            next_offset: null,
+            header,
+            frames: [{ type: 'output', t: 8.5, stream: 1, data: 'segment-two-output\r\n' }],
+          }),
+          { status: 200 },
+        )
+      }
+      throw new Error(`Unexpected fetch: ${init?.method ?? 'GET'} ${path}`)
+    }),
+  )
+
+  const PolicyModal = (await import('../../src/features/usage/SessionRecordingPolicyModal.vue'))
+    .default
+  const policyWrapper = mount(PolicyModal, {
+    props: { open: true, scope: 'personal' },
+    attachTo: document.body,
+  })
+  await flushPromises()
+
+  const policyDialog = document.querySelector('dialog[open]')!
+  expect(policyDialog.textContent).toContain('Recording quota per scope (MiB)')
+  expect(policyDialog.textContent).not.toContain('Record full protocol content')
+
+  const numberInputs = Array.from(
+    policyDialog.querySelectorAll('input[type="number"]'),
+  ) as HTMLInputElement[]
+  const quotaInput = numberInputs.find((inp) => inp.value === '1024')
+  expect(quotaInput).toBeDefined()
+
+  const findSaveBtn = () =>
+    Array.from(policyDialog.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Save policy'),
+    )!
+
+  quotaInput!.value = '0'
+  quotaInput!.dispatchEvent(new Event('input'))
+  await flushPromises()
+  expect(findSaveBtn().disabled).toBe(true)
+
+  quotaInput!.value = '2048'
+  quotaInput!.dispatchEvent(new Event('input'))
+  await flushPromises()
+  expect(findSaveBtn().disabled).toBe(false)
+  findSaveBtn().click()
+  await flushPromises()
+  expect(savedPolicyBody).not.toBeNull()
+  expect(savedPolicyBody!['recording_quota_mib']).toBe(2048)
+  expect('record_protocol_content' in savedPolicyBody!).toBe(false)
+  policyWrapper.unmount()
+
+  // Verify segmented pagination on both Activity timeline and Terminal playback
+  const SessionsView = (await import('../../src/features/usage/ConnectionSessions.vue')).default
+  const sessionsWrapper = mount(SessionsView, {
+    props: { scope: 'personal' },
+    attachTo: document.body,
+  })
+  await flushPromises()
+
+  const openRowBtn = sessionsWrapper
+    .findAll('button')
+    .find((btn) => btn.text().includes('Segmented Bastion'))!
+  await openRowBtn.trigger('click')
+  await flushPromises()
+
+  const detailDialog = document.querySelector('dialog[open]')!
+  expect(detailDialog.textContent).toContain('echo page-one-first')
+  expect(detailDialog.textContent).toContain('1–200 / 250')
+
+  const nextActBtn = Array.from(detailDialog.querySelectorAll('button')).find((btn) =>
+    btn.textContent?.includes('Next window'),
+  )!
+  nextActBtn.click()
+  await flushPromises()
+  expect(detailDialog.textContent).toContain('echo page-two-item')
+  expect(detailDialog.textContent).toContain('201–250 / 250')
+
+  const replayTab = Array.from(detailDialog.querySelectorAll('[role="tab"]')).find((tab) =>
+    tab.textContent?.includes('Terminal playback'),
+  ) as HTMLElement
+  replayTab.click()
+  await flushPromises()
+
+  expect(detailDialog.textContent).toContain('segment-one-output')
+  expect(detailDialog.textContent).toContain('Frames 1–500 / 600')
+  expect(detailDialog.textContent).toContain('120×40')
+
+  const nextSegBtn = Array.from(detailDialog.querySelectorAll('button')).find((btn) =>
+    btn.textContent?.includes('Next segment'),
+  )!
+  nextSegBtn.click()
+  await flushPromises()
+  expect(detailDialog.textContent).toContain('segment-two-output')
+  expect(detailDialog.textContent).toContain('Frames 501–600 / 600')
+  expect(detailDialog.textContent).toContain('120×40')
+  const scrubber = detailDialog.querySelector('input[type="range"]') as HTMLInputElement
+  expect(Number(scrubber.min)).toBeCloseTo(8.5)
+  expect(Number(scrubber.max)).toBeGreaterThanOrEqual(8.6)
+
+  // Simulate owner tightening minimum_role when switching back and forth across segments ->
+  // 403 error banner appears AND segment navigation controls stay mounted.
+  const prevSegBtn = Array.from(detailDialog.querySelectorAll('button')).find((btn) =>
+    btn.textContent?.includes('Previous segment'),
+  )!
+  prevSegBtn.click()
+  await flushPromises()
+  denySecondTerminalSegment = true
+  const nextSegBtnAgain = Array.from(detailDialog.querySelectorAll('button')).find((btn) =>
+    btn.textContent?.includes('Next segment'),
+  )!
+  nextSegBtnAgain.click()
+  await flushPromises()
+  expect(detailDialog.textContent).toContain(
+    'The workspace owner has restricted access to session recordings.',
+  )
+  expect(detailDialog.textContent).toContain('Frames 1–500 / 600')
+
+  sessionsWrapper.unmount()
+})

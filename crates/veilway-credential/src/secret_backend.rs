@@ -482,7 +482,7 @@ impl VaultBackendClient {
         // Vault parses valid_principals as comma-separated; refuse commas so a target
         // username can never widen the issued certificate to additional accounts.
         if principal.is_empty()
-            || principal.len() > 64
+            || principal.len() > veilway_domain::SSH_USER_MAX_BYTES
             || principal.contains(',')
             || principal.chars().any(char::is_control)
         {
@@ -827,7 +827,18 @@ impl SecretBackendRegistry {
                     ca_cert,
                 })
             }
-            other @ CredentialData::SshCa { .. } => Ok(other),
+            CredentialData::AccessKey {
+                access_key_id,
+                secret_access_key,
+            } => {
+                let access_key_id = self.resolve_maybe_ref(access_key_id).await?;
+                let secret_access_key = self.resolve_maybe_ref(secret_access_key).await?;
+                Ok(CredentialData::AccessKey {
+                    access_key_id,
+                    secret_access_key,
+                })
+            }
+            other @ (CredentialData::SshCa { .. } | CredentialData::Totp { .. }) => Ok(other),
         }
     }
 

@@ -180,7 +180,12 @@ pub(super) fn definition(
                 "connect_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10},
                 "idle_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 120},
                 "session_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 28800, "default": 900},
-                "max_connections": {"type": "integer", "minimum": 1, "maximum": 64, "default": 8}
+                "max_connections": {"type": "integer", "minimum": 1, "maximum": 64, "default": 8},
+                "experimental_approval": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "title": "Experimental operation guard & approval (Beta)"
+                }
             }
         }),
         credential_slots: vec![
@@ -281,7 +286,67 @@ fn protocol_failure(error: io::Error, message: &'static str) -> DomainError {
     DomainError::new(ErrorCode::UpstreamUnavailable, phase)
 }
 
+#[cfg(feature = "experimental-approval")]
+pub(crate) async fn discover_sql_catalog(
+    state: &AppState,
+    app: &Application,
+) -> Result<(String, Vec<veilway_approval::SqlTableRule>), DomainError> {
+    let target = target(app)?;
+    let limits = ConnectionLimits::for_application(app);
+    let database = app
+        .config
+        .get("experimental_approval")
+        .and_then(|v| v.get("policy"))
+        .and_then(|v| v.get("database"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or(target.database.as_deref())
+        .ok_or_else(|| DomainError::validation("Database name is required to load schema catalog"))?
+        .to_owned();
+    let db_clone = database.clone();
+    let tables = tokio::time::timeout(limits.authentication, async move {
+        let dialer = native_routing::dialer(state, app.workspace_id).await?;
+        let up = tcp::Upstream {
+            state,
+            application: app,
+            target: &target,
+            dialer: &dialer,
+        };
+        match app.type_id.as_str() {
+            mysql::TYPE => {
+                let mut stream = mysql::connect_for_catalog(up).await?;
+                veilway_approval::discover_mysql_catalog(&mut stream, &db_clone)
+                    .await
+                    .map_err(|reason| {
+                        DomainError::validation(format!(
+                            "Guarded MySQL catalog discovery failed ({reason})"
+                        ))
+                    })
+            }
+            postgres::TYPE => {
+                let mut stream = postgres::connect_for_catalog(up).await?;
+                veilway_approval::discover_postgres_catalog(&mut stream, &db_clone)
+                    .await
+                    .map_err(|reason| {
+                        DomainError::validation(format!(
+                            "Guarded PostgreSQL catalog discovery failed ({reason})"
+                        ))
+                    })
+            }
+            _ => Err(DomainError::validation(
+                "Schema catalog discovery is only supported for MySQL and PostgreSQL applications",
+            )),
+        }
+    })
+    .await
+    .map_err(|_| unavailable().at_connection_stage(ConnectionStage::Timeout))??;
+    Ok((database, tables))
+}
+
 pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), DomainError> {
+    if crate::experimental_approval::is_guarded_application(app) && !state.approval.is_enabled() {
+        return Err(crate::experimental_approval::fail_closed_disabled_error());
+    }
     if app.type_id == ssh::TYPE {
         return ssh::check(state, app).await;
     }
@@ -358,6 +423,14 @@ pub(crate) async fn describe(
             "Native connection application is unavailable",
         )));
     }
+    if crate::experimental_approval::is_guarded_application(&access.application)
+        && !state.approval.is_enabled()
+    {
+        return Err(
+            fail(crate::experimental_approval::fail_closed_disabled_error())
+                .with_details(json!({"reason": "experimental_feature_disabled"})),
+        );
+    }
     state
         .store
         .application_credential_versions(&access.application)
@@ -367,7 +440,15 @@ pub(crate) async fn describe(
         (adapter.name(), adapter.parameters())
     } else if access.application.type_id == ssh::TYPE {
         let key = host_key.ok_or_else(|| fail(unavailable()))?;
-        ("ssh", key.parameters())
+        let settings =
+            SshInteractiveSettings::from_application(&access.application).map_err(fail)?;
+        let mut params = key.parameters();
+        if settings.is_interactive() || settings.ssh_reuse {
+            params["interactive_auth"] = json!(settings.interactive_auth);
+            params["interactive_timeout_seconds"] = json!(settings.interactive_timeout_seconds);
+            params["ssh_reuse"] = json!(settings.ssh_reuse);
+        }
+        ("ssh", params)
     } else {
         ("http", json!({"tls":"disabled","authentication":"bearer"}))
     };
@@ -399,15 +480,29 @@ pub(crate) async fn open(
     if shutdown.is_draining() {
         return Err(fail(draining_error()));
     }
+    // Subscribe before admission so a commit during the upgrade cannot be missed.
+    let mut watch = state
+        .store
+        .watch_native_revocation(id, principal.agent_id, query.share);
     let access = state
         .store
         .authorize_native_connection(&principal, id, query.share)
         .await
         .map_err(fail)?;
+    watch.bind_authorized(&access);
+    let revoked = watch.into_receiver();
     if !matches(&access.application) {
         return Err(fail(DomainError::capability_denied(
             "Native connection application is unavailable",
         )));
+    }
+    if crate::experimental_approval::is_guarded_application(&access.application)
+        && !state.approval.is_enabled()
+    {
+        return Err(
+            fail(crate::experimental_approval::fail_closed_disabled_error())
+                .with_details(json!({"reason": "experimental_feature_disabled"})),
+        );
     }
     let versions = state
         .store
@@ -416,11 +511,23 @@ pub(crate) async fn open(
         .map_err(fail)?;
     let target = target(&access.application).map_err(fail)?;
     let limits = ConnectionLimits::for_application(&access.application);
+    let mut challenge_actor = None;
+    let mut uses_auto_totp = false;
     let adapter = match access.application.type_id.as_str() {
         HTTP_TYPE => {
             Adapter::Http(client_auth::ClientVerifier::from_upgrade(&headers).map_err(fail)?)
         }
         ssh::TYPE => {
+            let settings =
+                SshInteractiveSettings::from_application(&access.application).map_err(fail)?;
+            uses_auto_totp = settings.uses_auto_totp();
+            if settings.is_interactive() {
+                challenge_actor = Some(
+                    crate::ssh_challenges::ChallengeActor::for_native(&state, &access, &principal)
+                        .await
+                        .map_err(fail)?,
+                );
+            }
             let host_key = host_key.ok_or_else(|| fail(unavailable()))?.0;
             let mut values = headers.get_all(ssh::IDENTITY_HEADER).iter();
             let identity = values
@@ -445,6 +552,7 @@ pub(crate) async fn open(
         .ok_or_else(|| fail(draining_error()))?;
     let protocol = adapter.name();
     let renewable = matches!(&adapter, Adapter::Ssh(_));
+    let interactive = challenge_actor.is_some() && !uses_auto_totp;
     let permit = if matches!(&adapter, Adapter::Tcp(tcp, _) if tcp.separate_startup_budget()) {
         budget.acquire_postgres_startup(access.user_id, principal.agent_id, id)
     } else {
@@ -473,6 +581,7 @@ pub(crate) async fn open(
                 shutdown,
                 tracked,
                 NativeSession {
+                    revoked,
                     principal,
                     claims,
                     admission: access,
@@ -484,6 +593,7 @@ pub(crate) async fn open(
                     credential_versions: versions,
                     cancellations,
                     renewals,
+                    challenge_actor,
                     adapter,
                     connection_id,
                 },
@@ -493,6 +603,11 @@ pub(crate) async fn open(
         "veilway-connection-id",
         HeaderValue::from_str(&connection_id.to_string()).expect("UUID is a valid header value"),
     );
+    if interactive {
+        response
+            .headers_mut()
+            .insert("veilway-ssh-interactive", HeaderValue::from_static("1"));
+    }
     if renewable {
         response
             .headers_mut()
@@ -502,6 +617,7 @@ pub(crate) async fn open(
 }
 
 struct NativeSession {
+    revoked: tokio::sync::oneshot::Receiver<&'static str>,
     principal: Principal,
     claims: AgentJwtClaims,
     admission: AuthorizedConnection,
@@ -513,6 +629,7 @@ struct NativeSession {
     credential_versions: std::collections::BTreeMap<String, String>,
     cancellations: CancelRegistry,
     renewals: RenewalRegistry,
+    challenge_actor: Option<crate::ssh_challenges::ChallengeActor>,
     adapter: Adapter,
     connection_id: uuid::Uuid,
 }
@@ -541,6 +658,7 @@ async fn run(
     session: NativeSession,
 ) {
     let NativeSession {
+        revoked,
         principal,
         claims,
         admission,
@@ -552,6 +670,7 @@ async fn run(
         credential_versions,
         cancellations,
         renewals,
+        challenge_actor,
         adapter,
         connection_id: session,
     } = session;
@@ -677,6 +796,8 @@ async fn run(
         let app_ref = &app;
         let target_ref = &target;
         let principal_ref = &principal;
+        let audit_context = &context;
+        let activity_ref = &activity;
         let source_ref = &source;
         let credential_versions_ref = &credential_versions;
         let access_ref = &access;
@@ -691,10 +812,167 @@ async fn run(
             if let Some(reason) = access_ref.invalidated().await {
                 return reason;
             }
+            #[cfg(not(feature = "experimental-approval"))]
+            if crate::experimental_approval::is_guarded_application(app_ref) {
+                return "experimental_feature_disabled";
+            }
+            #[cfg(feature = "experimental-approval")]
+            let guarded_session = if crate::experimental_approval::is_guarded_application(app_ref) {
+                if !state_ref.approval.is_enabled() {
+                    return "experimental_feature_disabled";
+                }
+                let (initiator, fallback_owner) = match &state_ref.admin_auth {
+                    crate::admin_auth::AdminAuth::Local(_) => {
+                        let init = veilway_approval::ApprovalPrincipal::local(user_id);
+                        let own = veilway_approval::ApprovalPrincipal::local(owner);
+                        (init, Some(own))
+                    }
+                    crate::admin_auth::AdminAuth::Oidc(_) => {
+                        let Ok(inst) = state_ref
+                            .store
+                            .get_installation(principal_ref.agent_id)
+                            .await
+                        else {
+                            return "experimental_guard_error";
+                        };
+                        let init = veilway_approval::ApprovalPrincipal::new(
+                            inst.installation.approved_by.issuer,
+                            inst.installation.approved_by.subject,
+                        );
+                        (init, None)
+                    }
+                };
+                let scope_kind = match source_ref {
+                    ConnectionSource::Personal { .. } => {
+                        veilway_approval::ConnectionScopeKind::Personal
+                    }
+                    ConnectionSource::Shared {
+                        workspace_id: shared_ws,
+                        ..
+                    } => veilway_approval::ConnectionScopeKind::Shared {
+                        shared_workspace_id: *shared_ws,
+                    },
+                };
+                match state_ref
+                    .approval
+                    .prepare_guarded_session(
+                        app_ref,
+                        session,
+                        workspace_id,
+                        fallback_owner,
+                        initiator,
+                        principal_ref.agent_id.to_string(),
+                        scope_kind,
+                        access_ref.live_rechecker(),
+                    )
+                    .await
+                {
+                    Ok(prepared) => Some(prepared),
+                    Err(reason) => return reason,
+                }
+            } else {
+                None
+            };
             let mut client = client;
             let adapter = match adapter {
                 Adapter::Ssh(admission) => {
-                    return ssh::serve(
+                    let owner_initiated = Some(user_id) == app_ref.owner_user_id;
+                    let login = match challenge_actor
+                        .map(|actor| {
+                            state_ref.ssh_challenges.register_native(
+                                session,
+                                actor,
+                                app_ref,
+                                owner_initiated,
+                                principal_ref,
+                                audit_context,
+                            )
+                        })
+                        .transpose()
+                    {
+                        Ok(login) => login,
+                        Err(_) => return "ssh_interaction_limit",
+                    };
+                    if login.is_some() {
+                        activity_ref.set_authenticating(true);
+                    }
+                    let responder = login.as_ref().map(|l| l.responder(state_ref, access_ref));
+                    #[cfg(feature = "experimental-approval")]
+                    if let Some((guarded_ctx, guard_policy)) = guarded_session {
+                        let veilway_approval::GuardPolicy::SshRestricted(ssh_policy) = guard_policy
+                        else {
+                            if let Some(cleanup_tx) = ssh_cleanup {
+                                let _ = cleanup_tx.send(());
+                            }
+                            activity_ref.set_authenticating(false);
+                            return "experimental_guard_error";
+                        };
+                        let max_output_bytes =
+                            app_ref.config["max_output_bytes"].as_u64().unwrap_or(65536);
+                        let exec_timeout = limits.idle.unwrap_or(Duration::from_secs(60));
+                        let mut serving = Box::pin(veilway_approval::ApprovalRuntime::serve_ssh(
+                            client,
+                            admission.host_key.server_config(),
+                            admission.identity,
+                            || async {
+                                if let Some(reason) = access_ref.invalidated().await {
+                                    return Err(reason);
+                                }
+                                let conn = ssh::connect_guarded(
+                                    state_ref,
+                                    app_ref,
+                                    responder
+                                        .as_ref()
+                                        .map(|r| r as &dyn veilway_connect::SshChallengeResponder),
+                                    deadline,
+                                )
+                                .await?;
+                                if let Some(reason) = access_ref.invalidated().await {
+                                    return Err(reason);
+                                }
+                                let audit_deadline = if let Some(login) = &login {
+                                    if !login.commit(state_ref).await {
+                                        return Err("ssh_interaction_cancelled");
+                                    }
+                                    tokio::time::Instant::now() + limits.authentication
+                                } else {
+                                    deadline
+                                };
+                                record_established(state_ref, session, audit_deadline).await?;
+                                if let Some(login) = &login {
+                                    login.success(state_ref);
+                                }
+                                activity_ref.set_authenticating(false);
+                                *established_ref = true;
+                                Ok(conn)
+                            },
+                            ssh_policy,
+                            guarded_ctx,
+                            max_output_bytes,
+                            exec_timeout,
+                            deadline,
+                        ));
+                        let outcome = match &login {
+                            None => serving.await,
+                            Some(login) => {
+                                let reason = tokio::select! {
+                                    biased;
+                                    _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
+                                    reason = &mut serving => reason,
+                                };
+                                if reason.starts_with("ssh_interaction_") {
+                                    login.record_totp_rejection(state_ref);
+                                }
+                                reason
+                            }
+                        };
+                        if let Some(cleanup_tx) = ssh_cleanup {
+                            let _ = cleanup_tx.send(());
+                        }
+                        activity_ref.set_authenticating(false);
+                        return outcome;
+                    }
+                    let mut serving = Box::pin(ssh::serve(
                         client,
                         app_ref,
                         state_ref,
@@ -706,16 +984,46 @@ async fn run(
                         ssh_totals_for_session,
                         deadline,
                         ssh_cleanup.expect("SSH cleanup sender"),
+                        responder
+                            .as_ref()
+                            .map(|r| r as &dyn veilway_connect::SshChallengeResponder),
                         async {
                             if let Some(reason) = access_ref.invalidated().await {
                                 return Err(reason);
                             }
-                            record_established(state_ref, session, deadline).await?;
+                            let audit_deadline = if let Some(login) = &login {
+                                if !login.commit(state_ref).await {
+                                    return Err("ssh_interaction_cancelled");
+                                }
+                                tokio::time::Instant::now() + limits.authentication
+                            } else {
+                                deadline
+                            };
+                            record_established(state_ref, session, audit_deadline).await?;
+                            if let Some(login) = &login {
+                                login.success(state_ref);
+                            }
+                            activity_ref.set_authenticating(false);
                             *established_ref = true;
                             Ok(())
                         },
-                    )
-                    .await;
+                    ));
+                    let outcome = match &login {
+                        None => serving.await,
+                        Some(login) => {
+                            let reason = tokio::select! {
+                                biased;
+                                _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
+                                reason = &mut serving => reason,
+                            };
+                            if reason.starts_with("ssh_interaction_") {
+                                login.record_totp_rejection(state_ref);
+                            }
+                            reason
+                        }
+                    };
+                    activity_ref.set_authenticating(false);
+                    return outcome;
                 }
                 adapter => adapter,
             };
@@ -723,6 +1031,37 @@ async fn run(
                 Adapter::Tcp(adapter, verifier) => (adapter, verifier),
                 Adapter::Ssh(_) => unreachable!("SSH is handled above"),
                 Adapter::Http(verifier) => {
+                    #[cfg(feature = "experimental-approval")]
+                    if let Some((guarded_ctx, guard_policy)) = guarded_session {
+                        let veilway_approval::GuardPolicy::HttpRoutes(http_policy) = guard_policy
+                        else {
+                            return "experimental_guard_error";
+                        };
+                        if record_established(state_ref, session, deadline)
+                            .await
+                            .is_err()
+                        {
+                            return "audit_write_failed";
+                        }
+                        *established_ref = true;
+                        return veilway_approval::ApprovalRuntime::run_isolated(
+                            http::serve_guarded(
+                                &mut client,
+                                state_ref,
+                                app_ref,
+                                target_ref,
+                                verifier,
+                                access_ref,
+                                limits.authentication,
+                                limits.lifetime,
+                                session,
+                                activity_emitter,
+                                guarded_ctx,
+                                http_policy,
+                            ),
+                        )
+                        .await;
+                    }
                     let http_emitter = activity_emitter.clone();
                     let service = hyper::service::service_fn(
                         |request: hyper::Request<hyper::body::Incoming>| {
@@ -740,6 +1079,7 @@ async fn run(
                                     && http_emitter.wait_strict_capacity().await.is_err()
                                 {
                                     request_audit.rejected(ErrorCode::Internal);
+                                    let _ = request_audit.finish().await;
                                     return Ok::<_, std::convert::Infallible>(
                                         axum::response::IntoResponse::into_response(
                                             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -748,6 +1088,13 @@ async fn run(
                                 }
                                 if !verifier.matches_http(request.headers()) {
                                     request_audit.rejected(ErrorCode::AuthRequired);
+                                    if request_audit.finish().await.is_err() {
+                                        return Ok::<_, std::convert::Infallible>(
+                                            axum::response::IntoResponse::into_response(
+                                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                            ),
+                                        );
+                                    }
                                     return Ok::<_, std::convert::Infallible>(
                                         axum::response::IntoResponse::into_response((
                                             axum::http::StatusCode::UNAUTHORIZED,
@@ -834,6 +1181,15 @@ async fn run(
                                         )
                                     }
                                 };
+                                if let Some(mut audit) = request_audit.take()
+                                    && audit.finish().await.is_err()
+                                {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        axum::response::IntoResponse::into_response(
+                                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                        ),
+                                    );
+                                }
                                 Ok::<_, std::convert::Infallible>(response)
                             }
                         },
@@ -845,15 +1201,20 @@ async fn run(
                         return "audit_write_failed";
                     }
                     *established_ref = true;
-                    return match hyper::server::conn::http1::Builder::new()
+                    let http_conn = hyper::server::conn::http1::Builder::new()
                         .max_buf_size(32 * 1024)
                         .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(limits.authentication)
-                        .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service)
-                        .await
-                    {
-                        Ok(_) => "closed",
-                        Err(_) => "http_transport_error",
+                        .serve_connection(hyper_util::rt::TokioIo::new(&mut client), service);
+                    return tokio::select! {
+                        biased;
+                        () = activity_emitter.wait_failed() => "audit_write_failed",
+                        res = http_conn => match res {
+                            Ok(_) if activity_emitter.has_failed() => "audit_write_failed",
+                            Ok(_) => "closed",
+                            Err(_) if activity_emitter.has_failed() => "audit_write_failed",
+                            Err(_) => "http_transport_error",
+                        },
                     };
                 }
             };
@@ -917,6 +1278,47 @@ async fn run(
                     if let Err(reason) = adapter.accept(&mut client, &mut upstream, deadline).await
                     {
                         return reason;
+                    }
+                    #[cfg(feature = "experimental-approval")]
+                    if let Some((guarded_ctx, guard_policy)) = guarded_session {
+                        let outcome = match guard_policy {
+                            veilway_approval::GuardPolicy::MysqlQueryOnly(p)
+                                if adapter.name() == "mysql" =>
+                            {
+                                veilway_approval::ApprovalRuntime::serve_mysql(
+                                    client,
+                                    upstream,
+                                    p,
+                                    guarded_ctx,
+                                )
+                                .await
+                            }
+                            veilway_approval::GuardPolicy::PostgresQueryOnly(p)
+                                if adapter.name() == "postgres" =>
+                            {
+                                veilway_approval::ApprovalRuntime::serve_postgres(
+                                    client,
+                                    upstream,
+                                    p,
+                                    guarded_ctx,
+                                )
+                                .await
+                            }
+                            veilway_approval::GuardPolicy::RedisQueryOnly(p)
+                                if adapter.name() == "redis" =>
+                            {
+                                veilway_approval::ApprovalRuntime::serve_redis(
+                                    client,
+                                    upstream,
+                                    adapter.redis_forwarded_hello(),
+                                    p,
+                                    guarded_ctx,
+                                )
+                                .await
+                            }
+                            _ => "experimental_guard_error",
+                        };
+                        return outcome;
                     }
                     let mut observer = adapter.create_observer(activity_emitter.clone());
                     match relay::copy_bidirectional_observed(
@@ -992,7 +1394,12 @@ async fn run(
             drained,
         ));
         tokio::select! {
+            biased;
             _ = shutdown.requested() => "gateway_shutdown",
+            Ok(reason) = revoked => reason,
+            reason = access.wait_for_invalidation(changes) => reason,
+            _ = tokio::time::sleep_until(started + limits.lifetime.unwrap_or_default()), if limits.lifetime.is_some() => "session_lifetime_reached",
+            _ = activity.expired(limits.idle.unwrap_or_default()), if limits.idle.is_some() => "idle_timeout",
             reason = protocol_session => {
                 // Flush native bytes without waiting for the client to close its WebSocket.
                 tokio::select! {
@@ -1009,19 +1416,40 @@ async fn run(
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => "heartbeat_timeout",
                 Err(_) => "transport_error",
             },
-            reason = access.wait_for_invalidation(changes) => reason,
-            _ = tokio::time::sleep_until(started + limits.lifetime.unwrap_or_default()), if limits.lifetime.is_some() => "session_lifetime_reached",
-            _ = activity.expired(limits.idle.unwrap_or_default()), if limits.idle.is_some() => "idle_timeout",
         }
     };
     drop(renewal);
     drop(grants);
-    if let Some(closed) = ssh_closed {
-        let _ = tokio::time::timeout(Duration::from_secs(4), closed).await;
+    // A revoked SSH client must not wait for remote channel teardown or
+    // recording flush. Keep its budget slot until the cleanup deadline.
+    let urgent = ssh_closed.is_some()
+        && matches!(
+            reason,
+            "access_revoked"
+                | "device_revoked"
+                | "session_revoked"
+                | "application_disabled"
+                | "application_removed"
+                | "application_changed"
+                | "credentials_changed"
+                | "credentials_unavailable"
+        );
+    let cleanup = async move {
+        if let Some(closed) = ssh_closed {
+            let _ = tokio::time::timeout(Duration::from_secs(4), closed).await;
+        }
+        drop(permit);
+    };
+    let disconnect = async move {
+        close_tunnel(&mut socket, reason).await;
+        drop(socket);
+    };
+    if urgent {
+        tokio::join!(disconnect, cleanup);
+    } else {
+        cleanup.await;
+        disconnect.await;
     }
-    drop(permit);
-    close_tunnel(&mut socket, reason).await;
-    drop(socket);
 
     let activity_stats = activity_recorder.finish().await;
     let ssh_term_count = ssh_totals.terminal_recordings.load(Ordering::Relaxed);

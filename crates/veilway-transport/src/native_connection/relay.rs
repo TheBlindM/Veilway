@@ -173,7 +173,7 @@ where
             break Err(RelayError::AuditWriteFailed);
         }
 
-        let step = poll_fn(|cx| {
+        let step_fut = poll_fn(|cx| {
             let mut c_pin = Pin::new(&mut *client);
             let mut u_pin = Pin::new(&mut *upstream);
             let mut yielded_for_backpressure = false;
@@ -205,8 +205,17 @@ where
             } else {
                 Poll::Pending
             }
-        })
-        .await;
+        });
+
+        let step = if let Some(strict_emitter) = strict {
+            tokio::select! {
+                biased;
+                () = strict_emitter.wait_failed() => break Err(RelayError::AuditWriteFailed),
+                res = step_fut => res,
+            }
+        } else {
+            step_fut.await
+        };
 
         match step {
             Ok(true) => break Ok(()),

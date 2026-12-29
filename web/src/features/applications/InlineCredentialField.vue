@@ -25,6 +25,8 @@ import BaseSelect from '../../components/base/BaseSelect.vue'
 import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import CredentialFileInput from '../workspaces/CredentialFileInput.vue'
+import TotpCodeButton from '../workspaces/TotpCodeButton.vue'
+import TotpMaterialFields from '../workspaces/TotpMaterialFields.vue'
 
 const state = defineModel<InlineSlotState>({ required: true })
 
@@ -122,13 +124,21 @@ const savedKindLabel = computed(() => {
   const kind = state.value.savedInlineKind
   if (kind === 'keypair') return t('Inline private key saved')
   if (kind === 'token') return t('Inline secret token saved')
+  if (kind === 'totp') return t('Inline TOTP secret saved')
   return t('Inline password saved')
 })
 
 const inlineKindOptions = computed(() =>
   inlineKinds.value.map((kind) => ({
     value: kind,
-    label: kind === 'keypair' ? t('Private key') : kind === 'token' ? t('Token') : t('Password'),
+    label:
+      kind === 'keypair'
+        ? t('Private key')
+        : kind === 'token'
+          ? t('Token')
+          : kind === 'totp'
+            ? t('TOTP')
+            : t('Password'),
   })),
 )
 
@@ -214,6 +224,10 @@ function clearTypedMaterial() {
   state.value.privateKey = ''
   state.value.passphrase = ''
   state.value.token = ''
+  state.value.totpSecret = ''
+  state.value.totpAlgorithm = 'SHA1'
+  state.value.totpDigits = 6
+  state.value.totpPeriod = 30
   state.value.replacing = false
 }
 
@@ -352,6 +366,12 @@ async function submitPromote() {
       <div v-if="hasSavedInline" class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-sm font-medium text-ink">{{ savedKindLabel }}</span>
         <div class="flex flex-wrap items-center gap-2">
+          <TotpCodeButton
+            v-if="state.savedInlineKind === 'totp' && state.savedInlineRef"
+            :slug="workspaceSlug"
+            :credential-id="state.savedInlineRef.replace(/^cred_/, '')"
+            @error="promoteError = $event"
+          />
           <BaseButton
             v-if="!promoteOpen"
             type="button"
@@ -546,6 +566,27 @@ async function submitPromote() {
             </div>
           </template>
         </BaseTextarea>
+
+        <!-- Inline TOTP -->
+        <TotpMaterialFields
+          v-else-if="activeInlineKind === 'totp'"
+          v-model:secret="state.totpSecret"
+          v-model:algorithm="state.totpAlgorithm"
+          v-model:digits="state.totpDigits"
+          v-model:period="state.totpPeriod"
+          :required="required"
+        >
+          <template v-if="!hasInlineTopBar && !promoteOpen" #label-action>
+            <button
+              type="button"
+              data-promote-inline
+              class="text-xs font-medium text-accent hover:underline"
+              @click="openPromote"
+            >
+              {{ t('Save as credential') }}
+            </button>
+          </template>
+        </TotpMaterialFields>
 
         <!-- Inline Token / API Key -->
         <BaseInput

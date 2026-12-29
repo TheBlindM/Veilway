@@ -1,7 +1,8 @@
 import type { ApplicationCredentialSlot, CredentialKind, InlineCredentialData } from './api'
 import { truncateApplicationName } from './application-copy'
+import { parseTotpMaterial, type TotpAlgorithm, type TotpDigits } from './credential-totp'
 
-export type InlineCapableKind = 'password' | 'keypair' | 'token'
+export type InlineCapableKind = 'password' | 'keypair' | 'token' | 'totp'
 export type InlineUsernameMode = 'external' | 'required' | 'optional'
 
 export interface InlineSlotContext {
@@ -18,12 +19,16 @@ export interface InlineSlotState {
   privateKey: string
   passphrase: string
   token: string
+  totpSecret: string
+  totpAlgorithm: TotpAlgorithm
+  totpDigits: TotpDigits
+  totpPeriod: number
   savedInlineRef: string
   savedInlineKind: string
   replacing: boolean
 }
 
-const INLINE_KINDS: readonly InlineCapableKind[] = ['password', 'keypair', 'token']
+const INLINE_KINDS: readonly InlineCapableKind[] = ['password', 'keypair', 'token', 'totp']
 const PUBLIC_KEY_PREFIX = /^(?:ssh-(?:ed25519|rsa)\s|ecdsa-sha2-|sk-ssh-|sk-ecdsa-)/
 
 export function inlineKindsForSlot(
@@ -126,6 +131,10 @@ export function createInlineSlotState(
     privateKey: '',
     passphrase: '',
     token: '',
+    totpSecret: '',
+    totpAlgorithm: 'SHA1',
+    totpDigits: 6,
+    totpPeriod: 30,
     savedInlineRef: hasSavedInline ? existingBinding!.credential_ref : '',
     savedInlineKind: hasSavedInline ? String(existingBinding?.kind || initialKind) : '',
     replacing: false,
@@ -229,6 +238,37 @@ export function resolveInlineSlotSubmission(
     }
   }
 
+  if (activeKind === 'totp') {
+    const raw = state.totpSecret.trim()
+    if (!raw && (allowEmpty || !slot.required)) {
+      return { kind: 'empty' }
+    }
+    try {
+      const parsed = parseTotpMaterial({
+        raw,
+        algorithm: state.totpAlgorithm,
+        digits: state.totpDigits,
+        period: state.totpPeriod,
+      })
+      return {
+        kind: 'inline',
+        credentialKind: 'totp',
+        data: {
+          type: 'totp',
+          secret: parsed.secret,
+          algorithm: parsed.algorithm,
+          digits: parsed.digits,
+          period: parsed.period,
+        },
+      }
+    } catch (cause) {
+      return {
+        kind: 'error',
+        message: cause instanceof Error ? cause.message : 'TOTP secret must be valid Base32.',
+      }
+    }
+  }
+
   const secret = state.token
   if (!secret.trim() && (allowEmpty || !slot.required)) {
     return { kind: 'empty' }
@@ -254,10 +294,15 @@ export function suggestPromotedCredentialName(options: {
   host?: string
   username?: string
   jumpIndex?: number
-  role?: 'proxy' | 'proxy_ca'
+  role?: 'proxy' | 'proxy_ca' | 'totp'
 }): string {
   const base = options.applicationName?.trim()
   const userHost = [options.username?.trim(), options.host?.trim()].filter(Boolean).join('@')
+  if (options.role === 'totp') {
+    if (base) return truncateApplicationName(`${base} TOTP`, 80)
+    if (userHost) return truncateApplicationName(`${userHost} TOTP`, 80)
+    return 'SSH TOTP'
+  }
   if (options.role === 'proxy') {
     if (userHost) return truncateApplicationName(`${userHost} (proxy)`, 80)
     if (base) return truncateApplicationName(`${base} proxy`, 80)

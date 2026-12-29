@@ -82,6 +82,14 @@ export interface TotpSetup {
   otpauth_uri: string
 }
 
+export type TotpMode = 'auto' | 'confirm' | 'manual'
+
+export interface CurrentTotpCode {
+  code: string
+  period: number
+  expires_at: number
+}
+
 export interface PasskeyRegistrationOptions {
   ceremony_id: string
   publicKey: RegistrationOptions
@@ -202,6 +210,7 @@ export interface ExecutionLogPolicy {
   record_terminal_output?: boolean
   backpressure_mode?: 'best_effort' | 'strict'
   max_summary_bytes?: number
+  recording_quota_mib?: number
 }
 export interface ExecutionLogContent {
   input: { text: string; truncated: boolean }
@@ -401,6 +410,12 @@ export type TerminalFrame =
 
 export interface TerminalRecordingPayload {
   recording: SessionRecordingSummary
+  offset?: number
+  limit?: number
+  total_frames?: number
+  has_more?: boolean
+  next_offset?: number | null
+  header?: TerminalFrame | null
   frames: TerminalFrame[]
 }
 
@@ -459,6 +474,43 @@ export interface NetworkEndpoint {
 
 export type SshAuthentication = 'password' | 'private_key' | 'certificate'
 
+export type SshInteractionPolicy = 'off' | 'if_requested' | 'require_input'
+
+export interface SshChallengePrompt {
+  text: string
+  echo: boolean
+}
+
+export interface SshChallenge {
+  id: string
+  connection_id: string
+  purpose: 'check' | 'connection'
+  status: 'pending' | 'waiting' | 'submitting' | 'succeeded' | 'failed' | 'cancelled'
+  application_id: string
+  application_name: string
+  config_version: number
+  host: string
+  port: number
+  user: string
+  host_key_sha256: string
+  device_id?: string
+  device_name?: string
+  agent?: string
+  round: number
+  expires_at?: number
+  name?: string
+  instructions?: string
+  prompts?: SshChallengePrompt[]
+  confirm_totp?: boolean
+}
+
+export interface SshCheckStatus {
+  check_id: string
+  status: 'pending' | 'succeeded' | 'failed' | 'cancelled'
+  challenge_id?: string
+  message?: string
+}
+
 export interface ConnectionRoute {
   proxy: {
     url: string
@@ -511,14 +563,24 @@ export interface ApplicationSummary {
   owner_display_name?: string
   /// Group the application is organized into; absent when ungrouped.
   group_id?: string
+  /// Canonical `/`-separated folder path within the workspace that owns the group.
+  group_path?: string
   shared?: boolean
+  sync_source_id?: string | null
+  sync_source_name?: string | null
+  sync_provider_kind?: string | null
+  upstream_unavailable?: boolean
 }
 
-/// A workspace-scoped folder that organizes applications in the console.
+/// A workspace-scoped folder that organizes applications in the console (up to 8 levels).
 export interface ApplicationGroupSummary {
   id: string
+  parent_id?: string | null
   name: string
+  path?: string
+  depth?: number
   application_count: number
+  subtree_application_count?: number
   created_at: string
   updated_at: string
 }
@@ -608,6 +670,13 @@ export type InlineCredentialData =
   | { type: 'password'; username?: string; password: string }
   | { type: 'keypair'; private_key: string; passphrase?: string }
   | { type: 'token'; secret: string }
+  | {
+      type: 'totp'
+      secret: string
+      algorithm: 'SHA1' | 'SHA256' | 'SHA512'
+      digits: 6 | 7 | 8
+      period: number
+    }
 
 export interface ApplicationDetail {
   application_type?: ApplicationTypeView | null
@@ -627,6 +696,10 @@ export interface ApplicationDetail {
   connection_state: ApplicationConnectionState
   legacy_kind?: string | null
   owner_user_id?: string | null
+  sync_source_id?: string | null
+  sync_source_name?: string | null
+  sync_provider_kind?: string | null
+  upstream_unavailable?: boolean
   created_at: string
   updated_at: string
 }
@@ -657,6 +730,7 @@ export interface UpdateApplicationInput {
   inline_credentials?: Record<string, InlineCredentialData>
   policy?: ApplicationPolicy
   expected_config_version?: number
+  confirm_auto_totp_share?: boolean
 }
 
 export interface AgentRuntimeSettings {
@@ -713,7 +787,8 @@ export interface DeviceRuntimeSession {
   ended_at: number | null
 }
 
-export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca'
+export type CredentialKind =
+  'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca' | 'totp' | 'access_key'
 
 export type SecretBackendType = 'vault' | 'openbao'
 
@@ -833,6 +908,121 @@ export type CredentialData =
       role: string
       ca_key_sha256?: string
     }
+  | {
+      type: 'totp'
+      secret: string
+      algorithm: 'SHA1' | 'SHA256' | 'SHA512'
+      digits: 6 | 7 | 8
+      period: number
+    }
+  | {
+      type: 'access_key'
+      access_key_id: string
+      secret_access_key: string
+    }
+
+export type ResourceSyncProviderKind = 'jumpserver'
+export type ResourceSyncErrorCode =
+  | 'auth_failed'
+  | 'mfa_required'
+  | 'org_forbidden'
+  | 'credential_disabled'
+  | 'config_changed'
+  | 'upstream_unreachable'
+  | 'protocol_error'
+  | 'limit_exceeded'
+
+export interface ResourceSyncOrganization {
+  id: string
+  name: string
+}
+
+export interface ResourceSyncSource {
+  id: string
+  workspace_id: string
+  name: string
+  provider_kind: ResourceSyncProviderKind
+  api_base_url: string
+  allow_insecure_http: boolean
+  tls_ca_pem?: string | null
+  gateway_host: string
+  gateway_port: number
+  gateway_host_key_sha256: string
+  ssh_credential_id: string
+  totp_credential_id?: string | null
+  access_key_credential_id?: string | null
+  organization_id?: string | null
+  organization_name?: string | null
+  root_group_name?: string | null
+  default_enabled: boolean
+  schedule_enabled: boolean
+  schedule_interval_minutes?: number | null
+  synced_application_count: number
+  unavailable_application_count: number
+  last_synced_at?: string | null
+  next_run_at?: string | null
+  sync_in_progress: boolean
+  last_error_code?: ResourceSyncErrorCode | null
+  last_error_message?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateResourceSyncSourceInput {
+  name: string
+  provider_kind: ResourceSyncProviderKind
+  api_base_url: string
+  allow_insecure_http?: boolean
+  confirm_insecure_http_risk?: boolean
+  tls_ca_pem?: string | null
+  gateway_host: string
+  gateway_port: number
+  gateway_host_key_sha256?: string | null
+  ssh_credential_id: string
+  totp_credential_id?: string | null
+  access_key_credential_id?: string | null
+  organization_id?: string | null
+  organization_name?: string | null
+  root_group_name?: string | null
+  default_enabled?: boolean
+  schedule_enabled?: boolean
+  schedule_interval_minutes?: number | null
+}
+
+export type UpdateResourceSyncSourceInput = Omit<
+  Partial<CreateResourceSyncSourceInput>,
+  'provider_kind'
+>
+
+export type ResourceSyncAuthInput =
+  | { mode: 'access_key'; credential_id?: string }
+  | { mode: 'bearer_token'; token: string }
+  | { mode: 'continuation'; token: string }
+  | {
+      mode: 'web_password'
+      username: string
+      password: string
+      otp_code?: string
+      use_bound_totp?: boolean
+    }
+
+export interface RunResourceSyncInput {
+  auth: ResourceSyncAuthInput
+  organization_id?: string | null
+  organization_name?: string | null
+}
+
+export interface ResourceSyncRunResult {
+  source: ResourceSyncSource
+  created_count: number
+  updated_count: number
+  unchanged_count: number
+  deactivated_count: number
+  restored_count: number
+  groups_created_count: number
+  skipped_count?: number
+  synced_at?: string
+}
 
 export interface CreateCredentialInput {
   name: string
@@ -845,6 +1035,15 @@ export interface UpdateCredentialInput {
   name?: string
   description?: string
   data?: Record<string, unknown>
+}
+
+export async function apiRequest<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  return request<T>(method, path, body, signal)
 }
 
 async function request<T>(
@@ -920,11 +1119,22 @@ export const api = {
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(id)}/activities?${new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))}`,
     ),
-  getTerminalRecording: (slug: string, sessionId: string, recordingId: string) =>
-    request<TerminalRecordingPayload>(
+  getTerminalRecording: (
+    slug: string,
+    sessionId: string,
+    recordingId: string,
+    window?: { offset?: number; limit?: number },
+  ) => {
+    const entries = window ? Object.entries(window).filter(([, value]) => value !== undefined) : []
+    const query =
+      entries.length > 0
+        ? `?${new URLSearchParams(entries.map(([key, value]) => [key, String(value)])).toString()}`
+        : ''
+    return request<TerminalRecordingPayload>(
       'GET',
-      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}`,
-    ),
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}${query}`,
+    )
+  },
   terminalRecordingCastUrl: (slug: string, sessionId: string, recordingId: string) =>
     `/api/v1/workspaces/${encodeURIComponent(slug)}/connection-sessions/${encodeURIComponent(sessionId)}/recordings/${encodeURIComponent(recordingId)}/cast`,
   getLiveFeed: (params: { workspaces: string[]; since?: number; limit?: number }) => {
@@ -984,11 +1194,21 @@ export const api = {
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups`,
     ),
-  createApplicationGroup: (slug: string, name: string) =>
+  createApplicationGroup: (slug: string, name: string, parentId?: string | null) =>
     request<ApplicationGroupSummary>(
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups`,
-      { name },
+      parentId ? { name, parent_id: parentId } : { name },
+    ),
+  updateApplicationGroup: (
+    slug: string,
+    id: string,
+    payload: { name?: string; parent_id?: string | null },
+  ) =>
+    request<ApplicationGroupSummary>(
+      'PATCH',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}`,
+      payload,
     ),
   renameApplicationGroup: (slug: string, id: string, name: string) =>
     request<ApplicationGroupSummary>(
@@ -1000,6 +1220,12 @@ export const api = {
     request<void>(
       'DELETE',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}`,
+    ),
+  setApplicationGroupSubtreePolicy: (slug: string, id: string, enabled: boolean) =>
+    request<{ enabled: boolean; updated_count: number }>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(id)}/policy`,
+      { enabled },
     ),
   setApplicationGroup: (slug: string, id: string, groupId: string | null) =>
     request<void>(
@@ -1058,11 +1284,15 @@ export const api = {
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/shares`,
     ),
-  createApplicationShare: (slug: string, id: string) =>
+  createApplicationShare: (
+    slug: string,
+    id: string,
+    options?: { confirm_auto_totp_share?: boolean },
+  ) =>
     request<ApplicationShare>(
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/shares`,
-      {},
+      options?.confirm_auto_totp_share ? { confirm_auto_totp_share: true } : {},
     ),
   deleteApplicationShare: (slug: string, id: string, shareId: string) =>
     request<void>(
@@ -1074,6 +1304,39 @@ export const api = {
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/check`,
       {},
+    ),
+  listSshChallenges: () =>
+    request<{ challenges: SshChallenge[] }>('GET', '/api/v1/account/ssh-challenges'),
+  getSshChallenge: (id: string) =>
+    request<SshChallenge>('GET', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}`),
+  answerSshChallenge: (id: string, round: number, answers: string[]) =>
+    request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/answer`, {
+      round,
+      answers,
+    }),
+  confirmSshChallengeTotp: (id: string, round: number) =>
+    request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/confirm-totp`, {
+      round,
+    }),
+  rejectSshChallenge: (id: string) =>
+    request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/reject`, {}),
+  startSshCheck: (slug: string, id: string) =>
+    request<SshCheckStatus>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/ssh-checks`,
+      {},
+    ),
+  getSshCheck: (slug: string, id: string, checkId: string, signal?: AbortSignal) =>
+    request<SshCheckStatus>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/ssh-checks/${encodeURIComponent(checkId)}`,
+      undefined,
+      signal,
+    ),
+  cancelSshCheck: (slug: string, id: string, checkId: string) =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/ssh-checks/${encodeURIComponent(checkId)}`,
     ),
   getAgentRuntimeSettings: () =>
     request<AgentRuntimeSettings>('GET', '/api/v1/agent-runtime/settings'),
@@ -1146,6 +1409,59 @@ export const api = {
     request<CredentialSummary>(
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/promote`,
+      input,
+    ),
+  getCredentialTotpCode: (slug: string, id: string) =>
+    request<CurrentTotpCode>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/totp-code`,
+      {},
+    ),
+  listResourceSyncSources: (slug: string) =>
+    request<ResourceSyncSource[]>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources`,
+    ),
+  getResourceSyncSource: (slug: string, id: string) =>
+    request<ResourceSyncSource>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}`,
+    ),
+  createResourceSyncSource: (slug: string, input: CreateResourceSyncSourceInput) =>
+    request<ResourceSyncSource>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources`,
+      input,
+    ),
+  updateResourceSyncSource: (slug: string, id: string, input: UpdateResourceSyncSourceInput) =>
+    request<ResourceSyncSource>(
+      'PATCH',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}`,
+      input,
+    ),
+  deleteResourceSyncSource: (slug: string, id: string, mode: 'detach' | 'delete_applications') =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}?mode=${encodeURIComponent(mode)}`,
+    ),
+  discoverResourceSyncOrganizations: async (
+    slug: string,
+    id: string,
+    auth: ResourceSyncAuthInput,
+  ): Promise<ResourceSyncOrganization[]> => {
+    const res = await request<
+      ResourceSyncOrganization[] | { organizations: ResourceSyncOrganization[] }
+    >(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}/organizations`,
+      auth,
+    )
+    return Array.isArray(res) ? res : (res?.organizations ?? [])
+  },
+  runResourceSync: (slug: string, id: string, input: RunResourceSyncInput) =>
+    request<ResourceSyncRunResult>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}/sync`,
       input,
     ),
   listWorkspaceMembers: (slug: string) =>

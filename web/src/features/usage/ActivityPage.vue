@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   personalWorkspace,
   refreshWorkspaces,
@@ -36,13 +36,34 @@ import BaseIcon from '../../components/base/BaseIcon.vue'
 import ExecutionContent from './ExecutionContent.vue'
 import ConnectionSessions from './ConnectionSessions.vue'
 
+const OperationAuditPanel = defineAsyncComponent(
+  () => import('../experimental-approval/OperationAuditPanel.vue'),
+)
+
 const INVOCATION_PAGE_SIZE = 50
 const CONFIGURATION_PAGE_SIZE = 20
 
 type ScopedAuditEvent = WithScope<AuditEvent>
 type ScopedConfigurationEvent = WithScope<ConfigurationEvent>
 
-const streamView = ref<'all' | 'executions' | 'connections' | 'changes'>('all')
+const streamView = ref<'all' | 'executions' | 'connections' | 'operations' | 'changes'>('all')
+const streamTabs = computed(() => [
+  { id: 'all' as const, label: 'All streams' },
+  { id: 'executions' as const, label: 'Agent execution logs' },
+  { id: 'connections' as const, label: 'Native connection sessions' },
+  ...(authState.experimentalApprovalEnabled
+    ? [{ id: 'operations' as const, label: 'Operation guard' }]
+    : []),
+  { id: 'changes' as const, label: 'Configuration and connection logs' },
+])
+watch(
+  () => authState.experimentalApprovalEnabled,
+  (enabled) => {
+    if (!enabled && streamView.value === 'operations') {
+      streamView.value = 'all'
+    }
+  },
+)
 const invocations = ref<ScopedAuditEvent[]>([])
 const changes = ref<ScopedConfigurationEvent[]>([])
 const invocationsTotal = ref(0)
@@ -665,12 +686,7 @@ onBeforeUnmount(() => {
       <template #actions>
         <div class="segmented-group" role="group" :aria-label="t('Log stream')">
           <button
-            v-for="tab in [
-              { id: 'all', label: 'All streams' },
-              { id: 'executions', label: 'Agent execution logs' },
-              { id: 'connections', label: 'Native connection sessions' },
-              { id: 'changes', label: 'Configuration and connection logs' },
-            ] as const"
+            v-for="tab in streamTabs"
             :key="tab.id"
             type="button"
             class="segmented-option"
@@ -878,6 +894,14 @@ onBeforeUnmount(() => {
           :scope="activeScope"
           :initial-application="initialApplicationQuery"
         />
+      </div>
+
+      <div
+        v-if="authState.experimentalApprovalEnabled"
+        v-show="streamView === 'all' || streamView === 'operations'"
+        class="mb-5"
+      >
+        <OperationAuditPanel :workspace-slugs="targetWorkspaces.map((w) => w.slug)" />
       </div>
 
       <!-- Configuration Events Section -->

@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, useId, watch } from 'vue'
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  reactive,
+  ref,
+  useId,
+  watch,
+} from 'vue'
 import {
   api,
   ApiError,
@@ -46,6 +55,8 @@ import CredentialEditorModal from '../workspaces/CredentialEditorModal.vue'
 import { personalWorkspace } from '../../app/workspace'
 import SshRouteReuse from './SshRouteReuse.vue'
 import SshHostKeyReview from './SshHostKeyReview.vue'
+import SshCheckDialog from '../ssh/SshCheckDialog.vue'
+import { isInteractiveSshConfig, useSshCheck } from '../ssh/useSshCheck'
 import { truncateApplicationName, type ApplicationTemplate } from '../../lib/application-copy'
 import { parseSshAuthority, parseSshConfigSnippet, type SshAuthority } from '../../lib/ssh-input'
 import {
@@ -53,6 +64,12 @@ import {
   planHostKeyReview,
   type HostKeyReview,
 } from '../../lib/ssh-host-key-review'
+import { authState } from '../../lib/auth-session'
+import type { ExperimentalApprovalConfig } from '../experimental-approval/api'
+
+const ApplicationGuardSection = defineAsyncComponent(
+  () => import('../experimental-approval/ApplicationGuardSection.vue'),
+)
 
 /**
  * Create or edit an application using its type declaration.
@@ -125,6 +142,9 @@ const connectionIssue = ref<ConnectionDiagnostic | null>(null)
 const issueFromSavedCheck = ref(false)
 const hostKeyUpdated = ref(false)
 const reviewingHostKey = ref(false)
+const sshReuseTouched = ref(false)
+const autoTotpUpdateConfirmOpen = ref(false)
+const { pending: pendingSshCheck, cancelCheck: cancelSshCheck, checkConnection } = useSshCheck()
 const hostKeyReview = computed(() => {
   const saved = persisted.value ?? props.editing
   if (
@@ -180,6 +200,12 @@ const CAPABILITY_FIELDS = new Set([
   'max_response_bytes',
 ])
 const TRUST_FIELDS = new Set(['tls_ca_pem', 'rsa_public_key_pem'])
+const SSH_INTERACTIVE_FIELDS = new Set([
+  'totp_mode',
+  'totp_prompt_pattern',
+  'interactive_auth',
+  'interactive_timeout_seconds',
+])
 const LIMIT_FIELDS = new Set([
   'connect_timeout_seconds',
   'idle_timeout_seconds',
@@ -216,15 +242,29 @@ const routeSupport = computed(
     Boolean(schema.value?.properties?.route) &&
     routeSlots.value.some((slot) => ROUTE_SLOT.test(slot.alias)),
 )
+const hasActiveTotpBinding = computed(() => {
+  if (!isSsh.value) return false
+  const s = inlineSlots.totp
+  if (!s) return Boolean(credentialRefs.totp)
+  if (s.mode === 'reusable') return Boolean(credentialRefs.totp)
+  return Boolean(s.totpSecret.trim() || (s.savedInlineRef && !s.replacing))
+})
+
 function showConfigField(name: string): boolean {
   if (name === 'tls_ca_pem') return !isPlainHttp.value && draft.tls !== false
   if (isMysql.value && name === 'rsa_public_key_pem') return draft.tls === false
+  if (isSsh.value && name === 'totp_mode') return hasActiveTotpBinding.value
+  if (isSsh.value && name === 'totp_prompt_pattern')
+    return hasActiveTotpBinding.value && draft.totp_mode !== 'manual'
+  if (isSsh.value && name === 'interactive_timeout_seconds')
+    return isInteractiveSshConfig(draft, hasActiveTotpBinding.value)
   return true
 }
 /** Fields and slots rendered by the dedicated connection block. */
 const genericFields = computed(() =>
   orderedFields.value.filter(
     (item) =>
+      item.name !== 'experimental_approval' &&
       showConfigField(item.name) &&
       !(routeSupport.value && item.name === 'route') &&
       !(isSsh.value && ['host_key_sha256', 'authentication'].includes(item.name)) &&
@@ -255,10 +295,14 @@ const connectionFields = computed(() =>
   genericFields.value.filter(
     ({ name, field }) =>
       fieldBucket(name, field) === 'general' &&
+      !(isSsh.value && SSH_INTERACTIVE_FIELDS.has(name)) &&
       (!isHttp.value ||
         name !== 'injection_name' ||
         ['header', 'query'].includes(String(draft.authentication))),
   ),
+)
+const sshInteractiveFields = computed(() =>
+  isSsh.value ? genericFields.value.filter(({ name }) => SSH_INTERACTIVE_FIELDS.has(name)) : [],
 )
 const capabilityFields = computed(() =>
   genericFields.value.filter(({ name, field }) => fieldBucket(name, field) === 'capabilities'),
@@ -313,6 +357,10 @@ const canReuseSsh = computed(
 )
 const routeMode = ref('direct')
 const route = ref<ConnectionRoute>({ proxy: null, jump_hosts: [] })
+const experimentalApproval = ref<ExperimentalApprovalConfig | null>(null)
+const showExperimentalGuard = computed(
+  () => authState.experimentalApprovalEnabled || Boolean(experimentalApproval.value?.enabled),
+)
 const portValue = computed(() => draft.port || defaultPort.value)
 const routeTarget = computed(() => {
   if (isHttp.value) {
@@ -378,11 +426,19 @@ const formTabs = computed(() => {
       modified: routeMode.value !== 'direct',
     })
   }
-  if (capabilityFields.value.length) {
+  if (capabilityFields.value.length || showExperimentalGuard.value) {
     tabs.push({
       id: 'capabilities',
-      label: t(isSsh.value ? 'Forwarding & output' : 'Access limits'),
-      modified: hasFieldModification(capabilityFields.value),
+      label: t(
+        isSsh.value
+          ? 'Forwarding & output'
+          : capabilityFields.value.length
+            ? 'Access limits'
+            : 'Operation guard',
+      ),
+      modified:
+        hasFieldModification(capabilityFields.value) ||
+        Boolean(experimentalApproval.value?.enabled),
     })
   }
   tabs.push({
@@ -995,6 +1051,10 @@ function syncSavedInlineBindings(saved: ApplicationDetail) {
       state.privateKey = ''
       state.passphrase = ''
       state.token = ''
+      state.totpSecret = ''
+      state.totpAlgorithm = 'SHA1'
+      state.totpDigits = 6
+      state.totpPeriod = 30
       credentialRefs[slot.alias] = ''
     }
   }
@@ -1083,10 +1143,13 @@ function clearDraftState() {
   issueFromSavedCheck.value = false
   hostKeyUpdated.value = false
   reviewingHostKey.value = false
+  sshReuseTouched.value = false
+  autoTotpUpdateConfirmOpen.value = false
   savedOutcome.value = 'draft'
   busy.value = false
   routeMode.value = 'direct'
   route.value = { proxy: null, jump_hosts: [] }
+  experimentalApproval.value = null
 }
 function applyDefaults() {
   for (const key of Object.keys(draft)) delete draft[key]
@@ -1117,8 +1180,20 @@ function applyEditing(editing: ApplicationTemplate) {
       draft[fieldName] = ''
     } else if (typeof value === 'boolean') {
       draft[fieldName] = value
+      if (isSsh.value && fieldName === 'ssh_reuse') {
+        sshReuseTouched.value =
+          value !==
+          isInteractiveSshConfig(editing.config, Boolean(editing.credential_bindings?.totp))
+      }
     } else if (value === undefined || value === null) {
-      draft[fieldName] = field.type === 'boolean' ? field.default === true : ''
+      if (isSsh.value && fieldName === 'ssh_reuse') {
+        draft[fieldName] = isInteractiveSshConfig(
+          editing.config,
+          Boolean(editing.credential_bindings?.totp),
+        )
+      } else {
+        draft[fieldName] = field.type === 'boolean' ? field.default === true : ''
+      }
     } else {
       draft[fieldName] = String(value)
     }
@@ -1137,6 +1212,11 @@ function applyEditing(editing: ApplicationTemplate) {
     )
   }
   if (routeSupport.value) applyRoute(editing.config.route, editing.credential_bindings)
+  const rawExp = editing.config.experimental_approval
+  experimentalApproval.value =
+    rawExp && typeof rawExp === 'object' && !Array.isArray(rawExp)
+      ? (JSON.parse(JSON.stringify(rawExp)) as ExperimentalApprovalConfig)
+      : null
   enabled.value = editing.policy.enabled
   maxDuration.value = editing.policy.max_duration_seconds
   saveAsDraft.value = false
@@ -1213,12 +1293,40 @@ watch(
 onBeforeUnmount(() => {
   generation++
   formGeneration++
+  cancelSshCheck()
+})
+
+function setDraftField(key: string, value: string | boolean) {
+  if (key === 'ssh_reuse') sshReuseTouched.value = true
+  draft[key] = value
+  if (
+    isSsh.value &&
+    (key === 'interactive_auth' || key === 'totp_mode') &&
+    !sshReuseTouched.value
+  ) {
+    draft.ssh_reuse = isInteractiveSshConfig(draft, hasActiveTotpBinding.value)
+  }
+}
+
+watch(hasActiveTotpBinding, (bound) => {
+  if (!isSsh.value || initializing) return
+  if (bound && !draft.totp_mode) {
+    draft.totp_mode = 'auto'
+  }
+  if (!sshReuseTouched.value) {
+    draft.ssh_reuse = isInteractiveSshConfig(draft, bound)
+  }
 })
 
 function buildConfig(): Record<string, unknown> {
   const config: Record<string, unknown> = {}
   for (const { name: fieldName, field } of orderedFields.value) {
-    if (!showConfigField(fieldName) || (routeSupport.value && fieldName === 'route')) continue
+    if (
+      fieldName === 'experimental_approval' ||
+      !showConfigField(fieldName) ||
+      (routeSupport.value && fieldName === 'route')
+    )
+      continue
     if (field.type === 'array' || field.type === 'object') {
       const raw = jsonFields[fieldName]?.trim()
       if (!raw && !requiredFields.value.has(fieldName)) continue
@@ -1258,6 +1366,9 @@ function buildConfig(): Record<string, unknown> {
         })),
       })
   }
+  if (experimentalApproval.value !== null) {
+    config.experimental_approval = JSON.parse(JSON.stringify(experimentalApproval.value))
+  }
   return config
 }
 
@@ -1275,8 +1386,9 @@ async function failOnTab(tab: FormTab, message: string, focusSelector?: string) 
   }
 }
 
-async function submit(asDraft = false) {
+async function submit(asDraft = false, confirmedAutoTotpShare = false) {
   if (busy.value || reviewingHostKey.value) return
+  autoTotpUpdateConfirmOpen.value = false
   saveAsDraft.value = asDraft
   credentialNotice.value = ''
   error.value = ''
@@ -1548,6 +1660,7 @@ async function submit(asDraft = false) {
         ...(hasInlinePayload ? { inline_credentials: inlineCredentials } : {}),
         policy,
         expected_config_version: editing.config_version,
+        ...(confirmedAutoTotpShare ? { confirm_auto_totp_share: true } : {}),
       })
     } else {
       saved = await api.createApplication(slug, {
@@ -1572,7 +1685,13 @@ async function submit(asDraft = false) {
     ) {
       checkingConnection.value = true
       try {
-        const checked = await api.checkApplication(slug, saved.id)
+        const checked = await checkConnection(
+          slug,
+          saved.id,
+          config,
+          saved.config_version,
+          Boolean(saved.credential_bindings?.totp),
+        )
         if (version !== formGeneration) return
         const check = checked.connection_state
         if (check?.state !== 'connected' || check.checked_config_version !== saved.config_version) {
@@ -1596,7 +1715,15 @@ async function submit(asDraft = false) {
   } catch (cause) {
     if (version === formGeneration) {
       if (phase === 'discovery') connectionIssue.value = connectionDiagnostic(cause)
-      else
+      else if (
+        !confirmedAutoTotpShare &&
+        cause instanceof ApiError &&
+        cause.status === 409 &&
+        (cause.details as { reason?: string } | undefined)?.reason ===
+          'auto_totp_share_confirmation_required'
+      ) {
+        autoTotpUpdateConfirmOpen.value = true
+      } else
         error.value = cause instanceof ApiError ? cause.message : t('Failed to save application.')
     }
   } finally {
@@ -1706,7 +1833,7 @@ async function submit(asDraft = false) {
           :draft="draft"
           :json-fields="jsonFields"
           :required-fields="formRequiredFields"
-          @field="(key, value) => (draft[key] = value)"
+          @field="setDraftField"
           @json="(key, value) => (jsonFields[key] = value)"
         />
 
@@ -1735,6 +1862,7 @@ async function submit(asDraft = false) {
                 applicationName: name,
                 host: routeTarget?.host,
                 username: isSsh ? String(draft.user ?? '') : slotState(slot).username,
+                role: slot.alias === 'totp' ? 'totp' : undefined,
               })
             "
             :required="isSlotRequired(slot) && !saveAsDraft"
@@ -1748,6 +1876,16 @@ async function submit(asDraft = false) {
         <p v-if="credentialNotice" role="status" class="text-xs text-ok">
           {{ credentialNotice }}
         </p>
+
+        <ApplicationConfigFields
+          v-if="sshInteractiveFields.length"
+          :fields="sshInteractiveFields"
+          :draft="draft"
+          :json-fields="jsonFields"
+          :required-fields="formRequiredFields"
+          @field="setDraftField"
+          @json="(key, value) => (jsonFields[key] = value)"
+        />
 
         <div
           v-if="routeSupport"
@@ -1907,9 +2045,9 @@ async function submit(asDraft = false) {
         </div>
       </div>
 
-      <!-- Tab 3: Protocol Capabilities (SSH forwarding & output / HTTP access limits) -->
+      <!-- Tab 3: Protocol Capabilities (SSH forwarding & output / HTTP access limits / experimental guard) -->
       <div
-        v-if="capabilityFields.length"
+        v-if="capabilityFields.length || showExperimentalGuard"
         v-show="activeTab === 'capabilities'"
         :id="panelId('capabilities')"
         role="tabpanel"
@@ -1918,13 +2056,26 @@ async function submit(asDraft = false) {
         class="form-tab-panel grid content-start gap-4"
       >
         <ApplicationConfigFields
+          v-if="capabilityFields.length"
           :fields="capabilityFields"
           :draft="draft"
           :json-fields="jsonFields"
           :required-fields="requiredFields"
           :layout="isSsh ? 'list' : 'grid'"
-          @field="(key, value) => (draft[key] = value)"
+          @field="setDraftField"
           @json="(key, value) => (jsonFields[key] = value)"
+        />
+        <ApplicationGuardSection
+          v-if="showExperimentalGuard"
+          v-model="experimentalApproval"
+          :type-id="type.type_id"
+          :workspace-slug="workspace.slug"
+          :application-id="editing?.id ?? persisted?.id"
+          :database-hint="
+            typeof draft.database === 'string' && draft.database.trim()
+              ? draft.database.trim()
+              : undefined
+          "
         />
       </div>
 
@@ -2146,6 +2297,49 @@ async function submit(asDraft = false) {
     submit-label="Create and select"
     @saved="bindCreatedCredential"
   />
+  <SshCheckDialog :pending="pendingSshCheck" @cancel="cancelSshCheck" />
+  <BaseModal
+    v-if="autoTotpUpdateConfirmOpen"
+    v-model="autoTotpUpdateConfirmOpen"
+    :title="t('Confirm automatic TOTP on shared application')"
+    :dismissible="!busy"
+  >
+    <div class="space-y-4">
+      <p class="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-ink">
+        {{
+          t(
+            'This SSH application is already shared with one or more Shared Spaces. Enabling automatic TOTP lets members of those spaces open SSH sessions where the gateway automatically submits your TOTP codes on their behalf.',
+          )
+        }}
+      </p>
+      <p class="text-xs text-muted">
+        {{
+          t(
+            'Your TOTP setup key and current-code viewer remain restricted to you. Removing the share or disabling the credential revokes member access immediately.',
+          )
+        }}
+      </p>
+      <div class="flex justify-end gap-2 pt-1">
+        <BaseButton
+          type="button"
+          variant="ghost"
+          :disabled="busy"
+          @click="autoTotpUpdateConfirmOpen = false"
+        >
+          {{ t('Cancel') }}
+        </BaseButton>
+        <BaseButton
+          type="button"
+          variant="danger"
+          data-confirm-auto-totp-update
+          :loading="busy"
+          @click="submit(saveAsDraft, true)"
+        >
+          {{ t('Confirm & save') }}
+        </BaseButton>
+      </div>
+    </div>
+  </BaseModal>
 </template>
 
 <style scoped>

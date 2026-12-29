@@ -50,9 +50,23 @@ const authLabels: Record<string, string> = {
   query: 'Query parameter',
   basic: 'Basic',
 }
+const interactiveAuthLabels: Record<string, string> = {
+  off: 'Off (non-interactive)',
+  if_requested: 'When requested by server',
+  require_input: 'Always require interactive verification',
+}
+const totpModeLabels: Record<string, string> = {
+  auto: 'Auto-fill OTP code',
+  confirm: 'Require owner confirmation before sending',
+  manual: 'Manual input only (do not auto-fill)',
+}
 function optionLabel(name: string, value: unknown) {
   const key = String(value)
-  return t(name === 'authentication' && Object.hasOwn(authLabels, key) ? authLabels[key] : key)
+  if (name === 'authentication' && Object.hasOwn(authLabels, key)) return t(authLabels[key]!)
+  if (name === 'interactive_auth' && Object.hasOwn(interactiveAuthLabels, key))
+    return t(interactiveAuthLabels[key]!)
+  if (name === 'totp_mode' && Object.hasOwn(totpModeLabels, key)) return t(totpModeLabels[key]!)
+  return t(key)
 }
 
 /** Pair Host + Port into a single proportional row (like Tabby's connection bar). */
@@ -149,6 +163,7 @@ function isFullWidth(name: string, field: ApplicationFieldSchema) {
         <BaseSelect
           v-else-if="field.enum"
           :class="{ 'sm:col-span-2': isFullWidth(name, field) }"
+          :data-config-field="name"
           :model-value="String(draft[name] ?? '')"
           :label="label(name, field)"
           :hint="hint(name, field)"

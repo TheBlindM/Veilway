@@ -36,9 +36,17 @@ pub struct OidcAdminAuth {
     settings: OidcAdminSettings,
     authority: String,
     secure: bool,
+    pub(crate) loopback_development: bool,
 }
 
 impl AdminAuth {
+    pub(crate) fn loopback_development(&self) -> bool {
+        match self {
+            Self::Local(auth) => auth.loopback_development,
+            Self::Oidc(auth) => auth.loopback_development,
+        }
+    }
+
     pub fn allows_device_approver(&self, actor: &veilway_domain::DeviceApprover) -> bool {
         match self {
             Self::Local(_) => {
@@ -94,11 +102,13 @@ impl AdminAuth {
             ));
         }
         let authority = origin[url::Position::BeforeHost..url::Position::AfterPort].to_string();
+        let loopback_development = settings.allow_insecure_loopback && loopback;
         Ok(Self::Oidc(Arc::new(OidcAdminAuth {
             provider,
             settings,
             authority,
             secure,
+            loopback_development,
         })))
     }
 }
@@ -418,7 +428,10 @@ pub async fn session(
                 .await
                 .map_err(|e| ApiError::new(e, &request_id))?;
             let Some(session) = session else {
-                return Ok(Json(json!({"mode":"oidc","authenticated":false})));
+                return Ok(Json(json!({
+                    "mode":"oidc",
+                    "authenticated":false
+                })));
             };
             let token = cookie_token(&headers, &auth.cookie_name("admin"))
                 .ok_or_else(|| ApiError::new(invalid_session(), &request_id))?;
@@ -428,7 +441,8 @@ pub async fn session(
                 .map_err(|_| ApiError::new(DomainError::internal(), &request_id))?;
             Ok(Json(json!({"mode":"oidc","authenticated":true,
                 "user":{"issuer":session.issuer,"subject":session.subject,"display_name":session.display_name,"role":"platform_admin"},
-                "expires_at":expires_at,"csrf_token":derive("veilway-admin-csrf-v1", token, "")
+                "expires_at":expires_at,"csrf_token":derive("veilway-admin-csrf-v1", token, ""),
+                "experimental_approval_enabled":state.approval.is_enabled()
             })))
         }
     }

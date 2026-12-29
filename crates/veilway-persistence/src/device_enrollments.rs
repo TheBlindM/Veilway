@@ -151,6 +151,7 @@ impl DatabaseStore {
                 ));
             }
         }
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         crate::capability_quota::lock_workspace(&mut tx, input.workspace.id).await?;
@@ -259,6 +260,7 @@ impl DatabaseStore {
         replay: &DpopReplayPolicy,
         policy: &ClientKeySessionPolicy,
     ) -> Result<DpopOutcome<serde_json::Value>, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         let raw:Option<String>=sqlx::query_scalar("SELECT record FROM agent_device_enrollments WHERE id=$1 AND device_code_hash=$2 AND jkt=$3")
@@ -553,6 +555,7 @@ impl DatabaseStore {
         }
         let code = format!("{}-{}", &clean[..4], &clean[4..]);
         let digests = self.pairing_digests("veilway-device-lookup-v1", &code)?;
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         let now = observe_time(&mut tx).await?;
@@ -603,6 +606,7 @@ impl DatabaseStore {
                 "Access lifetime must be 1..30 days",
             ));
         }
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         let raw: Option<String> =
@@ -670,6 +674,7 @@ impl DatabaseStore {
         id: AgentId,
         actor: &AdminMutationContext,
     ) -> Result<Installation, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         crate::capability_quota::lock_workspace(&mut tx, workspace).await?;
@@ -709,7 +714,10 @@ impl DatabaseStore {
             Ok(r.installation)
         }
         .await;
-        crate::agent_identity::finish_observed_transaction(tx, outcome).await
+        let installation = crate::agent_identity::finish_observed_transaction(tx, outcome).await?;
+        self.revocations.revoke_device(id);
+        drop(_writer);
+        Ok(installation)
     }
 }
 
@@ -923,6 +931,7 @@ impl DatabaseStore {
         id: &str,
         principal: &Principal,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         lock_guard(&mut tx).await?;
         let now = observe_time(&mut tx).await?;

@@ -18,6 +18,10 @@ pub struct AppState {
     pub proxy_credential: Arc<dyn CredentialProvider>,
     /// Control-plane identity verification, separate from Agent Sessions.
     pub admin_auth: crate::admin_auth::AdminAuth,
+    /// Per-principal `(issuer, subject)` SSH interactive challenge registry (`ADR-0032`).
+    pub ssh_challenges: Arc<crate::ssh_challenges::SshChallengeRegistry>,
+    /// Bulkhead-isolated experimental operation guard & online approval runtime (`ADR-0034`).
+    pub approval: Arc<crate::experimental_approval::ApprovalRuntime>,
 }
 
 impl AppState {

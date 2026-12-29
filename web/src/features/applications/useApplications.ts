@@ -11,6 +11,7 @@ import {
 import { t } from '../../lib/i18n'
 import { formatDuration } from '../../lib/format'
 import { connectionDiagnostic } from '../../lib/connection-diagnostic'
+import { useSshCheck } from '../ssh/useSshCheck'
 
 export type ApplicationSaveOutcome = 'connected' | 'draft' | 'check-failed'
 
@@ -30,6 +31,7 @@ export function useApplications(options: {
   const busyId = ref('')
   const checkingId = ref('')
   const checkError = ref<{ id: string; message: string } | null>(null)
+  const { pending: pendingCheck, cancelCheck, checkConnection } = useSshCheck()
   let generation = 0
 
   function setCatalog(catalog: ApplicationTypeView[]) {
@@ -58,6 +60,7 @@ export function useApplications(options: {
   }
   function reset() {
     generation++
+    cancelCheck()
     types.value = []
     directory.value = []
     details.value = {}
@@ -148,7 +151,7 @@ export function useApplications(options: {
     await options.reload()
   }
   async function toggle(application: ApplicationSummary) {
-    if (busyId.value) return
+    if (busyId.value || application.upstream_unavailable) return
     const next: ApplicationPolicy = {
       enabled: !application.policy.enabled,
       max_duration_seconds: application.policy.max_duration_seconds,
@@ -179,7 +182,13 @@ export function useApplications(options: {
     checkingId.value = application.id
     const isCurrent = () => slug() === workspace && checkingId.value === application.id
     try {
-      const detail = await api.checkApplication(workspace, application.id)
+      let config = details.value[application.id]?.config
+      if (!config && application.type_id === 'ssh-tunnel') {
+        const loaded = await api.getApplication(workspace, application.id)
+        if (!isCurrent()) return
+        config = loaded.config
+      }
+      const detail = await checkConnection(workspace, application.id, config)
       if (!isCurrent()) return
       if (detail.connection_state?.state === 'failed')
         checkError.value = {
@@ -242,6 +251,8 @@ export function useApplications(options: {
     editing,
     busyId,
     checkingId,
+    pendingCheck,
+    cancelCheck,
     setCatalog,
     setDirectory,
     loadDetails,

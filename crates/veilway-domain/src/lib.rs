@@ -26,11 +26,12 @@ pub use agent_identity::{
     DpopReplayPolicy, JwtIssuerPolicy, JwtSessionGrant, JwtSessionIssueRequest, validate_dpop_jkt,
 };
 pub use application::{
-    APPLICATION_ACTION_TIMEOUT_MAX_MS, APPLICATION_CONFIG_MAX_BYTES, APPLICATION_ICONS,
-    APPLICATION_MAX_CREDENTIAL_SLOTS, APPLICATION_MAX_NETWORK_SLOTS, APPLICATION_MAX_OPERATIONS,
-    APPLICATION_NAME_MAX, APPLICATION_OPERATION_ID_MAX, APPLICATION_SCHEMA_MAX_BYTES,
-    APPLICATION_SCHEMA_MAX_DEPTH, APPLICATION_SCHEMA_MAX_PROPERTIES, APPLICATION_TYPE_ID_MAX,
-    Application, ApplicationConnectionCheck, ApplicationConnectionState, ApplicationCredentialSlot,
+    APPLICATION_ACTION_TIMEOUT_MAX_MS, APPLICATION_CONFIG_MAX_BYTES, APPLICATION_GROUP_MAX_DEPTH,
+    APPLICATION_GROUP_NAME_MAX, APPLICATION_ICONS, APPLICATION_MAX_CREDENTIAL_SLOTS,
+    APPLICATION_MAX_NETWORK_SLOTS, APPLICATION_MAX_OPERATIONS, APPLICATION_NAME_MAX,
+    APPLICATION_OPERATION_ID_MAX, APPLICATION_SCHEMA_MAX_BYTES, APPLICATION_SCHEMA_MAX_DEPTH,
+    APPLICATION_SCHEMA_MAX_PROPERTIES, APPLICATION_TYPE_ID_MAX, Application,
+    ApplicationConnectionCheck, ApplicationConnectionState, ApplicationCredentialSlot,
     ApplicationGroup, ApplicationGroupSummary, ApplicationNetworkSlot,
     ApplicationOperationDeclaration, ApplicationPolicy, ApplicationShare, ApplicationSummary,
     ApplicationType, ApplicationUi, AuthorizedConnection, ConnectionSource, NetworkBinding,
@@ -45,18 +46,18 @@ pub use audit::{
 pub use capability::{Capability, Decision, ExecutionDenied, tool_pattern_matches};
 pub use connection::{
     ConnectionProxy, ConnectionRoute, NetworkEndpoint, ParsedProxy, ProxyProtocol,
-    SshAuthentication, SshJumpHost, validate_credential_reference, validate_host_key_pin,
-    validate_ssh_user,
+    SSH_USER_MAX_BYTES, SshAuthentication, SshInteractionPolicy, SshInteractiveSettings,
+    SshJumpHost, TotpMode, validate_credential_reference, validate_host_key_pin, validate_ssh_user,
 };
 pub use credential::{
     Credential, CredentialData, CredentialKind, CredentialSummary, CredentialUsage,
-    CredentialUsageApplication, validate_credential_name,
+    CredentialUsageApplication, decode_totp_credential, validate_credential_name,
 };
 pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{
     AgentId, ApplicationGroupId, ApplicationShareId, CapabilityId, ClientKeyId, ConnectorId,
-    CredentialId, InvocationId, OnboardingBatchId, SecretBackendId, SessionId, ToolContractId,
-    UserId, WorkspaceId,
+    CredentialId, InvocationId, OnboardingBatchId, ResourceSyncSourceId, SecretBackendId,
+    SessionId, ToolContractId, UserId, WorkspaceId,
 };
 pub use onboarding::*;
 pub use principal::Principal;

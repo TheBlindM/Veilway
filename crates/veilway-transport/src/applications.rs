@@ -633,6 +633,11 @@ pub async fn create_application(
     application
         .validate_against_type(&definition, &kinds, !body.save_as_draft)
         .map_err(fail)?;
+    crate::experimental_approval::validate_application_guard(
+        &application.type_id,
+        &application.config,
+    )
+    .map_err(fail)?;
     if !body.save_as_draft
         && application.type_id == "ssh-tunnel"
         && application.config["host_key_sha256"]
@@ -665,6 +670,9 @@ pub async fn create_application(
         )
         .await
         .map_err(fail)?;
+    crate::experimental_approval::snapshot_if_guarded(&state, &application, &context)
+        .await
+        .map_err(fail)?;
     Ok((
         StatusCode::CREATED,
         Json(detail_response(&state, &application).await?),
@@ -673,7 +681,7 @@ pub async fn create_application(
 
 /// Append a safe management audit event. Only identifiers and the route are
 /// recorded; configuration values and credential references are omitted.
-fn management_event(
+pub(crate) fn management_event(
     context: &AdminMutationContext,
     workspace: WorkspaceId,
     action: &str,
@@ -698,6 +706,18 @@ fn management_event(
     }
 }
 
+pub(crate) fn auto_totp_share_confirmation_error(request_id: &str) -> ApiError {
+    ApiError::new(
+        DomainError::conflict(
+            "Sharing an SSH application with automatic TOTP requires explicit risk confirmation",
+        ),
+        request_id,
+    )
+    .with_details(serde_json::json!({
+        "reason": "auto_totp_share_confirmation_required"
+    }))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateApplicationRequest {
@@ -715,6 +735,8 @@ pub struct UpdateApplicationRequest {
     pub policy: Option<ApplicationPolicy>,
     #[serde(default)]
     pub expected_config_version: Option<u64>,
+    #[serde(default)]
+    pub confirm_auto_totp_share: bool,
 }
 
 pub async fn update_application(
@@ -801,6 +823,32 @@ pub async fn update_application(
     updated
         .validate_against_type(&definition, &kinds, false)
         .map_err(fail)?;
+    let mut record_auto_totp_share_audit = false;
+    if updated.type_id == "ssh-tunnel" {
+        let updated_ssh = SshInteractiveSettings::from_application(&updated).map_err(fail)?;
+        if updated_ssh.uses_auto_totp() {
+            let current_auto = SshInteractiveSettings::from_application(&current)
+                .map(|s| s.uses_auto_totp())
+                .unwrap_or(false);
+            let totp_binding_changed =
+                current.credential_bindings.get("totp") != updated.credential_bindings.get("totp");
+            if (!current_auto || totp_binding_changed)
+                && !state
+                    .store
+                    .list_application_shares(updated.id)
+                    .await
+                    .map_err(fail)?
+                    .is_empty()
+            {
+                if !body.confirm_auto_totp_share {
+                    return Err(auto_totp_share_confirmation_error(&request_id));
+                }
+                record_auto_totp_share_audit = true;
+            }
+        }
+    }
+    crate::experimental_approval::validate_application_guard(&updated.type_id, &updated.config)
+        .map_err(fail)?;
     let event = management_event(&context, ws.id, "application.updated", updated.id, "");
     let saved = state
         .store
@@ -811,6 +859,19 @@ pub async fn update_application(
             body.expected_config_version,
             Some(&event),
         )
+        .await
+        .map_err(fail)?;
+    if record_auto_totp_share_audit {
+        let confirm_event = management_event(
+            &context,
+            ws.id,
+            "application.auto_totp_share_confirmed",
+            saved.id,
+            "",
+        );
+        let _ = state.store.append_admin_auth_event(&confirm_event).await;
+    }
+    crate::experimental_approval::snapshot_if_guarded(&state, &saved, &context)
         .await
         .map_err(fail)?;
     Ok(Json(detail_response(&state, &saved).await?))
@@ -845,6 +906,12 @@ pub async fn get_application(
         {
             *connection = None;
         }
+    }
+    if application.workspace_id != ws.id {
+        detail.sync_source_id = None;
+        detail.sync_source_name = None;
+        detail.sync_provider_kind = None;
+        detail.upstream_unavailable = false;
     }
     Ok(Json(detail))
 }
@@ -1023,6 +1090,14 @@ pub struct ApplicationDetailResponse {
     pub connection_state: veilway_domain::ApplicationConnectionState,
     pub legacy_kind: Option<String>,
     pub owner_user_id: Option<veilway_domain::UserId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_unavailable: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1078,7 +1153,7 @@ fn derived_network(
         .map_err(|error| ApiError::new(error, ""))
 }
 
-async fn detail_response(
+pub(crate) async fn detail_response(
     state: &AppState,
     application: &Application,
 ) -> Result<ApplicationDetailResponse, ApiError> {
@@ -1103,6 +1178,11 @@ async fn detail_response(
         );
     }
     let application_type = application_contract(application).ok().map(type_response);
+    let sync_meta = state
+        .store
+        .get_application_sync_metadata(application.workspace_id, application.id)
+        .await
+        .map_err(|error| ApiError::new(error, ""))?;
     Ok(ApplicationDetailResponse {
         application_type,
         id: application.id,
@@ -1118,6 +1198,10 @@ async fn detail_response(
         connection_state: application.connection_state.clone(),
         legacy_kind: application.legacy_kind.clone(),
         owner_user_id: application.owner_user_id,
+        sync_source_id: sync_meta.as_ref().map(|m| m.sync_source_id.clone()),
+        sync_source_name: sync_meta.as_ref().map(|m| m.sync_source_name.clone()),
+        sync_provider_kind: sync_meta.as_ref().map(|m| m.sync_provider_kind.clone()),
+        upstream_unavailable: sync_meta.as_ref().is_some_and(|m| m.upstream_unavailable),
         created_at: application
             .created_at
             .format(&time::format_description::well_known::Rfc3339)

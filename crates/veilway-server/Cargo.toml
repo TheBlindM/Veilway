@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["experimental-approval"]
+experimental-approval = ["veilway-transport/experimental-approval"]
+
 [dependencies]
 veilway-domain.workspace = true
 veilway-identity.workspace = true

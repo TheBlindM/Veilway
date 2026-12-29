@@ -78,6 +78,11 @@ pub(super) trait Protocol: Send + Sync {
         false
     }
 
+    #[cfg(feature = "experimental-approval")]
+    fn redis_forwarded_hello(&self) -> bool {
+        false
+    }
+
     async fn check(&self, upstream: Upstream<'_>) -> Result<(), DomainError>;
 
     /// A successful out-of-band request completes without a relay stream.

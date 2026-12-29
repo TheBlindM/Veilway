@@ -533,6 +533,30 @@ async fn removing_membership_retires_only_the_team_applications() {
             .await
             .unwrap();
     }
+    let member_root = store
+        .create_application_group(personal.id, "MyDev")
+        .await
+        .unwrap();
+    let member_sub = store
+        .create_application_group_with_parent(personal.id, "Sub", Some(member_root.id))
+        .await
+        .unwrap();
+    store
+        .set_application_group(personal.id, personal_app.id, Some(member_sub.id))
+        .await
+        .unwrap();
+    let owner_secret_folder = store
+        .create_application_group(shared_app.workspace_id, "OwnerPrivateFolder")
+        .await
+        .unwrap();
+    store
+        .set_application_group(
+            shared_app.workspace_id,
+            shared_app.id,
+            Some(owner_secret_folder.id),
+        )
+        .await
+        .unwrap();
     let share = store
         .create_application_share(shared_app.id, workspace.id, owner.id)
         .await
@@ -580,6 +604,13 @@ async fn removing_membership_retires_only_the_team_applications() {
     };
     let apps = store.accessible_applications(&principal).await.unwrap();
     assert_eq!(apps.len(), 2);
+    let own_entry = apps.iter().find(|a| a.id == personal_app.id).unwrap();
+    assert_eq!(own_entry.group_path.as_deref(), Some("MyDev/Sub"));
+    let shared_entry = apps.iter().find(|a| a.id == shared_app.id).unwrap();
+    assert_eq!(
+        shared_entry.group_path, None,
+        "owner private personal-scope folder names must never leak to shared-space members"
+    );
     assert_eq!(
         store
             .authorize_native_connection(&principal, shared_app.id, Some(share.id))

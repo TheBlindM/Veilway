@@ -150,6 +150,7 @@ impl DatabaseStore {
         name: &str,
         password_hash: &str,
     ) -> Result<User, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM local_users")
@@ -571,6 +572,7 @@ impl DatabaseStore {
                 "Workspace description must be at most 500 characters",
             ));
         }
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         let time = crate::agent_identity::observe_time(&mut guard).await?;
@@ -620,6 +622,7 @@ impl DatabaseStore {
         input: JoinSettingsUpdate,
     ) -> Result<WorkspaceJoinSettings, DomainError> {
         validate_join_settings(&input)?;
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         let time = crate::agent_identity::observe_time(&mut guard).await?;
@@ -662,6 +665,7 @@ impl DatabaseStore {
         code: &str,
     ) -> Result<WorkspaceJoinSettings, DomainError> {
         let code = normalize_join_code(code)?;
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         let time = crate::agent_identity::observe_time(&mut guard).await?;
@@ -723,6 +727,7 @@ impl DatabaseStore {
         user: UserId,
     ) -> Result<JoinOutcome, DomainError> {
         let code = normalize_join_code(code)?;
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         let time = crate::agent_identity::observe_time(&mut guard).await?;
@@ -767,6 +772,7 @@ impl DatabaseStore {
         slug: &str,
         user: UserId,
     ) -> Result<JoinOutcome, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         let time = crate::agent_identity::observe_time(&mut guard).await?;
@@ -852,6 +858,7 @@ impl DatabaseStore {
         request_id: &str,
         approve: bool,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         let time = crate::agent_identity::observe_time(&mut guard).await?;
@@ -955,6 +962,7 @@ impl DatabaseStore {
         password_hash: &str,
     ) -> Result<(User, JoinOutcome), DomainError> {
         let code = normalize_join_code(code)?;
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         let time = crate::agent_identity::observe_time(&mut guard).await?;
@@ -1007,6 +1015,7 @@ impl DatabaseStore {
         role: WorkspaceRole,
         active: bool,
     ) -> Result<WorkspaceMember, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         if !crate::capability_quota::lock_workspace(&mut tx, ws).await? {
@@ -1049,10 +1058,15 @@ impl DatabaseStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
+        let target_user = local_user_tx(&mut tx, target).await?;
         tx.commit().await.map_err(db)?;
+        if !active {
+            self.revocations.member_removed(ws, target);
+        }
+        drop(_writer);
         Ok(WorkspaceMember {
             workspace_id: ws,
-            user: self.local_user(target).await?,
+            user: target_user,
             role,
             active,
             version: version + 1,
@@ -1067,6 +1081,7 @@ impl DatabaseStore {
         ws: &Workspace,
         id: UserId,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let active: Option<i64> = sqlx::query_scalar("SELECT active FROM local_users WHERE id=$1")
@@ -1147,6 +1162,7 @@ impl DatabaseStore {
             .await
     }
     async fn admit_buckets(&self, buckets: &[(&str, i64)]) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let time = crate::agent_identity::observe_time(&mut tx).await?;
@@ -1243,6 +1259,7 @@ impl DatabaseStore {
         target: UserId,
         target_version: i64,
     ) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         if actor == target
@@ -1294,6 +1311,7 @@ impl DatabaseStore {
     }
 
     pub async fn set_system_setting(&self, key: &str, value: &str) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let time = now();
@@ -1336,6 +1354,7 @@ impl DatabaseStore {
         password_hash: &str,
         admin: bool,
     ) -> Result<User, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let u = insert_user(&mut tx, username, name, password_hash, admin).await?;
@@ -1351,9 +1370,10 @@ impl DatabaseStore {
         active: Option<bool>,
         admin: Option<bool>,
     ) -> Result<User, DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
-        let existing = self.local_user(id).await?;
+        let existing = local_user_tx(&mut tx, id).await?;
         let new_name = match name {
             Some(n) => {
                 let trimmed = n.trim();
@@ -1380,8 +1400,13 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+        let updated = local_user_tx(&mut tx, id).await?;
         tx.commit().await.map_err(db)?;
-        self.local_user(id).await
+        if existing.active && !new_active {
+            self.revocations.user_deactivated(id);
+        }
+        drop(_writer);
+        Ok(updated)
     }
 
     pub async fn update_user_password(
@@ -1392,6 +1417,7 @@ impl DatabaseStore {
         if !password_hash.starts_with("$argon2id$") || password_hash.len() > 512 {
             return Err(DomainError::validation("Invalid password hash"));
         }
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let rows = sqlx::query("UPDATE local_users SET password_hash=$1 WHERE id=$2")
@@ -1408,6 +1434,7 @@ impl DatabaseStore {
     }
 
     pub async fn delete_user(&self, id: UserId) -> Result<(), DomainError> {
+        let _writer = self.writer.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut tx).await?;
         let personal_slug = format!("ws-{id}");
@@ -1516,7 +1543,10 @@ impl DatabaseStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        self.revocations.user_deleted(id);
+        drop(_writer);
+        Ok(())
     }
 
     pub async fn register_open_user(
@@ -1530,6 +1560,7 @@ impl DatabaseStore {
                 "Registration is currently disabled by administrator",
             ));
         }
+        let _writer = self.writer.lock().await;
         let mut guard = self.pool.begin().await.map_err(db)?;
         crate::agent_identity::lock_guard(&mut guard).await?;
         crate::agent_identity::observe_time(&mut guard).await?;
@@ -1543,6 +1574,18 @@ impl DatabaseStore {
         .await;
         crate::agent_identity::finish_observed_transaction(guard, outcome).await
     }
+}
+
+async fn local_user_tx(tx: &mut Transaction<'_, Any>, id: UserId) -> Result<User, DomainError> {
+    let row = sqlx::query(
+        "SELECT id,username,display_name,active,platform_admin,created_at FROM local_users WHERE id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    .ok_or_else(unavailable)?;
+    user(&row)
 }
 
 /// Repair accounts created by earlier builds of administrator user management

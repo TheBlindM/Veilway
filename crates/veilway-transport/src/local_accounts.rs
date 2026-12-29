@@ -326,6 +326,7 @@ pub async fn session(
     let Some(record) = a.authenticate(s, h).await? else {
         return Ok(Json(json!({"mode":"local","authenticated":false})));
     };
+    let experimental_approval_enabled = s.approval.is_enabled();
     let u = s
         .store
         .local_user(
@@ -342,7 +343,7 @@ pub async fn session(
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| DomainError::internal())?;
     Ok(Json(
-        json!({"mode":"local","authenticated":true,"user":{"issuer":"veilway:local","subject":u.id,"id":u.id,"display_name":u.display_name,"username":u.username,"role":if u.platform_admin{"platform_admin"}else{"user"}},"expires_at":expires,"csrf_token":derive("veilway-admin-csrf-v1",token,"")}),
+        json!({"mode":"local","authenticated":true,"user":{"issuer":"veilway:local","subject":u.id,"id":u.id,"display_name":u.display_name,"username":u.username,"role":if u.platform_admin{"platform_admin"}else{"user"}},"expires_at":expires,"csrf_token":derive("veilway-admin-csrf-v1",token,""),"experimental_approval_enabled":experimental_approval_enabled}),
     ))
 }
 pub async fn logout(s: &AppState, a: &LocalAuth, h: &HeaderMap) -> Result<Response, DomainError> {

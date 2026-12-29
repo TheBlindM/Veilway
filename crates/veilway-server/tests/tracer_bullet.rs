@@ -49,9 +49,12 @@ impl ApplicationStore for FixtureApplicationDirectory {
             owner_user_id: None,
             owner_display_name: None,
             group_id: None,
+            group_path: None,
+            description: None,
             connection_sources: vec![ConnectionSource::Personal {
                 workspace_id: principal.workspace_id,
             }],
+            ..Default::default()
         };
         Ok(vec![
             make(APP_ONE_ID, "orders-db"),
@@ -97,6 +100,11 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
                 .with_vault_resolver(store.clone()),
         ),
         admin_auth: agent_identity::local_admin_auth(),
+        ssh_challenges: Default::default(),
+        approval: veilway_transport::experimental_approval::ApprovalRuntime::lazy_in_memory(
+            store.cloned_keyring(),
+            Some(store.live_feed_hub()),
+        ),
     };
     (state, store)
 }

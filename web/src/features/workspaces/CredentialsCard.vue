@@ -20,6 +20,7 @@ import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import ApplicationIcon from '../applications/ApplicationIcon.vue'
 import CredentialEditorModal from './CredentialEditorModal.vue'
+import TotpCodeButton from './TotpCodeButton.vue'
 
 const props = withDefaults(
   defineProps<{ slug: string; referenceRevision?: number; heading?: boolean }>(),
@@ -73,7 +74,15 @@ let statusVersion = 0
 let deleteVersion = 0
 let usageVersion = 0
 
-const kindOrder: CredentialKind[] = ['password', 'keypair', 'token', 'certificate', 'ssh_ca']
+const kindOrder: CredentialKind[] = [
+  'password',
+  'keypair',
+  'token',
+  'totp',
+  'access_key',
+  'certificate',
+  'ssh_ca',
+]
 
 const availableKinds = computed(() => {
   const present = new Set(credentials.value.map((cred) => cred.kind))
@@ -109,6 +118,16 @@ function canModifyCredential(cred: CredentialSummary): boolean {
 
 function hasManagementActions(cred: CredentialSummary): boolean {
   return ownsWorkspace.value || canModifyCredential(cred)
+}
+
+function canViewTotpCode(cred: CredentialSummary): boolean {
+  if (cred.kind !== 'totp' || !cred.enabled) return false
+  const subject = authState.user?.subject
+  if (!subject) return false
+  if (authState.mode === 'local') {
+    return cred.material_owner_id === subject || cred.material_owner_id === authState.user?.id
+  }
+  return cred.created_by === `user:${subject}`
 }
 
 function clearSensitiveState() {
@@ -349,6 +368,10 @@ function kindLabel(kind: CredentialKind): string {
       return t('Keypair')
     case 'token':
       return t('Token')
+    case 'totp':
+      return t('TOTP')
+    case 'access_key':
+      return t('Access key')
     case 'certificate':
       return t('Certificate')
     case 'ssh_ca':
@@ -361,9 +384,11 @@ function kindIcon(kind: CredentialKind): 'lock' | 'key' | 'terminal' | 'shield' 
     case 'password':
       return 'lock'
     case 'keypair':
+    case 'access_key':
       return 'key'
     case 'token':
       return 'terminal'
+    case 'totp':
     case 'certificate':
     case 'ssh_ca':
       return 'shield'
@@ -609,6 +634,13 @@ defineExpose({
               }}
             </button>
 
+            <TotpCodeButton
+              v-if="canViewTotpCode(cred)"
+              :slug="slug"
+              :credential-id="cred.id"
+              @error="(msg) => (loadError = msg)"
+            />
+
             <span
               v-if="hasManagementActions(cred)"
               aria-hidden="true"
@@ -848,6 +880,12 @@ defineExpose({
 }
 .credential-kind-icon[data-kind='ssh_ca'] {
   --kind-color: #0284c7;
+}
+.credential-kind-icon[data-kind='totp'] {
+  --kind-color: #059669;
+}
+.credential-kind-icon[data-kind='access_key'] {
+  --kind-color: #d97706;
 }
 .credential-kind-icon.is-disabled {
   --kind-color: var(--color-muted);

@@ -13,6 +13,7 @@ export interface AdminIdentity {
 interface Session {
   authenticated: boolean
   mode: AuthMode
+  experimental_approval_enabled?: boolean
   user?: AdminIdentity
   expires_at?: string
   csrf_token?: string
@@ -22,6 +23,7 @@ const state = shallowReactive({
   mode: null as AuthMode | null,
   needsSetup: false,
   allowRegistration: false,
+  experimentalApprovalEnabled: false,
   authenticated: false,
   user: null as AdminIdentity | null,
   expiresAt: null as string | null,
@@ -38,13 +40,21 @@ export function setAuthExpiredHandler(handler: (() => void) | undefined) {
   authExpiredHandler = handler
 }
 
-export function establishLocalSession(csrf = 'test-csrf', overrides: Partial<AdminIdentity> = {}) {
+export function setExperimentalApprovalEnabled(enabled: boolean) {
+  state.experimentalApprovalEnabled = enabled
+}
+
+export function establishLocalSession(
+  csrf = 'test-csrf',
+  overrides: Partial<AdminIdentity> & { experimentalApprovalEnabled?: boolean } = {},
+) {
   generation += 1
   csrfToken = csrf
   const subject = overrides.subject ?? overrides.id ?? 'user-1'
   Object.assign(state, {
     mode: 'local' as const,
     needsSetup: false,
+    experimentalApprovalEnabled: overrides.experimentalApprovalEnabled ?? false,
     authenticated: true,
     user: {
       issuer: 'veilway:local',
@@ -61,13 +71,17 @@ export function establishLocalSession(csrf = 'test-csrf', overrides: Partial<Adm
   })
 }
 
-export function establishOidcSession(csrf = 'test-csrf', overrides: Partial<AdminIdentity> = {}) {
+export function establishOidcSession(
+  csrf = 'test-csrf',
+  overrides: Partial<AdminIdentity> & { experimentalApprovalEnabled?: boolean } = {},
+) {
   generation += 1
   csrfToken = csrf
   const subject = overrides.subject ?? overrides.id ?? 'user-1'
   Object.assign(state, {
     mode: 'oidc' as const,
     needsSetup: false,
+    experimentalApprovalEnabled: overrides.experimentalApprovalEnabled ?? false,
     authenticated: true,
     user: {
       issuer: overrides.issuer ?? 'https://identity.example',
@@ -86,7 +100,12 @@ export function establishOidcSession(csrf = 'test-csrf', overrides: Partial<Admi
 export function clearSession() {
   generation += 1
   csrfToken = null
-  Object.assign(state, { authenticated: false, user: null, expiresAt: null })
+  Object.assign(state, {
+    authenticated: false,
+    user: null,
+    expiresAt: null,
+    experimentalApprovalEnabled: false,
+  })
 }
 
 export function captureAuthentication(method: string) {
@@ -137,6 +156,9 @@ function parseSession(value: unknown, mode: AuthMode): Session {
 function applySession(session: Session) {
   generation += 1
   csrfToken = session.authenticated ? session.csrf_token! : null
+  if (typeof session.experimental_approval_enabled === 'boolean') {
+    state.experimentalApprovalEnabled = session.experimental_approval_enabled
+  }
   Object.assign(state, {
     status: 'ready',
     mode: session.mode,
