@@ -19,6 +19,7 @@ pub mod configuration_events;
 mod connection_audit;
 mod connection_budget;
 mod connection_lifecycle;
+mod credential_totp;
 pub mod device_enrollments;
 pub mod error;
 pub mod execution_logs;
@@ -259,6 +260,10 @@ pub fn build_router_with_shutdown(
         .route(
             "/workspaces/{slug}/credentials/{id}/promote",
             post(admin::promote_credential),
+        )
+        .route(
+            "/workspaces/{slug}/credentials/{id}/totp-code",
+            post(credential_totp::show_current_code),
         )
         .route(
             "/users",

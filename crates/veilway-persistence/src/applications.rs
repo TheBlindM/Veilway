@@ -1308,6 +1308,7 @@ impl DatabaseStore {
             "password" => CredentialKind::Password,
             "keypair" => CredentialKind::Keypair,
             "token" => CredentialKind::Token,
+            "totp" => CredentialKind::Totp,
             "ssh_ca" => CredentialKind::SshCa,
             _ => CredentialKind::Certificate,
         };

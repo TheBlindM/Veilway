@@ -45,12 +45,12 @@ pub use audit::{
 pub use capability::{Capability, Decision, ExecutionDenied, tool_pattern_matches};
 pub use connection::{
     ConnectionProxy, ConnectionRoute, NetworkEndpoint, ParsedProxy, ProxyProtocol,
-    SshAuthentication, SshInteractionPolicy, SshInteractiveSettings, SshJumpHost,
+    SshAuthentication, SshInteractionPolicy, SshInteractiveSettings, SshJumpHost, TotpMode,
     validate_credential_reference, validate_host_key_pin, validate_ssh_user,
 };
 pub use credential::{
     Credential, CredentialData, CredentialKind, CredentialSummary, CredentialUsage,
-    CredentialUsageApplication, validate_credential_name,
+    CredentialUsageApplication, decode_totp_credential, validate_credential_name,
 };
 pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{

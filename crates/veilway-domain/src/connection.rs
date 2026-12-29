@@ -79,21 +79,70 @@ impl std::str::FromStr for SshInteractionPolicy {
     }
 }
 
-/// Validated interactive authentication and connection-reuse settings for an `ssh-tunnel` application.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Submission mode for an optional SSH `totp` credential binding (`ADR-0032`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TotpMode {
+    Auto,
+    Confirm,
+    #[default]
+    Manual,
+}
+
+impl TotpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Confirm => "confirm",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl std::fmt::Display for TotpMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TotpMode {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "confirm" => Ok(Self::Confirm),
+            "manual" => Ok(Self::Manual),
+            _ => Err(DomainError::validation("invalid SSH totp_mode")),
+        }
+    }
+}
+
+/// Validated interactive authentication, TOTP, and connection-reuse settings for an `ssh-tunnel` application.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshInteractiveSettings {
     pub authentication: SshAuthentication,
     pub interactive_auth: SshInteractionPolicy,
     pub interactive_timeout_seconds: u64,
     pub ssh_reuse: bool,
+    pub totp_credential: Option<crate::CredentialId>,
+    pub totp_mode: TotpMode,
+    pub totp_prompt_patterns: Vec<String>,
 }
 
 impl SshInteractiveSettings {
     pub fn from_application(app: &crate::Application) -> Result<Self, DomainError> {
-        Self::parse(&app.config)
+        Self::parse_with_bindings(&app.config, &app.credential_bindings)
     }
 
     pub fn parse(config: &serde_json::Value) -> Result<Self, DomainError> {
+        Self::parse_with_bindings(config, &std::collections::BTreeMap::new())
+    }
+
+    pub fn parse_with_bindings(
+        config: &serde_json::Value,
+        credential_bindings: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, DomainError> {
         let authentication: SshAuthentication = match config.get("authentication") {
             None | Some(serde_json::Value::Null) => SshAuthentication::PrivateKey,
             Some(value) => value
@@ -101,8 +150,70 @@ impl SshInteractiveSettings {
                 .ok_or_else(|| DomainError::validation("$.authentication must be of type string"))?
                 .parse()?,
         };
+        let totp_credential = match credential_bindings
+            .get("totp")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => Some(
+                raw.strip_prefix("cred_")
+                    .unwrap_or(raw)
+                    .parse::<crate::CredentialId>()
+                    .map_err(|_| DomainError::validation("invalid TOTP credential reference"))?,
+            ),
+        };
+        let totp_mode = match config.get("totp_mode") {
+            None | Some(serde_json::Value::Null) => {
+                if totp_credential.is_some() {
+                    TotpMode::Auto
+                } else {
+                    TotpMode::Manual
+                }
+            }
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| DomainError::validation("$.totp_mode must be of type string"))?
+                .parse()?,
+        };
+        let totp_prompt_patterns = match config.get("totp_prompt_pattern") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(value) => {
+                let raw = value.as_str().ok_or_else(|| {
+                    DomainError::validation("$.totp_prompt_pattern must be of type string")
+                })?;
+                if raw.len() > 512
+                    || raw
+                        .chars()
+                        .any(|c| c.is_control() && c != '\n' && c != '\r')
+                {
+                    return Err(DomainError::validation(
+                        "$.totp_prompt_pattern exceeds 512 bytes or contains control characters",
+                    ));
+                }
+                let patterns: Vec<String> = raw
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if patterns.len() > 16 || patterns.iter().any(|p| p.len() > 128) {
+                    return Err(DomainError::validation(
+                        "$.totp_prompt_pattern supports at most 16 patterns of up to 128 bytes",
+                    ));
+                }
+                patterns
+            }
+        };
         let interactive_auth = match config.get("interactive_auth") {
-            None | Some(serde_json::Value::Null) => SshInteractionPolicy::Off,
+            None | Some(serde_json::Value::Null) => {
+                if totp_credential.is_some() {
+                    SshInteractionPolicy::IfRequested
+                } else {
+                    SshInteractionPolicy::Off
+                }
+            }
             Some(value) => value
                 .as_str()
                 .ok_or_else(|| {
@@ -125,21 +236,37 @@ impl SshInteractiveSettings {
             }
         };
         let ssh_reuse = match config.get("ssh_reuse") {
-            None | Some(serde_json::Value::Null) => interactive_auth.is_enabled(),
+            None | Some(serde_json::Value::Null) => {
+                interactive_auth.is_enabled() || totp_credential.is_some()
+            }
             Some(value) => value
                 .as_bool()
                 .ok_or_else(|| DomainError::validation("$.ssh_reuse must be of type boolean"))?,
         };
+        let effective_auth = if interactive_auth.is_enabled() {
+            interactive_auth
+        } else if totp_credential.is_some() {
+            SshInteractionPolicy::IfRequested
+        } else {
+            SshInteractionPolicy::Off
+        };
         Ok(Self {
             authentication,
-            interactive_auth,
+            interactive_auth: effective_auth,
             interactive_timeout_seconds,
             ssh_reuse,
+            totp_credential,
+            totp_mode,
+            totp_prompt_patterns,
         })
     }
 
     pub fn is_interactive(&self) -> bool {
         self.interactive_auth.is_enabled()
+    }
+
+    pub fn uses_auto_totp(&self) -> bool {
+        self.totp_credential.is_some() && self.totp_mode == TotpMode::Auto
     }
 }
 

@@ -698,6 +698,18 @@ pub(crate) fn management_event(
     }
 }
 
+pub(crate) fn auto_totp_share_confirmation_error(request_id: &str) -> ApiError {
+    ApiError::new(
+        DomainError::conflict(
+            "Sharing an SSH application with automatic TOTP requires explicit risk confirmation",
+        ),
+        request_id,
+    )
+    .with_details(serde_json::json!({
+        "reason": "auto_totp_share_confirmation_required"
+    }))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateApplicationRequest {
@@ -715,6 +727,8 @@ pub struct UpdateApplicationRequest {
     pub policy: Option<ApplicationPolicy>,
     #[serde(default)]
     pub expected_config_version: Option<u64>,
+    #[serde(default)]
+    pub confirm_auto_totp_share: bool,
 }
 
 pub async fn update_application(
@@ -801,6 +815,30 @@ pub async fn update_application(
     updated
         .validate_against_type(&definition, &kinds, false)
         .map_err(fail)?;
+    let mut record_auto_totp_share_audit = false;
+    if updated.type_id == "ssh-tunnel" {
+        let updated_ssh = SshInteractiveSettings::from_application(&updated).map_err(fail)?;
+        if updated_ssh.uses_auto_totp() {
+            let current_auto = SshInteractiveSettings::from_application(&current)
+                .map(|s| s.uses_auto_totp())
+                .unwrap_or(false);
+            let totp_binding_changed =
+                current.credential_bindings.get("totp") != updated.credential_bindings.get("totp");
+            if (!current_auto || totp_binding_changed)
+                && !state
+                    .store
+                    .list_application_shares(updated.id)
+                    .await
+                    .map_err(fail)?
+                    .is_empty()
+            {
+                if !body.confirm_auto_totp_share {
+                    return Err(auto_totp_share_confirmation_error(&request_id));
+                }
+                record_auto_totp_share_audit = true;
+            }
+        }
+    }
     let event = management_event(&context, ws.id, "application.updated", updated.id, "");
     let saved = state
         .store
@@ -813,6 +851,16 @@ pub async fn update_application(
         )
         .await
         .map_err(fail)?;
+    if record_auto_totp_share_audit {
+        let confirm_event = management_event(
+            &context,
+            ws.id,
+            "application.auto_totp_share_confirmed",
+            saved.id,
+            "",
+        );
+        let _ = state.store.append_admin_auth_event(&confirm_event).await;
+    }
     Ok(Json(detail_response(&state, &saved).await?))
 }
 

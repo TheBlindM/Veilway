@@ -55,11 +55,17 @@ const interactiveAuthLabels: Record<string, string> = {
   if_requested: 'When requested by server',
   require_input: 'Always require interactive verification',
 }
+const totpModeLabels: Record<string, string> = {
+  auto: 'Auto-fill OTP code',
+  confirm: 'Require owner confirmation before sending',
+  manual: 'Manual input only (do not auto-fill)',
+}
 function optionLabel(name: string, value: unknown) {
   const key = String(value)
   if (name === 'authentication' && Object.hasOwn(authLabels, key)) return t(authLabels[key]!)
   if (name === 'interactive_auth' && Object.hasOwn(interactiveAuthLabels, key))
     return t(interactiveAuthLabels[key]!)
+  if (name === 'totp_mode' && Object.hasOwn(totpModeLabels, key)) return t(totpModeLabels[key]!)
   return t(key)
 }
 

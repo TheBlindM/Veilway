@@ -106,6 +106,37 @@ onBeforeUnmount(() => {
   window.clearInterval(clock)
 })
 
+async function confirmBoundTotp() {
+  const request = challenge.value
+  if (
+    !request ||
+    !request.confirm_totp ||
+    request.status !== 'waiting' ||
+    submitting.value ||
+    !remaining.value
+  )
+    return
+  window.clearTimeout(timer)
+  const version = ++generation
+  submitting.value = true
+  error.value = ''
+  try {
+    answers.value = []
+    await api.confirmSshChallengeTotp(request.id, request.round)
+  } catch {
+    if (version === generation) {
+      error.value = t(
+        'Could not confirm your response. Review the current round before trying again.',
+      )
+    }
+  } finally {
+    if (version === generation) {
+      await refresh(version)
+      if (version === generation) submitting.value = false
+    }
+  }
+}
+
 async function respond(reject: boolean) {
   const request = challenge.value
   if (!request || submitting.value || !remaining.value || !waiting.value) return
@@ -218,6 +249,16 @@ async function respond(reject: boolean) {
             <p v-if="challenge.instructions" class="whitespace-pre-wrap">
               {{ clean(challenge.instructions) }}
             </p>
+            <p
+              v-if="challenge.confirm_totp"
+              class="rounded-md border border-accent/40 bg-accent-dim/40 px-3 py-2 text-xs text-ink"
+            >
+              {{
+                t(
+                  'A bound TOTP credential is ready for this prompt. Confirm below to submit the current TOTP code automatically, or type a manual answer.',
+                )
+              }}
+            </p>
             <template v-for="(prompt, i) in challenge.prompts" :key="i">
               <label v-if="prompt.text.length > 0" class="grid gap-2">
                 <span class="whitespace-pre-wrap">{{
@@ -254,8 +295,17 @@ async function respond(reject: boolean) {
             >{{ t('Reject and disconnect') }}</BaseButton
           >
           <BaseButton
+            v-if="challenge.status === 'waiting' && challenge.confirm_totp"
+            type="button"
+            data-confirm-totp
+            :loading="submitting"
+            @click="confirmBoundTotp"
+            >{{ t('Confirm and send TOTP') }}</BaseButton
+          >
+          <BaseButton
             v-if="challenge.status === 'waiting' && challenge.prompts?.length"
             type="submit"
+            :variant="challenge.confirm_totp ? 'secondary' : 'primary'"
             :loading="submitting"
             >{{ t('Submit answers') }}</BaseButton
           >

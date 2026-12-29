@@ -10,12 +10,14 @@ import {
 import { t } from '../../lib/i18n'
 import { personalWorkspace } from '../../app/workspace'
 import { authState } from '../../lib/auth-session'
+import { parseTotpMaterial, type TotpAlgorithm, type TotpDigits } from '../../lib/credential-totp'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseInput from '../../components/base/BaseInput.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
 import BaseSegmented from '../../components/base/BaseSegmented.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import CredentialFileInput from './CredentialFileInput.vue'
+import TotpMaterialFields from './TotpMaterialFields.vue'
 
 const open = defineModel<boolean>({ default: false })
 const props = withDefaults(
@@ -29,7 +31,7 @@ const props = withDefaults(
   }>(),
   {
     editing: null,
-    acceptedKinds: () => ['password', 'keypair', 'token', 'certificate', 'ssh_ca'],
+    acceptedKinds: () => ['password', 'keypair', 'token', 'totp', 'certificate', 'ssh_ca'],
     initialName: '',
     initialUsername: '',
     submitLabel: 'Create',
@@ -69,14 +71,29 @@ const formSshCaRole = ref('')
 const formSshCaPin = ref('')
 const secretBackends = ref<SecretBackendSummary[]>([])
 
+// TOTP fields
+const formTotpSecret = ref('')
+const formTotpAlgorithm = ref<TotpAlgorithm>('SHA1')
+const formTotpDigits = ref<TotpDigits>(6)
+const formTotpPeriod = ref(30)
+
+const isPersonalScope = computed(
+  () => authState.mode !== 'local' || props.slug === personalWorkspace.value?.slug,
+)
+
 const kindOptions = computed(() =>
   [
     { value: 'password', label: t('Password') },
     { value: 'keypair', label: t('Keypair') },
     { value: 'token', label: t('Token') },
+    { value: 'totp', label: t('TOTP') },
     { value: 'certificate', label: t('Certificate') },
     { value: 'ssh_ca', label: t('SSH CA (Vault)') },
-  ].filter((option) => props.acceptedKinds.includes(option.value as CredentialKind)),
+  ].filter(
+    (option) =>
+      props.acceptedKinds.includes(option.value as CredentialKind) &&
+      (option.value !== 'totp' || isPersonalScope.value),
+  ),
 )
 
 function resetCreateForm() {
@@ -96,7 +113,18 @@ function resetCreateForm() {
   formSshCaMount.value = 'ssh'
   formSshCaRole.value = ''
   formSshCaPin.value = ''
+  formTotpSecret.value = ''
+  formTotpAlgorithm.value = 'SHA1'
+  formTotpDigits.value = 6
+  formTotpPeriod.value = 30
   createError.value = ''
+}
+
+function handleParsedTotpUri(meta: { issuer?: string; label?: string }) {
+  if (!formName.value.trim()) {
+    const suggested = meta.label || meta.issuer
+    if (suggested) formName.value = suggested.slice(0, 80)
+  }
 }
 
 async function loadBackendSummaries() {
@@ -184,6 +212,26 @@ async function handleCreate() {
     data = {
       type: 'token',
       secret: formSecret.value,
+    }
+  } else if (writeMaterial && formKind.value === 'totp') {
+    try {
+      const parsed = parseTotpMaterial({
+        raw: formTotpSecret.value,
+        algorithm: formTotpAlgorithm.value,
+        digits: formTotpDigits.value,
+        period: formTotpPeriod.value,
+      })
+      data = {
+        type: 'totp',
+        secret: parsed.secret,
+        algorithm: parsed.algorithm,
+        digits: parsed.digits,
+        period: parsed.period,
+      }
+    } catch (cause) {
+      createError.value =
+        cause instanceof Error ? t(cause.message) : t('TOTP secret must be valid Base32.')
+      return
     }
   } else if (writeMaterial && formKind.value === 'certificate') {
     if (!formClientCert.value.trim() || !formCertPrivateKey.value.trim()) {
@@ -362,6 +410,18 @@ async function handleCreate() {
               placeholder="ghp_xxxxxxxxxxxx"
               :hint="t('Supports Vault references: secret://backend/mount/path#field')"
               required
+            />
+          </template>
+
+          <!-- TOTP Type Fields -->
+          <template v-else-if="formKind === 'totp'">
+            <TotpMaterialFields
+              v-model:secret="formTotpSecret"
+              v-model:algorithm="formTotpAlgorithm"
+              v-model:digits="formTotpDigits"
+              v-model:period="formTotpPeriod"
+              required
+              @parsed-uri="handleParsedTotpUri"
             />
           </template>
 

@@ -82,6 +82,14 @@ export interface TotpSetup {
   otpauth_uri: string
 }
 
+export type TotpMode = 'auto' | 'confirm' | 'manual'
+
+export interface CurrentTotpCode {
+  code: string
+  period: number
+  expires_at: number
+}
+
 export interface PasskeyRegistrationOptions {
   ceremony_id: string
   publicKey: RegistrationOptions
@@ -493,6 +501,7 @@ export interface SshChallenge {
   name?: string
   instructions?: string
   prompts?: SshChallengePrompt[]
+  confirm_totp?: boolean
 }
 
 export interface SshCheckStatus {
@@ -651,6 +660,13 @@ export type InlineCredentialData =
   | { type: 'password'; username?: string; password: string }
   | { type: 'keypair'; private_key: string; passphrase?: string }
   | { type: 'token'; secret: string }
+  | {
+      type: 'totp'
+      secret: string
+      algorithm: 'SHA1' | 'SHA256' | 'SHA512'
+      digits: 6 | 7 | 8
+      period: number
+    }
 
 export interface ApplicationDetail {
   application_type?: ApplicationTypeView | null
@@ -700,6 +716,7 @@ export interface UpdateApplicationInput {
   inline_credentials?: Record<string, InlineCredentialData>
   policy?: ApplicationPolicy
   expected_config_version?: number
+  confirm_auto_totp_share?: boolean
 }
 
 export interface AgentRuntimeSettings {
@@ -756,7 +773,7 @@ export interface DeviceRuntimeSession {
   ended_at: number | null
 }
 
-export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca'
+export type CredentialKind = 'password' | 'keypair' | 'token' | 'certificate' | 'ssh_ca' | 'totp'
 
 export type SecretBackendType = 'vault' | 'openbao'
 
@@ -875,6 +892,13 @@ export type CredentialData =
       mount?: string
       role: string
       ca_key_sha256?: string
+    }
+  | {
+      type: 'totp'
+      secret: string
+      algorithm: 'SHA1' | 'SHA256' | 'SHA512'
+      digits: 6 | 7 | 8
+      period: number
     }
 
 export interface CreateCredentialInput {
@@ -1112,11 +1136,15 @@ export const api = {
       'GET',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/shares`,
     ),
-  createApplicationShare: (slug: string, id: string) =>
+  createApplicationShare: (
+    slug: string,
+    id: string,
+    options?: { confirm_auto_totp_share?: boolean },
+  ) =>
     request<ApplicationShare>(
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/shares`,
-      {},
+      options?.confirm_auto_totp_share ? { confirm_auto_totp_share: true } : {},
     ),
   deleteApplicationShare: (slug: string, id: string, shareId: string) =>
     request<void>(
@@ -1137,6 +1165,10 @@ export const api = {
     request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/answer`, {
       round,
       answers,
+    }),
+  confirmSshChallengeTotp: (id: string, round: number) =>
+    request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/confirm-totp`, {
+      round,
     }),
   rejectSshChallenge: (id: string) =>
     request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/reject`, {}),
@@ -1230,6 +1262,12 @@ export const api = {
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/promote`,
       input,
+    ),
+  getCredentialTotpCode: (slug: string, id: string) =>
+    request<CurrentTotpCode>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/credentials/${encodeURIComponent(id)}/totp-code`,
+      {},
     ),
   listWorkspaceMembers: (slug: string) =>
     request<WorkspaceMember[]>('GET', `/api/v1/workspaces/${encodeURIComponent(slug)}/members`),

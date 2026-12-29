@@ -431,6 +431,7 @@ pub(crate) async fn open(
     let target = target(&access.application).map_err(fail)?;
     let limits = ConnectionLimits::for_application(&access.application);
     let mut challenge_actor = None;
+    let mut uses_auto_totp = false;
     let adapter = match access.application.type_id.as_str() {
         HTTP_TYPE => {
             Adapter::Http(client_auth::ClientVerifier::from_upgrade(&headers).map_err(fail)?)
@@ -438,6 +439,7 @@ pub(crate) async fn open(
         ssh::TYPE => {
             let settings =
                 SshInteractiveSettings::from_application(&access.application).map_err(fail)?;
+            uses_auto_totp = settings.uses_auto_totp();
             if settings.is_interactive() {
                 challenge_actor = Some(
                     crate::ssh_challenges::ChallengeActor::for_native(&state, &access, &principal)
@@ -469,7 +471,7 @@ pub(crate) async fn open(
         .ok_or_else(|| fail(draining_error()))?;
     let protocol = adapter.name();
     let renewable = matches!(&adapter, Adapter::Ssh(_));
-    let interactive = challenge_actor.is_some();
+    let interactive = challenge_actor.is_some() && !uses_auto_totp;
     let permit = if matches!(&adapter, Adapter::Tcp(tcp, _) if tcp.separate_startup_budget()) {
         budget.acquire_postgres_startup(access.user_id, principal.agent_id, id)
     } else {
@@ -732,12 +734,14 @@ async fn run(
             let mut client = client;
             let adapter = match adapter {
                 Adapter::Ssh(admission) => {
+                    let owner_initiated = Some(user_id) == app_ref.owner_user_id;
                     let login = match challenge_actor
                         .map(|actor| {
                             state_ref.ssh_challenges.register_native(
                                 session,
                                 actor,
                                 app_ref,
+                                owner_initiated,
                                 principal_ref,
                                 audit_context,
                             )
@@ -780,7 +784,7 @@ async fn run(
                             };
                             record_established(state_ref, session, audit_deadline).await?;
                             if let Some(login) = &login {
-                                login.success();
+                                login.success(state_ref);
                             }
                             activity_ref.set_authenticating(false);
                             *established_ref = true;
@@ -789,11 +793,17 @@ async fn run(
                     ));
                     let outcome = match &login {
                         None => serving.await,
-                        Some(login) => tokio::select! {
-                            biased;
-                            _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
-                            reason = &mut serving => reason,
-                        },
+                        Some(login) => {
+                            let reason = tokio::select! {
+                                biased;
+                                _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
+                                reason = &mut serving => reason,
+                            };
+                            if reason.starts_with("ssh_interaction_") {
+                                login.record_totp_rejection(state_ref);
+                            }
+                            reason
+                        }
                     };
                     activity_ref.set_authenticating(false);
                     return outcome;

@@ -79,6 +79,8 @@ pub(crate) fn declaration() -> ApplicationType {
         ("authentication".into(), serde_json::json!({"type":"string","enum":["password","private_key","certificate"],"default":"private_key","title":"SSH authentication"})),
         ("interactive_auth".into(), serde_json::json!({"type":"string","enum":["off","if_requested","require_input"],"default":"off","title":"SSH interactive authentication"})),
         ("interactive_timeout_seconds".into(), serde_json::json!({"type":"integer","minimum":15,"maximum":300,"default":120,"title":"Interactive verification timeout (seconds)"})),
+        ("totp_mode".into(), serde_json::json!({"type":"string","enum":["auto","confirm","manual"],"default":"auto","title":"TOTP submission mode"})),
+        ("totp_prompt_pattern".into(), serde_json::json!({"type":"string","maxLength":512,"title":"Custom OTP prompt match (optional)","description":"Optional comma-separated literal phrases to match non-standard OTP prompts; leave empty for built-in PAM & bastion detection."})),
         ("ssh_reuse".into(), serde_json::json!({"type":"boolean","title":"Reuse local SSH connection","description":"Keep a local OpenSSH ControlMaster socket open for 30s in a private temporary directory to avoid repeated interactive prompts."})),
         ("max_output_bytes".into(), serde_json::json!({"type":"integer","minimum":1024,"maximum":65536,"default":65536,"title":"Maximum bytes per command output stream"})),
         ("stream_exec_output".into(), serde_json::json!({"type":"boolean","default":false,"title":"Pass through SSH command output as bytes"})),
@@ -96,6 +98,8 @@ pub(crate) fn declaration() -> ApplicationType {
         "description".into(),
         "interactive_auth".into(),
         "interactive_timeout_seconds".into(),
+        "totp_mode".into(),
+        "totp_prompt_pattern".into(),
         "route".into(),
     ];
     selected.credential_slots[0].accepted_kinds = vec![
@@ -105,6 +109,18 @@ pub(crate) fn declaration() -> ApplicationType {
         CredentialKind::SshCa,
     ];
     selected.credential_slots[0].display_name = Some("SSH login credential".into());
+    selected.credential_slots.insert(
+        1,
+        ApplicationCredentialSlot {
+            alias: "totp".into(),
+            accepted_kinds: vec![CredentialKind::Totp],
+            required: false,
+            display_name: Some("TOTP credential (optional)".into()),
+            description: Some(
+                "Optional RFC 6238 TOTP generator for upstream SSH PAM / bastion one-time password prompts.".into(),
+            ),
+        },
+    );
     selected
 }
 

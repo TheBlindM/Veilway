@@ -29,10 +29,12 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use uuid::Uuid;
-use veilway_connect::{SshAnswer, SshChallenge, SshChallengeResponder, SshInteractionError};
+use veilway_connect::{
+    SshAnswer, SshChallenge, SshChallengeResponder, SshInteractionError, SshLoginError,
+};
 use veilway_domain::{
-    Application, AuthorizedConnection, ConnectorId, DomainError, ErrorCode, Principal,
-    SshInteractiveSettings, UserId, WorkspaceId, WorkspaceRole,
+    Application, AuthorizedConnection, ConnectorId, CredentialId, DomainError, ErrorCode,
+    Principal, SshInteractiveSettings, UserId, WorkspaceId, WorkspaceRole,
 };
 use veilway_persistence::AdminMutationContext;
 
@@ -46,6 +48,8 @@ use crate::{
     native_connection::{self, ssh},
     shutdown::draining_error,
 };
+
+mod totp;
 
 /// Unified human identity `(issuer, subject)` owning an SSH interactive login.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -91,6 +95,10 @@ pub(crate) fn routes() -> Router<AppState> {
             "/account/ssh-challenges/{id}/answer",
             post(answer).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/account/ssh-challenges/{id}/confirm-totp",
+            post(confirm_totp),
+        )
         .route("/account/ssh-challenges/{id}/reject", post(reject))
         .route(
             "/workspaces/{slug}/applications/{id}/ssh-checks",
@@ -102,9 +110,24 @@ pub(crate) fn routes() -> Router<AppState> {
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TotpBreakerKey {
+    app: ConnectorId,
+    credential: CredentialId,
+    revision: i64,
+}
+
+#[derive(Clone, Copy)]
+struct RejectedTotpStep {
+    step: i64,
+    expires_at: i64,
+}
+
 #[derive(Default)]
 pub struct SshChallengeRegistry {
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
+    /// Same-time-step upstream rejection circuit breaker (`ADR-0032`).
+    rejected_totp_steps: Mutex<HashMap<TotpBreakerKey, RejectedTotpStep>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -170,6 +193,16 @@ struct ChallengeView {
     instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompts: Option<Vec<PromptView>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirm_totp: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct AutoSubmittedTotp {
+    credential: CredentialId,
+    revision: i64,
+    step: i64,
+    expires_at: i64,
 }
 
 struct Entry {
@@ -179,6 +212,8 @@ struct Entry {
     app: ConnectorId,
     purpose: Purpose,
     summary: ChallengeSummary,
+    totp: Mutex<Option<totp::TotpBinding>>,
+    auto_submitted_totp: Mutex<Option<AutoSubmittedTotp>>,
     progress: Mutex<Progress>,
     cancelled: watch::Sender<bool>,
 }
@@ -196,6 +231,7 @@ struct Progress {
 
 struct Waiting {
     challenge: SshChallenge,
+    confirm_totp: Option<(usize, CredentialId)>,
     sender: oneshot::Sender<Vec<SshAnswer>>,
 }
 
@@ -280,15 +316,80 @@ impl SshChallengeRegistry {
             .ok_or_else(missing)
     }
 
+    pub(crate) fn is_totp_step_rejected(
+        &self,
+        app: ConnectorId,
+        credential: CredentialId,
+        revision: i64,
+        step: i64,
+        now_unix: i64,
+    ) -> bool {
+        let mut map = self
+            .rejected_totp_steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, rejected| rejected.expires_at > now_unix);
+        map.get(&TotpBreakerKey {
+            app,
+            credential,
+            revision,
+        })
+        .is_some_and(|rejected| rejected.step == step)
+    }
+
+    pub(crate) fn record_rejected_totp_step(
+        &self,
+        app: ConnectorId,
+        credential: CredentialId,
+        revision: i64,
+        step: i64,
+        expires_at: i64,
+        now_unix: i64,
+    ) {
+        let mut map = self
+            .rejected_totp_steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, rejected| rejected.expires_at > now_unix);
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        map.insert(
+            TotpBreakerKey {
+                app,
+                credential,
+                revision,
+            },
+            RejectedTotpStep { step, expires_at },
+        );
+    }
+
+    pub(crate) fn clear_rejected_totp_step(
+        &self,
+        app: ConnectorId,
+        credential: CredentialId,
+        revision: i64,
+    ) {
+        self.rejected_totp_steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&TotpBreakerKey {
+                app,
+                credential,
+                revision,
+            });
+    }
+
     pub(crate) fn register_native(
         &self,
         id: Uuid,
         actor: ChallengeActor,
         app: &Application,
+        owner_initiated: bool,
         principal: &Principal,
         audit: &veilway_domain::AuditContext,
     ) -> Result<InteractiveLogin, DomainError> {
-        let mut entry = Entry::new(id, actor, app, Purpose::Connection, None);
+        let mut entry = Entry::new(id, actor, app, Purpose::Connection, None, owner_initiated);
         entry.summary.device_id = Some(principal.agent_id.to_string());
         entry.summary.device_name = audit.device_name.as_deref().map(clean);
         entry.summary.agent = audit.client_type.as_deref().map(clean);
@@ -306,6 +407,7 @@ impl Entry {
         app: &Application,
         purpose: Purpose,
         session_id: Option<String>,
+        owner_initiated: bool,
     ) -> Self {
         let cfg = &app.config;
         let summary = ChallengeSummary {
@@ -336,6 +438,8 @@ impl Entry {
             app: app.id,
             purpose,
             summary,
+            totp: Mutex::new(totp::TotpBinding::for_login(app, owner_initiated)),
+            auto_submitted_totp: Mutex::new(None),
             progress: Mutex::new(Progress {
                 session_id,
                 status: Status::Pending,
@@ -372,25 +476,27 @@ impl Entry {
             .saturating_duration_since(Instant::now());
         let expires_at =
             time::OffsetDateTime::now_utc().unix_timestamp() + remaining.as_secs() as i64;
-        let (name, instructions, prompts) = if details && let Some(waiting) = &progress.waiting {
-            let challenge = &waiting.challenge;
-            (
-                Some(clean(&challenge.name)),
-                Some(clean(&challenge.instructions)),
-                Some(
-                    challenge
-                        .prompts
-                        .iter()
-                        .map(|p| PromptView {
-                            text: clean(&p.text),
-                            echo: p.echo,
-                        })
-                        .collect(),
-                ),
-            )
-        } else {
-            (None, None, None)
-        };
+        let (name, instructions, prompts, confirm_totp) =
+            if details && let Some(waiting) = &progress.waiting {
+                let challenge = &waiting.challenge;
+                (
+                    Some(clean(&challenge.name)),
+                    Some(clean(&challenge.instructions)),
+                    Some(
+                        challenge
+                            .prompts
+                            .iter()
+                            .map(|p| PromptView {
+                                text: clean(&p.text),
+                                echo: p.echo,
+                            })
+                            .collect(),
+                    ),
+                    waiting.confirm_totp.map(|_| true),
+                )
+            } else {
+                (None, None, None, None)
+            };
         Ok(ChallengeView {
             summary: self.summary.clone(),
             round: progress.round,
@@ -399,6 +505,7 @@ impl Entry {
             name,
             instructions,
             prompts,
+            confirm_totp,
         })
     }
 
@@ -419,6 +526,69 @@ impl Entry {
             p.session_id = Some(sid.to_owned());
         }
         p.status = Status::Submitting;
+        waiting.sender.send(answers).map_err(|_| stale())
+    }
+
+    async fn confirm_totp(
+        &self,
+        state: &AppState,
+        session_id: Option<&str>,
+        round: usize,
+    ) -> Result<(), DomainError> {
+        let (slot_index, credential, prompt_len) = {
+            let p = self.lock();
+            p.check_session(session_id)?;
+            if p.round != round || p.expired() {
+                return Err(stale());
+            }
+            let waiting = p.waiting.as_ref().ok_or_else(stale)?;
+            let (slot_index, cred) = waiting.confirm_totp.ok_or_else(stale)?;
+            (slot_index, cred, waiting.challenge.prompts.len())
+        };
+        let generated = crate::credential_totp::generate_for_application(
+            state,
+            self.workspace,
+            self.app,
+            credential,
+        )
+        .await?;
+        let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+        if state.ssh_challenges.is_totp_step_rejected(
+            self.app,
+            credential,
+            generated.revision,
+            generated.step,
+            now_unix,
+        ) {
+            return Err(DomainError::conflict(
+                "This TOTP code was already rejected in the current time step; wait for the next step or rotate the credential",
+            ));
+        }
+        let mut answers: Vec<SshAnswer> = (0..prompt_len)
+            .map(|_| SshAnswer::new(String::new()))
+            .collect();
+        if let Some(slot) = answers.get_mut(slot_index) {
+            *slot = SshAnswer::new(generated.code.as_str().to_owned());
+        }
+        let mut p = self.lock();
+        p.check_session(session_id)?;
+        if p.round != round || p.expired() {
+            return Err(stale());
+        }
+        let waiting = p.waiting.take().ok_or_else(stale)?;
+        if let Some(sid) = session_id {
+            p.session_id = Some(sid.to_owned());
+        }
+        p.status = Status::Submitting;
+        *self
+            .auto_submitted_totp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(AutoSubmittedTotp {
+            credential,
+            revision: generated.revision,
+            step: generated.step,
+            expires_at: generated.expires_at,
+        });
         waiting.sender.send(answers).map_err(|_| stale())
     }
 
@@ -524,8 +694,40 @@ impl InteractiveLogin {
         true
     }
 
-    pub(crate) fn success(&self) {
+    pub(crate) fn success(&self, state: &AppState) {
+        if let Some(submitted) = self
+            .0
+            .auto_submitted_totp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            state.ssh_challenges.clear_rejected_totp_step(
+                self.0.app,
+                submitted.credential,
+                submitted.revision,
+            );
+        }
         self.0.lock().finish(Status::Succeeded, None);
+    }
+
+    pub(crate) fn record_totp_rejection(&self, state: &AppState) {
+        let submitted = *self
+            .0
+            .auto_submitted_totp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(submitted) = submitted {
+            let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+            state.ssh_challenges.record_rejected_totp_step(
+                self.0.app,
+                submitted.credential,
+                submitted.revision,
+                submitted.step,
+                submitted.expires_at,
+                now_unix,
+            );
+        }
     }
 }
 
@@ -559,6 +761,86 @@ impl SshChallengeResponder for NativeResponder<'_> {
         deadline: Instant,
     ) -> Result<Vec<SshAnswer>, SshInteractionError> {
         let entry = &self.login.0;
+        let pre_valid = match self.authority {
+            Authority::Native(access) => access.invalidated().await.is_none(),
+            Authority::Check(snapshot) => snapshot.valid(self.state).await,
+        };
+        if !pre_valid || !entry.session_valid(self.state).await {
+            return Err(SshInteractionError::Cancelled);
+        }
+
+        let action = {
+            let mut guard = entry.totp.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_mut()
+                .map(|b| b.next(&challenge))
+                .unwrap_or(totp::TotpAction::Manual)
+        };
+        let mut confirm_slot = None;
+        match action {
+            totp::TotpAction::SelectOption { slot_index, choice } => {
+                let mut answers: Vec<SshAnswer> = challenge
+                    .prompts
+                    .iter()
+                    .map(|_| SshAnswer::new(String::new()))
+                    .collect();
+                if let Some(slot) = answers.get_mut(slot_index) {
+                    *slot = SshAnswer::new(choice.to_string());
+                }
+                return Ok(answers);
+            }
+            totp::TotpAction::Generate {
+                slot_index,
+                credential,
+            } => {
+                let generated = crate::credential_totp::generate_for_application(
+                    self.state,
+                    entry.workspace,
+                    entry.app,
+                    credential,
+                )
+                .await
+                .map_err(|_| SshInteractionError::Rejected)?;
+                let now_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+                if self.state.ssh_challenges.is_totp_step_rejected(
+                    entry.app,
+                    credential,
+                    generated.revision,
+                    generated.step,
+                    now_unix,
+                ) {
+                    return Err(SshInteractionError::Rejected);
+                }
+                *entry
+                    .auto_submitted_totp
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(AutoSubmittedTotp {
+                    credential,
+                    revision: generated.revision,
+                    step: generated.step,
+                    expires_at: generated.expires_at,
+                });
+                let mut answers: Vec<SshAnswer> = challenge
+                    .prompts
+                    .iter()
+                    .map(|_| SshAnswer::new(String::new()))
+                    .collect();
+                if let Some(slot) = answers.get_mut(slot_index) {
+                    *slot = SshAnswer::new(generated.code.as_str().to_owned());
+                }
+                return Ok(answers);
+            }
+            totp::TotpAction::Confirm {
+                slot_index,
+                credential,
+            } => {
+                confirm_slot = Some((slot_index, credential));
+            }
+            totp::TotpAction::Manual => {
+                self.login.record_totp_rejection(self.state);
+            }
+        }
+
         let round = challenge.round;
         let receiver = {
             let mut p = entry.lock();
@@ -573,7 +855,11 @@ impl SshChallengeResponder for NativeResponder<'_> {
             p.deadline = Some(deadline);
             p.status = Status::Waiting;
             p.round = round;
-            p.waiting = Some(Waiting { challenge, sender });
+            p.waiting = Some(Waiting {
+                challenge,
+                confirm_totp: confirm_slot,
+                sender,
+            });
             receiver
         };
         let answers = {
@@ -653,6 +939,30 @@ async fn answer(
     let Json(input) = body.map_err(|_| fail(DomainError::validation("Invalid SSH response")))?;
     entry
         .answer(context.session_id.as_deref(), input)
+        .map_err(fail)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmTotpInput {
+    round: usize,
+}
+
+async fn confirm_totp(
+    State(state): State<AppState>,
+    Extension(context): Extension<AdminMutationContext>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Result<Json<ConfirmTotpInput>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let fail = |e| ApiError::new(e, request_id_from(&headers));
+    let actor = ChallengeActor::from_admin(&context);
+    let entry = state.ssh_challenges.find(id, &actor).map_err(fail)?;
+    let Json(input) = body.map_err(|_| fail(DomainError::validation("Invalid SSH response")))?;
+    entry
+        .confirm_totp(&state, context.session_id.as_deref(), input.round)
+        .await
         .map_err(fail)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -798,6 +1108,7 @@ async fn start_check(
         &snapshot.app,
         Purpose::Check,
         context.session_id.clone(),
+        true,
     );
     let login = InteractiveLogin(
         state
@@ -857,6 +1168,9 @@ async fn run_check(
         _ = login.cancelled(state) => return,
         _ = snapshot.invalidated(state) => return,
         result = ssh::connect(state, &snapshot.app, false, Some(&responder)) => {
+            if matches!(&result, Err(SshLoginError::Interaction(_))) {
+                login.record_totp_rejection(state);
+            }
             result.map(drop).map_err(DomainError::from)
         }
     };
@@ -890,7 +1204,7 @@ async fn run_check(
         .and(connected);
     state.store.notify_connection_change();
     match persisted {
-        Ok(()) => login.success(),
+        Ok(()) => login.success(state),
         Err(error) => login.0.lock().finish(
             Status::Failed,
             Some(error.message.chars().take(256).collect()),

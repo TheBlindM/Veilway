@@ -827,7 +827,7 @@ impl SecretBackendRegistry {
                     ca_cert,
                 })
             }
-            other @ CredentialData::SshCa { .. } => Ok(other),
+            other @ (CredentialData::SshCa { .. } | CredentialData::Totp { .. }) => Ok(other),
         }
     }
 

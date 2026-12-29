@@ -20,7 +20,11 @@ function delay(signal: AbortSignal) {
   })
 }
 
-export function isInteractiveSshConfig(config?: Record<string, unknown>): boolean {
+export function isInteractiveSshConfig(
+  config?: Record<string, unknown>,
+  hasTotpBinding = false,
+): boolean {
+  if (hasTotpBinding) return true
   const mode = config?.interactive_auth
   return typeof mode === 'string' && mode !== 'off' && mode !== ''
 }
@@ -45,9 +49,10 @@ export function useSshCheck() {
     id: string,
     config?: Record<string, unknown>,
     expectedVersion?: number,
+    hasTotpBinding = false,
   ): Promise<ApplicationDetail> {
     cancelCheck()
-    if (!isInteractiveSshConfig(config)) {
+    if (!isInteractiveSshConfig(config, hasTotpBinding)) {
       return api.checkApplication(slug, id)
     }
     const controller = new AbortController()

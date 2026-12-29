@@ -35,7 +35,9 @@ fn is_read_only_post(route: Option<&str>) -> bool {
             "/api/v1/workspaces/{slug}/applications/latencies"
                 | "/api/v1/workspaces/{slug}/applications/ssh-host-key"
                 | "/api/v1/workspaces/{slug}/applications/{id}/ssh-checks"
+                | "/api/v1/workspaces/{slug}/credentials/{id}/totp-code"
                 | "/api/v1/account/ssh-challenges/{id}/answer"
+                | "/api/v1/account/ssh-challenges/{id}/confirm-totp"
                 | "/api/v1/account/ssh-challenges/{id}/reject"
                 | "/api/v1/device-enrollments/lookup"
         )

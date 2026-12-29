@@ -6,6 +6,7 @@
 
 use crate::{
     AppState,
+    applications::{auto_totp_share_confirmation_error, management_event},
     error::{ApiError, request_id_from},
     workspace_sharing::HumanActor,
 };
@@ -16,10 +17,14 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use veilway_domain::*;
+use veilway_persistence::AdminMutationContext;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateApplicationShareRequest {}
+pub struct CreateApplicationShareRequest {
+    #[serde(default)]
+    pub confirm_auto_totp_share: bool,
+}
 
 #[derive(Serialize)]
 pub struct ApplicationShareResponse {
@@ -118,17 +123,51 @@ pub async fn create(
     State(state): State<AppState>,
     Path((slug, application)): Path<(String, String)>,
     Extension(actor): Extension<HumanActor>,
+    Extension(context): Extension<AdminMutationContext>,
     headers: HeaderMap,
-    Json(_body): Json<CreateApplicationShareRequest>,
+    Json(body): Json<CreateApplicationShareRequest>,
 ) -> Result<(StatusCode, Json<ApplicationShareResponse>), ApiError> {
     let request_id = request_id_from(&headers);
+    let fail = |error| ApiError::new(error, &request_id);
     let ws = workspace(&state, &slug, &request_id).await?;
     let application = parse_application(&application, &request_id)?;
+    let owner_ws = state
+        .store
+        .get_workspace_by_slug(&format!("ws-{}", actor.0))
+        .await
+        .ok();
+    let mut requires_totp_confirm = false;
+    if let Some(owner_ws) = &owner_ws
+        && let Some(app_record) = state
+            .store
+            .get_application(owner_ws.id, application)
+            .await
+            .map_err(fail)?
+        && app_record.type_id == "ssh-tunnel"
+        && SshInteractiveSettings::from_application(&app_record)
+            .map_err(fail)?
+            .uses_auto_totp()
+    {
+        requires_totp_confirm = true;
+        if !body.confirm_auto_totp_share {
+            return Err(auto_totp_share_confirmation_error(&request_id));
+        }
+    }
     let share = state
         .store
         .create_application_share(application, ws.id, actor.0)
         .await
-        .map_err(|error| ApiError::new(error, &request_id))?;
+        .map_err(fail)?;
+    if requires_totp_confirm {
+        let audit_event = management_event(
+            &context,
+            ws.id,
+            "application.share.auto_totp_confirmed",
+            application,
+            "/shares",
+        );
+        let _ = state.store.append_admin_auth_event(&audit_event).await;
+    }
     Ok((
         StatusCode::CREATED,
         Json(ApplicationShareResponse::from(share)),

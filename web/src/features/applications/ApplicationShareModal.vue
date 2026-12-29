@@ -26,6 +26,14 @@ const selectedTarget = ref('')
 const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
+const autoTotpConfirmOpen = ref(false)
+const pendingTargetSlug = ref('')
+
+const pendingTargetName = computed(
+  () =>
+    targets.value.find((workspace) => workspace.slug === pendingTargetSlug.value)?.display_name ||
+    pendingTargetSlug.value,
+)
 
 const targetOptions = computed(() =>
   targets.value
@@ -72,26 +80,46 @@ async function load() {
 watch(
   [open, () => props.application.id, () => props.workspace.slug],
   ([value]) => {
-    if (!value) return
+    if (!value) {
+      autoTotpConfirmOpen.value = false
+      pendingTargetSlug.value = ''
+      return
+    }
     selectedTarget.value = ''
     void load()
   },
   { immediate: true },
 )
 
-async function share() {
-  if (!selectedTarget.value) {
+function isAutoTotpShareConfirmationError(cause: unknown): boolean {
+  if (!(cause instanceof ApiError) || cause.status !== 409) return false
+  const details = cause.details as { reason?: string } | undefined
+  return details?.reason === 'auto_totp_share_confirmation_required'
+}
+
+async function share(confirmedAutoTotp = false) {
+  const targetSlug = confirmedAutoTotp ? pendingTargetSlug.value : selectedTarget.value
+  if (!targetSlug) {
     error.value = t('Choose a shared space.')
     return
   }
   busy.value = true
   error.value = ''
   try {
-    await api.createApplicationShare(selectedTarget.value, props.application.id)
+    await api.createApplicationShare(targetSlug, props.application.id, {
+      confirm_auto_totp_share: confirmedAutoTotp || undefined,
+    })
+    autoTotpConfirmOpen.value = false
+    pendingTargetSlug.value = ''
     selectedTarget.value = ''
     await load()
     emit('changed')
   } catch (cause) {
+    if (!confirmedAutoTotp && isAutoTotpShareConfirmationError(cause)) {
+      pendingTargetSlug.value = targetSlug
+      autoTotpConfirmOpen.value = true
+      return
+    }
     error.value = cause instanceof ApiError ? cause.message : t('Failed to share the application.')
   } finally {
     busy.value = false
@@ -169,11 +197,55 @@ async function unshare(share: ApplicationShare) {
           {{ t('You need to be an owner or editor in another shared space.') }}
         </p>
         <div class="flex justify-end">
-          <BaseButton :loading="busy" :disabled="!targetOptions.length" @click="share">{{
+          <BaseButton :loading="busy" :disabled="!targetOptions.length" @click="share(false)">{{
             t('Share')
           }}</BaseButton>
         </div>
       </section>
+    </div>
+  </BaseModal>
+
+  <BaseModal
+    v-if="autoTotpConfirmOpen"
+    v-model="autoTotpConfirmOpen"
+    :title="t('Confirm automatic TOTP sharing')"
+    :dismissible="!busy"
+  >
+    <div class="space-y-4">
+      <p class="rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-ink">
+        {{
+          t(
+            '"{app}" uses automatic TOTP verification. Sharing it allows members of "{space}" to open SSH sessions where the gateway automatically submits your TOTP codes on their behalf.',
+            { app: application.name, space: pendingTargetName },
+          )
+        }}
+      </p>
+      <p class="text-xs text-muted">
+        {{
+          t(
+            'Your TOTP setup key and current-code viewer remain restricted to you. Removing the share or disabling the credential revokes member access immediately.',
+          )
+        }}
+      </p>
+      <div class="flex justify-end gap-2 pt-1">
+        <BaseButton
+          type="button"
+          variant="ghost"
+          :disabled="busy"
+          @click="autoTotpConfirmOpen = false"
+        >
+          {{ t('Cancel') }}
+        </BaseButton>
+        <BaseButton
+          type="button"
+          variant="danger"
+          data-confirm-auto-totp-share
+          :loading="busy"
+          @click="share(true)"
+        >
+          {{ t('Confirm & share') }}
+        </BaseButton>
+      </div>
     </div>
   </BaseModal>
 </template>

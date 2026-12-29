@@ -1797,6 +1797,120 @@ impl DatabaseStore {
         )?;
         Ok(Some(data))
     }
+
+    /// Decrypt a TOTP credential solely for its direct owner's control-plane code viewer.
+    /// Rejects non-owners, shared-space members, non-TOTP credentials, and disabled credentials.
+    pub async fn resolve_owner_totp(
+        &self,
+        workspace_id: WorkspaceId,
+        id: CredentialId,
+        local_owner: Option<UserId>,
+        created_by_expected: &str,
+    ) -> Result<CredentialData, DomainError> {
+        let row = sqlx::query(
+            "SELECT c.kind, c.encrypted_payload, c.nonce, c.enabled, c.material_owner_id, c.created_by, w.slug
+             FROM credentials c
+             JOIN workspaces w ON w.id = c.workspace_id
+             WHERE c.id = $1 AND c.workspace_id = $2",
+        )
+        .bind(id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| DomainError::not_found("credential not found"))?;
+
+        let kind: String = row.try_get(0).map_err(db_err)?;
+        if kind != "totp" {
+            return Err(DomainError::not_found("credential not found"));
+        }
+        let material_owner: Option<String> = row.try_get(4).map_err(db_err)?;
+        let created_by: String = row.try_get(5).map_err(db_err)?;
+        let slug: String = row.try_get(6).map_err(db_err)?;
+
+        if let Some(uid) = local_owner {
+            if material_owner != Some(uid.to_string()) || slug != format!("ws-{uid}") {
+                return Err(DomainError::capability_denied(
+                    "Only the TOTP credential owner can view its current code",
+                ));
+            }
+        } else if material_owner.is_some() || created_by != created_by_expected {
+            return Err(DomainError::capability_denied(
+                "Only the TOTP credential owner can view its current code",
+            ));
+        }
+
+        if row.try_get::<i64, _>(3).map_err(db_err)? == 0 {
+            return Err(DomainError::credential_disabled());
+        }
+
+        let payload_b64: String = row.try_get(1).map_err(db_err)?;
+        let nonce_b64: String = row.try_get(2).map_err(db_err)?;
+        let (data, _) = decrypt_credential_envelope(
+            self.keyring()?,
+            workspace_id,
+            id,
+            &payload_b64,
+            &nonce_b64,
+        )?;
+        if !matches!(data, CredentialData::Totp { .. }) {
+            return Err(DomainError::internal());
+        }
+        Ok(data)
+    }
+
+    /// Resolve an application-bound (reusable or inline) TOTP credential and its revision
+    /// for gateway-side SSH `keyboard-interactive` OTP generation.
+    pub async fn resolve_application_totp(
+        &self,
+        workspace_id: WorkspaceId,
+        application_id: veilway_domain::ConnectorId,
+        id: CredentialId,
+    ) -> Result<(CredentialData, i64), DomainError> {
+        let row = sqlx::query(
+            "SELECT kind, encrypted_payload, nonce, enabled, bound_application_id, revision
+             FROM credentials
+             WHERE id = $1 AND workspace_id = $2",
+        )
+        .bind(id.to_string())
+        .bind(workspace_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| DomainError::not_found("TOTP credential not found"))?;
+
+        let kind: String = row.try_get(0).map_err(db_err)?;
+        if kind != "totp" {
+            return Err(DomainError::validation(
+                "bound TOTP slot does not reference a TOTP credential",
+            ));
+        }
+        let bound_app: Option<String> = row.try_get(4).map_err(db_err)?;
+        if let Some(bound) = bound_app
+            && bound != application_id.to_string()
+        {
+            return Err(DomainError::capability_denied(
+                "inline TOTP credential belongs to another application",
+            ));
+        }
+        if row.try_get::<i64, _>(3).map_err(db_err)? == 0 {
+            return Err(DomainError::credential_disabled());
+        }
+        let revision: i64 = row.try_get(5).map_err(db_err)?;
+        let payload_b64: String = row.try_get(1).map_err(db_err)?;
+        let nonce_b64: String = row.try_get(2).map_err(db_err)?;
+        let (data, _) = decrypt_credential_envelope(
+            self.keyring()?,
+            workspace_id,
+            id,
+            &payload_b64,
+            &nonce_b64,
+        )?;
+        if !matches!(data, CredentialData::Totp { .. }) {
+            return Err(DomainError::internal());
+        }
+        Ok((data, revision))
+    }
 }
 
 #[async_trait]
@@ -1893,6 +2007,7 @@ fn parse_credential_kind(s: &str) -> Result<CredentialKind, DomainError> {
         "password" => Ok(CredentialKind::Password),
         "keypair" => Ok(CredentialKind::Keypair),
         "token" => Ok(CredentialKind::Token),
+        "totp" => Ok(CredentialKind::Totp),
         "certificate" => Ok(CredentialKind::Certificate),
         "ssh_ca" => Ok(CredentialKind::SshCa),
         _ => Err(DomainError::internal()),

@@ -18,6 +18,7 @@ pub enum CredentialKind {
     Password,
     Keypair,
     Token,
+    Totp,
     Certificate,
     SshCa,
 }
@@ -28,6 +29,7 @@ impl std::fmt::Display for CredentialKind {
             Self::Password => write!(f, "password"),
             Self::Keypair => write!(f, "keypair"),
             Self::Token => write!(f, "token"),
+            Self::Totp => write!(f, "totp"),
             Self::Certificate => write!(f, "certificate"),
             Self::SshCa => write!(f, "ssh_ca"),
         }
@@ -36,6 +38,18 @@ impl std::fmt::Display for CredentialKind {
 
 fn default_ssh_ca_mount() -> String {
     "ssh".into()
+}
+
+fn default_totp_algorithm() -> String {
+    "SHA1".into()
+}
+
+fn default_totp_digits() -> u32 {
+    6
+}
+
+fn default_totp_period() -> u32 {
+    30
 }
 
 /// In-memory cleartext data for a credential when creating, updating, or revealing.
@@ -57,6 +71,15 @@ pub enum CredentialData {
     },
     Token {
         secret: String,
+    },
+    Totp {
+        secret: String,
+        #[serde(default = "default_totp_algorithm")]
+        algorithm: String,
+        #[serde(default = "default_totp_digits")]
+        digits: u32,
+        #[serde(default = "default_totp_period")]
+        period: u32,
     },
     Certificate {
         client_cert: String,
@@ -89,6 +112,7 @@ impl CredentialData {
             Self::Password { .. } => CredentialKind::Password,
             Self::Keypair { .. } => CredentialKind::Keypair,
             Self::Token { .. } => CredentialKind::Token,
+            Self::Totp { .. } => CredentialKind::Totp,
             Self::Certificate { .. } => CredentialKind::Certificate,
             Self::SshCa { .. } => CredentialKind::SshCa,
         }
@@ -118,6 +142,7 @@ impl CredentialData {
                 }
             }
             Self::Token { secret } => push_ref(secret),
+            Self::Totp { .. } => {}
             Self::Certificate {
                 client_cert,
                 private_key,
@@ -204,6 +229,14 @@ impl CredentialData {
                 }
                 check_ref_syntax(secret)?;
             }
+            Self::Totp {
+                secret,
+                algorithm,
+                digits,
+                period,
+            } => {
+                decode_totp_credential(secret, algorithm, *digits, *period)?;
+            }
             Self::Certificate {
                 client_cert,
                 private_key,
@@ -246,6 +279,85 @@ impl CredentialData {
         }
         Ok(())
     }
+}
+
+/// Validate and Base32-decode a TOTP setup key and RFC 6238 parameters (`ADR-0032`).
+pub fn decode_totp_credential(
+    secret: &str,
+    algorithm: &str,
+    digits: u32,
+    period: u32,
+) -> Result<Vec<u8>, DomainError> {
+    if !matches!(algorithm, "SHA1" | "SHA256" | "SHA512") {
+        return Err(DomainError::validation(
+            "TOTP algorithm must be SHA1, SHA256, or SHA512",
+        ));
+    }
+    if !(6..=8).contains(&digits) {
+        return Err(DomainError::validation("TOTP digits must be 6, 7, or 8"));
+    }
+    if !(15..=120).contains(&period) {
+        return Err(DomainError::validation(
+            "TOTP period must be between 15 and 120 seconds",
+        ));
+    }
+    if secret.len() > 512
+        || secret.bytes().any(|b| {
+            !matches!(
+                b,
+                b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7' | b'=' | b' ' | b'\t' | b'\r' | b'\n'
+            )
+        })
+    {
+        return Err(DomainError::validation("TOTP secret must be valid Base32"));
+    }
+    let normalized: Vec<u8> = secret
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    let unpadded_len = normalized
+        .iter()
+        .rposition(|&b| b != b'=')
+        .map_or(0, |idx| idx + 1);
+    let unpadded = &normalized[..unpadded_len];
+    if !(16..=205).contains(&unpadded.len()) || unpadded.contains(&b'=') {
+        return Err(DomainError::validation(
+            "TOTP secret must contain between 16 and 205 Base32 characters",
+        ));
+    }
+    if normalized.len() != unpadded.len() && normalized.len() != unpadded.len().div_ceil(8) * 8 {
+        return Err(DomainError::validation(
+            "TOTP secret has invalid Base32 padding",
+        ));
+    }
+    let map_sym = |b: u8| -> Result<u8, DomainError> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'2'..=b'7' => Ok(b - b'2' + 26),
+            _ => Err(DomainError::validation("TOTP secret must be valid Base32")),
+        }
+    };
+    let unused = (unpadded.len() * 5) % 8;
+    let last_val = map_sym(*unpadded.last().expect("len >= 16"))?;
+    if unused > 4 || (unused > 0 && (last_val & ((1 << unused) - 1)) != 0) {
+        return Err(DomainError::validation(
+            "TOTP secret has invalid trailing Base32 bits",
+        ));
+    }
+    let mut out = Vec::with_capacity(unpadded.len() * 5 / 8);
+    let mut buffer = 0u16;
+    let mut bits = 0u32;
+    for &sym in unpadded {
+        let val = map_sym(sym)?;
+        buffer = (buffer << 5) | u16::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// Recognize a single OpenSSH public key line without parsing private material.
