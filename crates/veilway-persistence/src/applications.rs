@@ -1262,6 +1262,15 @@ impl DatabaseStore {
                 .map_err(db)?;
             }
         }
+        if manual_override {
+            sqlx::query(
+                "UPDATE application_sync_bindings SET group_manual_override = 1 WHERE application_id = $1",
+            )
+            .bind(application_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        }
         tx.commit().await.map_err(db)
     }
 

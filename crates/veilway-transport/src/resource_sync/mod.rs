@@ -57,6 +57,13 @@ fn default_provider_kind() -> String {
     "jumpserver".into()
 }
 
+fn fmt_epoch_rfc3339(epoch: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(epoch)
+        .unwrap_or_else(|_| OffsetDateTime::now_utc())
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceSyncSourceResponse {
     pub id: String,
@@ -80,13 +87,13 @@ pub struct ResourceSyncSourceResponse {
     pub schedule_interval_minutes: Option<u32>,
     pub synced_application_count: u64,
     pub unavailable_application_count: u64,
-    pub last_synced_at: Option<i64>,
-    pub next_run_at: Option<i64>,
+    pub last_synced_at: Option<String>,
+    pub next_run_at: Option<String>,
     pub sync_in_progress: bool,
     pub last_error_code: Option<String>,
     pub last_error_message: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 impl ResourceSyncSourceResponse {
@@ -114,13 +121,13 @@ impl ResourceSyncSourceResponse {
             schedule_interval_minutes: rec.schedule_interval_minutes,
             synced_application_count: rec.synced_application_count,
             unavailable_application_count: rec.unavailable_application_count,
-            last_synced_at: rec.last_synced_at,
-            next_run_at: rec.next_run_at,
+            last_synced_at: rec.last_synced_at.map(fmt_epoch_rfc3339),
+            next_run_at: rec.next_run_at.map(fmt_epoch_rfc3339),
             sync_in_progress: in_progress,
             last_error_code: rec.last_error_code,
             last_error_message: rec.last_error_message,
-            created_at: rec.created_at,
-            updated_at: rec.updated_at,
+            created_at: fmt_epoch_rfc3339(rec.created_at),
+            updated_at: fmt_epoch_rfc3339(rec.updated_at),
         }
     }
 }
@@ -161,6 +168,7 @@ pub struct CreateResourceSyncSourceInput {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateResourceSyncSourceInput {
     #[serde(default)]
     pub name: Option<String>,
@@ -208,6 +216,9 @@ pub enum ResourceSyncAuthInput {
     BearerToken {
         token: String,
     },
+    Continuation {
+        token: String,
+    },
     WebPassword {
         username: String,
         password: String,
@@ -245,8 +256,9 @@ pub struct ResourceSyncRunResult {
     pub unchanged_count: usize,
     pub restored_count: usize,
     pub deactivated_count: usize,
+    pub groups_created_count: usize,
     pub skipped_count: usize,
-    pub synced_at: i64,
+    pub synced_at: String,
     pub source: ResourceSyncSourceResponse,
 }
 
@@ -687,16 +699,31 @@ pub async fn update(
         .unwrap_or(&current.gateway_host)
         .to_owned();
     let next_gw_port = body.gateway_port.unwrap_or(current.gateway_port);
-    let explicit_pin_change = body.gateway_host_key_sha256.is_some();
-    let gateway_changed = next_gw_host != current.gateway_host
-        || next_gw_port != current.gateway_port
-        || explicit_pin_change;
+    let endpoint_changed =
+        next_gw_host != current.gateway_host || next_gw_port != current.gateway_port;
+    let normalized_pin_input = match &body.gateway_host_key_sha256 {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(trimmed))
+            }
+        }
+    };
+    let explicit_pin_change = match normalized_pin_input {
+        None => false,
+        Some(None) => true,
+        Some(Some(pin)) => pin != current.gateway_host_key_sha256,
+    };
+    let gateway_changed = endpoint_changed || explicit_pin_change;
 
     let gateway_host_key_sha256 = if gateway_changed {
-        let expected_pin = match &body.gateway_host_key_sha256 {
-            Some(Some(pin)) => Some(pin.as_str()),
-            Some(None) => None,
-            None => None,
+        let expected_pin = match normalized_pin_input {
+            Some(Some(pin)) if !endpoint_changed || explicit_pin_change => Some(pin),
+            _ => None,
         };
         let verified = verify_or_discover_gateway_host_key(
             &state,
@@ -831,11 +858,13 @@ pub async fn discover_organizations(
         credential_id: None,
     });
     let provider = provider_for_kind(&source.provider_kind).map_err(fail)?;
+    let actor = crate::ssh_challenges::ChallengeActor::from_admin(&context);
     let ctx = ProviderContext {
         state: &state,
         workspace_id: ws.id,
         source: &source,
         auth: &auth,
+        actor: Some(actor),
     };
 
     let organizations = tokio::time::timeout(
@@ -899,6 +928,8 @@ pub async fn sync(
                     == source.access_key_credential_id
     );
 
+    let actor = crate::ssh_challenges::ChallengeActor::from_admin(&context);
+    let actor_for_stash = actor.clone();
     let outcome = tokio::time::timeout(SYNC_REQUEST_TIMEOUT, async {
         let provider =
             provider_for_kind(&source.provider_kind).map_err(ResourceSyncError::from_domain)?;
@@ -907,6 +938,7 @@ pub async fn sync(
             workspace_id: ws.id,
             source: &source,
             auth: &auth,
+            actor: Some(actor),
         };
         let snapshot = provider
             .fetch_snapshot(&ctx, requested_org_id.as_deref())
@@ -958,12 +990,28 @@ pub async fn sync(
                 unchanged_count: committed.unchanged_count,
                 restored_count: committed.restored_count,
                 deactivated_count: committed.deactivated_count,
+                groups_created_count: committed.groups_created_count,
                 skipped_count: committed.skipped_count,
-                synced_at: committed.synced_at,
+                synced_at: fmt_epoch_rfc3339(committed.synced_at),
                 source: source_resp,
             }))
         }
-        Err(err) => {
+        Err(mut err) => {
+            if let ResourceSyncError::OrganizationSelectionRequired {
+                continuation_bearer,
+                continuation_token,
+                ..
+            } = &mut err
+                && let Some(bearer) = continuation_bearer.take()
+            {
+                let cont_id = state.ssh_challenges.stash_sync_continuation(
+                    ws.id,
+                    id,
+                    actor_for_stash,
+                    bearer,
+                );
+                *continuation_token = Some(cont_id.to_string());
+            }
             if let Some((code, msg)) = err.persisted_code_and_message() {
                 let auto_pause = source.schedule_enabled
                     && (code == SyncErrorCode::CredentialDisabled

@@ -2822,7 +2822,7 @@ async fn scheduled_sync_lease_exclusivity_auto_pause_atomic_rollback_and_delete_
     .await;
     assert_eq!(st_src, 201);
     assert_eq!(src["schedule_enabled"], true);
-    assert!(src["next_run_at"].as_i64().is_some());
+    assert!(src["next_run_at"].as_str().is_some());
     let src_id: ResourceSyncSourceId = src["id"].as_str().unwrap().parse().unwrap();
 
     // 1. 300s Lease mutual exclusion + stale lease rejection:
@@ -2876,10 +2876,13 @@ async fn scheduled_sync_lease_exclusivity_auto_pause_atomic_rollback_and_delete_
             candidates: &[SyncedApplicationCandidate {
                 external_id: "fake:root".into(),
                 display_name: "fake".into(),
+                target_host: None,
+                target_port: None,
                 ssh_user: "alice#root#fake".into(),
                 primary_folder_segments: vec![],
                 extra_paths: vec![],
                 description: None,
+                metadata: json!({}),
             }],
             skipped_count: 0,
             now_epoch,

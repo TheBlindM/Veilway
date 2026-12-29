@@ -21,10 +21,13 @@ pub struct ResourceSyncOrganization {
 pub struct SyncedResourceCandidate {
     pub external_id: String,
     pub display_name: String,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
     pub ssh_user: String,
     pub primary_folder_segments: Vec<String>,
     pub extra_paths: Vec<String>,
     pub description: Option<String>,
+    pub metadata: serde_json::Value,
 }
 
 impl From<SyncedResourceCandidate> for SyncedApplicationCandidate {
@@ -32,10 +35,13 @@ impl From<SyncedResourceCandidate> for SyncedApplicationCandidate {
         Self {
             external_id: c.external_id,
             display_name: c.display_name,
+            target_host: c.target_host,
+            target_port: c.target_port,
             ssh_user: c.ssh_user,
             primary_folder_segments: c.primary_folder_segments,
             extra_paths: c.extra_paths,
             description: c.description,
+            metadata: c.metadata,
         }
     }
 }
@@ -95,6 +101,8 @@ pub enum ResourceSyncError {
     },
     OrganizationSelectionRequired {
         organizations: Vec<ResourceSyncOrganization>,
+        continuation_bearer: Option<zeroize::Zeroizing<String>>,
+        continuation_token: Option<String>,
     },
     Classified {
         code: SyncErrorCode,
@@ -189,14 +197,26 @@ impl ResourceSyncError {
                 "reason": "upstream_mfa_required",
                 "mfa_types": mfa_types,
             })),
-            Self::OrganizationSelectionRequired { organizations } => ApiError::new(
-                DomainError::conflict("Select an upstream organization before syncing"),
-                request_id,
-            )
-            .with_details(json!({
-                "reason": "organization_selection_required",
-                "organizations": organizations,
-            })),
+            Self::OrganizationSelectionRequired {
+                organizations,
+                continuation_token,
+                ..
+            } => {
+                let mut details = json!({
+                    "reason": "organization_selection_required",
+                    "organizations": organizations,
+                });
+                if let Some(tok) = continuation_token
+                    && let Some(obj) = details.as_object_mut()
+                {
+                    obj.insert("continuation_token".into(), json!(tok));
+                }
+                ApiError::new(
+                    DomainError::conflict("Select an upstream organization before syncing"),
+                    request_id,
+                )
+                .with_details(details)
+            }
             Self::Classified { domain, .. } | Self::Validation(domain) => {
                 ApiError::new(domain, request_id)
             }
@@ -209,6 +229,7 @@ pub struct ProviderContext<'a> {
     pub workspace_id: WorkspaceId,
     pub source: &'a ResourceSyncSourceRecord,
     pub auth: &'a ResourceSyncAuthInput,
+    pub actor: Option<crate::ssh_challenges::ChallengeActor>,
 }
 
 #[async_trait]

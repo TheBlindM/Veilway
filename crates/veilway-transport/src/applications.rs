@@ -503,9 +503,6 @@ pub struct CreateApplicationRequest {
     /// checked until they are bound.
     #[serde(default)]
     pub save_as_draft: bool,
-    /// Optional initial folder assignment in the workspace (`manual_override = 1`).
-    #[serde(default)]
-    pub group_id: Option<ApplicationGroupId>,
 }
 
 struct PreparedInlineCredentials {
@@ -657,16 +654,6 @@ pub async fn create_application(
             )));
         }
     }
-    if let Some(gid) = body.group_id {
-        let groups = state
-            .store
-            .list_application_groups(ws.id)
-            .await
-            .map_err(fail)?;
-        if !groups.iter().any(|group| group.id == gid) {
-            return Err(fail(DomainError::not_found("application group not found")));
-        }
-    }
     let event = management_event(&context, ws.id, "application.created", application.id, "");
     state
         .store
@@ -678,13 +665,6 @@ pub async fn create_application(
         )
         .await
         .map_err(fail)?;
-    if let Some(gid) = body.group_id {
-        state
-            .store
-            .set_application_group(ws.id, application.id, Some(gid))
-            .await
-            .map_err(fail)?;
-    }
     Ok((
         StatusCode::CREATED,
         Json(detail_response(&state, &application).await?),

@@ -17,7 +17,17 @@ CREATE TABLE application_groups_hierarchical (
 INSERT INTO application_groups_hierarchical (
   id, workspace_id, parent_id, name, created_at, updated_at, owner_user_id
 )
-SELECT id, workspace_id, NULL, name, created_at, updated_at, owner_user_id
+SELECT
+  id,
+  workspace_id,
+  NULL,
+  CASE
+    WHEN INSTR(name, '/') > 0 THEN REPLACE(name, '/', '·') || ' (' || SUBSTR(id, 1, 8) || ')'
+    ELSE name
+  END,
+  created_at,
+  updated_at,
+  owner_user_id
 FROM application_groups;
 
 DROP TABLE application_groups;

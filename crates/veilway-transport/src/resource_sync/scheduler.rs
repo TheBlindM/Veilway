@@ -82,6 +82,7 @@ pub(crate) async fn execute_scheduled_source_once(
                 workspace_id,
                 source: &source,
                 auth: &auth,
+                actor: None,
             };
             let snapshot = provider
                 .fetch_snapshot(&ctx, source.organization_id.as_deref())

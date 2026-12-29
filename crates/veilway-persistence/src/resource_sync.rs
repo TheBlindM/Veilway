@@ -141,10 +141,13 @@ pub enum DeleteResourceSyncMode {
 pub struct SyncedApplicationCandidate {
     pub external_id: String,
     pub display_name: String,
+    pub target_host: Option<String>,
+    pub target_port: Option<u16>,
     pub ssh_user: String,
     pub primary_folder_segments: Vec<String>,
     pub extra_paths: Vec<String>,
     pub description: Option<String>,
+    pub metadata: serde_json::Value,
 }
 
 pub struct CommitResourceSyncInput<'a> {
@@ -168,6 +171,7 @@ pub struct CommittedResourceSync {
     pub unchanged_count: usize,
     pub restored_count: usize,
     pub deactivated_count: usize,
+    pub groups_created_count: usize,
     pub skipped_count: usize,
     pub synced_at: i64,
 }
@@ -1209,6 +1213,7 @@ impl DatabaseStore {
         for g in &group_tree.rows {
             folder_cache.insert((g.parent_id, g.name.clone()), g.id);
         }
+        let initial_folder_count = folder_cache.len();
 
         // Load all existing workspace application names to prevent collisions.
         let existing_name_rows =
@@ -1253,10 +1258,11 @@ impl DatabaseStore {
         struct ExistingBinding {
             application_id: ConnectorId,
             upstream_unavailable: bool,
+            group_manual_override: bool,
             extra_paths_json: String,
         }
         let binding_rows = sqlx::query(
-            "SELECT external_id, application_id, upstream_unavailable, extra_paths_json
+            "SELECT external_id, application_id, upstream_unavailable, group_manual_override, extra_paths_json
              FROM application_sync_bindings
              WHERE source_id = $1",
         )
@@ -1274,12 +1280,14 @@ impl DatabaseStore {
                 .parse()
                 .map_err(|_| DomainError::internal())?;
             let unavailable = row.try_get::<i64, _>(2).map_err(db)? != 0;
-            let extra_json: String = row.try_get(3).map_err(db)?;
+            let group_override = row.try_get::<i64, _>(3).map_err(db)? != 0;
+            let extra_json: String = row.try_get(4).map_err(db)?;
             existing_bindings.insert(
                 ext_id,
                 ExistingBinding {
                     application_id: app_id,
                     upstream_unavailable: unavailable,
+                    group_manual_override: group_override,
                     extra_paths_json: extra_json,
                 },
             );
@@ -1293,16 +1301,6 @@ impl DatabaseStore {
         if let Some(totp_id) = source.totp_credential_id {
             desired_cred_bindings.insert("totp".to_string(), format!("cred_{totp_id}"));
         }
-
-        let mut desired_net_bindings = BTreeMap::new();
-        desired_net_bindings.insert(
-            "database".to_string(),
-            NetworkBinding {
-                transport: NetworkTransport::Tcp,
-                host: source.gateway_host.clone(),
-                port: source.gateway_port,
-            },
-        );
 
         let mut seen_external_ids: HashSet<String> = HashSet::with_capacity(input.candidates.len());
         let mut created_count = 0usize;
@@ -1329,6 +1327,24 @@ impl DatabaseStore {
             let extra_paths_json = serde_json::to_string(&candidate.extra_paths)
                 .map_err(|_| DomainError::internal())?;
 
+            let effective_host = candidate
+                .target_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .unwrap_or(&source.gateway_host)
+                .to_owned();
+            let effective_port = candidate.target_port.unwrap_or(source.gateway_port);
+            let mut candidate_net_bindings = BTreeMap::new();
+            candidate_net_bindings.insert(
+                "database".to_string(),
+                NetworkBinding {
+                    transport: NetworkTransport::Tcp,
+                    host: effective_host.clone(),
+                    port: effective_port,
+                },
+            );
+
             if let Some(existing) = existing_bindings.get(&candidate.external_id)
                 && let Some(mut app) =
                     get_application_tx(&mut tx, input.workspace_id, existing.application_id).await?
@@ -1347,8 +1363,8 @@ impl DatabaseStore {
                     app.config = json!({});
                 }
                 if let Some(obj) = app.config.as_object_mut() {
-                    obj.insert("host".into(), json!(source.gateway_host));
-                    obj.insert("port".into(), json!(source.gateway_port));
+                    obj.insert("host".into(), json!(effective_host));
+                    obj.insert("port".into(), json!(effective_port));
                     obj.insert("user".into(), json!(candidate.ssh_user));
                     obj.insert(
                         "host_key_sha256".into(),
@@ -1370,7 +1386,7 @@ impl DatabaseStore {
                     }
                 }
                 app.credential_bindings = desired_cred_bindings.clone();
-                app.network_bindings = desired_net_bindings.clone();
+                app.network_bindings = candidate_net_bindings;
 
                 let config_or_binding_changed = app.config != prev_config
                     || app.credential_bindings != prev_creds
@@ -1400,7 +1416,8 @@ impl DatabaseStore {
                 // Update folder placement only if user has not manually overridden it (`manual_override == 0`).
                 let current_membership = group_memberships.get(&app.id).copied();
                 let mut group_changed = false;
-                let is_manual_override = current_membership.is_some_and(|(_, manual)| manual);
+                let is_manual_override = existing.group_manual_override
+                    || current_membership.is_some_and(|(_, manual)| manual);
                 if !is_manual_override {
                     let current_gid = current_membership.map(|(gid, _)| gid);
                     if current_gid != target_group_id {
@@ -1474,8 +1491,8 @@ impl DatabaseStore {
             used_names.insert(app_name.clone());
 
             let mut config = json!({
-                "host": source.gateway_host,
-                "port": source.gateway_port,
+                "host": effective_host,
+                "port": effective_port,
                 "user": candidate.ssh_user,
                 "host_key_sha256": source.gateway_host_key_sha256,
                 "authentication": ssh_auth.as_str(),
@@ -1506,7 +1523,7 @@ impl DatabaseStore {
                 config_schema_version: 1,
                 config,
                 credential_bindings: desired_cred_bindings.clone(),
-                network_bindings: desired_net_bindings.clone(),
+                network_bindings: candidate_net_bindings,
                 operations: vec!["ssh.connect".into()],
                 policy: ApplicationPolicy {
                     enabled: source.default_enabled,
@@ -1669,6 +1686,7 @@ impl DatabaseStore {
         for app_id in changed_active_revocations {
             self.notify_policy_revocation(app_id, true, true);
         }
+        let groups_created_count = folder_cache.len().saturating_sub(initial_folder_count);
         drop(_writer);
 
         Ok(CommittedResourceSync {
@@ -1678,6 +1696,7 @@ impl DatabaseStore {
             unchanged_count,
             restored_count,
             deactivated_count,
+            groups_created_count,
             skipped_count: input.skipped_count,
             synced_at: input.now_epoch,
         })

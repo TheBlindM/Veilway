@@ -374,9 +374,24 @@ function selectDiscoveredFormOrg(org: ResourceSyncOrganization) {
   formOrganizationName.value = org.name
 }
 
+watch(
+  () => [formGatewayHost.value.trim().toLowerCase(), Number(formGatewayPort.value)] as const,
+  ([host, port]) => {
+    const editing = editingSource.value
+    if (!editing) return
+    if (
+      (host !== editing.gateway_host.trim().toLowerCase() || port !== editing.gateway_port) &&
+      formGatewayHostKey.value === editing.gateway_host_key_sha256
+    ) {
+      formGatewayHostKey.value = ''
+    }
+  },
+)
+
 function extractErrorReason(error: unknown): {
   reason?: string
   organizations?: ResourceSyncOrganization[]
+  continuationToken?: string
 } {
   if (!(error instanceof ApiError) || !error.details || typeof error.details !== 'object') {
     return {}
@@ -391,7 +406,11 @@ function extractErrorReason(error: unknown): {
   const organizations = Array.isArray(details.organizations)
     ? (details.organizations as ResourceSyncOrganization[])
     : undefined
-  return { reason, organizations }
+  const continuationToken =
+    typeof details.continuation_token === 'string' && details.continuation_token.trim()
+      ? details.continuation_token.trim()
+      : undefined
+  return { reason, organizations, continuationToken }
 }
 
 async function submitSourceForm(confirmInsecureHttp = false) {
@@ -434,7 +453,6 @@ async function submitSourceForm(confirmInsecureHttp = false) {
     if (editing) {
       const updatePayload: UpdateResourceSyncSourceInput = {
         name,
-        provider_kind: formProvider.value,
         api_base_url: apiBaseUrl,
         allow_insecure_http: confirmInsecureHttp
           ? true
@@ -445,9 +463,7 @@ async function submitSourceForm(confirmInsecureHttp = false) {
         tls_ca_pem: formTlsCaPem.value.trim() || null,
         gateway_host: gatewayHost,
         gateway_port: portNum,
-        ...(formGatewayHostKey.value.trim()
-          ? { gateway_host_key_sha256: formGatewayHostKey.value.trim() }
-          : {}),
+        gateway_host_key_sha256: formGatewayHostKey.value.trim() || null,
         ssh_credential_id: formSshCredentialId.value,
         totp_credential_id: formTotpCredentialId.value || null,
         access_key_credential_id: formAccessKeyCredentialId.value || null,
@@ -553,6 +569,7 @@ function clearSyncTransientSecrets() {
   syncWebPassword.value = ''
   syncBearerToken.value = ''
   syncOtpCode.value = ''
+  syncContinuationToken.value = ''
 }
 
 function openSyncModal(source: ResourceSyncSource) {
@@ -578,8 +595,13 @@ function openSyncModal(source: ResourceSyncSource) {
   showSyncModal.value = true
 }
 
+const syncContinuationToken = ref('')
+
 function buildSyncAuth(): ResourceSyncAuthInput | null {
   syncError.value = ''
+  if (syncContinuationToken.value) {
+    return { mode: 'continuation', token: syncContinuationToken.value }
+  }
   if (syncAuthMode.value === 'access_key') {
     const credId = syncAccessKeyCredentialId.value || syncTarget.value?.access_key_credential_id
     return credId ? { mode: 'access_key', credential_id: credId } : { mode: 'access_key' }
@@ -628,7 +650,7 @@ function buildSyncAuth(): ResourceSyncAuthInput | null {
 
 function handleSyncInteractiveChallenge(e: unknown): boolean {
   if (!(e instanceof ApiError)) return false
-  const { reason, organizations } = extractErrorReason(e)
+  const { reason, organizations, continuationToken } = extractErrorReason(e)
   if (
     e.status === 409 &&
     (reason === 'upstream_mfa_required' ||
@@ -636,6 +658,7 @@ function handleSyncInteractiveChallenge(e: unknown): boolean {
       e.code === 'MFA_REQUIRED' ||
       e.code === 'UPSTREAM_MFA_REQUIRED')
   ) {
+    syncContinuationToken.value = ''
     syncMfaRequired.value = true
     syncError.value = t('Upstream MFA verification is required to continue.')
     return true
@@ -646,6 +669,9 @@ function handleSyncInteractiveChallenge(e: unknown): boolean {
       e.code === 'ORGANIZATION_SELECTION_REQUIRED' ||
       (organizations && organizations.length > 0))
   ) {
+    if (continuationToken) {
+      syncContinuationToken.value = continuationToken
+    }
     const list = organizations ?? []
     syncOrganizations.value = list
     if (list.length > 0 && !list.some((o) => o.id === syncSelectedOrgId.value)) {
@@ -690,6 +716,7 @@ async function handleRunSync() {
   syncBusy.value = true
   try {
     const selectedOrg = syncOrganizations.value.find((o) => o.id === syncSelectedOrgId.value)
+    syncContinuationToken.value = ''
     const result = await api.runResourceSync(props.workspace.slug, target.id, {
       auth,
       ...(selectedOrg

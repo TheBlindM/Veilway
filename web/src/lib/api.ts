@@ -989,11 +989,15 @@ export interface CreateResourceSyncSourceInput {
   schedule_interval_minutes?: number | null
 }
 
-export type UpdateResourceSyncSourceInput = Partial<CreateResourceSyncSourceInput>
+export type UpdateResourceSyncSourceInput = Omit<
+  Partial<CreateResourceSyncSourceInput>,
+  'provider_kind'
+>
 
 export type ResourceSyncAuthInput =
   | { mode: 'access_key'; credential_id?: string }
   | { mode: 'bearer_token'; token: string }
+  | { mode: 'continuation'; token: string }
   | {
       mode: 'web_password'
       username: string
@@ -1016,6 +1020,8 @@ export interface ResourceSyncRunResult {
   deactivated_count: number
   restored_count: number
   groups_created_count: number
+  skipped_count?: number
+  synced_at?: string
 }
 
 export interface CreateCredentialInput {

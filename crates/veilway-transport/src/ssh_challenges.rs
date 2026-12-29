@@ -123,11 +123,21 @@ struct RejectedTotpStep {
     expires_at: i64,
 }
 
+struct SyncContinuationEntry {
+    workspace_id: WorkspaceId,
+    source_id: veilway_domain::ResourceSyncSourceId,
+    actor: ChallengeActor,
+    bearer_token: zeroize::Zeroizing<String>,
+    expires: Instant,
+}
+
 #[derive(Default)]
 pub struct SshChallengeRegistry {
     entries: Mutex<HashMap<Uuid, Arc<Entry>>>,
     /// Same-time-step upstream rejection circuit breaker (`ADR-0032`).
     rejected_totp_steps: Mutex<HashMap<TotpBreakerKey, RejectedTotpStep>>,
+    /// Short-lived (120s) single-use post-MFA continuation tokens for multi-org sync (`ADR-0033`).
+    sync_continuations: Mutex<HashMap<Uuid, SyncContinuationEntry>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -378,6 +388,60 @@ impl SshChallengeRegistry {
                 credential,
                 revision,
             });
+    }
+
+    pub(crate) fn stash_sync_continuation(
+        &self,
+        workspace_id: WorkspaceId,
+        source_id: veilway_domain::ResourceSyncSourceId,
+        actor: ChallengeActor,
+        bearer_token: zeroize::Zeroizing<String>,
+    ) -> Uuid {
+        let mut map = self
+            .sync_continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, entry| entry.expires > now);
+        if map.len() >= 256 {
+            map.clear();
+        }
+        let id = Uuid::new_v4();
+        map.insert(
+            id,
+            SyncContinuationEntry {
+                workspace_id,
+                source_id,
+                actor,
+                bearer_token,
+                expires: now + Duration::from_secs(120),
+            },
+        );
+        id
+    }
+
+    pub(crate) fn take_sync_continuation(
+        &self,
+        id: Uuid,
+        workspace_id: WorkspaceId,
+        source_id: veilway_domain::ResourceSyncSourceId,
+        actor: &ChallengeActor,
+    ) -> Option<zeroize::Zeroizing<String>> {
+        let mut map = self
+            .sync_continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, entry| entry.expires > now);
+        let entry = map.remove(&id)?;
+        if entry.workspace_id == workspace_id
+            && entry.source_id == source_id
+            && &entry.actor == actor
+        {
+            Some(entry.bearer_token)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn register_native(

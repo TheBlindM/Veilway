@@ -54,13 +54,14 @@ CREATE INDEX idx_resource_sync_sources_ak_cred
     ON resource_sync_sources(access_key_credential_id);
 
 CREATE TABLE application_sync_bindings (
-    application_id       TEXT PRIMARY KEY REFERENCES applications(id) ON DELETE CASCADE,
-    source_id            TEXT NOT NULL REFERENCES resource_sync_sources(id) ON DELETE CASCADE,
-    external_id          TEXT NOT NULL,
-    upstream_unavailable INTEGER NOT NULL DEFAULT 0 CHECK (upstream_unavailable IN (0, 1)),
-    extra_paths_json     TEXT NOT NULL DEFAULT '[]',
-    created_at           INTEGER NOT NULL,
-    updated_at           INTEGER NOT NULL,
+    application_id        TEXT PRIMARY KEY REFERENCES applications(id) ON DELETE CASCADE,
+    source_id             TEXT NOT NULL REFERENCES resource_sync_sources(id) ON DELETE CASCADE,
+    external_id           TEXT NOT NULL,
+    upstream_unavailable  INTEGER NOT NULL DEFAULT 0 CHECK (upstream_unavailable IN (0, 1)),
+    group_manual_override INTEGER NOT NULL DEFAULT 0 CHECK (group_manual_override IN (0, 1)),
+    extra_paths_json      TEXT NOT NULL DEFAULT '[]',
+    created_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL,
     UNIQUE (source_id, external_id)
 );
 

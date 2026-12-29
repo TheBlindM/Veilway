@@ -293,6 +293,22 @@ async fn resolve_auth(
             }
             Ok(ResolvedJmsAuth::Bearer(Zeroizing::new(raw.to_owned())))
         }
+        ResourceSyncAuthInput::Continuation { token } => {
+            let cont_id = token.trim().parse::<uuid::Uuid>().map_err(|_| {
+                ResourceSyncError::auth_failed("Sync continuation expired; authenticate again")
+            })?;
+            let actor = ctx.actor.as_ref().ok_or_else(|| {
+                ResourceSyncError::auth_failed("Sync continuation requires an interactive session")
+            })?;
+            let bearer = ctx
+                .state
+                .ssh_challenges
+                .take_sync_continuation(cont_id, ctx.workspace_id, ctx.source.id, actor)
+                .ok_or_else(|| {
+                    ResourceSyncError::auth_failed("Sync continuation expired; authenticate again")
+                })?;
+            Ok(ResolvedJmsAuth::Bearer(bearer))
+        }
         ResourceSyncAuthInput::WebPassword {
             username,
             password,
@@ -322,6 +338,9 @@ async fn resolve_auth(
 
             if let Some(tok) = extract_bearer_token(&initial) {
                 return Ok(ResolvedJmsAuth::Bearer(tok));
+            }
+            if is_login_confirm_wait(&initial) {
+                return await_login_approval(client, &mut session_cookie).await;
             }
 
             if is_mfa_required(&initial) {
@@ -392,6 +411,9 @@ async fn resolve_auth(
                 if let Some(tok) = extract_bearer_token(&challenge_res) {
                     return Ok(ResolvedJmsAuth::Bearer(tok));
                 }
+                if is_login_confirm_wait(&challenge_res) {
+                    return await_login_approval(client, &mut session_cookie).await;
+                }
                 if challenge_res.get("error").is_some() {
                     return Err(ResourceSyncError::auth_failed(
                         "JumpServer MFA verification failed",
@@ -407,6 +429,9 @@ async fn resolve_auth(
                 .await?;
                 if let Some(tok) = extract_bearer_token(&final_res) {
                     return Ok(ResolvedJmsAuth::Bearer(tok));
+                }
+                if is_login_confirm_wait(&final_res) {
+                    return await_login_approval(client, &mut session_cookie).await;
                 }
                 return Err(ResourceSyncError::auth_failed(
                     "JumpServer did not issue a session token after MFA verification",
@@ -431,6 +456,64 @@ fn extract_bearer_token(val: &Value) -> Option<Zeroizing<String>> {
 fn is_mfa_required(val: &Value) -> bool {
     val.get("error").and_then(Value::as_str) == Some("mfa_required")
         || val.get("mfa_required").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_login_confirm_wait(val: &Value) -> bool {
+    val.get("error").and_then(Value::as_str) == Some("login_confirm_wait")
+}
+
+async fn await_login_approval(
+    client: &PinnedSyncHttpClient,
+    cookie: &mut Option<Zeroizing<String>>,
+) -> Result<ResolvedJmsAuth, ResourceSyncError> {
+    if cookie.is_none() {
+        return Err(ResourceSyncError::protocol_error(
+            "JumpServer login approval requested without a session cookie",
+        ));
+    }
+    for _ in 0..40 {
+        let mut builder = client.request_builder(
+            Method::GET,
+            "/api/v1/authentication/login-confirm-ticket/status/",
+        )?;
+        if let Some(c) = cookie {
+            let mut hdr = HeaderValue::from_str(c.as_str())
+                .map_err(|_| ResourceSyncError::protocol_error("Invalid session cookie"))?;
+            hdr.set_sensitive(true);
+            builder = builder.header(header::COOKIE, hdr);
+        }
+        let req = builder.body(Full::new(Bytes::new())).map_err(|_| {
+            ResourceSyncError::protocol_error("Could not build approval poll request")
+        })?;
+        let resp = client.send(req).await?;
+        let parsed = PinnedSyncHttpClient::parse_json(&resp.body)?;
+        if is_login_confirm_wait(&parsed) {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            continue;
+        }
+        if parsed.get("error").is_some() || parsed.get("msg").and_then(Value::as_str) != Some("ok")
+        {
+            return Err(ResourceSyncError::auth_failed(
+                "JumpServer login approval was rejected or expired",
+            ));
+        }
+        let issued = post_auth_endpoint(
+            client,
+            "/api/v1/authentication/tokens/",
+            b"{}".to_vec(),
+            cookie,
+        )
+        .await?;
+        if let Some(tok) = extract_bearer_token(&issued) {
+            return Ok(ResolvedJmsAuth::Bearer(tok));
+        }
+        return Err(ResourceSyncError::auth_failed(
+            "JumpServer did not issue a session token after login approval",
+        ));
+    }
+    Err(ResourceSyncError::auth_failed(
+        "Timed out waiting for JumpServer login approval",
+    ))
 }
 
 fn extract_mfa_choices(val: &Value) -> Vec<String> {
@@ -492,7 +575,7 @@ async fn post_auth_endpoint(
         StatusCode::OK | StatusCode::CREATED => PinnedSyncHttpClient::parse_json(&resp.body),
         StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => {
             if let Ok(parsed) = PinnedSyncHttpClient::parse_json(&resp.body)
-                && is_mfa_required(&parsed)
+                && (is_mfa_required(&parsed) || is_login_confirm_wait(&parsed))
             {
                 return Ok(parsed);
             }
@@ -1068,8 +1151,14 @@ impl ResourceSyncProvider for JumpServerProvider {
                 })?,
             None if orgs.len() == 1 => orgs.into_iter().next().expect("len == 1"),
             None => {
+                let continuation_bearer = match &auth {
+                    ResolvedJmsAuth::Bearer(tok) => Some(tok.clone()),
+                    ResolvedJmsAuth::AccessKey { .. } => None,
+                };
                 return Err(ResourceSyncError::OrganizationSelectionRequired {
                     organizations: orgs,
+                    continuation_bearer,
+                    continuation_token: None,
                 });
             }
         };
@@ -1338,10 +1427,16 @@ impl ResourceSyncProvider for JumpServerProvider {
                 candidates.push(SyncedResourceCandidate {
                     external_id: format!("{asset_id}:{account_username}"),
                     display_name: format!("{asset_name} ({account_username})"),
+                    target_host: None,
+                    target_port: None,
                     ssh_user,
                     primary_folder_segments: primary_folder_segments.clone(),
                     extra_paths: extra_paths.clone(),
                     description: address_desc.clone(),
+                    metadata: serde_json::json!({
+                        "asset_id": asset_id,
+                        "account_username": account_username,
+                    }),
                 });
             }
         }
