@@ -1641,6 +1641,25 @@ impl DatabaseStore {
         if res.rows_affected() == 0 {
             return Err(DomainError::not_found("credential not found"));
         }
+        if !enabled {
+            sqlx::query(
+                "UPDATE resource_sync_sources
+                 SET schedule_enabled = 0,
+                     next_run_at = NULL,
+                     last_error_code = 'credential_disabled',
+                     last_error_message = 'Scheduled sync paused because a bound credential was disabled',
+                     updated_at = $3
+                 WHERE workspace_id = $1
+                   AND schedule_enabled = 1
+                   AND (access_key_credential_id = $2 OR ssh_credential_id = $2 OR totp_credential_id = $2)",
+            )
+            .bind(workspace_id.to_string())
+            .bind(id.to_string())
+            .bind(now.unix_timestamp())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         if let Some(actor) = actor {
             workspace_security_event_tx(
                 &mut tx,
@@ -2010,6 +2029,7 @@ fn parse_credential_kind(s: &str) -> Result<CredentialKind, DomainError> {
         "totp" => Ok(CredentialKind::Totp),
         "certificate" => Ok(CredentialKind::Certificate),
         "ssh_ca" => Ok(CredentialKind::SshCa),
+        "access_key" => Ok(CredentialKind::AccessKey),
         _ => Err(DomainError::internal()),
     }
 }
@@ -2104,10 +2124,21 @@ pub(crate) async fn credential_usage_tx(
         .await
         .map_err(credential_db_err)?;
     }
-    let total_references = applications.len();
+    let sync_refs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM resource_sync_sources
+         WHERE workspace_id = $1
+           AND (ssh_credential_id = $2 OR totp_credential_id = $2 OR access_key_credential_id = $2)",
+    )
+    .bind(workspace_id.to_string())
+    .bind(&raw)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(credential_db_err)?;
+    let other_reference_count = usize::try_from(sync_refs).unwrap_or(0);
+    let total_references = applications.len() + other_reference_count;
     Ok(CredentialUsage {
         applications,
-        other_reference_count: 0,
+        other_reference_count,
         total_references,
     })
 }

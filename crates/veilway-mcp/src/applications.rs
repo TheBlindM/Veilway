@@ -334,6 +334,7 @@ mod boundary_tests {
             connection_sources: vec![ConnectionSource::Personal {
                 workspace_id: WorkspaceId::new(),
             }],
+            ..Default::default()
         }
     }
 

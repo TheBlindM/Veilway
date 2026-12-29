@@ -74,7 +74,7 @@ pub(crate) fn declaration() -> ApplicationType {
         ("idle_timeout_seconds".into(), serde_json::json!({"type":"integer","minimum":1,"maximum":3600,"description":"Leave blank to allow idle SSH sessions."})),
         ("session_timeout_seconds".into(), serde_json::json!({"type":"integer","minimum":1,"maximum":28800,"description":"Leave blank for no maximum SSH session duration."})),
         ("description".into(), serde_json::json!({"type":"string","maxLength":1024,"title":"Description"})),
-        ("user".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":64,"title":"SSH user"})),
+        ("user".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":128,"title":"SSH user"})),
         ("host_key_sha256".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":128,"title":"SSH host key SHA256 fingerprint"})),
         ("authentication".into(), serde_json::json!({"type":"string","enum":["password","private_key","certificate"],"default":"private_key","title":"SSH authentication"})),
         ("interactive_auth".into(), serde_json::json!({"type":"string","enum":["off","if_requested","require_input"],"default":"off","title":"SSH interactive authentication"})),

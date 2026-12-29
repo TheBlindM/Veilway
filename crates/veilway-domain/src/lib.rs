@@ -46,8 +46,8 @@ pub use audit::{
 pub use capability::{Capability, Decision, ExecutionDenied, tool_pattern_matches};
 pub use connection::{
     ConnectionProxy, ConnectionRoute, NetworkEndpoint, ParsedProxy, ProxyProtocol,
-    SshAuthentication, SshInteractionPolicy, SshInteractiveSettings, SshJumpHost, TotpMode,
-    validate_credential_reference, validate_host_key_pin, validate_ssh_user,
+    SSH_USER_MAX_BYTES, SshAuthentication, SshInteractionPolicy, SshInteractiveSettings,
+    SshJumpHost, TotpMode, validate_credential_reference, validate_host_key_pin, validate_ssh_user,
 };
 pub use credential::{
     Credential, CredentialData, CredentialKind, CredentialSummary, CredentialUsage,
@@ -56,8 +56,8 @@ pub use credential::{
 pub use error::{ConnectionFailure, ConnectionStage, DomainError, ErrorCode};
 pub use ids::{
     AgentId, ApplicationGroupId, ApplicationShareId, CapabilityId, ClientKeyId, ConnectorId,
-    CredentialId, InvocationId, OnboardingBatchId, SecretBackendId, SessionId, ToolContractId,
-    UserId, WorkspaceId,
+    CredentialId, InvocationId, OnboardingBatchId, ResourceSyncSourceId, SecretBackendId,
+    SessionId, ToolContractId, UserId, WorkspaceId,
 };
 pub use onboarding::*;
 pub use principal::Principal;

@@ -125,17 +125,17 @@ fn row_to_application(row: &sqlx::any::AnyRow) -> Result<Application, DomainErro
 
 /// Raw group row loaded for in-memory hierarchy, canonical path, depth, cycle,
 /// and subtree count resolution within a single workspace.
-struct RawGroupRow {
-    id: ApplicationGroupId,
-    parent_id: Option<ApplicationGroupId>,
-    name: String,
+pub(crate) struct RawGroupRow {
+    pub(crate) id: ApplicationGroupId,
+    pub(crate) parent_id: Option<ApplicationGroupId>,
+    pub(crate) name: String,
     direct_count: u64,
     created_at: time::OffsetDateTime,
     updated_at: time::OffsetDateTime,
 }
 
-struct ResolvedGroupTree {
-    rows: Vec<RawGroupRow>,
+pub(crate) struct ResolvedGroupTree {
+    pub(crate) rows: Vec<RawGroupRow>,
     by_id: std::collections::HashMap<ApplicationGroupId, usize>,
     children: std::collections::HashMap<Option<ApplicationGroupId>, Vec<ApplicationGroupId>>,
     summaries: Vec<ApplicationGroupSummary>,
@@ -360,7 +360,7 @@ fn resolve_group_tree(rows: Vec<RawGroupRow>) -> Result<ResolvedGroupTree, Domai
     })
 }
 
-async fn load_group_tree_tx(
+pub(crate) async fn load_group_tree_tx(
     tx: &mut Transaction<'_, Any>,
     workspace: WorkspaceId,
 ) -> Result<ResolvedGroupTree, DomainError> {
@@ -513,7 +513,7 @@ async fn ensure_local_bindings_tx(
     Ok(())
 }
 
-async fn insert_application_row_tx(
+pub(crate) async fn insert_application_row_tx(
     tx: &mut Transaction<'_, Any>,
     application: &Application,
 ) -> Result<(), DomainError> {
@@ -548,7 +548,7 @@ async fn insert_application_row_tx(
     Ok(())
 }
 
-async fn insert_application_bindings_tx(
+pub(crate) async fn insert_application_bindings_tx(
     tx: &mut Transaction<'_, Any>,
     application: &Application,
 ) -> Result<(), DomainError> {
@@ -579,7 +579,7 @@ async fn insert_application_bindings_tx(
     Ok(())
 }
 
-async fn update_application_tx(
+pub(crate) async fn update_application_tx(
     tx: &mut Transaction<'_, Any>,
     application: &Application,
 ) -> Result<(), DomainError> {
@@ -665,11 +665,13 @@ impl DatabaseStore {
         // group to still exist, so a stale membership row can never point the
         // console at a group the workspace cannot see.
         let rows = sqlx::query(
-            "SELECT a.id, a.workspace_id, a.name, a.type_id, a.config_schema_version, a.config, a.operations, a.policy, a.config_version, a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at, a.owner_user_id, g.id AS group_id, s.id AS share_id, w.slug AS source_slug, w.display_name AS source_name, owner.display_name AS owner_display_name
+            "SELECT a.id, a.workspace_id, a.name, a.type_id, a.config_schema_version, a.config, a.operations, a.policy, a.config_version, a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at, a.owner_user_id, g.id AS group_id, s.id AS share_id, w.slug AS source_slug, w.display_name AS source_name, owner.display_name AS owner_display_name, sb.source_id AS sync_source_id, rss.name AS sync_source_name, rss.provider_kind AS sync_provider_kind, COALESCE(sb.upstream_unavailable, 0) AS sync_upstream_unavailable, sb.extra_paths_json AS sync_extra_paths_json
              FROM applications a
              LEFT JOIN application_group_members m ON m.application_id = a.id AND m.workspace_id = $1
              LEFT JOIN application_groups g ON g.id = m.group_id AND g.workspace_id = a.workspace_id
              LEFT JOIN application_shares s ON s.application_id = a.id AND s.workspace_id = $1
+             LEFT JOIN application_sync_bindings sb ON sb.application_id = a.id
+             LEFT JOIN resource_sync_sources rss ON rss.id = sb.source_id AND rss.workspace_id = a.workspace_id
              JOIN workspaces w ON w.id = $1
              LEFT JOIN local_users owner ON owner.id = a.owner_user_id
              WHERE a.workspace_id = $1 OR s.id IS NOT NULL
@@ -687,6 +689,29 @@ impl DatabaseStore {
             summary.shared = application.workspace_id != workspace;
             if summary.shared {
                 summary.description = None;
+            } else if let Some(source_id) = row
+                .try_get::<Option<String>, _>("sync_source_id")
+                .map_err(db)?
+            {
+                summary.sync_source_id = Some(source_id);
+                summary.sync_source_name = row.try_get("sync_source_name").map_err(db)?;
+                summary.sync_provider_kind = row.try_get("sync_provider_kind").map_err(db)?;
+                summary.upstream_unavailable = row
+                    .try_get::<i64, _>("sync_upstream_unavailable")
+                    .map_err(db)?
+                    != 0;
+                if let Some(raw_extra) = row
+                    .try_get::<Option<String>, _>("sync_extra_paths_json")
+                    .map_err(db)?
+                    && let Ok(extra_paths) = serde_json::from_str::<Vec<String>>(&raw_extra)
+                    && !extra_paths.is_empty()
+                {
+                    let extra_joined = extra_paths.join(" ");
+                    summary.description = Some(match summary.description.take() {
+                        Some(desc) if !desc.is_empty() => format!("{desc}\n{extra_joined}"),
+                        _ => extra_joined,
+                    });
+                }
             }
             summary.owner_display_name = row.try_get("owner_display_name").map_err(db)?;
             summary.group_id = row
@@ -1319,11 +1344,12 @@ impl DatabaseStore {
                JOIN subtree s ON g.parent_id = s.id AND g.workspace_id = $1
                WHERE s.lvl < $3
              )
-             SELECT a.id, a.policy, a.config
+             SELECT a.id, a.policy, a.config, COALESCE(sb.upstream_unavailable, 0)
              FROM applications a
              JOIN application_group_members m
                ON m.application_id = a.id AND m.workspace_id = a.workspace_id
              JOIN subtree s ON s.id = m.group_id
+             LEFT JOIN application_sync_bindings sb ON sb.application_id = a.id
              WHERE a.workspace_id = $1",
         )
         .bind(workspace.to_string())
@@ -1349,11 +1375,16 @@ impl DatabaseStore {
                 &row.try_get::<String, _>(2)
                     .map_err(|_| DomainError::internal())?,
             )?;
+            let sync_unavailable = row
+                .try_get::<i64, _>(3)
+                .map_err(|_| DomainError::internal())?
+                != 0;
             if enabled
-                && config
-                    .get("upstream_unavailable")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
+                && (sync_unavailable
+                    || config
+                        .get("upstream_unavailable")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false))
             {
                 continue;
             }
@@ -1524,6 +1555,20 @@ impl DatabaseStore {
                 "application changed; refresh before saving",
             ));
         }
+        if application.policy.enabled {
+            let sync_unavailable: Option<i64> = sqlx::query_scalar(
+                "SELECT upstream_unavailable FROM application_sync_bindings WHERE application_id = $1",
+            )
+            .bind(application.id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+            if sync_unavailable.unwrap_or(0) != 0 {
+                return Err(DomainError::conflict(
+                    "This synced target is currently unavailable upstream; re-sync after upstream access is restored",
+                ));
+            }
+        }
         let mut updated = application.clone();
         let configuration_changed = current.config != updated.config
             || current.credential_bindings != updated.credential_bindings
@@ -1600,7 +1645,12 @@ impl DatabaseStore {
         Ok(updated)
     }
 
-    fn notify_policy_revocation(&self, id: ConnectorId, enabled: bool, active_change: bool) {
+    pub(crate) fn notify_policy_revocation(
+        &self,
+        id: ConnectorId,
+        enabled: bool,
+        active_change: bool,
+    ) {
         if !enabled {
             self.revocations.disable(id);
         } else if active_change {
@@ -1621,6 +1671,20 @@ impl DatabaseStore {
             .await?
             .ok_or_else(|| DomainError::not_found("application not found"))?;
         policy.validate_for_type(&application.type_id)?;
+        if policy.enabled {
+            let sync_unavailable: Option<i64> = sqlx::query_scalar(
+                "SELECT upstream_unavailable FROM application_sync_bindings WHERE application_id = $1",
+            )
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+            if sync_unavailable.unwrap_or(0) != 0 {
+                return Err(DomainError::conflict(
+                    "This synced target is currently unavailable upstream; re-sync after upstream access is restored",
+                ));
+            }
+        }
         let previous = application.policy.clone();
         application.policy = policy.clone();
         application.updated_at = time::OffsetDateTime::now_utc();
@@ -1805,7 +1869,9 @@ impl DatabaseStore {
             "token" => CredentialKind::Token,
             "totp" => CredentialKind::Totp,
             "ssh_ca" => CredentialKind::SshCa,
-            _ => CredentialKind::Certificate,
+            "certificate" => CredentialKind::Certificate,
+            "access_key" => CredentialKind::AccessKey,
+            _ => return Err(DomainError::internal()),
         };
         Ok(Some((parsed_kind, bound_app)))
     }
@@ -2119,7 +2185,11 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
                     a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at,
                     a.owner_user_id
              , owner.display_name AS owner_display_name
-             FROM applications a LEFT JOIN local_users owner ON owner.id = a.owner_user_id
+             , COALESCE(sb.upstream_unavailable, 0) AS sync_upstream_unavailable
+             , sb.extra_paths_json AS sync_extra_paths_json
+             FROM applications a
+             LEFT JOIN local_users owner ON owner.id = a.owner_user_id
+             LEFT JOIN application_sync_bindings sb ON sb.application_id = a.id
              WHERE {DEVICE_VISIBLE_APPLICATION} ORDER BY a.name, a.id"
         ))
         .bind(principal.workspace_id.to_string())
@@ -2156,6 +2226,13 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
 
         let mut applications = Vec::new();
         for row in &rows {
+            let sync_unavailable = row
+                .try_get::<i64, _>("sync_upstream_unavailable")
+                .map_err(db)?
+                != 0;
+            if sync_unavailable {
+                continue;
+            }
             let application = row_to_application(row)?;
             if !application.policy.enabled
                 || !is_connection_type(&application.type_id)
@@ -2175,6 +2252,18 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
                 if let Some(&gid) = group_by_app.get(&application.id) {
                     summary.group_id = Some(gid.to_string());
                     summary.group_path = group_tree.paths_by_id.get(&gid).cloned();
+                }
+                if let Some(raw_extra) = row
+                    .try_get::<Option<String>, _>("sync_extra_paths_json")
+                    .map_err(db)?
+                    && let Ok(extra_paths) = serde_json::from_str::<Vec<String>>(&raw_extra)
+                    && !extra_paths.is_empty()
+                {
+                    let extra_joined = extra_paths.join(" ");
+                    summary.description = Some(match summary.description.take() {
+                        Some(desc) if !desc.is_empty() => format!("{desc}\n{extra_joined}"),
+                        _ => extra_joined,
+                    });
                 }
             } else {
                 // Never leak another user's private personal-scope folder names or

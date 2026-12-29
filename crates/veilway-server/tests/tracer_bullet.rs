@@ -54,6 +54,7 @@ impl ApplicationStore for FixtureApplicationDirectory {
             connection_sources: vec![ConnectionSource::Personal {
                 workspace_id: principal.workspace_id,
             }],
+            ..Default::default()
         };
         Ok(vec![
             make(APP_ONE_ID, "orders-db"),

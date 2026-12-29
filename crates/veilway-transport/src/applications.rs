@@ -914,6 +914,12 @@ pub async fn get_application(
             *connection = None;
         }
     }
+    if application.workspace_id != ws.id {
+        detail.sync_source_id = None;
+        detail.sync_source_name = None;
+        detail.sync_provider_kind = None;
+        detail.upstream_unavailable = false;
+    }
     Ok(Json(detail))
 }
 
@@ -1091,6 +1097,14 @@ pub struct ApplicationDetailResponse {
     pub connection_state: veilway_domain::ApplicationConnectionState,
     pub legacy_kind: Option<String>,
     pub owner_user_id: Option<veilway_domain::UserId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_unavailable: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1171,6 +1185,11 @@ async fn detail_response(
         );
     }
     let application_type = application_contract(application).ok().map(type_response);
+    let sync_meta = state
+        .store
+        .get_application_sync_metadata(application.workspace_id, application.id)
+        .await
+        .map_err(|error| ApiError::new(error, ""))?;
     Ok(ApplicationDetailResponse {
         application_type,
         id: application.id,
@@ -1186,6 +1205,10 @@ async fn detail_response(
         connection_state: application.connection_state.clone(),
         legacy_kind: application.legacy_kind.clone(),
         owner_user_id: application.owner_user_id,
+        sync_source_id: sync_meta.as_ref().map(|m| m.sync_source_id.clone()),
+        sync_source_name: sync_meta.as_ref().map(|m| m.sync_source_name.clone()),
+        sync_provider_kind: sync_meta.as_ref().map(|m| m.sync_provider_kind.clone()),
+        upstream_unavailable: sync_meta.as_ref().is_some_and(|m| m.upstream_unavailable),
         created_at: application
             .created_at
             .format(&time::format_description::well_known::Rfc3339)

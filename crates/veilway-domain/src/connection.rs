@@ -480,9 +480,11 @@ pub fn validate_credential_reference(reference: &str) -> Result<(), DomainError>
     Ok(())
 }
 
+pub const SSH_USER_MAX_BYTES: usize = 128;
+
 pub fn validate_ssh_user(user: &str) -> Result<(), DomainError> {
     if user.is_empty()
-        || user.len() > 64
+        || user.len() > SSH_USER_MAX_BYTES
         || user.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(DomainError::validation("invalid SSH user"));
@@ -576,5 +578,14 @@ mod tests {
             jump_hosts: vec![],
         };
         assert!(route.validate().is_ok());
+    }
+
+    #[test]
+    fn ssh_user_accepts_composite_bastion_usernames_up_to_128_bytes() {
+        let composite = "alice#root#550e8400-e29b-41d4-a716-446655440000";
+        assert!(validate_ssh_user(composite).is_ok());
+        assert!(validate_ssh_user(&"u".repeat(128)).is_ok());
+        assert!(validate_ssh_user(&"u".repeat(129)).is_err());
+        assert!(validate_ssh_user("alice bob").is_err());
     }
 }

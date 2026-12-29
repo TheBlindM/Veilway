@@ -168,6 +168,8 @@ async fn run() -> anyhow::Result<()> {
             .unwrap_or_else(|| std::path::Path::new(".veilway")),
     )?;
     let shutdown = GatewayShutdown::default();
+    let sync_scheduler =
+        veilway_transport::spawn_resource_sync_scheduler(state.clone(), shutdown.clone());
     let app = veilway_transport::build_router_with_shutdown(state, web_dist, shutdown.clone())
         .layer(axum::Extension(ssh_host_key));
 
@@ -195,19 +197,21 @@ async fn run() -> anyhow::Result<()> {
         () = shutdown_signal() => {},
         result = &mut server => {
             cleanup.abort();
+            sync_scheduler.abort();
             return result.map_err(Into::into);
         },
     }
     let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
     shutdown.begin();
     match tokio::time::timeout_at(deadline, async {
-        tokio::join!(server, shutdown.wait_for_tunnels(), cleanup)
+        tokio::join!(server, shutdown.wait_for_tunnels(), cleanup, sync_scheduler)
     })
     .await
     {
-        Ok((http, (), cleanup)) => {
+        Ok((http, (), cleanup, sync_scheduler)) => {
             http?;
             cleanup?;
+            sync_scheduler?;
         }
         Err(_) => tracing::warn!("Gateway shutdown deadline reached before all work drained"),
     }

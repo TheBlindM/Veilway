@@ -135,6 +135,11 @@ impl ApplicationCredentialSlot {
                 "credential slot must accept between 1 and 4 credential kinds",
             ));
         }
+        if self.accepted_kinds.contains(&CredentialKind::AccessKey) {
+            return Err(DomainError::validation(
+                "access_key credentials cannot be bound to application credential slots",
+            ));
+        }
         let distinct: BTreeSet<CredentialKind> = self.accepted_kinds.iter().copied().collect();
         if distinct.len() != self.accepted_kinds.len() {
             return Err(DomainError::validation(
@@ -807,6 +812,15 @@ pub struct ApplicationSummary {
     /// Canonical `/`-separated folder path within the workspace that owns the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_path: Option<String>,
+    /// Resource sync source provenance (populated solely inside the owning workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_unavailable: bool,
     /// In-memory description extracted for same-workspace MCP `applications.list`
     /// filtering; never serialized onto public directory responses.
     #[serde(skip)]
@@ -831,6 +845,10 @@ impl ApplicationSummary {
             owner_display_name: None,
             group_id: None,
             group_path: None,
+            sync_source_id: None,
+            sync_source_name: None,
+            sync_provider_kind: None,
+            upstream_unavailable: false,
             description: application
                 .config
                 .get("description")

@@ -11,6 +11,7 @@ pub mod connection_audit;
 pub mod execution_logs;
 pub mod live_feed;
 pub mod onboarding;
+pub mod resource_sync;
 pub mod revocations;
 pub use audit_context::AuditFilter;
 pub use revocations::NativeRevocationWatch;

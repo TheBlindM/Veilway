@@ -298,12 +298,17 @@ pub async fn create_credential(
         .get_workspace_by_slug(&slug)
         .await
         .map_err(|e| ApiError::new(e, &request_id))?;
-    if body.kind == CredentialKind::Totp
+    if matches!(body.kind, CredentialKind::Totp | CredentialKind::AccessKey)
         && matches!(&state.admin_auth, crate::admin_auth::AdminAuth::Local(_))
         && ws.slug != format!("ws-{}", context.subject)
     {
+        let msg = if body.kind == CredentialKind::AccessKey {
+            "Create access_key credentials in your personal scope"
+        } else {
+            "Create TOTP credentials in your personal scope"
+        };
         return Err(ApiError::new(
-            DomainError::capability_denied("Create TOTP credentials in your personal scope"),
+            DomainError::capability_denied(msg),
             &request_id,
         ));
     }

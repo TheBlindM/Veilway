@@ -216,6 +216,11 @@ impl CredentialProvider for CompositeCredentialProvider {
                         "TOTP credentials cannot be injected into outbound requests",
                     ));
                 }
+                veilway_domain::CredentialData::AccessKey { .. } => {
+                    return Err(DomainError::validation(
+                        "access_key credentials cannot be injected into outbound requests",
+                    ));
+                }
                 veilway_domain::CredentialData::Certificate {
                     client_cert,
                     private_key,

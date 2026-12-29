@@ -83,3 +83,7 @@ define_id!(
     OnboardingBatchId,
     "Unique identifier of a staged SSH Onboarding Batch."
 );
+define_id!(
+    ResourceSyncSourceId,
+    "Unique identifier of a workspace Resource Sync Source."
+);

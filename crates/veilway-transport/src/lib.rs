@@ -29,6 +29,7 @@ pub mod mcp_route;
 mod native_connection;
 mod native_routing;
 pub mod onboarding;
+pub mod resource_sync;
 pub mod secret_backends;
 mod shutdown;
 pub mod ssh_challenges;
@@ -47,6 +48,7 @@ use tower_http::request_id::{PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
 pub use native_connection::ssh::SshHostKey;
+pub use resource_sync::{run_due_resource_syncs_once, spawn_resource_sync_scheduler};
 
 /// Build the application router around a shared [`AppState`].
 pub fn build_router(state: AppState) -> Router {
@@ -344,6 +346,24 @@ pub fn build_router_with_shutdown(
         .route(
             "/onboarding/batches/{id}/discard",
             post(onboarding::discard),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources",
+            get(resource_sync::list).post(resource_sync::create),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}",
+            get(resource_sync::get)
+                .patch(resource_sync::update)
+                .delete(resource_sync::delete),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}/organizations",
+            post(resource_sync::discover_organizations),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}/sync",
+            post(resource_sync::sync),
         )
         .merge(ssh_challenges::routes())
         .route_layer(axum::middleware::from_fn_with_state(
