@@ -16,6 +16,7 @@ import {
   type Workspace,
 } from '../../lib/api'
 import { formatDateTime, t } from '../../lib/i18n'
+import { parseTotpMaterial, type TotpAlgorithm, type TotpDigits } from '../../lib/credential-totp'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
@@ -29,6 +30,8 @@ import BaseTag from '../../components/base/BaseTag.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import CredentialEditorModal from '../workspaces/CredentialEditorModal.vue'
+import CredentialFileInput from '../workspaces/CredentialFileInput.vue'
+import TotpMaterialFields from '../workspaces/TotpMaterialFields.vue'
 
 const open = defineModel<boolean>({ default: false })
 const props = defineProps<{ workspace: Workspace }>()
@@ -48,6 +51,9 @@ const resumingId = ref('')
 // Wizard Form State
 const editingSource = ref<ResourceSyncSource | null>(null)
 const saving = ref(false)
+const pendingSyncAfterSave = ref(false)
+const advancedOpen = ref(false)
+const gatewayHostManuallyEdited = ref(false)
 const formError = ref('')
 const showInsecureHttpConfirm = ref(false)
 const formProvider = ref<ResourceSyncProviderKind>('jumpserver')
@@ -69,6 +75,28 @@ const formScheduleEnabled = ref(false)
 const formScheduleInterval = ref<number | string>(60)
 const discoveredFormOrgs = ref<ResourceSyncOrganization[]>([])
 const discoveringFormOrgs = ref(false)
+
+// Inline Reusable Credential Creation State
+const inlineFileScope = ref(0)
+const sshCredMode = ref<'existing' | 'inline'>('existing')
+const inlineSshKind = ref<'password' | 'keypair'>('password')
+const inlineSshName = ref('')
+const inlineSshUsername = ref('')
+const inlineSshPassword = ref('')
+const inlineSshPrivateKey = ref('')
+const inlineSshPassphrase = ref('')
+
+const accessKeyCredMode = ref<'existing' | 'inline'>('existing')
+const inlineAccessKeyName = ref('')
+const inlineAccessKeyId = ref('')
+const inlineSecretAccessKey = ref('')
+
+const totpCredMode = ref<'existing' | 'inline'>('existing')
+const inlineTotpName = ref('')
+const inlineTotpSecret = ref('')
+const inlineTotpAlgorithm = ref<TotpAlgorithm>('SHA1')
+const inlineTotpDigits = ref<TotpDigits>(6)
+const inlineTotpPeriod = ref(30)
 
 // Quick Credential Creation State
 const showCredentialModal = ref(false)
@@ -180,7 +208,61 @@ const syncAuthModeOptions = computed(() => {
   ]
 })
 
-watch(formAccessKeyCredentialId, (next) => {
+const hasEffectiveAccessKey = computed(() =>
+  accessKeyCredMode.value === 'inline'
+    ? Boolean(inlineAccessKeyId.value.trim() && inlineSecretAccessKey.value.trim())
+    : Boolean(formAccessKeyCredentialId.value),
+)
+
+const advancedSummaryBadges = computed(() => {
+  const badges: string[] = []
+  if (hasEffectiveAccessKey.value && formScheduleEnabled.value) {
+    badges.push(t('Every {minutes} min', { minutes: Number(formScheduleInterval.value) || 60 }))
+  }
+  if (
+    totpCredMode.value === 'inline' ? inlineTotpSecret.value.trim() : formTotpCredentialId.value
+  ) {
+    badges.push('TOTP')
+  }
+  if (formRootGroupName.value.trim()) {
+    badges.push(`${t('Root folder:')} ${formRootGroupName.value.trim()}`)
+  }
+  if (formOrganizationName.value.trim() || formOrganizationId.value.trim()) {
+    badges.push(formOrganizationName.value.trim() || formOrganizationId.value.trim())
+  }
+  if (!isHttpUrl.value && formTlsCaPem.value.trim()) {
+    badges.push(t('Private CA'))
+  }
+  if (formDefaultEnabled.value) {
+    badges.push(t('Auto-enable hosts'))
+  }
+  return badges
+})
+
+function extractHostnameFromUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  try {
+    const parsed = new URL(candidate)
+    return parsed.hostname.replace(/^\[|\]$/g, '')
+  } catch {
+    return ''
+  }
+}
+
+function onGatewayHostUpdate(next: string | number | null) {
+  const text = String(next ?? '')
+  formGatewayHost.value = text
+  gatewayHostManuallyEdited.value = text.trim().length > 0
+}
+
+watch(formApiBaseUrl, (nextUrl) => {
+  if (editingSource.value || gatewayHostManuallyEdited.value) return
+  formGatewayHost.value = extractHostnameFromUrl(nextUrl)
+})
+
+watch(hasEffectiveAccessKey, (next) => {
   if (!next) {
     formScheduleEnabled.value = false
   }
@@ -271,8 +353,28 @@ async function load() {
   }
 }
 
+function clearInlineCredentialSecrets() {
+  ++inlineFileScope.value
+  inlineSshName.value = ''
+  inlineSshUsername.value = ''
+  inlineSshPassword.value = ''
+  inlineSshPrivateKey.value = ''
+  inlineSshPassphrase.value = ''
+  inlineAccessKeyName.value = ''
+  inlineAccessKeyId.value = ''
+  inlineSecretAccessKey.value = ''
+  inlineTotpName.value = ''
+  inlineTotpSecret.value = ''
+  inlineTotpAlgorithm.value = 'SHA1'
+  inlineTotpDigits.value = 6
+  inlineTotpPeriod.value = 30
+}
+
 function resetWizardForm() {
   editingSource.value = null
+  pendingSyncAfterSave.value = false
+  advancedOpen.value = false
+  gatewayHostManuallyEdited.value = false
   formError.value = ''
   showInsecureHttpConfirm.value = false
   formProvider.value = 'jumpserver'
@@ -294,6 +396,11 @@ function resetWizardForm() {
   formScheduleInterval.value = 60
   discoveredFormOrgs.value = []
   discoveringFormOrgs.value = false
+  clearInlineCredentialSecrets()
+  sshCredMode.value = sshCredentialOptions.value.length > 0 ? 'existing' : 'inline'
+  inlineSshKind.value = 'password'
+  accessKeyCredMode.value = 'existing'
+  totpCredMode.value = 'existing'
 }
 
 function openCreateForm() {
@@ -306,6 +413,10 @@ function openEditForm(source: ResourceSyncSource) {
   notice.value = ''
   resetWizardForm()
   editingSource.value = source
+  gatewayHostManuallyEdited.value = true
+  sshCredMode.value = 'existing'
+  accessKeyCredMode.value = 'existing'
+  totpCredMode.value = 'existing'
   formProvider.value = source.provider_kind
   formName.value = source.name
   formApiBaseUrl.value = source.api_base_url
@@ -323,11 +434,22 @@ function openEditForm(source: ResourceSyncSource) {
   formDefaultEnabled.value = source.default_enabled
   formScheduleEnabled.value = source.schedule_enabled
   formScheduleInterval.value = source.schedule_interval_minutes ?? 60
+  advancedOpen.value = Boolean(
+    source.schedule_enabled ||
+    source.totp_credential_id ||
+    source.root_group_name ||
+    source.organization_id ||
+    source.organization_name ||
+    source.tls_ca_pem ||
+    source.default_enabled,
+  )
   view.value = 'form'
 }
 
 function cancelForm() {
   showInsecureHttpConfirm.value = false
+  pendingSyncAfterSave.value = false
+  clearInlineCredentialSecrets()
   view.value = 'list'
 }
 
@@ -339,12 +461,28 @@ function openQuickCredentialModal(target: 'ssh' | 'totp' | 'access_key') {
 function handleQuickCredentialCreated(created: CredentialSummary) {
   credentials.value = [...credentials.value.filter((c) => c.id !== created.id), created]
   if (credentialModalTarget.value === 'ssh') {
+    sshCredMode.value = 'existing'
     formSshCredentialId.value = created.id
   } else if (credentialModalTarget.value === 'totp') {
+    totpCredMode.value = 'existing'
     formTotpCredentialId.value = created.id
   } else if (credentialModalTarget.value === 'access_key') {
+    accessKeyCredMode.value = 'existing'
     formAccessKeyCredentialId.value = created.id
   }
+}
+
+function uniqueCredentialName(explicitName: string, fallbackBase: string): string {
+  const trimmed = explicitName.trim()
+  if (trimmed) return trimmed.slice(0, 80)
+  const base = fallbackBase.trim().slice(0, 72) || 'JumpServer'
+  const existingNames = new Set(credentials.value.map((c) => c.name.trim().toLowerCase()))
+  if (!existingNames.has(base.toLowerCase())) return base
+  for (let suffix = 2; suffix < 100; suffix++) {
+    const candidate = `${base} (${suffix})`
+    if (!existingNames.has(candidate.toLowerCase())) return candidate
+  }
+  return `${base} (${Date.now().toString(36)})`
 }
 
 async function discoverOrganizationsInForm() {
@@ -413,7 +551,7 @@ function extractErrorReason(error: unknown): {
   return { reason, organizations, continuationToken }
 }
 
-async function submitSourceForm(confirmInsecureHttp = false) {
+async function submitSourceForm(confirmInsecureHttp = false, syncAfterSave = false) {
   if (saving.value) return
   formError.value = ''
 
@@ -433,21 +571,148 @@ async function submitSourceForm(confirmInsecureHttp = false) {
     formError.value = t('Enter a valid SSH gateway host and port.')
     return
   }
-  if (!formSshCredentialId.value) {
+
+  // Validate SSH credential (existing vs inline)
+  if (sshCredMode.value === 'inline') {
+    if (inlineSshKind.value === 'password' && !inlineSshPassword.value) {
+      formError.value = t('Password is required.')
+      return
+    }
+    if (inlineSshKind.value === 'keypair' && !inlineSshPrivateKey.value.trim()) {
+      formError.value = t('Private key is required.')
+      return
+    }
+  } else if (!formSshCredentialId.value) {
     formError.value = t('Select an SSH login credential.')
     return
   }
 
-  const scheduleActive = Boolean(formAccessKeyCredentialId.value && formScheduleEnabled.value)
+  // Validate optional Access Key inline material (only if user entered anything or switched to inline)
+  const shouldCreateInlineAccessKey =
+    accessKeyCredMode.value === 'inline' &&
+    Boolean(inlineAccessKeyId.value.trim() || inlineSecretAccessKey.value.trim())
+  if (
+    accessKeyCredMode.value === 'inline' &&
+    (Boolean(inlineAccessKeyId.value.trim()) !== Boolean(inlineSecretAccessKey.value.trim()) ||
+      (!shouldCreateInlineAccessKey && formScheduleEnabled.value))
+  ) {
+    formError.value = t('Access key ID and secret access key are required.')
+    return
+  }
+
+  // Validate optional TOTP inline material
+  let parsedInlineTotp: ReturnType<typeof parseTotpMaterial> | null = null
+  if (totpCredMode.value === 'inline' && inlineTotpSecret.value.trim()) {
+    try {
+      parsedInlineTotp = parseTotpMaterial({
+        raw: inlineTotpSecret.value,
+        algorithm: inlineTotpAlgorithm.value,
+        digits: inlineTotpDigits.value,
+        period: inlineTotpPeriod.value,
+      })
+    } catch (cause) {
+      formError.value =
+        cause instanceof Error ? t(cause.message) : t('TOTP secret must be valid Base32.')
+      return
+    }
+  }
+
+  const willHaveAccessKey =
+    accessKeyCredMode.value === 'inline'
+      ? shouldCreateInlineAccessKey
+      : Boolean(formAccessKeyCredentialId.value)
+  const scheduleActive = Boolean(willHaveAccessKey && formScheduleEnabled.value)
   const intervalNum = Number(formScheduleInterval.value)
   if (scheduleActive && (!Number.isInteger(intervalNum) || intervalNum < 5 || intervalNum > 1440)) {
     formError.value = t('Schedule interval must be between 5 and 1440 minutes.')
     return
   }
 
+  pendingSyncAfterSave.value = syncAfterSave
   const version = ++saveGeneration
+  const slug = props.workspace.slug
   saving.value = true
   try {
+    // Materialize any inline credentials as reusable scope credentials first.
+    // Once created, switch that slot to 'existing' so a subsequent 409 HTTP
+    // confirmation retry reuses the created ID without duplicating credentials.
+    if (sshCredMode.value === 'inline') {
+      const sshData =
+        inlineSshKind.value === 'password'
+          ? {
+              type: 'password',
+              ...(inlineSshUsername.value.trim()
+                ? { username: inlineSshUsername.value.trim() }
+                : {}),
+              password: inlineSshPassword.value,
+            }
+          : {
+              type: 'keypair',
+              private_key: inlineSshPrivateKey.value.trim(),
+              ...(inlineSshPassphrase.value ? { passphrase: inlineSshPassphrase.value } : {}),
+            }
+      const createdSsh = await api.createCredential(slug, {
+        name: uniqueCredentialName(inlineSshName.value, `${name} · SSH`),
+        kind: inlineSshKind.value,
+        data: sshData,
+      })
+      if (version !== saveGeneration) return
+      credentials.value = [...credentials.value.filter((c) => c.id !== createdSsh.id), createdSsh]
+      formSshCredentialId.value = createdSsh.id
+      inlineSshName.value = ''
+      inlineSshUsername.value = ''
+      inlineSshPassword.value = ''
+      inlineSshPrivateKey.value = ''
+      inlineSshPassphrase.value = ''
+      sshCredMode.value = 'existing'
+    }
+
+    if (shouldCreateInlineAccessKey) {
+      const createdAk = await api.createCredential(slug, {
+        name: uniqueCredentialName(inlineAccessKeyName.value, `${name} · Access Key`),
+        kind: 'access_key',
+        data: {
+          type: 'access_key',
+          access_key_id: inlineAccessKeyId.value.trim(),
+          secret_access_key: inlineSecretAccessKey.value.trim(),
+        },
+      })
+      if (version !== saveGeneration) return
+      credentials.value = [...credentials.value.filter((c) => c.id !== createdAk.id), createdAk]
+      formAccessKeyCredentialId.value = createdAk.id
+      inlineAccessKeyName.value = ''
+      inlineAccessKeyId.value = ''
+      inlineSecretAccessKey.value = ''
+      accessKeyCredMode.value = 'existing'
+    } else if (accessKeyCredMode.value === 'inline') {
+      formAccessKeyCredentialId.value = ''
+    }
+
+    if (parsedInlineTotp) {
+      const createdTotp = await api.createCredential(slug, {
+        name: uniqueCredentialName(inlineTotpName.value, `${name} · TOTP`),
+        kind: 'totp',
+        data: {
+          type: 'totp',
+          secret: parsedInlineTotp.secret,
+          algorithm: parsedInlineTotp.algorithm,
+          digits: parsedInlineTotp.digits,
+          period: parsedInlineTotp.period,
+        },
+      })
+      if (version !== saveGeneration) return
+      credentials.value = [...credentials.value.filter((c) => c.id !== createdTotp.id), createdTotp]
+      formTotpCredentialId.value = createdTotp.id
+      inlineTotpName.value = ''
+      inlineTotpSecret.value = ''
+      totpCredMode.value = 'existing'
+    } else if (totpCredMode.value === 'inline') {
+      formTotpCredentialId.value = ''
+    }
+
+    const effectiveScheduleActive = Boolean(
+      formAccessKeyCredentialId.value && formScheduleEnabled.value,
+    )
     const editing = editingSource.value
     let saved: ResourceSyncSource
     if (editing) {
@@ -471,10 +736,10 @@ async function submitSourceForm(confirmInsecureHttp = false) {
         organization_name: formOrganizationName.value.trim() || null,
         root_group_name: formRootGroupName.value.trim() || null,
         default_enabled: formDefaultEnabled.value,
-        schedule_enabled: scheduleActive,
-        schedule_interval_minutes: scheduleActive ? intervalNum : null,
+        schedule_enabled: effectiveScheduleActive,
+        schedule_interval_minutes: effectiveScheduleActive ? intervalNum : null,
       }
-      saved = await api.updateResourceSyncSource(props.workspace.slug, editing.id, updatePayload)
+      saved = await api.updateResourceSyncSource(slug, editing.id, updatePayload)
     } else {
       const createPayload: CreateResourceSyncSourceInput = {
         name,
@@ -507,14 +772,17 @@ async function submitSourceForm(confirmInsecureHttp = false) {
           ? { root_group_name: formRootGroupName.value.trim() }
           : {}),
         default_enabled: formDefaultEnabled.value,
-        schedule_enabled: scheduleActive,
-        ...(scheduleActive ? { schedule_interval_minutes: intervalNum } : {}),
+        schedule_enabled: effectiveScheduleActive,
+        ...(effectiveScheduleActive ? { schedule_interval_minutes: intervalNum } : {}),
       }
-      saved = await api.createResourceSyncSource(props.workspace.slug, createPayload)
+      saved = await api.createResourceSyncSource(slug, createPayload)
     }
 
     if (version !== saveGeneration) return
+    const runImmediateSync = !editing && pendingSyncAfterSave.value
+    pendingSyncAfterSave.value = false
     showInsecureHttpConfirm.value = false
+    clearInlineCredentialSecrets()
     if (editing) {
       sources.value = sources.value.map((s) => (s.id === saved.id ? saved : s))
       notice.value = t('Sync source "{name}" updated.', { name: saved.name })
@@ -524,6 +792,12 @@ async function submitSourceForm(confirmInsecureHttp = false) {
     }
     emit('sources-changed', sources.value.length)
     view.value = 'list'
+    if (runImmediateSync) {
+      openSyncModal(saved)
+      if (saved.access_key_credential_id) {
+        void handleRunSync()
+      }
+    }
   } catch (e) {
     if (version !== saveGeneration) return
     const { reason } = extractErrorReason(e)
@@ -543,7 +817,7 @@ async function submitSourceForm(confirmInsecureHttp = false) {
 }
 
 async function confirmInsecureHttpAndSave() {
-  await submitSourceForm(true)
+  await submitSourceForm(true, pendingSyncAfterSave.value)
 }
 
 async function resumeSchedule(source: ResourceSyncSource) {
@@ -786,10 +1060,12 @@ watch(
     ++syncGeneration
     ++deleteGeneration
     view.value = 'list'
+    pendingSyncAfterSave.value = false
     showInsecureHttpConfirm.value = false
     showSyncModal.value = false
     syncTarget.value = null
     clearSyncTransientSecrets()
+    clearInlineCredentialSecrets()
     showDeleteModal.value = false
     deleteTarget.value = null
     notice.value = ''
@@ -815,6 +1091,7 @@ onBeforeUnmount(() => {
   ++syncGeneration
   ++deleteGeneration
   clearSyncTransientSecrets()
+  clearInlineCredentialSecrets()
 })
 </script>
 
@@ -1021,15 +1298,25 @@ onBeforeUnmount(() => {
 
     <!-- CREATE / EDIT WIZARD FORM -->
     <template v-else>
-      <form data-sync-source-form @submit.prevent="submitSourceForm(false)">
-        <fieldset :disabled="saving" class="grid min-w-0 gap-4">
-          <div class="grid gap-3 sm:grid-cols-2">
-            <BaseSegmented
-              v-model="formProvider"
-              data-sync-provider
-              :label="t('Provider')"
-              :options="[{ value: 'jumpserver', label: t('JumpServer') }]"
-            />
+      <form data-sync-source-form @submit.prevent="submitSourceForm(false, false)">
+        <fieldset :disabled="saving" class="grid min-w-0 gap-5">
+          <!-- Provider badge strip (no half-row single-option segmented bar) -->
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+            <span class="inline-flex items-center gap-2">
+              <span
+                data-sync-provider
+                class="inline-flex items-center rounded-md border border-line bg-surface-2 px-2 py-0.5 font-semibold text-ink"
+              >
+                {{ providerLabel(formProvider) }}
+              </span>
+              <span>{{
+                t('Materializes authorized hosts as flat SSH applications and folder trees.')
+              }}</span>
+            </span>
+          </div>
+
+          <!-- Row 1: Source Name + Web API URL -->
+          <div class="grid gap-4 sm:grid-cols-2">
             <BaseInput
               v-model="formName"
               data-sync-name
@@ -1038,15 +1325,14 @@ onBeforeUnmount(() => {
               :maxlength="80"
               required
             />
+            <BaseInput
+              v-model="formApiBaseUrl"
+              data-sync-api-url
+              :label="t('Web API URL')"
+              placeholder="https://jms.example.com"
+              required
+            />
           </div>
-
-          <BaseInput
-            v-model="formApiBaseUrl"
-            data-sync-api-url
-            :label="t('Web API URL')"
-            placeholder="https://jms.example.com"
-            required
-          />
 
           <label
             v-if="isHttpUrl || formAllowInsecureHttp"
@@ -1070,28 +1356,24 @@ onBeforeUnmount(() => {
             </span>
           </label>
 
-          <BaseTextarea
-            v-if="!isHttpUrl"
-            v-model="formTlsCaPem"
-            data-sync-tls-ca
-            :label="t('Private CA certificate PEM (optional)')"
-            placeholder="-----BEGIN CERTIFICATE-----"
-            :rows="2"
-            :hint="t('Leave blank to trust standard system root CAs.')"
-          />
-
-          <div class="rounded-xl border border-line bg-surface-2/40 p-3.5 space-y-3">
-            <p class="text-xs font-semibold uppercase tracking-wide text-muted">
-              {{ t('KoKo SSH gateway (verified once on save)') }}
-            </p>
-            <div class="grid gap-3 sm:grid-cols-3">
+          <!-- Row 2: KoKo SSH Gateway (auto-derived host + default port 2222) -->
+          <div class="rounded-xl border border-line bg-surface-2/30 p-4 space-y-3">
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <p class="text-xs font-semibold text-ink">
+                {{ t('KoKo SSH gateway') }}
+              </p>
+              <span class="text-xs text-muted">
+                {{ t('Verified once on save to pin host key fingerprint') }}
+              </span>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_9.5rem]">
               <BaseInput
-                v-model="formGatewayHost"
+                :model-value="formGatewayHost"
                 data-sync-gateway-host
-                class="sm:col-span-2"
                 :label="t('SSH gateway host')"
                 placeholder="koko.example.com"
                 required
+                @update:model-value="onGatewayHostUpdate"
               />
               <BaseInput
                 v-model="formGatewayPort"
@@ -1104,186 +1386,468 @@ onBeforeUnmount(() => {
                 required
               />
             </div>
-            <BaseInput
-              v-model="formGatewayHostKey"
-              data-sync-gateway-host-key
-              :label="t('Gateway SSH host key SHA256 (optional)')"
-              placeholder="SHA256:..."
-              :hint="
-                t(
-                  'Leave blank to verify the gateway once and pin its host key fingerprint on save.',
-                )
-              "
-            />
           </div>
 
-          <div class="grid gap-3 sm:grid-cols-3">
-            <div data-sync-ssh-credential>
-              <BaseSelect
-                v-model="formSshCredentialId"
-                :label="t('SSH login credential')"
-                :aria-label="t('SSH login credential')"
-                :options="sshCredentialOptions"
-                :placeholder="t('Select credential')"
-                required
-              >
-                <template #label-action>
-                  <button
-                    type="button"
-                    data-new-ssh-credential
-                    class="text-xs font-medium text-accent hover:underline"
-                    @click="openQuickCredentialModal('ssh')"
-                  >
-                    + {{ t('New credential') }}
-                  </button>
-                </template>
-              </BaseSelect>
-            </div>
-
-            <div data-sync-totp-credential>
-              <BaseSelect
-                v-model="formTotpCredentialId"
-                :label="t('TOTP credential (optional)')"
-                :aria-label="t('TOTP credential (optional)')"
-                :options="totpCredentialOptions"
-              >
-                <template #label-action>
-                  <button
-                    type="button"
-                    data-new-totp-credential
-                    class="text-xs font-medium text-accent hover:underline"
-                    @click="openQuickCredentialModal('totp')"
-                  >
-                    + {{ t('New credential') }}
-                  </button>
-                </template>
-              </BaseSelect>
-            </div>
-
-            <div data-sync-access-key-credential>
-              <BaseSelect
-                v-model="formAccessKeyCredentialId"
-                :label="t('Access key credential (optional)')"
-                :aria-label="t('Access key credential (optional)')"
-                :options="accessKeyCredentialOptions"
-              >
-                <template #label-action>
-                  <button
-                    type="button"
-                    data-new-access-key-credential
-                    class="text-xs font-medium text-accent hover:underline"
-                    @click="openQuickCredentialModal('access_key')"
-                  >
-                    + {{ t('New credential') }}
-                  </button>
-                </template>
-              </BaseSelect>
-            </div>
-          </div>
-
-          <div class="grid gap-3 sm:grid-cols-3">
-            <BaseInput
-              v-model="formRootGroupName"
-              data-sync-root-group
-              :label="t('Root folder name (optional)')"
-              :placeholder="t('For example, JumpServer Prod')"
-              :maxlength="64"
-            />
-            <BaseInput
-              v-model="formOrganizationId"
-              data-sync-organization-id
-              :label="t('Organization ID (optional)')"
-              placeholder="00000000-0000-0000-0000-000000000002"
-            >
-              <template v-if="editingSource && formAccessKeyCredentialId" #label-action>
-                <button
-                  type="button"
-                  data-discover-organizations
-                  class="text-xs font-medium text-accent hover:underline"
-                  :disabled="discoveringFormOrgs"
-                  @click="discoverOrganizationsInForm"
+          <!-- Row 3: 2-Column Non-Wrapping Credentials (SSH Login + Optional Access Key) -->
+          <div class="grid items-start gap-4 sm:grid-cols-2">
+            <!-- Column 1: SSH Login Credential -->
+            <div data-sync-ssh-credential class="grid min-w-0 gap-2">
+              <template v-if="sshCredMode === 'existing'">
+                <BaseSelect
+                  v-model="formSshCredentialId"
+                  :label="t('SSH login credential')"
+                  :aria-label="t('SSH login credential')"
+                  :options="sshCredentialOptions"
+                  :placeholder="t('Select credential')"
+                  required
                 >
-                  {{ t(discoveringFormOrgs ? 'Fetching…' : 'Fetch organizations') }}
-                </button>
+                  <template #label-action>
+                    <button
+                      type="button"
+                      data-toggle-inline-ssh
+                      class="text-xs font-medium text-accent hover:underline"
+                      @click="sshCredMode = 'inline'"
+                    >
+                      + {{ t('Create inline') }}
+                    </button>
+                  </template>
+                </BaseSelect>
               </template>
-            </BaseInput>
-            <BaseInput
-              v-model="formOrganizationName"
-              data-sync-organization-name
-              :label="t('Organization name (optional)')"
-              :placeholder="t('Default')"
-            />
+
+              <div
+                v-else
+                data-inline-ssh-card
+                class="grid min-w-0 gap-3 rounded-xl border border-line bg-surface-2/35 p-3.5"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-xs font-medium text-muted">
+                    {{ t('SSH login credential') }}<span class="ml-0.5 text-danger">*</span>
+                  </span>
+                  <div class="flex items-center gap-2.5">
+                    <button
+                      v-if="sshCredentialOptions.length > 0"
+                      type="button"
+                      data-toggle-existing-ssh
+                      class="text-xs font-medium text-accent hover:underline"
+                      @click="sshCredMode = 'existing'"
+                    >
+                      {{ t('Select existing') }}
+                    </button>
+                    <button
+                      type="button"
+                      data-new-ssh-credential
+                      class="text-xs font-medium text-muted hover:text-ink hover:underline"
+                      @click="openQuickCredentialModal('ssh')"
+                    >
+                      {{ t('More types…') }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    :aria-label="t('Authentication')"
+                    class="inline-flex rounded-md border border-line bg-surface-1 p-0.5 text-xs"
+                  >
+                    <button
+                      type="button"
+                      data-inline-ssh-kind="password"
+                      :aria-pressed="inlineSshKind === 'password'"
+                      class="rounded px-2.5 py-1 transition-colors"
+                      :class="
+                        inlineSshKind === 'password'
+                          ? 'bg-surface-2 font-semibold text-ink'
+                          : 'text-muted hover:text-ink'
+                      "
+                      @click="inlineSshKind = 'password'"
+                    >
+                      {{ t('Password') }}
+                    </button>
+                    <button
+                      type="button"
+                      data-inline-ssh-kind="keypair"
+                      :aria-pressed="inlineSshKind === 'keypair'"
+                      class="rounded px-2.5 py-1 transition-colors"
+                      :class="
+                        inlineSshKind === 'keypair'
+                          ? 'bg-surface-2 font-semibold text-ink'
+                          : 'text-muted hover:text-ink'
+                      "
+                      @click="inlineSshKind = 'keypair'"
+                    >
+                      {{ t('Private key') }}
+                    </button>
+                  </div>
+                </div>
+
+                <template v-if="inlineSshKind === 'password'">
+                  <div class="grid gap-2.5 sm:grid-cols-2">
+                    <BaseInput
+                      v-model="inlineSshUsername"
+                      data-inline-ssh-username
+                      :label="t('Username (optional)')"
+                      placeholder="jms_user"
+                      autocomplete="off"
+                    />
+                    <BaseInput
+                      v-model="inlineSshPassword"
+                      data-inline-ssh-password
+                      :label="t('Password')"
+                      type="password"
+                      autocomplete="new-password"
+                      placeholder="••••••••••••"
+                      required
+                    />
+                  </div>
+                </template>
+
+                <template v-else>
+                  <BaseTextarea
+                    v-model="inlineSshPrivateKey"
+                    data-inline-ssh-private-key
+                    :label="t('Private key')"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    :rows="3"
+                    required
+                  >
+                    <template #label-action>
+                      <CredentialFileInput
+                        :key="inlineFileScope"
+                        class="-my-1"
+                        :label="t('Load private key from file')"
+                        private-key
+                        @loaded="inlineSshPrivateKey = $event"
+                      />
+                    </template>
+                  </BaseTextarea>
+                  <BaseInput
+                    v-model="inlineSshPassphrase"
+                    data-inline-ssh-passphrase
+                    :label="t('Passphrase (optional)')"
+                    type="password"
+                    autocomplete="new-password"
+                    :placeholder="t('Key passphrase if encrypted')"
+                  />
+                </template>
+
+                <BaseInput
+                  v-model="inlineSshName"
+                  data-inline-ssh-name
+                  :label="t('Save as credential name (optional)')"
+                  :placeholder="`${formName.trim() || 'JumpServer'} · SSH`"
+                  :maxlength="80"
+                />
+              </div>
+            </div>
+
+            <!-- Column 2: Optional Access Key Credential -->
+            <div data-sync-access-key-credential class="grid min-w-0 gap-2">
+              <template v-if="accessKeyCredMode === 'existing'">
+                <BaseSelect
+                  v-model="formAccessKeyCredentialId"
+                  :label="t('Access key credential (optional)')"
+                  :aria-label="t('Access key credential (optional)')"
+                  :options="accessKeyCredentialOptions"
+                  :hint="t('Bind for one-click & scheduled background sync.')"
+                >
+                  <template #label-action>
+                    <button
+                      type="button"
+                      data-toggle-inline-access-key
+                      class="text-xs font-medium text-accent hover:underline"
+                      @click="accessKeyCredMode = 'inline'"
+                    >
+                      + {{ t('Create inline') }}
+                    </button>
+                  </template>
+                </BaseSelect>
+              </template>
+
+              <div
+                v-else
+                data-inline-access-key-card
+                class="grid min-w-0 gap-3 rounded-xl border border-line bg-surface-2/35 p-3.5"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-xs font-medium text-muted">
+                    {{ t('Access key credential (optional)') }}
+                  </span>
+                  <button
+                    type="button"
+                    data-toggle-existing-access-key
+                    class="text-xs font-medium text-accent hover:underline"
+                    @click="accessKeyCredMode = 'existing'"
+                  >
+                    {{ t('Select existing') }}
+                  </button>
+                </div>
+
+                <BaseInput
+                  v-model="inlineAccessKeyId"
+                  data-inline-ak-id
+                  :label="t('Access Key ID')"
+                  placeholder="AKIA..."
+                  autocomplete="off"
+                />
+                <BaseInput
+                  v-model="inlineSecretAccessKey"
+                  data-inline-ak-secret
+                  :label="t('Secret Access Key')"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="••••••••••••"
+                  :hint="t('Supports Vault references: secret://backend/mount/path#field')"
+                />
+                <BaseInput
+                  v-model="inlineAccessKeyName"
+                  data-inline-ak-name
+                  :label="t('Save as credential name (optional)')"
+                  :placeholder="`${formName.trim() || 'JumpServer'} · Access Key`"
+                  :maxlength="80"
+                />
+              </div>
+            </div>
           </div>
 
-          <div
-            v-if="discoveredFormOrgs.length > 0"
-            class="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-surface-2 p-2.5"
+          <!-- Default-Collapsed Bottom Disclosure: Advanced & Schedule Settings -->
+          <details
+            :open="advancedOpen"
+            data-sync-advanced
+            class="console-disclosure"
+            @toggle="advancedOpen = ($event.target as HTMLDetailsElement).open"
           >
-            <span class="text-xs text-muted">{{ t('Discovered organizations:') }}</span>
-            <button
-              v-for="org in discoveredFormOrgs"
-              :key="org.id"
-              type="button"
-              class="rounded-md border px-2 py-0.5 text-xs font-medium transition"
-              :class="
-                formOrganizationId === org.id
-                  ? 'border-accent bg-accent-dim text-accent'
-                  : 'border-line bg-surface-1 text-ink hover:bg-surface-2'
-              "
-              @click="selectDiscoveredFormOrg(org)"
-            >
-              {{ org.name }}
-            </button>
-          </div>
+            <summary class="text-xs">
+              <span>{{ t('Advanced & schedule settings') }}</span>
+              <span
+                v-if="!advancedOpen && advancedSummaryBadges.length > 0"
+                class="flex flex-wrap items-center gap-1.5 font-normal"
+              >
+                <span
+                  v-for="badge in advancedSummaryBadges"
+                  :key="badge"
+                  class="rounded-md border border-line bg-surface-2 px-1.5 py-0.5 text-[11px] text-subtle-ink"
+                >
+                  {{ badge }}
+                </span>
+              </span>
+              <BaseIcon name="chevron" :size="15" class="disclosure-chevron" />
+            </summary>
 
-          <div class="rounded-xl border border-line bg-surface-2/40 p-3.5 space-y-3">
-            <BaseSwitch
-              v-model="formDefaultEnabled"
-              data-sync-default-enabled
-              :label="t('Enable newly discovered applications by default')"
-              :hint="
-                t(
-                  'Recommended off: new synced hosts start paused so you can review and enable folders selectively before Agents see them.',
-                )
-              "
-            />
+            <div class="disclosure-content grid min-w-0 gap-4">
+              <!-- Folder root & optional TOTP -->
+              <div class="grid items-start gap-4 sm:grid-cols-2">
+                <BaseInput
+                  v-model="formRootGroupName"
+                  data-sync-root-group
+                  :label="t('Root folder name (optional)')"
+                  :placeholder="t('For example, JumpServer Prod')"
+                  :maxlength="64"
+                />
 
-            <div class="border-t border-line pt-3 space-y-3">
-              <BaseSwitch
-                v-model="formScheduleEnabled"
-                data-sync-schedule-enabled
-                :disabled="!formAccessKeyCredentialId"
-                :label="t('Enable scheduled background sync')"
+                <div data-sync-totp-credential class="grid min-w-0 gap-2">
+                  <template v-if="totpCredMode === 'existing'">
+                    <BaseSelect
+                      v-model="formTotpCredentialId"
+                      :label="t('TOTP credential (optional)')"
+                      :aria-label="t('TOTP credential (optional)')"
+                      :options="totpCredentialOptions"
+                    >
+                      <template #label-action>
+                        <button
+                          type="button"
+                          data-toggle-inline-totp
+                          class="text-xs font-medium text-accent hover:underline"
+                          @click="totpCredMode = 'inline'"
+                        >
+                          + {{ t('Create inline') }}
+                        </button>
+                      </template>
+                    </BaseSelect>
+                  </template>
+
+                  <div
+                    v-else
+                    data-inline-totp-card
+                    class="grid min-w-0 gap-3 rounded-xl border border-line bg-surface-2/35 p-3.5"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="text-xs font-medium text-muted">
+                        {{ t('TOTP credential (optional)') }}
+                      </span>
+                      <button
+                        type="button"
+                        data-toggle-existing-totp
+                        class="text-xs font-medium text-accent hover:underline"
+                        @click="totpCredMode = 'existing'"
+                      >
+                        {{ t('Select existing') }}
+                      </button>
+                    </div>
+                    <TotpMaterialFields
+                      v-model:secret="inlineTotpSecret"
+                      v-model:algorithm="inlineTotpAlgorithm"
+                      v-model:digits="inlineTotpDigits"
+                      v-model:period="inlineTotpPeriod"
+                    />
+                    <BaseInput
+                      v-model="inlineTotpName"
+                      data-inline-totp-name
+                      :label="t('Save as credential name (optional)')"
+                      :placeholder="`${formName.trim() || 'JumpServer'} · TOTP`"
+                      :maxlength="80"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Organization ID / Name -->
+              <div class="grid gap-4 sm:grid-cols-2">
+                <BaseInput
+                  v-model="formOrganizationId"
+                  data-sync-organization-id
+                  :label="t('Organization ID (optional)')"
+                  placeholder="00000000-0000-0000-0000-000000000002"
+                >
+                  <template v-if="editingSource && formAccessKeyCredentialId" #label-action>
+                    <button
+                      type="button"
+                      data-discover-organizations
+                      class="text-xs font-medium text-accent hover:underline"
+                      :disabled="discoveringFormOrgs"
+                      @click="discoverOrganizationsInForm"
+                    >
+                      {{ t(discoveringFormOrgs ? 'Fetching…' : 'Fetch organizations') }}
+                    </button>
+                  </template>
+                </BaseInput>
+                <BaseInput
+                  v-model="formOrganizationName"
+                  data-sync-organization-name
+                  :label="t('Organization name (optional)')"
+                  :placeholder="t('Default')"
+                />
+              </div>
+
+              <div
+                v-if="discoveredFormOrgs.length > 0"
+                class="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-surface-2 p-2.5"
+              >
+                <span class="text-xs text-muted">{{ t('Discovered organizations:') }}</span>
+                <button
+                  v-for="org in discoveredFormOrgs"
+                  :key="org.id"
+                  type="button"
+                  class="rounded-md border px-2 py-0.5 text-xs font-medium transition"
+                  :class="
+                    formOrganizationId === org.id
+                      ? 'border-accent bg-accent-dim text-accent'
+                      : 'border-line bg-surface-1 text-ink hover:bg-surface-2'
+                  "
+                  @click="selectDiscoveredFormOrg(org)"
+                >
+                  {{ org.name }}
+                </button>
+              </div>
+
+              <!-- Gateway Host Key Pin & Optional TLS Private CA -->
+              <BaseInput
+                v-model="formGatewayHostKey"
+                data-sync-gateway-host-key
+                :label="t('Gateway SSH host key SHA256 (optional)')"
+                placeholder="SHA256:..."
                 :hint="
-                  formAccessKeyCredentialId
-                    ? t(
-                        'Periodically synchronizes applications using the bound Access Key credential.',
-                      )
-                    : t('Bind an Access Key credential above to enable background scheduled sync.')
+                  t(
+                    'Leave blank to verify the gateway once and pin its host key fingerprint on save.',
+                  )
                 "
               />
-              <BaseInput
-                v-if="formScheduleEnabled && formAccessKeyCredentialId"
-                v-model="formScheduleInterval"
-                data-sync-schedule-interval
-                type="number"
-                min="5"
-                max="1440"
-                :label="t('Sync interval (minutes, 5–1440)')"
-                required
+
+              <BaseTextarea
+                v-if="!isHttpUrl"
+                v-model="formTlsCaPem"
+                data-sync-tls-ca
+                :label="t('Private CA certificate PEM (optional)')"
+                placeholder="-----BEGIN CERTIFICATE-----"
+                :rows="2"
+                :hint="t('Leave blank to trust standard system root CAs.')"
               />
+
+              <!-- Default Enable & Scheduled Background Sync -->
+              <div class="rounded-xl border border-line bg-surface-2/30 p-3.5 space-y-3">
+                <BaseSwitch
+                  v-model="formDefaultEnabled"
+                  data-sync-default-enabled
+                  :label="t('Enable newly discovered applications by default')"
+                  :hint="
+                    t(
+                      'Recommended off: new synced hosts start paused so you can review and enable folders selectively before Agents see them.',
+                    )
+                  "
+                />
+
+                <div class="border-t border-line pt-3 space-y-3">
+                  <BaseSwitch
+                    v-model="formScheduleEnabled"
+                    data-sync-schedule-enabled
+                    :disabled="!hasEffectiveAccessKey"
+                    :label="t('Enable scheduled background sync')"
+                    :hint="
+                      hasEffectiveAccessKey
+                        ? t(
+                            'Periodically synchronizes applications using the bound Access Key credential.',
+                          )
+                        : t(
+                            'Bind an Access Key credential above to enable background scheduled sync.',
+                          )
+                    "
+                  />
+                  <BaseInput
+                    v-if="formScheduleEnabled && hasEffectiveAccessKey"
+                    v-model="formScheduleInterval"
+                    data-sync-schedule-interval
+                    type="number"
+                    min="5"
+                    max="1440"
+                    :label="t('Sync interval (minutes, 5–1440)')"
+                    required
+                  />
+                </div>
+              </div>
             </div>
-          </div>
+          </details>
 
           <p v-if="formError" role="alert" class="text-xs text-danger">{{ t(formError) }}</p>
 
-          <div class="flex justify-end gap-2 pt-1">
+          <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
             <BaseButton type="button" variant="ghost" data-cancel-sync-form @click="cancelForm">
               {{ t('Cancel') }}
             </BaseButton>
-            <BaseButton type="submit" variant="primary" data-save-sync-source :loading="saving">
-              {{ t(editingSource ? 'Save changes' : 'Create sync source') }}
-            </BaseButton>
+            <template v-if="editingSource">
+              <BaseButton type="submit" variant="primary" data-save-sync-source :loading="saving">
+                {{ t('Save changes') }}
+              </BaseButton>
+            </template>
+            <template v-else>
+              <BaseButton
+                type="submit"
+                variant="secondary"
+                data-save-sync-source
+                data-save-only-sync-source
+                :loading="saving && !pendingSyncAfterSave"
+              >
+                {{ t('Save only') }}
+              </BaseButton>
+              <BaseButton
+                type="button"
+                variant="primary"
+                data-save-and-sync-source
+                :loading="saving && pendingSyncAfterSave"
+                @click="submitSourceForm(false, true)"
+              >
+                <BaseIcon name="refresh" :size="14" />{{ t('Create & sync now') }}
+              </BaseButton>
+            </template>
           </div>
         </fieldset>
       </form>

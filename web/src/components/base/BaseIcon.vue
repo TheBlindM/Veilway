@@ -41,6 +41,8 @@ const paths = {
   close: 'M18 6 6 18 M6 6l12 12',
   folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   grip: 'M9 6h.01 M9 12h.01 M9 18h.01 M15 6h.01 M15 12h.01 M15 18h.01',
+  list: 'M8 6h13 M8 12h13 M8 18h13 M3.5 6h.01 M3.5 12h.01 M3.5 18h.01',
+  columns: 'M3 4h18v16H3z M9 4v16 M15 4v16',
 } as const
 </script>
 

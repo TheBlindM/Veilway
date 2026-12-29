@@ -927,9 +927,10 @@ it('allows switching to shared spaces directly from the Applications header in l
 
     expect(wrapper.text()).toContain('Shared Production DB')
     expect(wrapper.text()).toContain('Bob')
-    // Shared spaces hide grouping controls (New group / group tab bar).
+    // Shared spaces hide grouping controls and Finder List/Columns view switcher.
     expect(wrapper.text()).not.toContain('New group')
-    expect(wrapper.find('.catalog-group-bar').exists()).toBe(false)
+    expect(wrapper.find('[data-finder-pathbar]').exists()).toBe(false)
+    expect(wrapper.find('[data-finder-view-switcher]').exists()).toBe(false)
     expect(wrapper.find('.catalog-command-tooltip').text()).toContain(
       'veilway tunnel shared-1 --share share-1',
     )

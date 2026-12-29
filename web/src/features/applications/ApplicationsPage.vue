@@ -19,7 +19,7 @@ import {
   type ApplicationTypeView,
   type Workspace,
 } from '../../lib/api'
-import { t } from '../../lib/i18n'
+import { localizeDiagnostic, t } from '../../lib/i18n'
 import { formatDuration } from '../../lib/format'
 import { authState } from '../../lib/auth-session'
 import { formatHttpBaseUrl, parseHttpBaseUrl } from '../../lib/http-base-url'
@@ -37,6 +37,7 @@ import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import LatencyMeter from '../../components/base/LatencyMeter.vue'
 import ApplicationIcon from './ApplicationIcon.vue'
+import ApplicationFinderColumns from './ApplicationFinderColumns.vue'
 import ApplicationRouteSummary from './ApplicationRouteSummary.vue'
 import ApplicationModal from './ApplicationModal.vue'
 import ApplicationOverview from './ApplicationOverview.vue'
@@ -44,6 +45,7 @@ import NewApplicationModal from './NewApplicationModal.vue'
 import ApplicationShareModal from './ApplicationShareModal.vue'
 import ResourceSyncSourcesModal from '../resource-sync/ResourceSyncSourcesModal.vue'
 import SshCheckDialog from '../ssh/SshCheckDialog.vue'
+import type { ApplicationRow, EndpointParts, FolderHealthSummary, GroupNode } from './finder-types'
 import { useApplicationLatencies } from './useApplicationLatencies'
 import { useApplications, type ApplicationSaveOutcome } from './useApplications'
 import { planHostKeyReview } from '../../lib/ssh-host-key-review'
@@ -86,23 +88,6 @@ const supportsGroups = computed(
   () => !props.embedded && !(authState.mode === 'local' && inSharedSpace.value),
 )
 
-interface EndpointParts {
-  prefix: string
-  address: string
-  copyValue: string
-  full: string
-}
-
-/** The application directory drives the list. */
-interface ApplicationRow {
-  id: string
-  name: string
-  summary: ApplicationSummary
-  upstream: string
-  endpoint: EndpointParts | null
-  search: string
-}
-
 const router = useRouter(),
   route = useRoute()
 const query = ref(''),
@@ -119,8 +104,12 @@ const duplicateBusy = ref(false)
 const duplicatePrefill = ref<ApplicationTemplate | null>(null)
 const shareOpen = ref(false)
 const expandedCommandId = ref<string | null>(null)
+const expandedDiagnosticIds = ref<Set<string>>(new Set())
+const justCheckedFailedId = ref<string | null>(null)
 const checkFilter = ref<'all' | 'verified' | 'failed'>('all')
 const typeFilter = ref<'all' | 'ssh' | 'database' | 'http'>('all')
+const searchScope = ref<'all' | 'current'>('all')
+const viewMode = ref<'list' | 'columns'>('list')
 const copyFeedback = ref<{ id: string; copied: boolean } | null>(null)
 const copiedEndpointId = ref<string | null>(null)
 const latencyRefreshTick = ref(0)
@@ -161,19 +150,8 @@ const scopeOptions = computed(() => {
 })
 // Application groups organize the same unified directory into up to 8 nested
 // folder levels. Group data never changes an application's access contract; it
-// drives the folder bar, breadcrumbs, subtree bulk enable/disable, and row chips.
+// drives Finder Tree List, Miller Columns, breadcrumbs, and subtree bulk policy.
 const MAX_GROUP_DEPTH = 8
-interface GroupNode {
-  id: string
-  parentId: string | null
-  name: string
-  path: string
-  depth: number
-  group: ApplicationGroupSummary
-  childrenIds: string[]
-  subtreeIds: Set<string>
-  maxDescendantOffset: number
-}
 const groups = ref<ApplicationGroupSummary[]>([])
 const expandedGroupIds = ref<Set<string>>(new Set())
 const activeGroup = ref<'all' | 'ungrouped' | string>('all')
@@ -181,6 +159,37 @@ const groupStorageKey = computed(() =>
   currentWorkspace.value && supportsGroups.value
     ? `veilway.active-application-group.${currentWorkspace.value.slug}`
     : '',
+)
+const viewModeStorageKey = computed(() =>
+  currentWorkspace.value && supportsGroups.value
+    ? `veilway.applications-view-mode.${currentWorkspace.value.slug}`
+    : '',
+)
+function setViewMode(mode: 'list' | 'columns') {
+  viewMode.value = mode
+  if (viewModeStorageKey.value) {
+    try {
+      localStorage.setItem(viewModeStorageKey.value, mode)
+    } catch {
+      // View still switches in memory if storage is blocked.
+    }
+  }
+}
+watch(
+  viewModeStorageKey,
+  (key) => {
+    if (!key) {
+      viewMode.value = 'list'
+      return
+    }
+    try {
+      const saved = localStorage.getItem(key)
+      viewMode.value = saved === 'columns' ? 'columns' : 'list'
+    } catch {
+      viewMode.value = 'list'
+    }
+  },
+  { immediate: true, flush: 'sync' },
 )
 function expandAncestorsOf(groupId: string, nodeMap?: Map<string, GroupNode>) {
   const lookup = nodeMap ?? groupTree.value.byId
@@ -540,22 +549,47 @@ function rowGroupNode(row: ApplicationRow): GroupNode | null {
   return row.summary.group_id ? (groupTree.value.byId.get(row.summary.group_id) ?? null) : null
 }
 
-const visibleRows = computed(() => {
-  if (!supportsGroups.value || !groups.value.length || activeGroup.value === 'all') {
-    return filteredRows.value
+const hasActiveFilters = computed(
+  () => Boolean(query.value.trim()) || checkFilter.value !== 'all' || typeFilter.value !== 'all',
+)
+
+watch([hasActiveFilters, activeGroup], ([filtering, group]) => {
+  if (!filtering || group === 'all') {
+    searchScope.value = 'all'
+  }
+})
+
+function filterRowsByGroup(
+  sourceRows: ApplicationRow[],
+  groupKey: 'all' | 'ungrouped' | string,
+): ApplicationRow[] {
+  if (!supportsGroups.value || !groups.value.length || groupKey === 'all') {
+    return sourceRows
   }
   const known = groupsById.value
-  if (activeGroup.value === 'ungrouped') {
-    return filteredRows.value.filter(
-      (row) => !row.summary.group_id || !known.has(row.summary.group_id),
-    )
+  if (groupKey === 'ungrouped') {
+    return sourceRows.filter((row) => !row.summary.group_id || !known.has(row.summary.group_id))
   }
-  const subtree = groupTree.value.byId.get(activeGroup.value)?.subtreeIds
+  const subtree = groupTree.value.byId.get(groupKey)?.subtreeIds
   if (!subtree) return []
-  return filteredRows.value.filter((row) =>
+  return sourceRows.filter((row) =>
     Boolean(row.summary.group_id && subtree.has(row.summary.group_id)),
   )
+}
+
+const currentFolderFilteredRows = computed(() =>
+  filterRowsByGroup(filteredRows.value, activeGroup.value),
+)
+
+const effectiveGroupKey = computed<'all' | 'ungrouped' | string>(() => {
+  if (!supportsGroups.value || !groups.value.length) return 'all'
+  if (hasActiveFilters.value && activeGroup.value !== 'all' && searchScope.value === 'all') {
+    return 'all'
+  }
+  return activeGroup.value
 })
+
+const visibleRows = computed(() => filterRowsByGroup(filteredRows.value, effectiveGroupKey.value))
 
 function liveLatencyLabel(id: string) {
   const sample = latency.value[id]
@@ -564,24 +598,12 @@ function liveLatencyLabel(id: string) {
 }
 
 const totalApplications = computed(() => rows.value.length)
-interface GroupTabStat {
-  key: string
-  name: string
-  path: string
-  depth: number
-  hasChildren: boolean
-  expanded: boolean
-  group: ApplicationGroupSummary | null
-  count: number
-  totalCount: number
-  failedCount: number
-  healthyCount: number
-  allHealthy: boolean
-}
 function summarizeRows(targetRows: ApplicationRow[]) {
   let failedCount = 0
   let healthyCount = 0
+  let pausedCount = 0
   for (const row of targetRows) {
+    if (!row.summary.policy.enabled) pausedCount += 1
     const status = checkResult(row)
     if (status === 'failed') failedCount += 1
     else if (status === 'verified') healthyCount += 1
@@ -589,49 +611,29 @@ function summarizeRows(targetRows: ApplicationRow[]) {
   return {
     failedCount,
     healthyCount,
+    pausedCount,
     allHealthy: targetRows.length > 0 && failedCount === 0 && healthyCount === targetRows.length,
   }
 }
-const hasActiveFilters = computed(
-  () => Boolean(query.value.trim()) || checkFilter.value !== 'all' || typeFilter.value !== 'all',
-)
-function areAncestorsExpanded(node: GroupNode): boolean {
-  const lookup = groupTree.value.byId
-  const expanded = expandedGroupIds.value
-  const seen = new Set<string>([node.id])
-  let pid = node.parentId
-  while (pid && !seen.has(pid)) {
-    seen.add(pid)
-    if (!expanded.has(pid)) return false
-    pid = lookup.get(pid)?.parentId ?? null
+
+const folderStatsById = computed<Map<string, FolderHealthSummary>>(() => {
+  const map = new Map<string, FolderHealthSummary>()
+  for (const node of orderedGroupNodes.value) {
+    const allInSubtree = rows.value.filter((row) =>
+      Boolean(row.summary.group_id && node.subtreeIds.has(row.summary.group_id)),
+    )
+    const directCount = rows.value.filter((row) => row.summary.group_id === node.id).length
+    map.set(node.id, {
+      totalCount: allInSubtree.length,
+      directCount,
+      childFolderCount: node.childrenIds.length,
+      ...summarizeRows(allInSubtree),
+    })
   }
-  return true
-}
-const groupTabs = computed<GroupTabStat[]>(() => {
-  if (!supportsGroups.value || !groups.value.length) return []
-  const matching = filteredRows.value
-  return orderedGroupNodes.value.filter(areAncestorsExpanded).map((node) => {
-    const allInGroup = rows.value.filter((row) =>
-      Boolean(row.summary.group_id && node.subtreeIds.has(row.summary.group_id)),
-    )
-    const matchedInGroup = matching.filter((row) =>
-      Boolean(row.summary.group_id && node.subtreeIds.has(row.summary.group_id)),
-    )
-    return {
-      key: node.id,
-      name: node.name,
-      path: node.path,
-      depth: node.depth,
-      hasChildren: node.childrenIds.length > 0,
-      expanded: expandedGroupIds.value.has(node.id),
-      group: node.group,
-      count: matchedInGroup.length,
-      totalCount: allInGroup.length,
-      ...summarizeRows(allInGroup),
-    }
-  })
+  return map
 })
-const ungroupedTab = computed<GroupTabStat>(() => {
+
+const ungroupedStats = computed(() => {
   const known = groupsById.value
   const allUngrouped = rows.value.filter(
     (row) => !row.summary.group_id || !known.has(row.summary.group_id),
@@ -640,26 +642,156 @@ const ungroupedTab = computed<GroupTabStat>(() => {
     (row) => !row.summary.group_id || !known.has(row.summary.group_id),
   )
   return {
-    key: 'ungrouped',
-    name: t('Ungrouped'),
-    path: t('Ungrouped'),
-    depth: 1,
-    hasChildren: false,
-    expanded: false,
-    group: null,
     count: matchedUngrouped.length,
     totalCount: allUngrouped.length,
     ...summarizeRows(allUngrouped),
   }
 })
-const showUngroupedTab = computed(
+
+const showUngroupedPill = computed(
   () =>
     supportsGroups.value &&
     groups.value.length > 0 &&
-    (ungroupedTab.value.totalCount > 0 ||
+    (ungroupedStats.value.totalCount > 0 ||
       activeGroup.value === 'ungrouped' ||
       draggingRowId.value !== null),
 )
+
+const showColumnsView = computed(
+  () => supportsGroups.value && viewMode.value === 'columns' && !hasActiveFilters.value,
+)
+
+type TreeListItem =
+  | {
+      kind: 'folder'
+      id: string
+      node: GroupNode
+      indentLevel: number
+      expanded: boolean
+      stats: FolderHealthSummary
+    }
+  | {
+      kind: 'app'
+      id: string
+      row: ApplicationRow
+      indentLevel: number
+    }
+
+const isTreeDirectoryMode = computed(
+  () =>
+    !showColumnsView.value &&
+    supportsGroups.value &&
+    groups.value.length > 0 &&
+    !hasActiveFilters.value &&
+    activeGroup.value !== 'ungrouped',
+)
+
+const treeListItems = computed<TreeListItem[]>(() => {
+  if (!isTreeDirectoryMode.value) {
+    return visibleRows.value.map((row) => ({
+      kind: 'app',
+      id: row.id,
+      row,
+      indentLevel: 0,
+    }))
+  }
+
+  const items: TreeListItem[] = []
+  const rootParentId = activeGroup.value === 'all' ? null : activeGroup.value
+  const statsMap = folderStatsById.value
+  const known = groupsById.value
+
+  const walkLevel = (parentId: string | null, indentLevel: number) => {
+    const childFolders = orderedGroupNodes.value.filter((node) => node.parentId === parentId)
+    for (const folder of childFolders) {
+      const expanded = expandedGroupIds.value.has(folder.id)
+      const stats = statsMap.get(folder.id) ?? {
+        totalCount: 0,
+        directCount: 0,
+        childFolderCount: folder.childrenIds.length,
+        failedCount: 0,
+        healthyCount: 0,
+        pausedCount: 0,
+        allHealthy: false,
+      }
+      items.push({
+        kind: 'folder',
+        id: folder.id,
+        node: folder,
+        indentLevel,
+        expanded,
+        stats,
+      })
+      if (expanded) {
+        walkLevel(folder.id, indentLevel + 1)
+        for (const row of filteredRows.value) {
+          if (row.summary.group_id === folder.id) {
+            items.push({
+              kind: 'app',
+              id: row.id,
+              row,
+              indentLevel: indentLevel + 1,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  walkLevel(rootParentId, 0)
+
+  if (rootParentId === null) {
+    for (const row of filteredRows.value) {
+      if (!row.summary.group_id || !known.has(row.summary.group_id)) {
+        items.push({ kind: 'app', id: row.id, row, indentLevel: 0 })
+      }
+    }
+  } else {
+    for (const row of filteredRows.value) {
+      if (row.summary.group_id === rootParentId) {
+        items.push({ kind: 'app', id: row.id, row, indentLevel: 0 })
+      }
+    }
+  }
+
+  return items
+})
+
+const expandableFolderIdsInView = computed(() => {
+  if (!isTreeDirectoryMode.value) return [] as string[]
+  if (activeGroup.value === 'all') {
+    return orderedGroupNodes.value.map((n) => n.id)
+  }
+  const activeNode = activeGroupNode.value
+  if (!activeNode) return [] as string[]
+  return orderedGroupNodes.value
+    .filter((n) => n.id !== activeNode.id && activeNode.subtreeIds.has(n.id))
+    .map((n) => n.id)
+})
+
+const allVisibleFoldersExpanded = computed(
+  () =>
+    expandableFolderIdsInView.value.length > 0 &&
+    expandableFolderIdsInView.value.every((id) => expandedGroupIds.value.has(id)),
+)
+
+function toggleExpandAllFolders() {
+  const targetIds = expandableFolderIdsInView.value
+  if (!targetIds.length) return
+  if (allVisibleFoldersExpanded.value) {
+    const next = new Set(expandedGroupIds.value)
+    for (const id of targetIds) next.delete(id)
+    expandedGroupIds.value = next
+    if (activeGroup.value !== 'all' && activeGroup.value !== 'ungrouped') {
+      expandAncestorsOf(activeGroup.value)
+    }
+  } else {
+    const next = new Set(expandedGroupIds.value)
+    for (const id of targetIds) next.add(id)
+    expandedGroupIds.value = next
+  }
+}
+
 const populateCandidates = computed(() => {
   const target = populateGroupTarget.value
   if (!target) return []
@@ -669,16 +801,18 @@ const hasOtherGroupMatches = computed(
   () =>
     supportsGroups.value &&
     groups.value.length > 0 &&
-    activeGroup.value !== 'all' &&
+    effectiveGroupKey.value !== 'all' &&
     visibleRows.value.length === 0 &&
     filteredRows.value.length > 0,
 )
 const isViewingEmptyGroup = computed(
   () =>
+    !showColumnsView.value &&
     supportsGroups.value &&
     activeGroupObject.value !== null &&
     !hasActiveFilters.value &&
-    visibleRows.value.length === 0,
+    visibleRows.value.length === 0 &&
+    activeGroupChildren.value.length === 0,
 )
 watch([groups, loading], ([current, isLoading]) => {
   if (isLoading) return
@@ -852,6 +986,13 @@ async function copyEndpointAddress(rowId: string, value: string) {
 
 async function revealApplication(id: string) {
   clearFilters(true)
+  const target = rows.value.find((r) => r.id === id)
+  if (target?.summary.group_id) {
+    const next = new Set(expandedGroupIds.value)
+    next.add(target.summary.group_id)
+    expandedGroupIds.value = next
+    expandAncestorsOf(target.summary.group_id)
+  }
   await nextTick()
   const row = document.getElementById(`catalog-application-${id}`)
   row?.focus({ preventScroll: true })
@@ -893,12 +1034,46 @@ function hasAbnormalRecoveryAction(row: ApplicationRow): boolean {
   return (
     canEditWorkspace.value &&
     !row.summary.shared &&
+    row.summary.policy.enabled &&
     (connectionState(row.summary) === 'failed' || isUnreachable(row))
   )
 }
 
+function inlineDiagnosticLabel(row: ApplicationRow): string {
+  if (!row.summary.policy.enabled) return ''
+  const raw = failureMessage(row.summary)
+  if (!raw) return ''
+  return localizeDiagnostic(raw).label
+}
+
+function isRowDiagnosticOpen(row: ApplicationRow): boolean {
+  const raw = failureMessage(row.summary)
+  if (!raw) return false
+  if (justCheckedFailedId.value === row.id) return true
+  if (!row.summary.policy.enabled) return false
+  return expandedDiagnosticIds.value.has(row.id)
+}
+
+function toggleRowDiagnostic(rowId: string) {
+  if (justCheckedFailedId.value === rowId) {
+    justCheckedFailedId.value = null
+    const next = new Set(expandedDiagnosticIds.value)
+    next.delete(rowId)
+    expandedDiagnosticIds.value = next
+    return
+  }
+  const next = new Set(expandedDiagnosticIds.value)
+  if (next.has(rowId)) next.delete(rowId)
+  else next.add(rowId)
+  expandedDiagnosticIds.value = next
+}
+
 async function recheckRow(row: ApplicationRow) {
+  justCheckedFailedId.value = null
   await checkApplication(row.summary)
+  if (failureMessage(row.summary)) {
+    justCheckedFailedId.value = row.id
+  }
   latencyRefreshTick.value += 1
 }
 
@@ -988,6 +1163,9 @@ watch(
     clearTimeout(copyFeedbackTimer)
     clearTimeout(copiedEndpointTimer)
     expandedCommandId.value = null
+    expandedDiagnosticIds.value = new Set()
+    justCheckedFailedId.value = null
+    searchScope.value = 'all'
     actionError.value = ''
     clearFilters()
     notice.value = ''
@@ -1534,243 +1712,271 @@ function consumeCreatedSignal(): boolean {
           })
         }}</span
       >
-      <div
-        v-if="supportsGroups && ownsWorkspace && !groups.length"
-        class="ml-auto flex items-center"
-      >
-        <BaseButton size="sm" variant="ghost" :disabled="!!groupBusy" @click="openCreateGroup"
-          ><BaseIcon name="plus" :size="14" />{{ t('New group') }}</BaseButton
-        >
-      </div>
-    </div>
 
-    <div
-      v-if="supportsGroups && currentWorkspace && !workspaceState.error && groups.length"
-      class="catalog-group-bar"
-      :class="{ 'is-dragging-row': !!draggingRowId }"
-      role="tablist"
-      :aria-label="t('Application groups')"
-    >
-      <button
-        type="button"
-        role="tab"
-        class="catalog-group-tab"
-        :class="{ 'is-active': activeGroup === 'all' }"
-        :aria-selected="activeGroup === 'all'"
-        @click="selectGroup('all')"
-      >
-        <span>{{ t('All') }}</span>
-        <span class="catalog-group-tab-count">{{ filteredRows.length }}</span>
-      </button>
-
-      <div
-        v-for="tab in groupTabs"
-        :key="tab.key"
-        class="catalog-group-tab-wrap"
-        :class="{
-          'is-active': activeGroup === tab.key,
-          'is-drop-target': dragOverGroupKey === tab.key,
-          'is-nested': tab.depth > 1,
-        }"
-        :data-depth="tab.depth"
-        @dragover.prevent="onGroupDragOver(tab.key)"
-        @dragleave="onGroupDragLeave(tab.key)"
-        @drop.prevent="onGroupDrop(tab.key)"
-      >
-        <button
-          v-if="tab.hasChildren"
-          type="button"
-          class="catalog-group-expand"
-          :aria-label="t(tab.expanded ? 'Collapse {group}' : 'Expand {group}', { group: tab.name })"
-          :aria-expanded="tab.expanded"
-          @click.stop="toggleGroupExpand(tab.key)"
-        >
-          <BaseIcon
-            name="chevron"
-            :size="11"
-            class="transition-transform"
-            :class="{ 'rotate-90': tab.expanded }"
-          />
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="catalog-group-tab"
-          :class="{ 'is-active': activeGroup === tab.key }"
-          :aria-selected="activeGroup === tab.key"
-          :title="tab.path"
-          @click="selectGroup(tab.key)"
-        >
-          <BaseIcon name="folder" :size="13" class="shrink-0 opacity-75" />
-          <span class="max-w-[140px] truncate">{{ tab.name }}</span>
-          <span class="catalog-group-tab-count">{{ tab.count }}</span>
-          <span
-            v-if="tab.failedCount > 0"
-            class="size-1.5 shrink-0 rounded-full bg-danger"
-            :title="t('{count} failed', { count: tab.failedCount })"
-          />
-          <span
-            v-else-if="tab.allHealthy"
-            class="size-1.5 shrink-0 rounded-full bg-ok"
-            :title="t('All online')"
-          />
-        </button>
-        <BasePopover
-          v-if="(ownsWorkspace || canEditWorkspace) && tab.group"
-          class="catalog-group-tab-more"
-          :label="t('More actions for {group}', { group: tab.name })"
-          align="end"
+      <div v-if="supportsGroups" class="ml-auto flex flex-wrap items-center gap-2">
+        <BaseButton
+          v-if="ownsWorkspace || canEditWorkspace"
           size="sm"
+          variant="ghost"
+          data-new-group
           :disabled="!!groupBusy"
+          @click="openCreateGroup"
         >
-          <template #trigger><BaseIcon name="more" :size="14" /></template>
-          <template #default="{ close }">
-            <div class="grid gap-1" @click="close(true)">
-              <BaseButton
-                size="sm"
-                variant="ghost"
-                class="justify-start"
-                :disabled="tab.depth >= MAX_GROUP_DEPTH"
-                :title="
-                  tab.depth >= MAX_GROUP_DEPTH
-                    ? t('Maximum folder depth (8 levels) reached.')
-                    : undefined
-                "
-                @click="openCreateSubgroup(tab.group)"
-                >{{ t('New subgroup') }}</BaseButton
-              >
-              <BaseButton
-                size="sm"
-                variant="ghost"
-                class="justify-start"
-                @click="openRenameGroup(tab.group)"
-                >{{ t('Rename group') }}</BaseButton
-              >
-              <BaseButton
-                v-if="orderedGroupNodes.length > 1 || tab.depth > 1"
-                size="sm"
-                variant="ghost"
-                class="justify-start"
-                @click="openMoveGroup(tab.group)"
-                >{{ t('Move group') }}</BaseButton
-              >
-              <BaseButton
-                size="sm"
-                variant="ghost"
-                class="justify-start border-t border-line pt-1"
-                @click="applySubtreePolicy(tab.group, true)"
-                >{{ t('Enable all in folder') }}</BaseButton
-              >
-              <BaseButton
-                size="sm"
-                variant="ghost"
-                class="justify-start"
-                @click="applySubtreePolicy(tab.group, false)"
-                >{{ t('Disable all in folder') }}</BaseButton
-              >
-              <BaseButton
-                size="sm"
-                variant="ghost"
-                class="justify-start border-t border-line pt-1 !text-danger hover:!bg-danger/10"
-                @click="openDeleteGroup(tab.group)"
-                >{{ t('Delete group') }}</BaseButton
-              >
-            </div>
-          </template>
-        </BasePopover>
-      </div>
+          <BaseIcon name="plus" :size="14" />{{ t('New group') }}
+        </BaseButton>
 
-      <div
-        v-if="showUngroupedTab"
-        class="catalog-group-tab-wrap"
-        :class="{
-          'is-active': activeGroup === 'ungrouped',
-          'is-drop-target': dragOverGroupKey === 'ungrouped',
-        }"
-        @dragover.prevent="onGroupDragOver('ungrouped')"
-        @dragleave="onGroupDragLeave('ungrouped')"
-        @drop.prevent="onGroupDrop('ungrouped')"
-      >
-        <button
-          type="button"
-          role="tab"
-          class="catalog-group-tab"
-          :class="{ 'is-active': activeGroup === 'ungrouped' }"
-          :aria-selected="activeGroup === 'ungrouped'"
-          @click="selectGroup('ungrouped')"
+        <div
+          data-finder-view-switcher
+          class="segmented-group"
+          role="group"
+          :aria-label="t('Directory view')"
         >
-          <span>{{ t('Ungrouped') }}</span>
-          <span class="catalog-group-tab-count">{{ ungroupedTab.count }}</span>
-          <span
-            v-if="ungroupedTab.failedCount > 0"
-            class="size-1.5 shrink-0 rounded-full bg-danger"
-            :title="t('{count} failed', { count: ungroupedTab.failedCount })"
-          />
-          <span
-            v-else-if="ungroupedTab.allHealthy"
-            class="size-1.5 shrink-0 rounded-full bg-ok"
-            :title="t('All online')"
-          />
-        </button>
-      </div>
-
-      <button
-        v-if="ownsWorkspace || canEditWorkspace"
-        type="button"
-        class="catalog-group-add-tab"
-        :disabled="!!groupBusy"
-        @click="openCreateGroup"
-      >
-        <BaseIcon name="plus" :size="13" />
-        <span>{{ t('New group') }}</span>
-      </button>
-    </div>
-    <div
-      v-if="
-        supportsGroups &&
-        currentWorkspace &&
-        !workspaceState.error &&
-        activeGroupNode &&
-        (activeGroupNode.depth > 1 || activeGroupChildren.length > 0)
-      "
-      class="catalog-folder-trail mb-3 flex flex-wrap items-center gap-2 text-xs text-muted"
-    >
-      <nav class="flex flex-wrap items-center gap-1" :aria-label="t('Folder path')">
-        <button
-          type="button"
-          class="rounded px-1.5 py-0.5 hover:bg-surface-2 hover:text-ink"
-          @click="selectGroup('all')"
-        >
-          {{ t('All') }}
-        </button>
-        <template v-for="anc in activeGroupAncestors" :key="anc.id">
-          <span aria-hidden="true">/</span>
           <button
             type="button"
-            class="rounded px-1.5 py-0.5 hover:bg-surface-2 hover:text-ink"
-            @click="selectGroup(anc.id)"
+            data-finder-view="list"
+            class="segmented-option !min-h-[30px] !px-2.5"
+            :class="{ 'is-active': viewMode === 'list' }"
+            :aria-pressed="viewMode === 'list'"
+            :title="t('List view')"
+            @click="setViewMode('list')"
           >
-            {{ anc.name }}
+            <BaseIcon name="list" :size="14" />
+            <span>{{ t('List') }}</span>
           </button>
-        </template>
-        <span aria-hidden="true">/</span>
-        <span class="px-1.5 py-0.5 font-semibold text-ink">{{ activeGroupNode.name }}</span>
-      </nav>
-      <div
-        v-if="activeGroupChildren.length > 0"
-        class="flex flex-wrap items-center gap-1.5"
-        :aria-label="t('Subfolders')"
+          <button
+            type="button"
+            data-finder-view="columns"
+            class="segmented-option !min-h-[30px] !px-2.5"
+            :class="{ 'is-active': viewMode === 'columns' }"
+            :aria-pressed="viewMode === 'columns'"
+            :title="t('Column view')"
+            @click="setViewMode('columns')"
+          >
+            <BaseIcon name="columns" :size="14" />
+            <span>{{ t('Columns') }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Finder Search Scope Bar (when searching/filtering while inside a folder) -->
+    <div
+      v-if="supportsGroups && groups.length > 0 && activeGroup !== 'all' && hasActiveFilters"
+      data-finder-search-scope
+      class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface-2/40 px-3 py-1.5 text-xs"
+    >
+      <span class="text-muted">{{ t('Search:') }}</span>
+      <button
+        type="button"
+        data-search-scope="all"
+        class="rounded-md px-2 py-0.5 font-medium transition-colors"
+        :class="
+          searchScope === 'all'
+            ? 'bg-surface-1 font-semibold text-ink shadow-xs'
+            : 'text-muted hover:text-ink'
+        "
+        :aria-pressed="searchScope === 'all'"
+        @click="searchScope = 'all'"
       >
-        <span aria-hidden="true" class="text-line-strong">·</span>
+        {{ t('All applications') }}
+        <span class="ml-1 tabular-nums text-muted">{{ filteredRows.length }}</span>
+      </button>
+      <button
+        type="button"
+        data-search-scope="current"
+        class="rounded-md px-2 py-0.5 font-medium transition-colors"
+        :class="
+          searchScope === 'current'
+            ? 'bg-surface-1 font-semibold text-ink shadow-xs'
+            : 'text-muted hover:text-ink'
+        "
+        :aria-pressed="searchScope === 'current'"
+        @click="searchScope = 'current'"
+      >
+        {{
+          activeGroup === 'ungrouped'
+            ? t('Ungrouped')
+            : (activeGroupNode?.name ?? t('Current folder'))
+        }}
+        <span class="ml-1 tabular-nums text-muted">{{ currentFolderFilteredRows.length }}</span>
+      </button>
+    </div>
+
+    <!-- Unified Finder Path & Folder Controls Bar -->
+    <div
+      v-if="supportsGroups && currentWorkspace && !workspaceState.error && groups.length > 0"
+      data-finder-pathbar
+      class="finder-pathbar"
+    >
+      <nav class="flex min-w-0 flex-wrap items-center gap-1" :aria-label="t('Folder path')">
         <button
-          v-for="sub in activeGroupChildren"
-          :key="sub.id"
           type="button"
-          class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-1 px-2 py-0.5 text-xs text-ink hover:bg-surface-2"
-          @click="selectGroup(sub.id)"
+          data-breadcrumb-group="all"
+          class="finder-crumb"
+          :class="{ 'is-active': activeGroup === 'all' }"
+          @click="selectGroup('all')"
         >
-          <BaseIcon name="folder" :size="11" class="opacity-75" />
-          <span>{{ sub.name }}</span>
+          <BaseIcon name="layers" :size="13" class="opacity-75" />
+          <span>{{ t('All') }}</span>
+          <span class="tabular-nums opacity-75">{{ filteredRows.length }}</span>
+        </button>
+
+        <template v-if="activeGroup === 'ungrouped'">
+          <BaseIcon name="chevron" :size="12" class="text-muted" />
+          <span class="finder-crumb is-active">
+            <span>{{ t('Ungrouped') }}</span>
+            <span class="tabular-nums opacity-75">{{ ungroupedStats.count }}</span>
+          </span>
+        </template>
+
+        <template v-else-if="activeGroupNode">
+          <template v-for="anc in activeGroupAncestors" :key="anc.id">
+            <BaseIcon name="chevron" :size="12" class="text-muted" />
+            <button
+              type="button"
+              :data-breadcrumb-group="anc.id"
+              class="finder-crumb"
+              :class="{ 'is-drop-target': dragOverGroupKey === anc.id }"
+              @click="selectGroup(anc.id)"
+              @dragover.prevent="onGroupDragOver(anc.id)"
+              @dragleave="onGroupDragLeave(anc.id)"
+              @drop.prevent="onGroupDrop(anc.id)"
+            >
+              <BaseIcon name="folder" :size="12" class="opacity-75" />
+              <span class="max-w-[140px] truncate">{{ anc.name }}</span>
+            </button>
+          </template>
+
+          <BaseIcon name="chevron" :size="12" class="text-muted" />
+          <span
+            class="finder-crumb is-active"
+            :class="{ 'is-drop-target': dragOverGroupKey === activeGroupNode.id }"
+            @dragover.prevent="onGroupDragOver(activeGroupNode.id)"
+            @dragleave="onGroupDragLeave(activeGroupNode.id)"
+            @drop.prevent="onGroupDrop(activeGroupNode.id)"
+          >
+            <BaseIcon name="folder" :size="12" class="text-accent" />
+            <span class="max-w-[180px] truncate">{{ activeGroupNode.name }}</span>
+            <span class="tabular-nums opacity-75">
+              {{ folderStatsById.get(activeGroupNode.id)?.totalCount ?? 0 }}
+            </span>
+          </span>
+
+          <BasePopover
+            v-if="ownsWorkspace || canEditWorkspace"
+            :label="t('More actions for {group}', { group: activeGroupNode.name })"
+            align="start"
+            size="sm"
+            :disabled="!!groupBusy"
+          >
+            <template #trigger><BaseIcon name="more" :size="14" /></template>
+            <template #default="{ close }">
+              <div class="grid gap-1" @click="close(true)">
+                <BaseButton
+                  size="sm"
+                  variant="ghost"
+                  class="justify-start"
+                  :disabled="activeGroupNode.depth >= MAX_GROUP_DEPTH"
+                  :title="
+                    activeGroupNode.depth >= MAX_GROUP_DEPTH
+                      ? t('Maximum folder depth (8 levels) reached.')
+                      : undefined
+                  "
+                  @click="openCreateSubgroup(activeGroupNode.group)"
+                >
+                  {{ t('New subgroup') }}
+                </BaseButton>
+                <BaseButton
+                  v-if="canEditWorkspace"
+                  size="sm"
+                  variant="ghost"
+                  class="justify-start"
+                  @click="openNewApplicationForGroup(activeGroupNode.group)"
+                >
+                  {{ t('Add application') }}
+                </BaseButton>
+                <BaseButton
+                  size="sm"
+                  variant="ghost"
+                  class="justify-start"
+                  @click="openRenameGroup(activeGroupNode.group)"
+                >
+                  {{ t('Rename group') }}
+                </BaseButton>
+                <BaseButton
+                  v-if="orderedGroupNodes.length > 1 || activeGroupNode.depth > 1"
+                  size="sm"
+                  variant="ghost"
+                  class="justify-start"
+                  @click="openMoveGroup(activeGroupNode.group)"
+                >
+                  {{ t('Move group') }}
+                </BaseButton>
+                <BaseButton
+                  size="sm"
+                  variant="ghost"
+                  class="justify-start border-t border-line pt-1"
+                  @click="applySubtreePolicy(activeGroupNode.group, true)"
+                >
+                  {{ t('Enable all in folder') }}
+                </BaseButton>
+                <BaseButton
+                  size="sm"
+                  variant="ghost"
+                  class="justify-start"
+                  @click="applySubtreePolicy(activeGroupNode.group, false)"
+                >
+                  {{ t('Disable all in folder') }}
+                </BaseButton>
+                <BaseButton
+                  size="sm"
+                  variant="ghost"
+                  class="justify-start border-t border-line pt-1 !text-danger hover:!bg-danger/10"
+                  @click="openDeleteGroup(activeGroupNode.group)"
+                >
+                  {{ t('Delete group') }}
+                </BaseButton>
+              </div>
+            </template>
+          </BasePopover>
+        </template>
+      </nav>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          v-if="showUngroupedPill"
+          type="button"
+          data-select-ungrouped
+          class="finder-crumb"
+          :class="{
+            'is-active': activeGroup === 'ungrouped',
+            'is-drop-target': dragOverGroupKey === 'ungrouped',
+          }"
+          @click="selectGroup(activeGroup === 'ungrouped' ? 'all' : 'ungrouped')"
+          @dragover.prevent="onGroupDragOver('ungrouped')"
+          @dragleave="onGroupDragLeave('ungrouped')"
+          @drop.prevent="onGroupDrop('ungrouped')"
+        >
+          <span>{{ t('Ungrouped') }}</span>
+          <span class="tabular-nums opacity-75">{{ ungroupedStats.count }}</span>
+          <span
+            v-if="ungroupedStats.failedCount > 0"
+            class="size-1.5 shrink-0 rounded-full bg-danger"
+          />
+          <span
+            v-else-if="ungroupedStats.allHealthy"
+            class="size-1.5 shrink-0 rounded-full bg-ok"
+          />
+        </button>
+
+        <button
+          v-if="isTreeDirectoryMode && expandableFolderIdsInView.length > 0"
+          type="button"
+          data-toggle-expand-all
+          class="finder-crumb"
+          @click="toggleExpandAllFolders"
+        >
+          <span>{{ t(allVisibleFoldersExpanded ? 'Collapse all' : 'Expand all') }}</span>
         </button>
       </div>
     </div>
@@ -1795,7 +2001,9 @@ function consumeCreatedSignal(): boolean {
       }}</RouterLink></EmptyState
     >
     <EmptyState
-      v-else-if="!totalApplications && !error && !workspaceState.error"
+      v-else-if="
+        !totalApplications && !(supportsGroups && groups.length) && !error && !workspaceState.error
+      "
       :title="t('No applications yet')"
       :hint="
         inSharedSpace
@@ -1822,7 +2030,7 @@ function consumeCreatedSignal(): boolean {
       </BaseButton>
     </EmptyState>
     <EmptyState
-      v-else-if="totalApplications && isViewingEmptyGroup && activeGroupObject"
+      v-else-if="isViewingEmptyGroup && activeGroupObject"
       :title="t('No applications in {group}', { group: activeGroupObject.name })"
       :hint="t('Create a new application in this group, or move existing ones here.')"
       icon="folder"
@@ -1862,7 +2070,7 @@ function consumeCreatedSignal(): boolean {
       </div>
     </EmptyState>
     <EmptyState
-      v-else-if="totalApplications && !visibleRows.length"
+      v-else-if="totalApplications && hasActiveFilters && !visibleRows.length"
       :title="t('No matching applications')"
       :hint="
         hasOtherGroupMatches
@@ -1872,15 +2080,94 @@ function consumeCreatedSignal(): boolean {
       icon="search"
     >
       <div class="mt-2 flex flex-wrap items-center justify-center gap-2">
-        <BaseButton v-if="hasOtherGroupMatches" size="sm" @click="selectGroup('all')">{{
-          t('Show all groups')
-        }}</BaseButton>
+        <BaseButton
+          v-if="hasOtherGroupMatches"
+          size="sm"
+          @click="
+            () => {
+              if (hasActiveFilters) searchScope = 'all'
+              else selectGroup('all')
+            }
+          "
+          >{{ t('Show all groups') }}</BaseButton
+        >
         <BaseButton variant="secondary" size="sm" @click="clearFilters(true)">{{
           t('Clear filters')
         }}</BaseButton>
       </div>
     </EmptyState>
-    <div v-if="!workspaceState.loading && visibleRows.length" class="catalog-table">
+
+    <!-- VIEW 2: macOS Finder Miller Columns + Right Inspector -->
+    <ApplicationFinderColumns
+      v-if="
+        !workspaceState.loading &&
+        currentWorkspace &&
+        !error &&
+        !workspaceState.error &&
+        showColumnsView &&
+        (totalApplications > 0 || groups.length > 0)
+      "
+      :rows="filteredRows"
+      :ordered-group-nodes="orderedGroupNodes"
+      :group-by-id="groupTree.byId"
+      :folder-stats-by-id="folderStatsById"
+      :active-group="activeGroup"
+      :max-group-depth="MAX_GROUP_DEPTH"
+      :can-edit-workspace="canEditWorkspace"
+      :owns-workspace="ownsWorkspace"
+      :group-busy="groupBusy"
+      :application-busy-id="applicationBusyId"
+      :application-checking-id="applicationCheckingId"
+      :dragging-row-id="draggingRowId"
+      :drag-over-group-key="dragOverGroupKey"
+      :quick-moving-id="quickMovingId"
+      :copied-endpoint-id="copiedEndpointId"
+      :copy-feedback="copyFeedback"
+      :app-details="appDetails"
+      :latency="latency"
+      :host-key-failures="hostKeyFailures"
+      :can-manage-row-group="canManageRowGroup"
+      :can-duplicate="canDuplicate"
+      :owns-application="ownsApplication"
+      :application-type="applicationType"
+      :connection-state="connectionState"
+      :state-label="stateLabel"
+      :state-tone="stateTone"
+      :live-latency-label="liveLatencyLabel"
+      :failure-message="failureMessage"
+      :connection-command="connectionCommand"
+      @select-group="selectGroup"
+      @create-group="openCreateGroup"
+      @create-subgroup="openCreateSubgroup"
+      @rename-group="openRenameGroup"
+      @move-group="openMoveGroup"
+      @delete-group="openDeleteGroup"
+      @subtree-policy="applySubtreePolicy"
+      @add-application-in-group="openNewApplicationForGroup"
+      @populate-group="openPopulateGroup"
+      @quick-move-app="quickMoveToGroup"
+      @open-move-modal="openMove"
+      @row-drag-start="onRowDragStart"
+      @row-drag-end="onRowDragEnd"
+      @group-drag-over="onGroupDragOver"
+      @group-drag-leave="onGroupDragLeave"
+      @group-drop="onGroupDrop"
+      @toggle-application="toggleApplication"
+      @recheck-row="recheckRow"
+      @edit-application="editApplication"
+      @duplicate-application="duplicateApplication"
+      @share-application="openApplicationShare"
+      @remove-application="removeApplication"
+      @inspect-logs="inspectLogs"
+      @copy-command="copyConnectionCommand"
+      @copy-endpoint="copyEndpointAddress"
+    />
+
+    <!-- VIEW 1: macOS Finder Tree List (Default) -->
+    <div
+      v-else-if="!workspaceState.loading && !isViewingEmptyGroup && treeListItems.length"
+      class="catalog-table"
+    >
       <div class="catalog-column-head" aria-hidden="true">
         <span>{{ t('Application') }}</span>
         <span>{{ t('Upstream') }}</span>
@@ -1891,465 +2178,696 @@ function consumeCreatedSignal(): boolean {
         class="application-list"
         :aria-label="activeGroupObject ? activeGroupObject.name : t('Applications')"
       >
-        <li
-          v-for="row in visibleRows"
-          :id="`catalog-application-${row.id}`"
-          :key="row.id"
-          class="application-tile"
-          :class="{
-            'is-draggable': canManageRowGroup(row),
-            'is-dragging': draggingRowId === row.id,
-          }"
-          :draggable="canManageRowGroup(row)"
-          tabindex="-1"
-          @dragstart="onRowDragStart($event, row)"
-          @dragend="onRowDragEnd"
-        >
-          <div class="application-card application-card--connection">
-            <div class="application-heading">
-              <BaseIcon
-                v-if="canManageRowGroup(row)"
-                name="grip"
-                :size="14"
-                class="row-drag-grip"
-              />
-              <ApplicationIcon :type-id="row.summary.type_id" />
-              <div class="application-card-main">
-                <component :is="props.embedded ? 'h4' : 'h3'" class="card-title">{{
-                  row.name
-                }}</component>
-                <div class="application-meta">
-                  <span>{{
-                    t(applicationType(row.summary)?.display_name || row.summary.type_id)
-                  }}</span>
-                  <template v-if="row.summary.sync_source_name">
-                    <span aria-hidden="true">·</span>
-                    <span
-                      data-sync-badge
-                      class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-subtle-ink"
-                    >
-                      {{ t('Synced · {source}', { source: row.summary.sync_source_name }) }}
-                    </span>
-                  </template>
-                  <template v-if="row.summary.upstream_unavailable">
-                    <span aria-hidden="true">·</span>
-                    <BaseTag
-                      data-upstream-unavailable
-                      tone="danger"
-                      :title="
-                        t(
-                          'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
-                        )
-                      "
-                    >
-                      {{ t('Upstream unavailable') }}
-                    </BaseTag>
-                  </template>
-                  <template v-if="row.summary.shared && row.summary.owner_display_name">
-                    <span aria-hidden="true">·</span>
-                    <span>{{ row.summary.owner_display_name }}</span>
-                  </template>
-                  <template v-else-if="canManageRowGroup(row)">
-                    <span aria-hidden="true">·</span>
-                    <BasePopover
-                      class="row-group-popover"
-                      :label="t('Change group for {application}', { application: row.name })"
-                      align="start"
-                      size="sm"
-                      :disabled="quickMovingId === row.id"
-                    >
-                      <template #trigger>
-                        <span
-                          class="row-group-chip"
-                          :class="{ 'is-assigned': !!rowGroup(row) }"
-                          :title="rowGroupNode(row)?.path"
-                        >
-                          <BaseIcon name="folder" :size="11" />
-                          <span class="max-w-[160px] truncate">{{
-                            rowGroupNode(row)?.path || rowGroup(row)?.name || t('Ungrouped')
-                          }}</span>
-                        </span>
-                      </template>
-                      <template #default="{ close }">
-                        <div class="grid gap-0.5" @click="close(true)">
-                          <BaseButton
-                            v-for="node in orderedGroupNodes"
-                            :key="node.id"
-                            size="sm"
-                            variant="ghost"
-                            class="justify-between"
-                            @click="quickMoveToGroup(row, node.id)"
-                          >
-                            <span class="flex min-w-0 items-center gap-2">
-                              <BaseIcon name="folder" :size="13" class="text-muted" />
-                              <span class="truncate">{{ node.path }}</span>
-                            </span>
-                            <BaseIcon
-                              v-if="rowGroup(row)?.id === node.id"
-                              name="check"
-                              :size="13"
-                              class="text-accent"
-                            />
-                          </BaseButton>
-                          <BaseButton
-                            size="sm"
-                            variant="ghost"
-                            class="justify-between"
-                            @click="quickMoveToGroup(row, null)"
-                          >
-                            <span>{{ t('Ungrouped') }}</span>
-                            <BaseIcon
-                              v-if="!rowGroup(row)"
-                              name="check"
-                              :size="13"
-                              class="text-accent"
-                            />
-                          </BaseButton>
-                          <BaseButton
-                            v-if="ownsWorkspace"
-                            size="sm"
-                            variant="ghost"
-                            class="mt-1 justify-start border-t border-line pt-1.5 text-accent"
-                            @click="openMove(row)"
-                          >
-                            <BaseIcon name="plus" :size="13" />{{ t('New group') }}
-                          </BaseButton>
-                        </div>
-                      </template>
-                    </BasePopover>
-                  </template>
-                </div>
-              </div>
-            </div>
-            <div class="application-endpoint">
-              <template v-if="row.endpoint">
-                <span class="application-endpoint-label info-label">{{ t('Upstream') }}</span>
-                <div class="application-endpoint-row">
-                  <code class="technical-value application-endpoint-code"
-                    ><span v-if="row.endpoint.prefix" class="application-endpoint-prefix"
-                      ><BaseIdentifier :value="row.endpoint.prefix" /></span
-                    ><span class="application-endpoint-address"
-                      ><BaseIdentifier :value="row.endpoint.address" /></span
-                  ></code>
-                  <button
-                    type="button"
-                    class="endpoint-copy-btn"
-                    :class="{ 'is-copied': copiedEndpointId === row.id }"
-                    :aria-label="
-                      copiedEndpointId === row.id
-                        ? t('Copied')
-                        : t('Copy {value}', { value: row.endpoint.copyValue })
-                    "
-                    :title="
-                      copiedEndpointId === row.id
-                        ? t('Copied')
-                        : t('Copy {value}', { value: row.endpoint.copyValue })
-                    "
-                    @click="copyEndpointAddress(row.id, row.endpoint.copyValue)"
-                  >
-                    <BaseIcon :name="copiedEndpointId === row.id ? 'check' : 'copy'" :size="13" />
-                  </button>
-                </div>
-              </template>
-              <template v-else-if="row.summary.shared">
-                <span class="info-label">{{ t('Shared application') }}</span>
-                <span class="text-sm">{{
-                  row.summary.owner_display_name || t('Shared space')
-                }}</span>
-              </template>
-              <span v-else class="text-sm text-muted">—</span>
-              <ApplicationRouteSummary
-                :application="canEditWorkspace ? appDetails[row.id] : undefined"
-                :shared="row.summary.shared"
-              />
-            </div>
-            <LatencyMeter
-              v-if="applicationCheckingId !== row.id && typeof latency[row.id] === 'number'"
-              class="application-status"
-              :title="t('Gateway TCP connection time')"
-              :latency-ms="latency[row.id]"
-            />
-            <span
-              v-else
-              class="application-status"
-              :title="latency[row.id] !== undefined ? t('Gateway TCP connection time') : undefined"
-              :data-tone="
-                applicationCheckingId === row.id
-                  ? 'neutral'
-                  : latency[row.id] === null
-                    ? 'danger'
-                    : stateTone(row.summary)
+        <template v-for="item in treeListItems" :key="item.kind + '-' + item.id">
+          <!-- Expandable Finder Folder Row -->
+          <li
+            v-if="item.kind === 'folder'"
+            :id="`catalog-folder-${item.id}`"
+            :data-folder-row="item.id"
+            class="application-tile finder-folder-tile"
+            :class="{ 'is-drop-target': dragOverGroupKey === item.id }"
+            @dragover.prevent="onGroupDragOver(item.id)"
+            @dragleave="onGroupDragLeave(item.id)"
+            @drop.prevent="onGroupDrop(item.id)"
+          >
+            <div
+              class="finder-folder-row"
+              :style="
+                item.indentLevel > 0
+                  ? { paddingInlineStart: `${18 + item.indentLevel * 22}px` }
+                  : undefined
               "
-              :role="applicationCheckingId === row.id ? 'status' : undefined"
+              @dblclick="selectGroup(item.id)"
             >
-              {{
-                applicationCheckingId === row.id
-                  ? t('Checking connection…')
-                  : (liveLatencyLabel(row.id) ?? stateLabel(row.summary))
-              }}
-            </span>
-            <div class="application-row-actions">
-              <button
-                v-if="canEditWorkspace && !row.summary.shared"
-                type="button"
-                role="switch"
-                data-application-enable-switch
-                :aria-checked="row.summary.policy.enabled"
-                :aria-label="
-                  t(row.summary.policy.enabled ? 'Disable {application}' : 'Enable {application}', {
-                    application: row.name,
-                  })
-                "
-                :disabled="!!applicationBusyId || Boolean(row.summary.upstream_unavailable)"
-                :title="
-                  row.summary.upstream_unavailable
-                    ? t(
-                        'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
-                      )
-                    : t(row.summary.policy.enabled ? 'Disable application' : 'Enable application')
-                "
-                class="relative h-5 w-9 shrink-0 rounded-full border border-line transition-[background-color,border-color] duration-150 disabled:cursor-not-allowed disabled:opacity-45"
-                :class="row.summary.policy.enabled ? 'bg-accent' : 'bg-surface-3'"
-                @click="toggleApplication(row.summary)"
-              >
-                <span
-                  class="absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full shadow-sm transition-transform duration-150"
-                  :class="
-                    row.summary.policy.enabled
-                      ? 'translate-x-4 bg-on-accent'
-                      : 'translate-x-0 bg-ink'
+              <div class="flex min-w-0 flex-1 items-center gap-2">
+                <button
+                  type="button"
+                  class="finder-folder-chevron"
+                  :aria-label="
+                    t(item.expanded ? 'Collapse {group}' : 'Expand {group}', {
+                      group: item.node.name,
+                    })
                   "
-                />
-              </button>
-              <template v-if="hasAbnormalRecoveryAction(row)">
-                <BaseButton
-                  size="sm"
-                  variant="secondary"
-                  :disabled="!!applicationBusyId || !applicationType(row.summary)"
-                  :loading="applicationCheckingId === row.id"
-                  @click="
-                    connectionState(row.summary) === 'failed' && hostKeyFailures.has(row.id)
-                      ? editApplication(row.summary)
-                      : recheckRow(row)
-                  "
+                  :aria-expanded="item.expanded"
+                  @click.stop="toggleGroupExpand(item.id)"
                 >
                   <BaseIcon
-                    v-if="
-                      applicationCheckingId !== row.id &&
-                      !(connectionState(row.summary) === 'failed' && hostKeyFailures.has(row.id))
-                    "
-                    name="refresh"
+                    name="chevron"
                     :size="13"
+                    class="transition-transform duration-150"
+                    :class="{ 'rotate-90': item.expanded }"
                   />
+                </button>
+
+                <button
+                  type="button"
+                  :data-folder-toggle="item.id"
+                  class="flex min-w-0 items-center gap-2 text-left"
+                  :title="item.node.path"
+                  @click="toggleGroupExpand(item.id)"
+                >
+                  <BaseIcon name="folder" :size="16" class="shrink-0 text-accent/85" />
+                  <span class="truncate text-sm font-semibold text-ink">{{ item.node.name }}</span>
+                </button>
+
+                <span
+                  v-if="item.stats.failedCount > 0"
+                  class="size-1.5 shrink-0 rounded-full bg-danger"
+                  :title="t('{count} failed', { count: item.stats.failedCount })"
+                />
+                <span
+                  v-else-if="item.stats.allHealthy"
+                  class="size-1.5 shrink-0 rounded-full bg-ok"
+                  :title="t('All online')"
+                />
+
+                <span class="ml-1 shrink-0 text-xs tabular-nums text-muted">
                   {{
-                    t(
-                      connectionState(row.summary) === 'failed'
-                        ? hostKeyFailures.has(row.id)
-                          ? 'Review host key change'
-                          : 'Retry connection'
-                        : 'Re-check connection',
-                    )
+                    t(item.stats.totalCount === 1 ? '1 application' : '{count} applications', {
+                      count: item.stats.totalCount,
+                    })
                   }}
-                </BaseButton>
-                <BaseButton
+                  <template v-if="item.stats.childFolderCount > 0">
+                    ·
+                    {{
+                      t(item.stats.childFolderCount === 1 ? '1 subfolder' : '{count} subfolders', {
+                        count: item.stats.childFolderCount,
+                      })
+                    }}
+                  </template>
+                </span>
+              </div>
+
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  :data-open-folder="item.id"
+                  class="rounded-md px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-2 hover:text-ink"
+                  @click="selectGroup(item.id)"
+                >
+                  {{ t('Open folder') }}
+                </button>
+
+                <BasePopover
+                  v-if="ownsWorkspace || canEditWorkspace"
+                  :label="t('More actions for {group}', { group: item.node.name })"
+                  align="end"
                   size="sm"
-                  variant="ghost"
-                  class="catalog-logs-btn"
-                  @click="inspectLogs(row)"
+                  :disabled="!!groupBusy"
                 >
-                  <BaseIcon name="activity" :size="14" />{{ t('Inspect logs') }}
-                </BaseButton>
-              </template>
-              <template v-else>
-                <div
-                  v-if="connectionCommand(row.summary)"
-                  class="catalog-command-group"
-                  :class="{
-                    'is-muted': isUnreachable(row),
-                    'is-expanded': expandedCommandId === row.id,
-                  }"
-                >
-                  <button
-                    type="button"
-                    class="catalog-command-main"
-                    :aria-label="
-                      t('Copy connection command for {application}', { application: row.name })
-                    "
-                    :title="
-                      isUnreachable(row)
-                        ? t('Node is currently unreachable · {command}', {
-                            command: connectionCommand(row.summary),
-                          })
-                        : connectionCommand(row.summary)
-                    "
-                    @click="copyConnectionCommand(row.summary)"
-                  >
-                    <BaseIcon
-                      :name="copyFeedback?.id === row.id && copyFeedback.copied ? 'check' : 'copy'"
-                      :size="13"
-                      :class="copyFeedback?.id === row.id && copyFeedback.copied ? 'text-ok' : ''"
-                    />
-                    <span>{{
-                      t(
-                        copyFeedback?.id === row.id && copyFeedback.copied
-                          ? 'Copied'
-                          : 'Copy command',
-                      )
-                    }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="catalog-command-toggle"
-                    :aria-label="t(expandedCommandId === row.id ? 'Hide command' : 'View command')"
-                    :title="t(expandedCommandId === row.id ? 'Hide command' : 'View command')"
-                    :aria-expanded="expandedCommandId === row.id"
-                    :aria-controls="`connection-command-${row.id}`"
-                    @click="expandedCommandId = expandedCommandId === row.id ? null : row.id"
-                  >
-                    <BaseIcon name="terminal" :size="14" />
-                  </button>
-                  <span class="catalog-command-tooltip" role="tooltip" aria-hidden="true">
-                    <span v-if="isUnreachable(row)" class="catalog-command-tooltip-warn">{{
-                      t('Currently unreachable')
-                    }}</span>
-                    <code>{{ connectionCommand(row.summary) }}</code>
-                  </span>
-                </div>
-                <BaseButton
-                  v-if="isUnreachable(row)"
-                  size="sm"
-                  variant="ghost"
-                  class="catalog-logs-btn"
-                  @click="inspectLogs(row)"
-                >
-                  <BaseIcon name="activity" :size="14" />{{ t('Inspect logs') }}
-                </BaseButton>
-              </template>
-              <BasePopover
-                v-if="canEditWorkspace || ownsApplication(row)"
-                class="catalog-more"
-                :label="t('More actions for {application}', { application: row.name })"
-                align="end"
-                size="sm"
-                :disabled="!!applicationBusyId"
+                  <template #trigger><BaseIcon name="more" :size="15" /></template>
+                  <template #default="{ close }">
+                    <div class="grid gap-1" @click="close(true)">
+                      <BaseButton
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        :disabled="item.node.depth >= MAX_GROUP_DEPTH"
+                        :title="
+                          item.node.depth >= MAX_GROUP_DEPTH
+                            ? t('Maximum folder depth (8 levels) reached.')
+                            : undefined
+                        "
+                        @click="openCreateSubgroup(item.node.group)"
+                        >{{ t('New subgroup') }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="canEditWorkspace"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="openNewApplicationForGroup(item.node.group)"
+                        >{{ t('Add application') }}</BaseButton
+                      >
+                      <BaseButton
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="openRenameGroup(item.node.group)"
+                        >{{ t('Rename group') }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="orderedGroupNodes.length > 1 || item.node.depth > 1"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="openMoveGroup(item.node.group)"
+                        >{{ t('Move group') }}</BaseButton
+                      >
+                      <BaseButton
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start border-t border-line pt-1"
+                        @click="applySubtreePolicy(item.node.group, true)"
+                        >{{ t('Enable all in folder') }}</BaseButton
+                      >
+                      <BaseButton
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="applySubtreePolicy(item.node.group, false)"
+                        >{{ t('Disable all in folder') }}</BaseButton
+                      >
+                      <BaseButton
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start border-t border-line pt-1 !text-danger hover:!bg-danger/10"
+                        @click="openDeleteGroup(item.node.group)"
+                        >{{ t('Delete group') }}</BaseButton
+                      >
+                    </div>
+                  </template>
+                </BasePopover>
+              </div>
+            </div>
+          </li>
+
+          <!-- Indented Application Row -->
+          <li
+            v-else
+            :id="`catalog-application-${item.row.id}`"
+            class="application-tile"
+            :class="{
+              'is-draggable': canManageRowGroup(item.row),
+              'is-dragging': draggingRowId === item.row.id,
+            }"
+            :draggable="canManageRowGroup(item.row)"
+            tabindex="-1"
+            @dragstart="onRowDragStart($event, item.row)"
+            @dragend="onRowDragEnd"
+          >
+            <div class="application-card application-card--connection">
+              <div
+                class="application-heading"
+                :style="
+                  item.indentLevel > 0
+                    ? { paddingInlineStart: `${item.indentLevel * 22}px` }
+                    : undefined
+                "
               >
-                <template #trigger><BaseIcon name="more" :size="18" /></template>
-                <template #default="{ close }">
-                  <div class="grid gap-1" @click="close(true)">
-                    <BaseButton
-                      v-if="hasAbnormalRecoveryAction(row) && connectionCommand(row.summary)"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="copyConnectionCommand(row.summary)"
-                      ><BaseIcon name="copy" :size="15" />{{ t('Copy command') }}</BaseButton
-                    >
-                    <BaseButton
-                      v-if="!row.summary.shared && applicationType(row.summary)"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="editApplication(row.summary)"
-                      ><BaseIcon name="settings" :size="15" />{{ t('Edit') }}</BaseButton
-                    >
-                    <BaseButton
-                      v-if="canDuplicate(row)"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      :disabled="duplicateBusy"
-                      @click="duplicateApplication(row)"
-                      ><BaseIcon name="copy" :size="15" />{{ t('Duplicate') }}</BaseButton
-                    >
-                    <BaseButton
-                      v-if="ownsApplication(row)"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="openApplicationShare(row)"
-                      ><BaseIcon name="share" :size="15" />{{ t('Share') }}</BaseButton
-                    >
-                    <BaseButton
-                      v-if="!row.summary.shared && applicationType(row.summary)"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="recheckRow(row)"
-                      ><BaseIcon name="refresh" :size="15" />{{ t('Connection check') }}</BaseButton
-                    >
-                    <BaseButton
-                      v-if="!row.summary.shared"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      :disabled="Boolean(row.summary.upstream_unavailable)"
-                      :title="
-                        row.summary.upstream_unavailable
-                          ? t(
-                              'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
-                            )
-                          : undefined
+                <BaseIcon
+                  v-if="canManageRowGroup(item.row)"
+                  name="grip"
+                  :size="14"
+                  class="row-drag-grip"
+                />
+                <ApplicationIcon :type-id="item.row.summary.type_id" />
+                <div class="application-card-main">
+                  <component :is="props.embedded ? 'h4' : 'h3'" class="card-title">{{
+                    item.row.name
+                  }}</component>
+                  <div class="application-meta">
+                    <span>{{
+                      t(applicationType(item.row.summary)?.display_name || item.row.summary.type_id)
+                    }}</span>
+                    <template v-if="item.row.summary.sync_source_name">
+                      <span aria-hidden="true">·</span>
+                      <span
+                        data-sync-badge
+                        class="inline-flex items-center gap-1 rounded-md border border-line bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-subtle-ink"
+                      >
+                        {{ t('Synced · {source}', { source: item.row.summary.sync_source_name }) }}
+                      </span>
+                    </template>
+                    <template v-if="item.row.summary.upstream_unavailable">
+                      <span aria-hidden="true">·</span>
+                      <BaseTag
+                        data-upstream-unavailable
+                        tone="danger"
+                        :title="
+                          t(
+                            'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                          )
+                        "
+                      >
+                        {{ t('Upstream unavailable') }}
+                      </BaseTag>
+                    </template>
+                    <template v-if="item.row.summary.shared && item.row.summary.owner_display_name">
+                      <span aria-hidden="true">·</span>
+                      <span>{{ item.row.summary.owner_display_name }}</span>
+                    </template>
+                    <template v-else-if="canManageRowGroup(item.row)">
+                      <span aria-hidden="true">·</span>
+                      <BasePopover
+                        class="row-group-popover"
+                        :label="t('Change group for {application}', { application: item.row.name })"
+                        align="start"
+                        size="sm"
+                        :disabled="quickMovingId === item.row.id"
+                      >
+                        <template #trigger>
+                          <span
+                            class="row-group-chip"
+                            :class="{ 'is-assigned': !!rowGroup(item.row) }"
+                            :title="rowGroupNode(item.row)?.path"
+                          >
+                            <BaseIcon name="folder" :size="11" />
+                            <span class="max-w-[160px] truncate">{{
+                              rowGroupNode(item.row)?.path ||
+                              rowGroup(item.row)?.name ||
+                              t('Ungrouped')
+                            }}</span>
+                          </span>
+                        </template>
+                        <template #default="{ close }">
+                          <div class="grid gap-0.5" @click="close(true)">
+                            <BaseButton
+                              v-for="node in orderedGroupNodes"
+                              :key="node.id"
+                              size="sm"
+                              variant="ghost"
+                              class="justify-between"
+                              @click="quickMoveToGroup(item.row, node.id)"
+                            >
+                              <span class="flex min-w-0 items-center gap-2">
+                                <BaseIcon name="folder" :size="13" class="text-muted" />
+                                <span class="truncate">{{ node.path }}</span>
+                              </span>
+                              <BaseIcon
+                                v-if="rowGroup(item.row)?.id === node.id"
+                                name="check"
+                                :size="13"
+                                class="text-accent"
+                              />
+                            </BaseButton>
+                            <BaseButton
+                              size="sm"
+                              variant="ghost"
+                              class="justify-between"
+                              @click="quickMoveToGroup(item.row, null)"
+                            >
+                              <span>{{ t('Ungrouped') }}</span>
+                              <BaseIcon
+                                v-if="!rowGroup(item.row)"
+                                name="check"
+                                :size="13"
+                                class="text-accent"
+                              />
+                            </BaseButton>
+                            <BaseButton
+                              v-if="ownsWorkspace"
+                              size="sm"
+                              variant="ghost"
+                              class="mt-1 justify-start border-t border-line pt-1.5 text-accent"
+                              @click="openMove(item.row)"
+                            >
+                              <BaseIcon name="plus" :size="13" />{{ t('New group') }}
+                            </BaseButton>
+                          </div>
+                        </template>
+                      </BasePopover>
+                    </template>
+
+                    <!-- Quiet Single-Line Inline Diagnostic Pill (enabled apps only) -->
+                    <template v-if="inlineDiagnosticLabel(item.row)">
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        data-toggle-row-diagnostic
+                        :aria-expanded="isRowDiagnosticOpen(item.row)"
+                        class="inline-flex max-w-[260px] items-center gap-1 rounded-md border border-danger/25 bg-danger/8 px-1.5 py-0.5 text-xs font-medium text-danger transition-colors hover:bg-danger/14"
+                        @click="toggleRowDiagnostic(item.row.id)"
+                      >
+                        <BaseIcon name="info" :size="12" class="shrink-0" />
+                        <span class="truncate">{{ inlineDiagnosticLabel(item.row) }}</span>
+                        <BaseIcon
+                          name="chevron"
+                          :size="11"
+                          class="shrink-0 transition-transform"
+                          :class="{ 'rotate-90': isRowDiagnosticOpen(item.row) }"
+                        />
+                      </button>
+                    </template>
+                  </div>
+                </div>
+              </div>
+              <div class="application-endpoint">
+                <template v-if="item.row.endpoint">
+                  <span class="application-endpoint-label info-label">{{ t('Upstream') }}</span>
+                  <div class="application-endpoint-row">
+                    <code class="technical-value application-endpoint-code"
+                      ><span v-if="item.row.endpoint.prefix" class="application-endpoint-prefix"
+                        ><BaseIdentifier :value="item.row.endpoint.prefix" /></span
+                      ><span class="application-endpoint-address"
+                        ><BaseIdentifier :value="item.row.endpoint.address" /></span
+                    ></code>
+                    <button
+                      type="button"
+                      class="endpoint-copy-btn"
+                      :class="{ 'is-copied': copiedEndpointId === item.row.id }"
+                      :aria-label="
+                        copiedEndpointId === item.row.id
+                          ? t('Copied')
+                          : t('Copy {value}', { value: item.row.endpoint.copyValue })
                       "
-                      @click="toggleApplication(row.summary)"
-                      >{{ t(row.summary.policy.enabled ? 'Disable' : 'Enable') }}</BaseButton
+                      :title="
+                        copiedEndpointId === item.row.id
+                          ? t('Copied')
+                          : t('Copy {value}', { value: item.row.endpoint.copyValue })
+                      "
+                      @click="copyEndpointAddress(item.row.id, item.row.endpoint.copyValue)"
                     >
-                    <BaseButton
-                      v-if="supportsGroups && !row.summary.shared"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="openMove(row)"
-                      >{{ t('Move to group') }}</BaseButton
-                    >
-                    <BaseButton
-                      size="sm"
-                      variant="danger"
-                      class="mt-1 justify-start border-t border-line"
-                      @click="removeApplication(row.summary)"
-                      ><BaseIcon name="trash" :size="15" />{{
-                        t(row.summary.shared ? 'Remove from space' : 'Delete')
-                      }}</BaseButton
-                    >
+                      <BaseIcon
+                        :name="copiedEndpointId === item.row.id ? 'check' : 'copy'"
+                        :size="13"
+                      />
+                    </button>
                   </div>
                 </template>
-              </BasePopover>
-            </div>
-            <div
-              v-if="connectionCommand(row.summary)"
-              v-show="expandedCommandId === row.id"
-              :id="`connection-command-${row.id}`"
-              class="application-command-body application-card-detail"
-            >
-              <span class="application-command-label"
-                ><BaseIcon name="terminal" :size="15" />{{ t('Run in a terminal') }}</span
+                <template v-else-if="item.row.summary.shared">
+                  <span class="info-label">{{ t('Shared application') }}</span>
+                  <span class="text-sm">{{
+                    item.row.summary.owner_display_name || t('Shared space')
+                  }}</span>
+                </template>
+                <span v-else class="text-sm text-muted">—</span>
+                <ApplicationRouteSummary
+                  :application="canEditWorkspace ? appDetails[item.row.id] : undefined"
+                  :shared="item.row.summary.shared"
+                />
+              </div>
+              <LatencyMeter
+                v-if="
+                  applicationCheckingId !== item.row.id && typeof latency[item.row.id] === 'number'
+                "
+                class="application-status"
+                :title="t('Gateway TCP connection time')"
+                :latency-ms="latency[item.row.id]!"
+              />
+              <span
+                v-else
+                class="application-status"
+                :title="
+                  latency[item.row.id] !== undefined ? t('Gateway TCP connection time') : undefined
+                "
+                :data-tone="
+                  applicationCheckingId === item.row.id
+                    ? 'neutral'
+                    : latency[item.row.id] === null
+                      ? 'danger'
+                      : stateTone(item.row.summary)
+                "
+                :role="applicationCheckingId === item.row.id ? 'status' : undefined"
               >
-              <code><BaseIdentifier :value="connectionCommand(row.summary)" /></code>
+                {{
+                  applicationCheckingId === item.row.id
+                    ? t('Checking connection…')
+                    : (liveLatencyLabel(item.row.id) ?? stateLabel(item.row.summary))
+                }}
+              </span>
+              <div class="application-row-actions">
+                <button
+                  v-if="canEditWorkspace && !item.row.summary.shared"
+                  type="button"
+                  role="switch"
+                  data-application-enable-switch
+                  :aria-checked="item.row.summary.policy.enabled"
+                  :aria-label="
+                    t(
+                      item.row.summary.policy.enabled
+                        ? 'Disable {application}'
+                        : 'Enable {application}',
+                      {
+                        application: item.row.name,
+                      },
+                    )
+                  "
+                  :disabled="!!applicationBusyId || Boolean(item.row.summary.upstream_unavailable)"
+                  :title="
+                    item.row.summary.upstream_unavailable
+                      ? t(
+                          'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                        )
+                      : t(
+                          item.row.summary.policy.enabled
+                            ? 'Disable application'
+                            : 'Enable application',
+                        )
+                  "
+                  class="relative h-5 w-9 shrink-0 rounded-full border border-line transition-[background-color,border-color] duration-150 disabled:cursor-not-allowed disabled:opacity-45"
+                  :class="item.row.summary.policy.enabled ? 'bg-accent' : 'bg-surface-3'"
+                  @click="toggleApplication(item.row.summary)"
+                >
+                  <span
+                    class="absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full shadow-sm transition-transform duration-150"
+                    :class="
+                      item.row.summary.policy.enabled
+                        ? 'translate-x-4 bg-on-accent'
+                        : 'translate-x-0 bg-ink'
+                    "
+                  />
+                </button>
+                <template v-if="hasAbnormalRecoveryAction(item.row)">
+                  <BaseButton
+                    size="sm"
+                    variant="secondary"
+                    :disabled="!!applicationBusyId || !applicationType(item.row.summary)"
+                    :loading="applicationCheckingId === item.row.id"
+                    @click="
+                      connectionState(item.row.summary) === 'failed' &&
+                      hostKeyFailures.has(item.row.id)
+                        ? editApplication(item.row.summary)
+                        : recheckRow(item.row)
+                    "
+                  >
+                    <BaseIcon
+                      v-if="
+                        applicationCheckingId !== item.row.id &&
+                        !(
+                          connectionState(item.row.summary) === 'failed' &&
+                          hostKeyFailures.has(item.row.id)
+                        )
+                      "
+                      name="refresh"
+                      :size="13"
+                    />
+                    {{
+                      t(
+                        connectionState(item.row.summary) === 'failed'
+                          ? hostKeyFailures.has(item.row.id)
+                            ? 'Review host key change'
+                            : 'Retry connection'
+                          : 'Re-check connection',
+                      )
+                    }}
+                  </BaseButton>
+                  <BaseButton
+                    size="sm"
+                    variant="ghost"
+                    class="catalog-logs-btn"
+                    @click="inspectLogs(item.row)"
+                  >
+                    <BaseIcon name="activity" :size="14" />{{ t('Inspect logs') }}
+                  </BaseButton>
+                </template>
+                <template v-else>
+                  <div
+                    v-if="connectionCommand(item.row.summary)"
+                    class="catalog-command-group"
+                    :class="{
+                      'is-muted': isUnreachable(item.row),
+                      'is-expanded': expandedCommandId === item.row.id,
+                    }"
+                  >
+                    <button
+                      type="button"
+                      class="catalog-command-main"
+                      :aria-label="
+                        t('Copy connection command for {application}', {
+                          application: item.row.name,
+                        })
+                      "
+                      :title="
+                        isUnreachable(item.row)
+                          ? t('Node is currently unreachable · {command}', {
+                              command: connectionCommand(item.row.summary),
+                            })
+                          : connectionCommand(item.row.summary)
+                      "
+                      @click="copyConnectionCommand(item.row.summary)"
+                    >
+                      <BaseIcon
+                        :name="
+                          copyFeedback?.id === item.row.id && copyFeedback.copied ? 'check' : 'copy'
+                        "
+                        :size="13"
+                        :class="
+                          copyFeedback?.id === item.row.id && copyFeedback.copied ? 'text-ok' : ''
+                        "
+                      />
+                      <span>{{
+                        t(
+                          copyFeedback?.id === item.row.id && copyFeedback.copied
+                            ? 'Copied'
+                            : 'Copy command',
+                        )
+                      }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="catalog-command-toggle"
+                      :aria-label="
+                        t(expandedCommandId === item.row.id ? 'Hide command' : 'View command')
+                      "
+                      :title="
+                        t(expandedCommandId === item.row.id ? 'Hide command' : 'View command')
+                      "
+                      :aria-expanded="expandedCommandId === item.row.id"
+                      :aria-controls="`connection-command-${item.row.id}`"
+                      @click="
+                        expandedCommandId = expandedCommandId === item.row.id ? null : item.row.id
+                      "
+                    >
+                      <BaseIcon name="terminal" :size="14" />
+                    </button>
+                    <span class="catalog-command-tooltip" role="tooltip" aria-hidden="true">
+                      <span v-if="isUnreachable(item.row)" class="catalog-command-tooltip-warn">{{
+                        t('Currently unreachable')
+                      }}</span>
+                      <code>{{ connectionCommand(item.row.summary) }}</code>
+                    </span>
+                  </div>
+                  <BaseButton
+                    v-if="isUnreachable(item.row)"
+                    size="sm"
+                    variant="ghost"
+                    class="catalog-logs-btn"
+                    @click="inspectLogs(item.row)"
+                  >
+                    <BaseIcon name="activity" :size="14" />{{ t('Inspect logs') }}
+                  </BaseButton>
+                </template>
+                <BasePopover
+                  v-if="canEditWorkspace || ownsApplication(item.row)"
+                  class="catalog-more"
+                  :label="t('More actions for {application}', { application: item.row.name })"
+                  align="end"
+                  size="sm"
+                  :disabled="!!applicationBusyId"
+                >
+                  <template #trigger><BaseIcon name="more" :size="18" /></template>
+                  <template #default="{ close }">
+                    <div class="grid gap-1" @click="close(true)">
+                      <BaseButton
+                        v-if="
+                          hasAbnormalRecoveryAction(item.row) && connectionCommand(item.row.summary)
+                        "
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="copyConnectionCommand(item.row.summary)"
+                        ><BaseIcon name="copy" :size="15" />{{ t('Copy command') }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="!item.row.summary.shared && applicationType(item.row.summary)"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="editApplication(item.row.summary)"
+                        ><BaseIcon name="settings" :size="15" />{{ t('Edit') }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="canDuplicate(item.row)"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        :disabled="duplicateBusy"
+                        @click="duplicateApplication(item.row)"
+                        ><BaseIcon name="copy" :size="15" />{{ t('Duplicate') }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="ownsApplication(item.row)"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="openApplicationShare(item.row)"
+                        ><BaseIcon name="share" :size="15" />{{ t('Share') }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="!item.row.summary.shared && applicationType(item.row.summary)"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="recheckRow(item.row)"
+                        ><BaseIcon name="refresh" :size="15" />{{
+                          t('Connection check')
+                        }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="!item.row.summary.shared"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        :disabled="Boolean(item.row.summary.upstream_unavailable)"
+                        :title="
+                          item.row.summary.upstream_unavailable
+                            ? t(
+                                'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                              )
+                            : undefined
+                        "
+                        @click="toggleApplication(item.row.summary)"
+                        >{{ t(item.row.summary.policy.enabled ? 'Disable' : 'Enable') }}</BaseButton
+                      >
+                      <BaseButton
+                        v-if="supportsGroups && !item.row.summary.shared"
+                        size="sm"
+                        variant="ghost"
+                        class="justify-start"
+                        @click="openMove(item.row)"
+                        >{{ t('Move to group') }}</BaseButton
+                      >
+                      <BaseButton
+                        size="sm"
+                        variant="danger"
+                        class="mt-1 justify-start border-t border-line"
+                        @click="removeApplication(item.row.summary)"
+                        ><BaseIcon name="trash" :size="15" />{{
+                          t(item.row.summary.shared ? 'Remove from space' : 'Delete')
+                        }}</BaseButton
+                      >
+                    </div>
+                  </template>
+                </BasePopover>
+              </div>
+              <div
+                v-if="connectionCommand(item.row.summary)"
+                v-show="expandedCommandId === item.row.id"
+                :id="`connection-command-${item.row.id}`"
+                class="application-command-body application-card-detail"
+              >
+                <span class="application-command-label"
+                  ><BaseIcon name="terminal" :size="15" />{{ t('Run in a terminal') }}</span
+                >
+                <code><BaseIdentifier :value="connectionCommand(item.row.summary)" /></code>
+              </div>
+              <p
+                v-if="copyFeedback?.id === item.row.id"
+                role="status"
+                class="application-card-detail text-sm"
+                :class="copyFeedback.copied ? 'sr-only' : 'text-danger'"
+              >
+                {{
+                  t(
+                    copyFeedback.copied
+                      ? 'Connection command copied.'
+                      : 'Could not copy the command. Select and copy it manually.',
+                  )
+                }}
+              </p>
+              <p v-if="copiedEndpointId === item.row.id" role="status" class="sr-only">
+                {{ t('Address copied.') }}
+              </p>
+              <BaseFeedback
+                v-if="isRowDiagnosticOpen(item.row)"
+                class="application-card-detail"
+                tone="danger"
+                :diagnostic="failureMessage(item.row.summary)"
+              />
             </div>
-            <p
-              v-if="copyFeedback?.id === row.id"
-              role="status"
-              class="application-card-detail text-sm"
-              :class="copyFeedback.copied ? 'sr-only' : 'text-danger'"
-            >
-              {{
-                t(
-                  copyFeedback.copied
-                    ? 'Connection command copied.'
-                    : 'Could not copy the command. Select and copy it manually.',
-                )
-              }}
-            </p>
-            <p v-if="copiedEndpointId === row.id" role="status" class="sr-only">
-              {{ t('Address copied.') }}
-            </p>
-            <BaseFeedback
-              v-if="failureMessage(row.summary)"
-              class="application-card-detail"
-              tone="danger"
-              :diagnostic="failureMessage(row.summary)"
-            />
-          </div>
-        </li>
+          </li>
+        </template>
       </ul>
     </div>
     <ApplicationModal

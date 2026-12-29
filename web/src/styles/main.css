@@ -619,71 +619,27 @@ dialog:not([open]) {
   .catalog-page {
     min-height: 100%;
   }
-  .catalog-group-bar {
+  .finder-pathbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    justify-content: space-between;
+    gap: 8px 12px;
+    min-height: 38px;
     margin-bottom: 12px;
+    padding: 5px 10px;
+    border: 1px solid var(--color-line);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--color-surface-2) 45%, var(--color-surface-1));
   }
-  .catalog-group-tab-wrap {
+  .finder-crumb {
     display: inline-flex;
     align-items: center;
+    gap: 5px;
+    min-height: 26px;
+    padding: 0 8px;
     border: 1px solid transparent;
-    border-radius: 8px;
-    transition:
-      border-color 140ms,
-      background-color 140ms,
-      box-shadow 140ms;
-  }
-  .catalog-group-tab-wrap:hover {
-    background: var(--color-surface-2);
-  }
-  .catalog-group-tab-wrap.is-active {
-    border-color: var(--color-line-strong);
-    background: var(--color-surface-1);
-    box-shadow: 0 1px 2px rgb(15 23 42 / 6%);
-  }
-  .catalog-group-bar.is-dragging-row .catalog-group-tab-wrap {
-    border-style: dashed;
-    border-color: color-mix(in srgb, var(--color-accent) 40%, var(--color-line));
-  }
-  .catalog-group-tab-wrap.is-drop-target {
-    border-style: solid;
-    border-color: var(--color-accent);
-    background: var(--color-accent-dim);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 18%, transparent);
-  }
-  .catalog-group-tab-wrap.is-nested {
-    border-left: 2px solid var(--color-line-strong);
-    padding-inline-start: 2px;
-  }
-  .catalog-group-expand {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 20px;
-    height: 24px;
-    margin-inline-start: 4px;
-    margin-inline-end: -6px;
-    border-radius: 5px;
-    color: var(--color-muted);
-    transition:
-      color 140ms,
-      background-color 140ms;
-  }
-  .catalog-group-expand:hover {
-    background: var(--color-surface-2);
-    color: var(--color-ink);
-  }
-  .catalog-group-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 10px;
-    border: 1px solid transparent;
-    border-radius: 8px;
+    border-radius: 6px;
     color: var(--color-muted);
     font-size: var(--type-caption);
     font-weight: 500;
@@ -692,71 +648,55 @@ dialog:not([open]) {
       background-color 140ms,
       border-color 140ms;
   }
-  .catalog-group-tab-wrap .catalog-group-tab {
-    border: 0;
-    background: transparent;
-  }
-  .catalog-group-tab:hover {
-    color: var(--color-ink);
-  }
-  .catalog-group-bar > .catalog-group-tab:hover {
+  .finder-crumb:hover {
     background: var(--color-surface-2);
+    color: var(--color-ink);
   }
-  .catalog-group-bar > .catalog-group-tab.is-active {
-    border-color: var(--color-line-strong);
+  .finder-crumb.is-active {
     background: var(--color-surface-1);
-    color: var(--color-ink);
-    font-weight: 600;
-    box-shadow: 0 1px 2px rgb(15 23 42 / 6%);
-  }
-  .catalog-group-tab-wrap.is-active .catalog-group-tab {
+    border-color: var(--color-line);
     color: var(--color-ink);
     font-weight: 600;
   }
-  .catalog-group-tab-count {
-    font-variant-numeric: tabular-nums;
-    font-weight: 600;
-    opacity: 0.72;
+  .finder-crumb.is-drop-target {
+    border-color: var(--color-accent);
+    background: var(--color-accent-dim);
+    color: var(--color-ink);
   }
-  .catalog-group-tab.is-active .catalog-group-tab-count {
-    opacity: 1;
+  .finder-folder-row {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 46px;
+    padding: 8px 18px;
+    background: color-mix(in srgb, var(--color-surface-2) 32%, var(--color-surface-1));
+    transition:
+      background-color 140ms,
+      box-shadow 140ms;
   }
-  .catalog-group-tab-more {
-    margin-inline-start: -4px;
-    margin-inline-end: 2px;
-    opacity: 0;
-    transition: opacity 140ms;
+  .finder-folder-row:hover {
+    background: color-mix(in srgb, var(--color-surface-2) 68%, var(--color-surface-1));
   }
-  .catalog-group-tab-wrap:hover .catalog-group-tab-more,
-  .catalog-group-tab-wrap:focus-within .catalog-group-tab-more,
-  .catalog-group-tab-wrap.is-active .catalog-group-tab-more {
-    opacity: 1;
+  .finder-folder-tile.is-drop-target .finder-folder-row {
+    background: var(--color-accent-dim);
+    box-shadow: inset 0 0 0 1.5px var(--color-accent);
   }
-  .catalog-group-tab-more > .base-button {
-    min-height: 24px;
-    height: 24px;
-    min-width: 24px;
-    padding: 0 4px;
-    border-radius: 6px;
-  }
-  .catalog-group-add-tab {
+  .finder-folder-chevron {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 10px;
-    border: 1px dashed var(--color-line);
-    border-radius: 8px;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    border-radius: 6px;
     color: var(--color-muted);
-    font-size: var(--type-caption);
-    font-weight: 500;
     transition:
-      border-color 140ms,
-      color 140ms,
-      background-color 140ms;
+      background-color 140ms,
+      color 140ms;
   }
-  .catalog-group-add-tab:hover:not(:disabled) {
-    border-color: var(--color-line-strong);
+  .finder-folder-chevron:hover {
     background: var(--color-surface-2);
     color: var(--color-ink);
   }

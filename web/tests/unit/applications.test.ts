@@ -437,7 +437,7 @@ const groupedSummary = (id: string, name: string, groupId?: string): Application
   ...(groupId ? { group_id: groupId } : {}),
 })
 
-it('renders horizontal group tabs above a single unified table and filters by active tab', async () => {
+it('renders Finder Tree List folder rows inside the unified table and supports inline expansion and folder drill-down', async () => {
   fixture({
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
     pluginApplications: [
@@ -447,23 +447,32 @@ it('renders horizontal group tabs above a single unified table and filters by ac
   })
   const wrapper = await overview()
   expect(wrapper.findAll('.catalog-column-head')).toHaveLength(1)
-  expect(wrapper.findAll('.application-card')).toHaveLength(3)
-  const tabs = wrapper.findAll('[role="tab"]')
-  expect(tabs.map((tab) => tab.text())).toEqual(['All3', 'fev1', 'pro1', 'Ungrouped1'])
-  expect(wrapper.text().match(/\d+ applications/g)).toEqual(['3 applications'])
-
-  await tabs[1]!.trigger('click')
+  // Root Tree List starts with 2 collapsed folder rows + 1 ungrouped application row
+  expect(wrapper.findAll('[data-folder-row]')).toHaveLength(2)
   expect(wrapper.findAll('.application-card')).toHaveLength(1)
+  expect(wrapper.text()).toContain('first.example.test')
+  expect(wrapper.text().match(/\d+ applications/g)).toContain('3 applications')
+
+  // Expand `fev` inline -> reveals `cache-fev` indented inside the same table
+  await wrapper.get('button[aria-label="Expand fev"]').trigger('click')
+  expect(wrapper.findAll('.application-card')).toHaveLength(2)
   expect(wrapper.text()).toContain('cache-fev')
   expect(wrapper.text()).not.toContain('cache-pro')
 
-  await tabs[3]!.trigger('click')
+  // Drill into `fev` via Open folder -> breadcrumb updates and scopes to `fev`
+  await wrapper.get('[data-open-folder="g-fev"]').trigger('click')
+  expect(wrapper.get('nav[aria-label="Folder path"]').text()).toContain('fev')
+  expect(wrapper.findAll('.application-card')).toHaveLength(1)
+  expect(wrapper.text()).toContain('cache-fev')
+
+  // Click Ungrouped pill in Finder path bar -> filters to ungrouped applications
+  await wrapper.get('[data-select-ungrouped]').trigger('click')
   expect(wrapper.findAll('.application-card')).toHaveLength(1)
   expect(wrapper.text()).toContain('first.example.test')
   wrapper.unmount()
 })
 
-it('updates tab match counts while searching and links to matches in other groups', async () => {
+it('supports Finder search scope (All applications vs Current folder) and links to matches in other groups', async () => {
   fixture({
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
     pluginApplications: [
@@ -472,13 +481,19 @@ it('updates tab match counts while searching and links to matches in other group
     ],
   })
   const wrapper = await overview()
-  const tabs = () => wrapper.findAll('[role="tab"]')
-  await tabs()[1]!.trigger('click')
+  await wrapper.get('[data-open-folder="g-fev"]').trigger('click')
   await wrapper.get('input[type=search]').setValue('PRO cache')
   await flushPromises()
+
+  // Finder search defaults to `All applications` scope while remembering current folder
+  expect(wrapper.find('[data-finder-search-scope]').exists()).toBe(true)
+  expect(wrapper.findAll('.application-card')).toHaveLength(1)
+  expect(wrapper.text()).toContain('cache-pro')
+
+  // Toggle scope to Current folder (`fev`) -> shows empty match hint + Show all groups action
+  await wrapper.get('[data-search-scope="current"]').trigger('click')
   expect(wrapper.findAll('.application-card')).toHaveLength(0)
   expect(wrapper.text()).toContain('1 matching applications in other groups.')
-  expect(tabs().map((tab) => tab.text())).toEqual(['All1', 'fev0', 'pro1', 'Ungrouped0'])
 
   await wrapper
     .findAll('button')
@@ -486,11 +501,18 @@ it('updates tab match counts while searching and links to matches in other group
     .trigger('click')
   expect(wrapper.findAll('.application-card')).toHaveLength(1)
   expect(wrapper.text()).toContain('cache-pro')
+
+  // Clearing search automatically restores position inside `fev`
+  await wrapper.get('input[type=search]').setValue('')
+  await flushPromises()
+  expect(wrapper.get('nav[aria-label="Folder path"]').text()).toContain('fev')
+  expect(wrapper.text()).toContain('cache-fev')
   wrapper.unmount()
 })
 
-it('restores the active group tab per workspace from localStorage', async () => {
-  const savedKey = 'veilway.active-application-group.first'
+it('restores active folder and Finder view mode (List vs Columns + Inspector) per workspace from localStorage', async () => {
+  const savedGroupKey = 'veilway.active-application-group.first'
+  const savedViewKey = 'veilway.applications-view-mode.first'
   const storage = new Map<string, string>()
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -498,26 +520,61 @@ it('restores the active group tab per workspace from localStorage', async () => 
     removeItem: (key: string) => storage.delete(key),
   })
   fixture({
+    pluginTypes: [pluginType()],
     groups: [group('g-pro', 'pro')],
     pluginApplications: [groupedSummary('plugin-pro', 'cache-pro', 'g-pro')],
+    pluginDetails: {
+      'plugin-pro': {
+        id: 'plugin-pro',
+        name: 'cache-pro',
+        type_id: 'org.example.kv/cache',
+        config_schema_version: 1,
+        config: { host: '10.88.1.9', port: 6379 },
+        credential_bindings: {},
+        network_bindings: {},
+        operations: ['kv.read'],
+        policy: { enabled: true, max_duration_seconds: 30 },
+        config_version: 1,
+        connection_state: {
+          state: 'connected',
+          checked_config_version: 1,
+          checked_at: '2026-01-01T00:00:00Z',
+        },
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    },
   })
   const wrapper = await overview()
-  const proTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('pro'))!
-  await proTab.trigger('click')
+  await wrapper.get('[data-open-folder="g-pro"]').trigger('click')
   expect(wrapper.findAll('.application-card')).toHaveLength(1)
   expect(wrapper.text()).toContain('cache-pro')
-  expect(localStorage.getItem(savedKey)).toBe('g-pro')
+  expect(localStorage.getItem(savedGroupKey)).toBe('g-pro')
+
+  // Switch to macOS Finder Columns view -> shows Miller Columns + Inspector preview pane
+  await wrapper.get('[data-finder-view="columns"]').trigger('click')
+  expect(localStorage.getItem(savedViewKey)).toBe('columns')
+  expect(wrapper.find('[data-finder-columns]').exists()).toBe(true)
+  expect(wrapper.find('[data-finder-column="root"]').exists()).toBe(true)
+  expect(wrapper.find('[data-finder-column="g-pro"]').exists()).toBe(true)
+
+  // Select `cache-pro` in the column -> Inspector displays its upstream endpoint & controls
+  await wrapper.get('[data-column-app="plugin-pro"] button').trigger('click')
+  const inspector = wrapper.get('[data-finder-inspector]')
+  expect(inspector.text()).toContain('cache-pro')
+  expect(inspector.text()).toContain('10.88.1.9:6379')
   wrapper.unmount()
 
+  // Reopen page -> restores both `Columns` view and `g-pro` folder selection
   const reopened = await overview()
-  expect(reopened.findAll('.application-card')).toHaveLength(1)
-  expect(reopened.text()).toContain('cache-pro')
-  expect(reopened.text()).not.toContain('first.example.test')
+  expect(reopened.find('[data-finder-columns]').exists()).toBe(true)
+  expect(reopened.find('[data-finder-column="g-pro"]').exists()).toBe(true)
   reopened.unmount()
-  localStorage.removeItem(savedKey)
+  localStorage.removeItem(savedGroupKey)
+  localStorage.removeItem(savedViewKey)
 })
 
-it('posts a new group name from the toolbar dialog and activates the new tab', async () => {
+it('posts a new group name from the toolbar dialog and focuses the new folder', async () => {
   const fx = fixture()
   const wrapper = await overview()
   click('New group')
@@ -533,14 +590,14 @@ it('posts a new group name from the toolbar dialog and activates the new tab', a
   wrapper.unmount()
 })
 
-it('moves an application into a group via modal, inline switcher, and drag-and-drop', async () => {
+it('moves an application into a group via modal, inline switcher, and drag-and-drop onto Finder folder rows', async () => {
   const fx = fixture({
     pluginTypes: [pluginType()],
     groups: [group('g-fev', 'fev'), group('g-pro', 'pro')],
     pluginApplications: [groupedSummary('plugin-pro', 'cache-pro', 'g-pro')],
   })
   const wrapper = await overview()
-  // 1. Move row via the More actions -> Move to group modal.
+  // 1. Move ungrouped row via More actions -> Move to group modal.
   await wrapper.get('button[aria-label="More actions for test-server"]').trigger('click')
   await flushPromises()
   await wrapper
@@ -563,12 +620,16 @@ it('moves an application into a group via modal, inline switcher, and drag-and-d
   expect(fx.requests.find((r) => r.path.endsWith('/group'))?.body).toEqual({ group_id: 'g-fev' })
   expect(wrapper.text()).toContain('Application moved.')
 
+  // Expand all folders so `cache-pro` is visible in the Tree List
+  await wrapper.get('[data-toggle-expand-all]').trigger('click')
+
   // 2. Quick-switch group inline on the connection row without opening a modal.
   const chipTrigger = wrapper.get('button[aria-label="Change group for cache-pro"]')
   await chipTrigger.trigger('click')
   await flushPromises()
   const fevOption = wrapper
-    .findAll('.row-group-popover button')
+    .get('[role="region"][aria-label="Change group for cache-pro"]')
+    .findAll('button')
     .find((button) => button.text().trim() === 'fev')
   expect(fevOption).toBeTruthy()
   await fevOption!.trigger('click')
@@ -577,14 +638,12 @@ it('moves an application into a group via modal, inline switcher, and drag-and-d
     group_id: 'g-fev',
   })
 
-  // 3. Drag a row onto a group tab to move it directly.
+  // 3. Drag a row directly onto a Finder folder row (`pro`) to move it.
   const rowTile = wrapper.get('#catalog-application-plugin-pro')
   await rowTile.trigger('dragstart')
-  const proTabWrap = wrapper
-    .findAll('.catalog-group-tab-wrap')
-    .find((wrap) => wrap.text().includes('pro'))!
-  await proTabWrap.trigger('dragover')
-  await proTabWrap.trigger('drop')
+  const proFolderRow = wrapper.get('[data-folder-row="g-pro"]')
+  await proFolderRow.trigger('dragover')
+  await proFolderRow.trigger('drop')
   await flushPromises()
   expect(fx.requests.filter((r) => r.path.endsWith('/plugin-pro/group')).at(-1)?.body).toEqual({
     group_id: 'g-pro',
@@ -604,8 +663,7 @@ it('shows empty group quick-add and move-existing actions without a redundant gr
     .find((component) => component.props('ariaLabel') === 'Filter by group')
   expect(groupFilter).toBeUndefined()
 
-  const fevTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('fev'))!
-  await fevTab.trigger('click')
+  await wrapper.get('[data-open-folder="g-fev"]').trigger('click')
   expect(wrapper.text()).toContain('No applications in fev')
   const moveExisting = wrapper
     .findAll('button')
@@ -646,51 +704,25 @@ it('supports nested 8-level folder trees, expand/collapse, subgroup creation, re
   })
   const wrapper = await overview()
 
-  // 1. Nested subgroups start collapsed; selecting root `Prod` shows all 3 subtree applications.
-  expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text())).toEqual([
-    'All4',
-    'Prod3',
-    'Staging0',
-    'Ungrouped1',
-  ])
-  const prodTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('Prod'))!
-  await prodTab.trigger('click')
-  expect(wrapper.findAll('.application-card')).toHaveLength(3)
-  expect(wrapper.get('nav[aria-label="Folder path"]').text()).toContain('Prod')
+  // 1. Root shows top-level folders (`Prod` with 3 subtree apps, `Staging` with 0) + 1 ungrouped app.
+  expect(
+    wrapper.findAll('[data-folder-row]').map((el) => el.attributes('data-folder-row')),
+  ).toEqual(['g-lvl-1', 'g-staging'])
+  expect(wrapper.get('[data-folder-row="g-lvl-1"]').text()).toContain('3 applications')
 
-  // 2. Expand `Prod` -> `Orders` appears in the group tab list; clicking `Orders` filters to its 2 subtree apps.
+  // 2. Expand `Prod` -> reveals subfolder `Orders` and direct app `prod-bastion`; expand `Orders` -> reveals `orders-cache`.
   await wrapper.get('button[aria-label="Expand Prod"]').trigger('click')
-  expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text())).toEqual([
-    'All4',
-    'Prod3',
-    'Orders2',
-    'Staging0',
-    'Ungrouped1',
-  ])
-  const ordersTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('Orders'))!
-  await ordersTab.trigger('click')
-  expect(wrapper.findAll('.application-card')).toHaveLength(2)
-  expect(wrapper.text()).toContain('orders-cache')
-  expect(wrapper.text()).toContain('deep-cache')
-  expect(wrapper.text()).not.toContain('prod-bastion')
+  expect(wrapper.text()).toContain('prod-bastion')
+  expect(wrapper.find('[data-folder-row="g-lvl-2"]').exists()).toBe(true)
 
-  // 3. Selecting depth-8 folder automatically expands ancestors and disables `New subgroup` at max depth 8.
+  await wrapper.get('button[aria-label="Expand Orders"]').trigger('click')
+  expect(wrapper.text()).toContain('orders-cache')
+
+  // 3. Expand all folders -> depth-8 `deep-cache` shows full 8-level path and `Level8` disables `New subgroup`.
+  await wrapper.get('[data-toggle-expand-all]').trigger('click')
   const deepChip = wrapper.get('button[aria-label="Change group for deep-cache"]')
   expect(deepChip.text()).toContain('Prod/Orders/Level3/Level4/Level5/Level6/Level7/Level8')
-  const deepTab = wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('Level8'))
-  if (!deepTab) {
-    // Walk down via subfolder chip or select directly after expanding chain.
-    for (const label of [
-      'Expand Orders',
-      'Expand Level3',
-      'Expand Level4',
-      'Expand Level5',
-      'Expand Level6',
-      'Expand Level7',
-    ]) {
-      await wrapper.get(`button[aria-label="${label}"]`).trigger('click')
-    }
-  }
+
   await wrapper.get('button[aria-label="More actions for Level8"]').trigger('click')
   await flushPromises()
   const newSubgroupAt8 = wrapper
@@ -717,6 +749,9 @@ it('supports nested 8-level folder trees, expand/collapse, subgroup creation, re
     name: 'Core',
     parent_id: 'g-staging',
   })
+
+  // Return to root `All` via Finder breadcrumb path bar
+  await wrapper.get('[data-breadcrumb-group="all"]').trigger('click')
 
   // 5. Reparent `Staging` under `Prod` via `Move group` -> sends `PATCH` `{ parent_id: 'g-lvl-1' }`.
   await wrapper.get('button[aria-label="More actions for Staging"]').trigger('click')
@@ -764,5 +799,92 @@ it('supports nested 8-level folder trees, expand/collapse, subgroup creation, re
     fx.requests.filter((r) => r.path.endsWith('/application-groups/g-lvl-1/policy')).at(-1)?.body,
   ).toEqual({ enabled: true })
   expect(wrapper.text()).toContain('Enabled applications in Prod.')
+  wrapper.unmount()
+})
+
+it('hides historical failure banners on paused applications and renders quiet single-line expandable diagnostics on enabled ones', async () => {
+  fixture({
+    pluginTypes: [pluginType()],
+    pluginApplications: [
+      {
+        id: 'app-paused-fail',
+        name: 'paused-bastion',
+        type_id: 'org.example.kv/cache',
+        operations: ['kv.read'],
+        policy: { enabled: false, max_duration_seconds: 30 },
+        config_version: 1,
+        connection_state: 'failed',
+      },
+      {
+        id: 'app-enabled-fail',
+        name: 'active-bastion',
+        type_id: 'org.example.kv/cache',
+        operations: ['kv.read'],
+        policy: { enabled: true, max_duration_seconds: 30 },
+        config_version: 1,
+        connection_state: 'failed',
+      },
+    ],
+    pluginDetails: {
+      'app-paused-fail': {
+        id: 'app-paused-fail',
+        name: 'paused-bastion',
+        type_id: 'org.example.kv/cache',
+        config_schema_version: 1,
+        config: { host: '10.0.1.10', port: 22 },
+        credential_bindings: {},
+        network_bindings: {},
+        operations: ['kv.read'],
+        policy: { enabled: false, max_duration_seconds: 30 },
+        config_version: 1,
+        connection_state: {
+          state: 'failed',
+          checked_config_version: 1,
+          checked_at: '2026-01-01T00:00:00Z',
+          message: 'dial tcp 10.0.1.10:22: i/o timeout',
+        },
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      'app-enabled-fail': {
+        id: 'app-enabled-fail',
+        name: 'active-bastion',
+        type_id: 'org.example.kv/cache',
+        config_schema_version: 1,
+        config: { host: '10.0.1.11', port: 22 },
+        credential_bindings: {},
+        network_bindings: {},
+        operations: ['kv.read'],
+        policy: { enabled: true, max_duration_seconds: 30 },
+        config_version: 1,
+        connection_state: {
+          state: 'failed',
+          checked_config_version: 1,
+          checked_at: '2026-01-01T00:00:00Z',
+          message: 'ssh handshake: permission denied',
+        },
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    },
+  })
+  const wrapper = await overview()
+
+  const pausedRow = wrapper.get('#catalog-application-app-paused-fail')
+  const enabledRow = wrapper.get('#catalog-application-app-enabled-fail')
+
+  // Paused row suppresses both the full alert banner and inline error pill
+  expect(pausedRow.find('[role="alert"]').exists()).toBe(false)
+  expect(pausedRow.find('[data-toggle-row-diagnostic]').exists()).toBe(false)
+  expect(pausedRow.text()).toContain('Paused')
+
+  // Enabled failed row shows quiet single-line inline pill without full alert banner until expanded
+  expect(enabledRow.find('[role="alert"]').exists()).toBe(false)
+  const diagToggle = enabledRow.get('[data-toggle-row-diagnostic]')
+  expect(diagToggle.text()).toContain('ssh handshake: permission denied')
+
+  await diagToggle.trigger('click')
+  expect(enabledRow.find('[role="alert"]').exists()).toBe(true)
+  expect(enabledRow.get('[role="alert"]').text()).toContain('ssh handshake: permission denied')
   wrapper.unmount()
 })

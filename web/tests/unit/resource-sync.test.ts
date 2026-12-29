@@ -294,12 +294,17 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
 
     await modal.get('[data-sync-name]').setValue('JumpServer Inner')
     expect(modal.find('[data-allow-insecure-http]').exists()).toBe(false)
+    // Advanced & schedule disclosure is collapsed by default on create
+    expect(modal.get('[data-sync-advanced]').attributes('open')).toBeUndefined()
 
     await modal.get('[data-sync-api-url]').setValue('http://10.10.20.15:8080')
     expect(modal.find('[data-allow-insecure-http]').exists()).toBe(true)
     await modal.get('[data-allow-insecure-http]').setValue(true)
 
-    await modal.get('[data-sync-gateway-host]').setValue('10.10.20.15')
+    // KoKo SSH gateway host auto-derives from Web API URL until manually edited
+    expect((modal.get('[data-sync-gateway-host]').element as HTMLInputElement).value).toBe(
+      '10.10.20.15',
+    )
     await modal.get('[data-sync-gateway-port]').setValue('2222')
     await modal.get('[data-sync-root-group]').setValue('Inner Bastion')
 
@@ -360,6 +365,171 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
     expect(modal.text()).toContain('JumpServer Inner')
     expect(modal.text()).toContain('Every 60 min')
     expect(modal.text()).toContain('10.10.20.15:2222')
+  })
+
+  it('creates reusable SSH & Access Key credentials inline and runs initial sync immediately via Create & sync now', async () => {
+    const credentialCreates: Array<Record<string, unknown>> = []
+    const syncCalls: Array<Record<string, unknown>> = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url === '/api/v1/workspaces/ws-user-1/resource-sync-sources' && method === 'GET') {
+        return json([])
+      }
+      if (url === '/api/v1/workspaces/ws-user-1/credentials' && method === 'GET') {
+        return json([])
+      }
+      if (url === '/api/v1/workspaces/ws-user-1/credentials' && method === 'POST') {
+        const body = JSON.parse(String(init?.body || '{}'))
+        credentialCreates.push(body)
+        if (body.kind === 'password') {
+          return json(
+            { ...sshCred, id: 'cred-inline-ssh', name: String(body.name), kind: 'password' },
+            201,
+          )
+        }
+        return json({ ...accessKeyCred, id: 'cred-inline-ak', name: String(body.name) }, 201)
+      }
+      if (url === '/api/v1/workspaces/ws-user-1/resource-sync-sources' && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body || '{}'))
+        return json(
+          makeSource({
+            id: 'src-inline-1',
+            name: String(parsed.name),
+            api_base_url: String(parsed.api_base_url),
+            gateway_host: String(parsed.gateway_host),
+            gateway_port: Number(parsed.gateway_port),
+            ssh_credential_id: String(parsed.ssh_credential_id),
+            access_key_credential_id: parsed.access_key_credential_id
+              ? String(parsed.access_key_credential_id)
+              : null,
+          }),
+          201,
+        )
+      }
+      if (
+        url === '/api/v1/workspaces/ws-user-1/resource-sync-sources/src-inline-1/sync' &&
+        method === 'POST'
+      ) {
+        const body = JSON.parse(String(init?.body || '{}'))
+        syncCalls.push(body)
+        return json({
+          source: makeSource({
+            id: 'src-inline-1',
+            name: 'JMS Cloud',
+            ssh_credential_id: 'cred-inline-ssh',
+            access_key_credential_id: 'cred-inline-ak',
+            synced_application_count: 8,
+          }),
+          created_count: 8,
+          updated_count: 0,
+          unchanged_count: 0,
+          deactivated_count: 0,
+          restored_count: 0,
+          groups_created_count: 2,
+        })
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`)
+    })
+
+    const modal = mount(ResourceSyncSourcesModal, {
+      props: { modelValue: true, workspace: personalSpace },
+      global: { stubs: { teleport: true } },
+    })
+    await flushPromises()
+
+    await modal.get('[data-new-sync-source]').trigger('click')
+    await flushPromises()
+
+    // With 0 existing SSH credentials, SSH login defaults directly to inline creation mode
+    expect(modal.find('[data-inline-ssh-card]').exists()).toBe(true)
+
+    await modal.get('[data-sync-name]').setValue('JMS Cloud')
+    await modal.get('[data-sync-api-url]').setValue('https://jms.cloud.example:8443')
+    expect((modal.get('[data-sync-gateway-host]').element as HTMLInputElement).value).toBe(
+      'jms.cloud.example',
+    )
+
+    // Manual edit stops further URL changes from overwriting gateway host
+    await modal.get('[data-sync-gateway-host]').setValue('koko.cloud.example')
+    await modal.get('[data-sync-api-url]').setValue('https://jms-v2.cloud.example')
+    expect((modal.get('[data-sync-gateway-host]').element as HTMLInputElement).value).toBe(
+      'koko.cloud.example',
+    )
+
+    await modal.get('[data-inline-ssh-username]').setValue('ops_admin')
+    await modal.get('[data-inline-ssh-password]').setValue('ssh-s3cr3t!')
+
+    // Toggle Access Key to inline creation mode as well
+    await modal.get('[data-toggle-inline-access-key]').trigger('click')
+    await modal.get('[data-inline-ak-id]').setValue('AK_INLINE_01')
+    await modal.get('[data-inline-ak-secret]').setValue('SK_INLINE_SECRET_01')
+
+    await modal.get('[data-save-and-sync-source]').trigger('click')
+    await flushPromises()
+
+    expect(credentialCreates).toEqual([
+      {
+        name: 'JMS Cloud · SSH',
+        kind: 'password',
+        data: { type: 'password', username: 'ops_admin', password: 'ssh-s3cr3t!' },
+      },
+      {
+        name: 'JMS Cloud · Access Key',
+        kind: 'access_key',
+        data: {
+          type: 'access_key',
+          access_key_id: 'AK_INLINE_01',
+          secret_access_key: 'SK_INLINE_SECRET_01',
+        },
+      },
+    ])
+    expect(syncCalls).toEqual([{ auth: { mode: 'access_key', credential_id: 'cred-inline-ak' } }])
+    expect(modal.find('[data-sync-run-result]').exists()).toBe(true)
+    expect(modal.get('[data-sync-created-count]').text()).toBe('8')
+    expect(modal.emitted('synced')).toHaveLength(1)
+  })
+
+  it('transitions directly into single-run authentication dialog when Create & sync now is used without an Access Key', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (url === '/api/v1/workspaces/ws-user-1/resource-sync-sources' && method === 'GET') {
+        return json([])
+      }
+      if (url === '/api/v1/workspaces/ws-user-1/credentials' && method === 'GET') {
+        return json([sshCred])
+      }
+      if (url === '/api/v1/workspaces/ws-user-1/resource-sync-sources' && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body || '{}'))
+        return json(
+          makeSource({
+            id: 'src-manual-1',
+            name: String(parsed.name),
+            access_key_credential_id: null,
+          }),
+          201,
+        )
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`)
+    })
+
+    const modal = mount(ResourceSyncSourcesModal, {
+      props: { modelValue: true, workspace: personalSpace },
+      global: { stubs: { teleport: true } },
+    })
+    await flushPromises()
+
+    await modal.get('[data-new-sync-source]').trigger('click')
+    await modal.get('[data-sync-name]').setValue('JMS Manual')
+    await modal.get('[data-sync-api-url]').setValue('https://jms.manual.internal')
+    await modal.get('[data-save-and-sync-source]').trigger('click')
+    await flushPromises()
+
+    // Immediately opens the single-run authentication dialog ready for Web password / Bearer token
+    expect(modal.find('[data-run-sync-form]').exists()).toBe(true)
+    expect(modal.find('[data-sync-web-username]').exists()).toBe(true)
   })
 })
 
