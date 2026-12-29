@@ -3,7 +3,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -147,6 +147,7 @@ impl Drop for Permit {
 pub(crate) struct IdleActivity {
     started: Instant,
     millis: AtomicU64,
+    authenticating: AtomicBool,
 }
 
 impl IdleActivity {
@@ -154,7 +155,13 @@ impl IdleActivity {
         Self {
             started,
             millis: 0.into(),
+            authenticating: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn set_authenticating(&self, active: bool) {
+        self.authenticating.store(active, Ordering::Release);
+        self.touch();
     }
 
     pub(crate) fn touch(&self) {
@@ -164,6 +171,11 @@ impl IdleActivity {
 
     pub(crate) async fn expired(&self, interval: Duration) {
         loop {
+            if self.authenticating.load(Ordering::Acquire) {
+                self.touch();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
             let last = Duration::from_millis(self.millis.load(Ordering::Relaxed));
             let deadline = self.started + last + interval;
             if Instant::now() >= deadline {

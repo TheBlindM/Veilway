@@ -30,6 +30,7 @@ mod native_routing;
 pub mod onboarding;
 pub mod secret_backends;
 mod shutdown;
+pub mod ssh_challenges;
 pub mod state;
 pub mod totp;
 pub mod user_management;
@@ -335,6 +336,7 @@ pub fn build_router_with_shutdown(
             "/onboarding/batches/{id}/discard",
             post(onboarding::discard),
         )
+        .merge(ssh_challenges::routes())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             connection_lifecycle::notify_control_commit,

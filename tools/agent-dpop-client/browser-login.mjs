@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { diagnosticId } from "./client.mjs";
 const execute = promisify(execFile);
 
-// Launch only the trusted gateway's device or onboarding page. Never invoke a shell with a URL.
+// Launch only the trusted gateway's device, SSH verification or onboarding page. Never invoke a shell with a URL.
 async function launchTrustedUrl(url) {
   let command, args;
   if (process.platform === "darwin") {
@@ -29,21 +30,20 @@ async function launchTrustedUrl(url) {
   return true;
 }
 
-export async function openPairingBrowser(address) {
+function isGateway(url) {
+  const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
+  return (
+    !url.username &&
+    !url.password &&
+    (url.protocol === "https:" || (url.protocol === "http:" && loopback))
+  );
+}
+
+async function openGatewayPage(address, page, fragment) {
   if (process.env.VEILWAY_OPEN_BROWSER === "0") return false;
   try {
     const url = new URL(address);
-    const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(
-      url.hostname,
-    );
-    if (
-      (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
-      url.username ||
-      url.password ||
-      url.pathname !== "/device" ||
-      url.search ||
-      !/^#code=[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(url.hash)
-    )
+    if (!isGateway(url) || url.pathname !== page || url.search || !fragment.test(url.hash))
       return false;
     return await launchTrustedUrl(url);
   } catch {
@@ -51,18 +51,17 @@ export async function openPairingBrowser(address) {
   }
 }
 
+export function openPairingBrowser(address) {
+  return openGatewayPage(address, "/device", /^#code=[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+}
+
 export async function openOnboardingBrowser(address, expectedOrigin) {
   if (process.env.VEILWAY_OPEN_BROWSER === "0") return false;
   try {
     const url = new URL(address);
-    const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(
-      url.hostname,
-    );
     if (
       (expectedOrigin && url.origin !== expectedOrigin) ||
-      (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||
-      url.username ||
-      url.password ||
+      !isGateway(url) ||
       url.search ||
       url.hash ||
       !/^\/onboard\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(url.pathname)
@@ -72,4 +71,15 @@ export async function openOnboardingBrowser(address, expectedOrigin) {
   } catch {
     return false;
   }
+}
+
+export function notifySshVerification(publicOrigin, connectionId) {
+  if (!diagnosticId(connectionId) || !URL.canParse(publicOrigin)) return;
+  const url = new URL(publicOrigin);
+  if (!isGateway(url) || url.origin !== publicOrigin) return;
+  url.pathname = "/ssh-verification";
+  url.hash = `connection=${connectionId}`;
+  process.stderr.write(
+    `Veilway: SSH sign-in may require your input. Review the connection in your browser at ${url.href}\n`,
+  );
 }

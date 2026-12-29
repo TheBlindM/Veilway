@@ -142,6 +142,7 @@ struct SharedSinkState {
     seq: AtomicU64,
     dropped: AtomicU64,
     degraded: AtomicBool,
+    saturated: AtomicBool,
     failed: AtomicBool,
     failed_notify: tokio::sync::Notify,
 }
@@ -155,6 +156,7 @@ impl SharedSinkState {
             seq: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
+            saturated: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             failed_notify: tokio::sync::Notify::new(),
         })
@@ -245,7 +247,7 @@ impl ActivityEmitter {
             return;
         }
         if self.shared.mode == BackpressureMode::BestEffort
-            && self.shared.degraded.load(Ordering::Acquire)
+            && self.shared.saturated.load(Ordering::Acquire)
         {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -583,7 +585,7 @@ impl TerminalStreamRecorder {
             return Ok(());
         };
         if self.shared.mode == BackpressureMode::BestEffort {
-            if self.shared.degraded.load(Ordering::Acquire)
+            if self.shared.saturated.load(Ordering::Acquire)
                 || tx
                     .try_send(WriterMessage {
                         item: frame,
@@ -885,6 +887,7 @@ async fn run_encrypted_writer_with_id<T: Serialize>(
             }
         }
         if limit_exceeded {
+            shared.saturated.store(true, Ordering::Release);
             shared.degraded.store(true, Ordering::Release);
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             if let Some(ack) = strict_ack.take() {

@@ -46,6 +46,8 @@ import CredentialEditorModal from '../workspaces/CredentialEditorModal.vue'
 import { personalWorkspace } from '../../app/workspace'
 import SshRouteReuse from './SshRouteReuse.vue'
 import SshHostKeyReview from './SshHostKeyReview.vue'
+import SshCheckDialog from '../ssh/SshCheckDialog.vue'
+import { isInteractiveSshConfig, useSshCheck } from '../ssh/useSshCheck'
 import { truncateApplicationName, type ApplicationTemplate } from '../../lib/application-copy'
 import { parseSshAuthority, parseSshConfigSnippet, type SshAuthority } from '../../lib/ssh-input'
 import {
@@ -125,6 +127,8 @@ const connectionIssue = ref<ConnectionDiagnostic | null>(null)
 const issueFromSavedCheck = ref(false)
 const hostKeyUpdated = ref(false)
 const reviewingHostKey = ref(false)
+const sshReuseTouched = ref(false)
+const { pending: pendingSshCheck, cancelCheck: cancelSshCheck, checkConnection } = useSshCheck()
 const hostKeyReview = computed(() => {
   const saved = persisted.value ?? props.editing
   if (
@@ -180,6 +184,7 @@ const CAPABILITY_FIELDS = new Set([
   'max_response_bytes',
 ])
 const TRUST_FIELDS = new Set(['tls_ca_pem', 'rsa_public_key_pem'])
+const SSH_INTERACTIVE_FIELDS = new Set(['interactive_auth', 'interactive_timeout_seconds'])
 const LIMIT_FIELDS = new Set([
   'connect_timeout_seconds',
   'idle_timeout_seconds',
@@ -219,6 +224,7 @@ const routeSupport = computed(
 function showConfigField(name: string): boolean {
   if (name === 'tls_ca_pem') return !isPlainHttp.value && draft.tls !== false
   if (isMysql.value && name === 'rsa_public_key_pem') return draft.tls === false
+  if (isSsh.value && name === 'interactive_timeout_seconds') return isInteractiveSshConfig(draft)
   return true
 }
 /** Fields and slots rendered by the dedicated connection block. */
@@ -255,10 +261,14 @@ const connectionFields = computed(() =>
   genericFields.value.filter(
     ({ name, field }) =>
       fieldBucket(name, field) === 'general' &&
+      !(isSsh.value && SSH_INTERACTIVE_FIELDS.has(name)) &&
       (!isHttp.value ||
         name !== 'injection_name' ||
         ['header', 'query'].includes(String(draft.authentication))),
   ),
+)
+const sshInteractiveFields = computed(() =>
+  isSsh.value ? genericFields.value.filter(({ name }) => SSH_INTERACTIVE_FIELDS.has(name)) : [],
 )
 const capabilityFields = computed(() =>
   genericFields.value.filter(({ name, field }) => fieldBucket(name, field) === 'capabilities'),
@@ -1083,6 +1093,7 @@ function clearDraftState() {
   issueFromSavedCheck.value = false
   hostKeyUpdated.value = false
   reviewingHostKey.value = false
+  sshReuseTouched.value = false
   savedOutcome.value = 'draft'
   busy.value = false
   routeMode.value = 'direct'
@@ -1117,8 +1128,15 @@ function applyEditing(editing: ApplicationTemplate) {
       draft[fieldName] = ''
     } else if (typeof value === 'boolean') {
       draft[fieldName] = value
+      if (isSsh.value && fieldName === 'ssh_reuse') {
+        sshReuseTouched.value = value !== isInteractiveSshConfig(editing.config)
+      }
     } else if (value === undefined || value === null) {
-      draft[fieldName] = field.type === 'boolean' ? field.default === true : ''
+      if (isSsh.value && fieldName === 'ssh_reuse') {
+        draft[fieldName] = isInteractiveSshConfig(editing.config)
+      } else {
+        draft[fieldName] = field.type === 'boolean' ? field.default === true : ''
+      }
     } else {
       draft[fieldName] = String(value)
     }
@@ -1213,7 +1231,16 @@ watch(
 onBeforeUnmount(() => {
   generation++
   formGeneration++
+  cancelSshCheck()
 })
+
+function setDraftField(key: string, value: string | boolean) {
+  if (key === 'ssh_reuse') sshReuseTouched.value = true
+  draft[key] = value
+  if (isSsh.value && key === 'interactive_auth' && !sshReuseTouched.value) {
+    draft.ssh_reuse = value !== 'off' && value !== ''
+  }
+}
 
 function buildConfig(): Record<string, unknown> {
   const config: Record<string, unknown> = {}
@@ -1572,7 +1599,7 @@ async function submit(asDraft = false) {
     ) {
       checkingConnection.value = true
       try {
-        const checked = await api.checkApplication(slug, saved.id)
+        const checked = await checkConnection(slug, saved.id, config, saved.config_version)
         if (version !== formGeneration) return
         const check = checked.connection_state
         if (check?.state !== 'connected' || check.checked_config_version !== saved.config_version) {
@@ -1706,7 +1733,7 @@ async function submit(asDraft = false) {
           :draft="draft"
           :json-fields="jsonFields"
           :required-fields="formRequiredFields"
-          @field="(key, value) => (draft[key] = value)"
+          @field="setDraftField"
           @json="(key, value) => (jsonFields[key] = value)"
         />
 
@@ -1748,6 +1775,16 @@ async function submit(asDraft = false) {
         <p v-if="credentialNotice" role="status" class="text-xs text-ok">
           {{ credentialNotice }}
         </p>
+
+        <ApplicationConfigFields
+          v-if="sshInteractiveFields.length"
+          :fields="sshInteractiveFields"
+          :draft="draft"
+          :json-fields="jsonFields"
+          :required-fields="formRequiredFields"
+          @field="setDraftField"
+          @json="(key, value) => (jsonFields[key] = value)"
+        />
 
         <div
           v-if="routeSupport"
@@ -1923,7 +1960,7 @@ async function submit(asDraft = false) {
           :json-fields="jsonFields"
           :required-fields="requiredFields"
           :layout="isSsh ? 'list' : 'grid'"
-          @field="(key, value) => (draft[key] = value)"
+          @field="setDraftField"
           @json="(key, value) => (jsonFields[key] = value)"
         />
       </div>
@@ -2146,6 +2183,7 @@ async function submit(asDraft = false) {
     submit-label="Create and select"
     @saved="bindCreatedCredential"
   />
+  <SshCheckDialog :pending="pendingSshCheck" @cancel="cancelSshCheck" />
 </template>
 
 <style scoped>

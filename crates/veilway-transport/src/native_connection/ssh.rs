@@ -21,7 +21,10 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     time::Instant,
 };
-use veilway_connect::{SshConnection, SshOutputFilter};
+use veilway_connect::{
+    SshChallengeResponder, SshConnection, SshInteraction, SshInteractionError, SshLoginError,
+    SshOutputFilter,
+};
 use veilway_domain::*;
 use zeroize::Zeroizing;
 
@@ -74,6 +77,9 @@ pub(crate) fn declaration() -> ApplicationType {
         ("user".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":64,"title":"SSH user"})),
         ("host_key_sha256".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":128,"title":"SSH host key SHA256 fingerprint"})),
         ("authentication".into(), serde_json::json!({"type":"string","enum":["password","private_key","certificate"],"default":"private_key","title":"SSH authentication"})),
+        ("interactive_auth".into(), serde_json::json!({"type":"string","enum":["off","if_requested","require_input"],"default":"off","title":"SSH interactive authentication"})),
+        ("interactive_timeout_seconds".into(), serde_json::json!({"type":"integer","minimum":15,"maximum":300,"default":120,"title":"Interactive verification timeout (seconds)"})),
+        ("ssh_reuse".into(), serde_json::json!({"type":"boolean","title":"Reuse local SSH connection","description":"Keep a local OpenSSH ControlMaster socket open for 30s in a private temporary directory to avoid repeated interactive prompts."})),
         ("max_output_bytes".into(), serde_json::json!({"type":"integer","minimum":1024,"maximum":65536,"default":65536,"title":"Maximum bytes per command output stream"})),
         ("stream_exec_output".into(), serde_json::json!({"type":"boolean","default":false,"title":"Pass through SSH command output as bytes"})),
         ("allow_tcp_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow local SSH port forwarding"})),
@@ -83,10 +89,15 @@ pub(crate) fn declaration() -> ApplicationType {
         ("allow_x11_forwarding".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SSH X11 forwarding"})),
         ("allow_sftp".into(), serde_json::json!({"type":"boolean","default":false,"title":"Allow SFTP file transfer"})),
     ]);
-    selected
-        .ui
-        .field_order
-        .retain(|field| field != "tls_ca_pem");
+    selected.ui.field_order = vec![
+        "host".into(),
+        "port".into(),
+        "user".into(),
+        "description".into(),
+        "interactive_auth".into(),
+        "interactive_timeout_seconds".into(),
+        "route".into(),
+    ];
     selected.credential_slots[0].accepted_kinds = vec![
         CredentialKind::Password,
         CredentialKind::Keypair,
@@ -97,11 +108,30 @@ pub(crate) fn declaration() -> ApplicationType {
     selected
 }
 
-async fn connect(
+pub(crate) async fn connect(
     state: &AppState,
     app: &Application,
     for_tunnel: bool,
-) -> Result<SshConnection, DomainError> {
+    responder: Option<&dyn SshChallengeResponder>,
+) -> Result<SshConnection, SshLoginError> {
+    let deadline = Instant::now() + ConnectionLimits::for_application(app).authentication;
+    Box::pin(connect_with_deadline(
+        state, app, for_tunnel, responder, deadline,
+    ))
+    .await
+}
+
+async fn connect_with_deadline(
+    state: &AppState,
+    app: &Application,
+    for_tunnel: bool,
+    responder: Option<&dyn SshChallengeResponder>,
+    deadline: Instant,
+) -> Result<SshConnection, SshLoginError> {
+    let settings = SshInteractiveSettings::from_application(app)?;
+    if settings.is_interactive() && responder.is_none() {
+        return Err(SshInteractionError::InputRequired.into());
+    }
     let field = |key| {
         app.config[key]
             .as_str()
@@ -117,12 +147,55 @@ async fn connect(
         port: hop.port,
     };
     let route = native_routing::route(app)?;
-    let auth: SshAuthentication = app.config["authentication"]
-        .as_str()
-        .unwrap_or("private_key")
-        .parse()?;
+    let auth = settings.authentication;
     let pin = field("host_key_sha256")?;
     let user = field("user")?;
+    let (secret, dialer) = tokio::time::timeout_at(deadline, async {
+        let secret = resolve_primary_secret(state, app, auth, user).await?;
+        let dialer = native_routing::dialer(state, app.workspace_id).await?;
+        Ok::<_, DomainError>((secret, dialer))
+    })
+    .await
+    .map_err(|_| timeout())??;
+
+    if let Some(responder) = responder.filter(|_| settings.is_interactive()) {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(timeout)?;
+        let options = SshInteraction::new(settings.interactive_auth, responder).with_timeouts(
+            remaining,
+            Duration::from_secs(settings.interactive_timeout_seconds),
+        )?;
+        return dialer
+            .connect_ssh_with_interaction(
+                &address, &route, pin, user, auth, &secret, for_tunnel, options,
+            )
+            .await;
+    }
+
+    tokio::time::timeout_at(deadline, async {
+        if for_tunnel {
+            dialer
+                .connect_ssh_for_tunnel(&address, &route, pin, user, auth, &secret)
+                .await
+        } else {
+            dialer
+                .connect_ssh(&address, &route, pin, user, auth, &secret)
+                .await
+        }
+    })
+    .await
+    .map_err(|_| timeout())?
+    .map_err(Into::into)
+}
+
+async fn resolve_primary_secret(
+    state: &AppState,
+    app: &Application,
+    auth: SshAuthentication,
+    user: &str,
+) -> Result<Zeroizing<String>, DomainError> {
     let secret = match (
         auth,
         state
@@ -201,26 +274,36 @@ async fn connect(
             ));
         }
     };
-    let dialer = native_routing::dialer(state, app.workspace_id).await?;
-    if for_tunnel {
-        dialer
-            .connect_ssh_for_tunnel(&address, &route, pin, user, auth, &secret)
-            .await
-    } else {
-        dialer
-            .connect_ssh(&address, &route, pin, user, auth, &secret)
-            .await
-    }
+    Ok(secret)
 }
 
 pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), DomainError> {
-    tokio::time::timeout(
-        ConnectionLimits::for_application(app).authentication,
-        connect(state, app, false),
-    )
-    .await
-    .map_err(|_| timeout())??;
+    if SshInteractiveSettings::from_application(app)?.is_interactive() {
+        return Err(DomainError::validation(
+            "Use the interactive SSH check in the console",
+        ));
+    }
+    connect(state, app, false, None)
+        .await
+        .map_err(DomainError::from)?;
     Ok(())
+}
+
+fn login_failure_reason(error: SshLoginError) -> &'static str {
+    use SshInteractionError::*;
+    match error {
+        SshLoginError::Connection(e) => super::upstream_failure_reason(&e, "ssh_upstream_failed"),
+        SshLoginError::Interaction(kind) => match kind {
+            Cancelled => "ssh_interaction_cancelled",
+            Timeout => "ssh_interaction_timeout",
+            InputRequired => "ssh_interaction_required",
+            ChallengeLimit => "ssh_interaction_limit",
+            InvalidAnswers => "ssh_interaction_invalid",
+            Rejected => "ssh_interaction_rejected",
+            UnsupportedMethod => "ssh_interaction_unsupported",
+            Disconnected => "ssh_interaction_disconnected",
+        },
+    }
 }
 
 fn timeout() -> DomainError {
@@ -941,6 +1024,7 @@ pub(super) async fn serve(
     totals: Arc<SshRecordingTotals>,
     deadline: Instant,
     cleanup: oneshot::Sender<()>,
+    responder: Option<&dyn SshChallengeResponder>,
     record_established: impl Future<Output = Result<(), &'static str>>,
 ) -> &'static str {
     let cleanup = Arc::new(CleanupSignal(Some(cleanup)));
@@ -973,23 +1057,29 @@ pub(super) async fn serve(
         Err(_) => return "authentication_timeout",
     };
     let frontend = server.handle();
-    let mut deadline_reason = "authentication_timeout";
-    let connect_target = tokio::time::timeout_at(deadline, async {
-        auth_result.await.map_err(|_| "ssh_authentication_failed")?;
-        deadline_reason = "upstream_timeout";
-        let connection = connect(state, application, true)
-            .await
-            .map_err(|error| super::upstream_failure_reason(&error, "ssh_upstream_failed"))?;
-        deadline_reason = "audit_write_failed";
+    let connect_target = async {
+        match tokio::time::timeout_at(deadline, auth_result).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err("ssh_authentication_failed"),
+            Err(_) => return Err("authentication_timeout"),
+        }
+        let connection = Box::pin(connect_with_deadline(
+            state,
+            application,
+            true,
+            responder,
+            deadline,
+        ))
+        .await
+        .map_err(login_failure_reason)?;
         record_established.await?;
         Ok::<_, &'static str>(Arc::new(connection))
-    });
+    };
     let connection = tokio::select! {
         biased;
         result = connect_target => match result {
-            Ok(Ok(opened)) => opened,
-            Ok(Err(reason)) => return reason,
-            Err(_) => return deadline_reason,
+            Ok(opened) => opened,
+            Err(reason) => return reason,
         },
         _ = &mut server => return "client_closed",
     };

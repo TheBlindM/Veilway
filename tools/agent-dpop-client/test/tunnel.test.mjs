@@ -296,3 +296,117 @@ test("revocation closes the local TCP socket before emitting stderr diagnostics 
     "runtime_end_request",
   ]);
 });
+
+test("interactive SSH tunnels configure private-dir ControlMaster reuse and print browser verification hint", async (t) => {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const installationId = randomUUID();
+  const sessionId = randomUUID();
+  const connectionId = randomUUID();
+  const interactiveAppId = randomUUID();
+  const plainAppId = randomUUID();
+  const sshHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on("headers", (headers) => {
+    headers.push(`Veilway-Connection-Id: ${connectionId}`);
+    headers.push("Veilway-SSH-Interactive: 1");
+  });
+
+  const server = createServer((request, response) => {
+    request.resume();
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/v1/auth/token") {
+      response.end(JSON.stringify({
+        installation_id: installationId,
+        runtime_session_id: sessionId,
+        token_type: "DPoP",
+        session_token: "fixture.session.token",
+        audience: "fixture",
+      }));
+      return;
+    }
+    if (request.url === `/api/v1/applications/${interactiveAppId}/connection`) {
+      response.end(JSON.stringify({
+        application_id: interactiveAppId,
+        protocol: "ssh",
+        source: { kind: "personal" },
+        parameters: {
+          host_key: sshHostKey,
+          interactive_auth: "require_input",
+          interactive_timeout_seconds: 90,
+          ssh_reuse: true,
+        },
+      }));
+      return;
+    }
+    if (request.url === `/api/v1/applications/${plainAppId}/connection`) {
+      response.end(JSON.stringify({
+        application_id: plainAppId,
+        protocol: "ssh",
+        source: { kind: "personal" },
+        parameters: {
+          host_key: sshHostKey,
+          interactive_auth: "off",
+          interactive_timeout_seconds: 120,
+          ssh_reuse: false,
+        },
+      }));
+      return;
+    }
+    response.end("{}");
+  });
+  server.on("upgrade", (request, socket, head) => {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.send(Buffer.of(1));
+      setTimeout(() => ws.close(1011, "ssh_interaction_cancelled"), 40);
+    });
+  });
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  const tunnels = manageTunnels({
+    context: async () => ({
+      config: { publicOrigin: origin, installationId, privateKey },
+    }),
+  });
+  t.after(async () => {
+    await tunnels.closeAll();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const interactive = await tunnels.open(interactiveAppId);
+  const interactiveConfig = await readFile(interactive.parameters.ssh_config_path, "utf8");
+
+  if (process.platform !== "win32") {
+    assert.equal(interactive.parameters.ssh_reuse, true);
+    assert.match(interactiveConfig, /ControlMaster auto/);
+    assert.match(interactiveConfig, /ControlPersist 30/);
+    const cmMatch = /ControlPath "([^"]+)\/cm-%C"/.exec(interactiveConfig);
+    assert.ok(cmMatch, "expected private ControlPath in ssh_config");
+    assert.equal((await stat(cmMatch[1])).mode & 0o777, 0o700);
+
+    const plain = await tunnels.open(plainAppId);
+    const plainConfig = await readFile(plain.parameters.ssh_config_path, "utf8");
+    assert.match(plainConfig, /ControlMaster no/);
+    await tunnels.close(plain.handle);
+
+    // Closing the interactive tunnel removes any short ControlMaster directory too.
+    await collect(interactive);
+    await observedFailure(tunnels, "ssh_interaction_cancelled");
+    const logs = stderr.mock.calls.map((c) => c.arguments.join("")).join("");
+    assert.ok(
+      logs.includes(`${origin}/ssh-verification#connection=${connectionId}`),
+      `expected browser verification notice in stderr, got: ${logs}`,
+    );
+    await tunnels.close(interactive.handle);
+    await assert.rejects(stat(cmMatch[1]), { code: "ENOENT" });
+  }
+});

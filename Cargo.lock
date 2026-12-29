@@ -4667,6 +4667,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-rustls",
  "veilway-credential",

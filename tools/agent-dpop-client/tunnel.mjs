@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { once } from "node:events";
@@ -9,6 +9,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import WebSocket from "ws";
 import { createProof, diagnosticId, gatewayError, gatewayFailure, requestSession, requestWithDpop } from "./client.mjs";
+import { notifySshVerification } from "./browser-login.mjs";
 import { windowsAcl } from "./local-identity.mjs";
 import { createSshTtyBroker } from "./ssh-tty.mjs";
 import { quotePosix } from "./terminal-launch.mjs";
@@ -70,14 +71,16 @@ function upgrade(url, config, token, nonce, signal, identity) {
     socket.on("error", reject);
     let connectionId;
     let sshRenewal;
+    let sshInteractive;
     socket.once("upgrade", (response) => {
       connectionId = diagnosticId(response.headers["veilway-connection-id"]);
       sshRenewal = response.headers["veilway-ssh-renewal"] === "1";
+      sshInteractive = response.headers["veilway-ssh-interactive"] === "1";
       socket.pause();
     });
     socket.once("open", () => {
       socket.pause();
-      resolve({ socket, connectionId, sshRenewal });
+      resolve({ socket, connectionId, sshRenewal, sshInteractive });
     });
     socket.once("unexpected-response", (_request, response) => {
       const challenge = response.headers["dpop-nonce"];
@@ -134,6 +137,14 @@ const CLOSE_FAILURES = Object.freeze({
   authentication_timeout: "Native connection setup timed out",
   ssh_handshake_failed: "SSH handshake with the gateway failed",
   ssh_authentication_failed: "SSH authentication with the gateway failed",
+  ssh_interaction_cancelled: "SSH verification cancelled or the browser session ended",
+  ssh_interaction_timeout: "SSH verification timed out",
+  ssh_interaction_required: "SSH sign-in required a human response",
+  ssh_interaction_rejected: "The SSH server rejected verification",
+  ssh_interaction_limit: "SSH verification exceeded the challenge limits",
+  ssh_interaction_invalid: "Invalid SSH verification response",
+  ssh_interaction_unsupported: "Unsupported SSH authentication sequence",
+  ssh_interaction_disconnected: "The SSH server disconnected during verification",
   ssh_upstream_failed: "SSH connection to the upstream failed",
   ssh_channel_open_failed: "Upstream SSH channel could not be opened",
   ssh_exec_timeout: "SSH command execution time limit reached",
@@ -242,6 +253,9 @@ async function relay(client, config, id, share, signal, identity, reportFailure)
   let waitingForDrain = false;
   let closeGrace;
   client.off("close", endSession);
+  if (sshPublicKey && result.sshInteractive && result.connectionId) {
+    notifySshVerification(config.publicOrigin, result.connectionId);
+  }
   if (sshPublicKey && result.connectionId && result.sshRenewal && issued.expiresAt) {
     renewSshAuthorization(sessionConfig, result, url, issued.expiresAt, (updated) => { session = updated; });
   }
@@ -332,12 +346,79 @@ function webSend(ws, frame, onError) {
 const run = promisify(execFile);
 const SSH_PUBLIC_KEY = /^ssh-ed25519 [A-Za-z0-9+/]{68}(?:=[=]?)?$/;
 
-async function sshIdentity(hostKey) {
+function sshOptions(parameters) {
+  const {
+    ssh_reuse: reuse = false,
+    interactive_auth: policy = "off",
+    interactive_timeout_seconds: timeout = 120,
+  } = parameters ?? {};
+  if (
+    typeof reuse !== "boolean" ||
+    !["off", "if_requested", "require_input"].includes(policy) ||
+    !Number.isInteger(timeout) ||
+    timeout < 15 ||
+    timeout > 300
+  ) {
+    throw new Error("Unexpected SSH settings from the gateway.");
+  }
+  return { reuse, policy, timeout };
+}
+
+// Probe local OpenSSH configuration parsing without dialing any host. `%C` binds
+// the ControlMaster socket to user/host/port inside a private 0700 directory.
+async function controlOptions(directory) {
+  if (process.platform === "win32") return undefined;
+  let socketDir = directory;
+  let extraDir;
+  let path = join(socketDir, "cm-%C");
+  // Allow for the expanded 40-char %C hash, OpenSSH's 17-char temp suffix, and NUL (<= 104 bytes).
+  if (Buffer.byteLength(path) + 38 + 18 > 104 || /[%$"\\\x00-\x1f\x7f]/.test(socketDir)) {
+    if (process.platform !== "darwin" && process.platform !== "linux") return undefined;
+    try {
+      extraDir = await mkdtemp(join("/tmp", "vw-cm-"));
+      socketDir = extraDir;
+      path = join(socketDir, "cm-%C");
+    } catch {
+      return undefined;
+    }
+    if (Buffer.byteLength(path) + 38 + 18 > 104 || /[%$"\\\x00-\x1f\x7f]/.test(socketDir)) {
+      await rm(extraDir, { recursive: true, force: true });
+      return undefined;
+    }
+  }
+  const options = ["ControlMaster auto", "ControlPersist 30", `ControlPath "${path}"`];
+  try {
+    const { stdout } = await run(
+      "ssh",
+      ["-G", "-T", "-F", "/dev/null", ...options.flatMap((opt) => ["-o", opt]), "veilway@127.0.0.1"],
+      { timeout: 3000, maxBuffer: 65536 },
+    );
+    if (
+      /^controlmaster auto$/m.test(stdout) &&
+      /^controlpersist 30$/m.test(stdout) &&
+      stdout.includes(`controlpath ${socketDir}/cm-`)
+    ) {
+      return { options, extraDir };
+    }
+  } catch {
+    // Older OpenSSH clients without `-G` or multiplexing fall back cleanly.
+  }
+  if (extraDir) await rm(extraDir, { recursive: true, force: true });
+  return undefined;
+}
+
+async function sshIdentity(hostKey, reuse = false) {
   if (typeof hostKey !== "string" || !SSH_PUBLIC_KEY.test(hostKey)) {
     throw new Error("Invalid SSH host key from the gateway.");
   }
-  const directory = await mkdtemp(join(tmpdir(), "veilway-ssh-"));
-  const dispose = () => rm(directory, { recursive: true, force: true });
+  const directory = await mkdtemp(resolve(tmpdir(), "veilway-ssh-"));
+  let controlExtraDir;
+  const dispose = async () => {
+    await Promise.allSettled([
+      rm(directory, { recursive: true, force: true }),
+      ...(controlExtraDir ? [rm(controlExtraDir, { recursive: true, force: true })] : []),
+    ]);
+  };
   try {
     if (process.platform === "win32") await windowsAcl(directory, true);
     const identity = join(directory, "identity");
@@ -352,6 +433,8 @@ async function sshIdentity(hostKey) {
       if (/[\u0000-\u001f\u007f]/.test(path)) throw new Error("Invalid local SSH path.");
       return '"' + path.replaceAll("%", "%%").replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"';
     };
+    const controls = reuse ? await controlOptions(directory) : undefined;
+    controlExtraDir = controls?.extraDir;
     await writeFile(knownHosts, `veilway-gateway ${hostKey}\n`, { mode: 0o600, flag: "wx" });
     await writeFile(config, [
       "Host 127.0.0.1",
@@ -365,11 +448,11 @@ async function sshIdentity(hostKey) {
       // user's SSH_AUTH_SOCK for an explicit OpenSSH -A request.
       "  IdentitiesOnly yes",
       "  BatchMode yes",
-      "  ControlMaster no",
+      ...(controls?.options ?? ["ControlMaster no"]).map((option) => "  " + option),
       "  ForwardAgent no",
       "",
     ].join("\n"), { mode: 0o600, flag: "wx" });
-    return { publicKey, config, directory, dispose };
+    return { publicKey, config, directory, dispose, reuse: Boolean(controls) };
   } catch (error) {
     await dispose();
     throw error;
@@ -435,8 +518,9 @@ export async function openTunnel(auth, id, share) {
     : metadata.parameters?.password_required !== true)) {
     throw new Error("Upgrade the Veilway gateway to use authenticated local tunnels.");
   }
+  const ssh = isSsh ? sshOptions(metadata.parameters) : undefined;
   const identity = isSsh
-    ? await sshIdentity(metadata.parameters?.host_key)
+    ? await sshIdentity(metadata.parameters?.host_key, ssh.reuse)
     : await passwordIdentity(metadata.protocol);
   const clients = new Set();
   let lastFailure;
@@ -476,6 +560,7 @@ export async function openTunnel(auth, id, share) {
         port: listener.address().port,
         applicationId: metadata.application_id,
         cliEntryPath: CLI_ENTRY_PATH,
+        bootTimeoutMs: ssh.policy === "off" ? 15_000 : 15_000 + ssh.timeout * 1000,
       });
     }
   } catch (error) {
@@ -521,6 +606,11 @@ export async function openTunnel(auth, id, share) {
           ? {
               username: "veilway",
               ssh_config_path: identity.config,
+              ...(ssh.policy !== "off" && {
+                interactive_auth: ssh.policy,
+                interactive_timeout_seconds: ssh.timeout,
+              }),
+              ...(identity.reuse && { ssh_reuse: true }),
               ...(ttyBroker && {
                 tty_config_path: ttyBroker.configPath,
                 tty_cli_entry: CLI_ENTRY_PATH,

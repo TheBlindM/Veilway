@@ -157,6 +157,7 @@ async fn app_with_agent_auth(
         audit,
         proxy_credential,
         admin_auth,
+        ssh_challenges: Default::default(),
     };
     (
         agent_identity::with_test_issuer(

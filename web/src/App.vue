@@ -50,6 +50,7 @@ const navigation = computed(
         links: [
           { to: '/agents', label: 'MCP', icon: 'terminal' },
           { to: '/devices', label: 'Devices', icon: 'shield' },
+          { to: '/ssh-verification', label: 'SSH verification', icon: 'lock' },
         ],
       },
       {

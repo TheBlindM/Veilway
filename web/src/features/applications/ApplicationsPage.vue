@@ -41,6 +41,7 @@ import ApplicationModal from './ApplicationModal.vue'
 import ApplicationOverview from './ApplicationOverview.vue'
 import NewApplicationModal from './NewApplicationModal.vue'
 import ApplicationShareModal from './ApplicationShareModal.vue'
+import SshCheckDialog from '../ssh/SshCheckDialog.vue'
 import { useApplicationLatencies } from './useApplicationLatencies'
 import { useApplications, type ApplicationSaveOutcome } from './useApplications'
 import { planHostKeyReview } from '../../lib/ssh-host-key-review'
@@ -217,6 +218,8 @@ const {
   editing: applicationEditing,
   busyId: applicationBusyId,
   checkingId: applicationCheckingId,
+  pendingCheck: applicationPendingCheck,
+  cancelCheck: cancelApplicationCheck,
   setCatalog,
   setDirectory,
   loadDetails,
@@ -1990,5 +1993,6 @@ function consumeCreatedSignal(): boolean {
         <BaseButton variant="secondary" @click="populateOpen = false">{{ t('Close') }}</BaseButton>
       </template>
     </BaseModal>
+    <SshCheckDialog :pending="applicationPendingCheck" @cancel="cancelApplicationCheck" />
   </div>
 </template>

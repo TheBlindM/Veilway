@@ -97,6 +97,7 @@ async fn test_state() -> (AppState, Arc<SqliteStore>) {
                 .with_vault_resolver(store.clone()),
         ),
         admin_auth: agent_identity::local_admin_auth(),
+        ssh_challenges: Default::default(),
     };
     (state, store)
 }

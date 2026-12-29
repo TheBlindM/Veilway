@@ -466,6 +466,42 @@ export interface NetworkEndpoint {
 
 export type SshAuthentication = 'password' | 'private_key' | 'certificate'
 
+export type SshInteractionPolicy = 'off' | 'if_requested' | 'require_input'
+
+export interface SshChallengePrompt {
+  text: string
+  echo: boolean
+}
+
+export interface SshChallenge {
+  id: string
+  connection_id: string
+  purpose: 'check' | 'connection'
+  status: 'pending' | 'waiting' | 'submitting' | 'succeeded' | 'failed' | 'cancelled'
+  application_id: string
+  application_name: string
+  config_version: number
+  host: string
+  port: number
+  user: string
+  host_key_sha256: string
+  device_id?: string
+  device_name?: string
+  agent?: string
+  round: number
+  expires_at?: number
+  name?: string
+  instructions?: string
+  prompts?: SshChallengePrompt[]
+}
+
+export interface SshCheckStatus {
+  check_id: string
+  status: 'pending' | 'succeeded' | 'failed' | 'cancelled'
+  challenge_id?: string
+  message?: string
+}
+
 export interface ConnectionRoute {
   proxy: {
     url: string
@@ -1092,6 +1128,35 @@ export const api = {
       'POST',
       `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/check`,
       {},
+    ),
+  listSshChallenges: () =>
+    request<{ challenges: SshChallenge[] }>('GET', '/api/v1/account/ssh-challenges'),
+  getSshChallenge: (id: string) =>
+    request<SshChallenge>('GET', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}`),
+  answerSshChallenge: (id: string, round: number, answers: string[]) =>
+    request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/answer`, {
+      round,
+      answers,
+    }),
+  rejectSshChallenge: (id: string) =>
+    request<void>('POST', `/api/v1/account/ssh-challenges/${encodeURIComponent(id)}/reject`, {}),
+  startSshCheck: (slug: string, id: string) =>
+    request<SshCheckStatus>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/ssh-checks`,
+      {},
+    ),
+  getSshCheck: (slug: string, id: string, checkId: string, signal?: AbortSignal) =>
+    request<SshCheckStatus>(
+      'GET',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/ssh-checks/${encodeURIComponent(checkId)}`,
+      undefined,
+      signal,
+    ),
+  cancelSshCheck: (slug: string, id: string, checkId: string) =>
+    request<void>(
+      'DELETE',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(id)}/ssh-checks/${encodeURIComponent(checkId)}`,
     ),
   getAgentRuntimeSettings: () =>
     request<AgentRuntimeSettings>('GET', '/api/v1/agent-runtime/settings'),

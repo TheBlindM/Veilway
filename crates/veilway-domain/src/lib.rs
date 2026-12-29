@@ -45,8 +45,8 @@ pub use audit::{
 pub use capability::{Capability, Decision, ExecutionDenied, tool_pattern_matches};
 pub use connection::{
     ConnectionProxy, ConnectionRoute, NetworkEndpoint, ParsedProxy, ProxyProtocol,
-    SshAuthentication, SshJumpHost, validate_credential_reference, validate_host_key_pin,
-    validate_ssh_user,
+    SshAuthentication, SshInteractionPolicy, SshInteractiveSettings, SshJumpHost,
+    validate_credential_reference, validate_host_key_pin, validate_ssh_user,
 };
 pub use credential::{
     Credential, CredentialData, CredentialKind, CredentialSummary, CredentialUsage,

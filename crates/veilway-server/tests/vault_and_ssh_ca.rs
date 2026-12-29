@@ -311,6 +311,7 @@ async fn build_local_app() -> (Router, Arc<DatabaseStore>) {
         audit,
         proxy_credential: provider,
         admin_auth: AdminAuth::local("http://127.0.0.1:8088", true).unwrap(),
+        ssh_challenges: Default::default(),
     };
     let router = agent_identity::test_router(state);
     (router, store)

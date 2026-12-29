@@ -103,6 +103,7 @@ const allActions = computed<CommandAction[]>(() => {
     { to: '/credentials', label: t('Credentials'), icon: 'key' },
     { to: '/agents', label: 'MCP', icon: 'terminal' },
     { to: '/devices', label: t('Devices'), icon: 'shield' },
+    { to: '/ssh-verification', label: t('SSH verification'), icon: 'lock' },
     { to: '/device', label: t('Enter a pairing code'), icon: 'key' },
     { to: '/activity', label: t('Logs'), icon: 'activity' },
     ...(props.isAdmin ? [{ to: '/users', label: t('Users'), icon: 'users' as const }] : []),

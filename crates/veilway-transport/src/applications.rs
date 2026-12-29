@@ -673,7 +673,7 @@ pub async fn create_application(
 
 /// Append a safe management audit event. Only identifiers and the route are
 /// recorded; configuration values and credential references are omitted.
-fn management_event(
+pub(crate) fn management_event(
     context: &AdminMutationContext,
     workspace: WorkspaceId,
     action: &str,

@@ -90,6 +90,7 @@ async fn fixture_with_origins(origin: &str, loopback_development: bool) -> Fixtu
         audit,
         proxy_credential: provider,
         admin_auth,
+        ssh_challenges: Default::default(),
     };
 
     let app = agent_identity::test_router(state);

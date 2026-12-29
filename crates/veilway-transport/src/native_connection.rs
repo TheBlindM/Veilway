@@ -367,7 +367,15 @@ pub(crate) async fn describe(
         (adapter.name(), adapter.parameters())
     } else if access.application.type_id == ssh::TYPE {
         let key = host_key.ok_or_else(|| fail(unavailable()))?;
-        ("ssh", key.parameters())
+        let settings =
+            SshInteractiveSettings::from_application(&access.application).map_err(fail)?;
+        let mut params = key.parameters();
+        if settings.is_interactive() || settings.ssh_reuse {
+            params["interactive_auth"] = json!(settings.interactive_auth);
+            params["interactive_timeout_seconds"] = json!(settings.interactive_timeout_seconds);
+            params["ssh_reuse"] = json!(settings.ssh_reuse);
+        }
+        ("ssh", params)
     } else {
         ("http", json!({"tls":"disabled","authentication":"bearer"}))
     };
@@ -422,11 +430,21 @@ pub(crate) async fn open(
         .map_err(fail)?;
     let target = target(&access.application).map_err(fail)?;
     let limits = ConnectionLimits::for_application(&access.application);
+    let mut challenge_actor = None;
     let adapter = match access.application.type_id.as_str() {
         HTTP_TYPE => {
             Adapter::Http(client_auth::ClientVerifier::from_upgrade(&headers).map_err(fail)?)
         }
         ssh::TYPE => {
+            let settings =
+                SshInteractiveSettings::from_application(&access.application).map_err(fail)?;
+            if settings.is_interactive() {
+                challenge_actor = Some(
+                    crate::ssh_challenges::ChallengeActor::for_native(&state, &access, &principal)
+                        .await
+                        .map_err(fail)?,
+                );
+            }
             let host_key = host_key.ok_or_else(|| fail(unavailable()))?.0;
             let mut values = headers.get_all(ssh::IDENTITY_HEADER).iter();
             let identity = values
@@ -451,6 +469,7 @@ pub(crate) async fn open(
         .ok_or_else(|| fail(draining_error()))?;
     let protocol = adapter.name();
     let renewable = matches!(&adapter, Adapter::Ssh(_));
+    let interactive = challenge_actor.is_some();
     let permit = if matches!(&adapter, Adapter::Tcp(tcp, _) if tcp.separate_startup_budget()) {
         budget.acquire_postgres_startup(access.user_id, principal.agent_id, id)
     } else {
@@ -491,6 +510,7 @@ pub(crate) async fn open(
                     credential_versions: versions,
                     cancellations,
                     renewals,
+                    challenge_actor,
                     adapter,
                     connection_id,
                 },
@@ -500,6 +520,11 @@ pub(crate) async fn open(
         "veilway-connection-id",
         HeaderValue::from_str(&connection_id.to_string()).expect("UUID is a valid header value"),
     );
+    if interactive {
+        response
+            .headers_mut()
+            .insert("veilway-ssh-interactive", HeaderValue::from_static("1"));
+    }
     if renewable {
         response
             .headers_mut()
@@ -521,6 +546,7 @@ struct NativeSession {
     credential_versions: std::collections::BTreeMap<String, String>,
     cancellations: CancelRegistry,
     renewals: RenewalRegistry,
+    challenge_actor: Option<crate::ssh_challenges::ChallengeActor>,
     adapter: Adapter,
     connection_id: uuid::Uuid,
 }
@@ -561,6 +587,7 @@ async fn run(
         credential_versions,
         cancellations,
         renewals,
+        challenge_actor,
         adapter,
         connection_id: session,
     } = session;
@@ -686,6 +713,8 @@ async fn run(
         let app_ref = &app;
         let target_ref = &target;
         let principal_ref = &principal;
+        let audit_context = &context;
+        let activity_ref = &activity;
         let source_ref = &source;
         let credential_versions_ref = &credential_versions;
         let access_ref = &access;
@@ -703,7 +732,26 @@ async fn run(
             let mut client = client;
             let adapter = match adapter {
                 Adapter::Ssh(admission) => {
-                    return ssh::serve(
+                    let login = match challenge_actor
+                        .map(|actor| {
+                            state_ref.ssh_challenges.register_native(
+                                session,
+                                actor,
+                                app_ref,
+                                principal_ref,
+                                audit_context,
+                            )
+                        })
+                        .transpose()
+                    {
+                        Ok(login) => login,
+                        Err(_) => return "ssh_interaction_limit",
+                    };
+                    if login.is_some() {
+                        activity_ref.set_authenticating(true);
+                    }
+                    let responder = login.as_ref().map(|l| l.responder(state_ref, access_ref));
+                    let mut serving = Box::pin(ssh::serve(
                         client,
                         app_ref,
                         state_ref,
@@ -715,16 +763,40 @@ async fn run(
                         ssh_totals_for_session,
                         deadline,
                         ssh_cleanup.expect("SSH cleanup sender"),
+                        responder
+                            .as_ref()
+                            .map(|r| r as &dyn veilway_connect::SshChallengeResponder),
                         async {
                             if let Some(reason) = access_ref.invalidated().await {
                                 return Err(reason);
                             }
-                            record_established(state_ref, session, deadline).await?;
+                            let audit_deadline = if let Some(login) = &login {
+                                if !login.commit(state_ref).await {
+                                    return Err("ssh_interaction_cancelled");
+                                }
+                                tokio::time::Instant::now() + limits.authentication
+                            } else {
+                                deadline
+                            };
+                            record_established(state_ref, session, audit_deadline).await?;
+                            if let Some(login) = &login {
+                                login.success();
+                            }
+                            activity_ref.set_authenticating(false);
                             *established_ref = true;
                             Ok(())
                         },
-                    )
-                    .await;
+                    ));
+                    let outcome = match &login {
+                        None => serving.await,
+                        Some(login) => tokio::select! {
+                            biased;
+                            _ = login.cancelled(state_ref) => "ssh_interaction_cancelled",
+                            reason = &mut serving => reason,
+                        },
+                    };
+                    activity_ref.set_authenticating(false);
+                    return outcome;
                 }
                 adapter => adapter,
             };

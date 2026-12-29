@@ -148,6 +148,7 @@ async fn run() -> anyhow::Result<()> {
         proxy_credential,
         admin_auth,
         agent_auth: config.agent_auth,
+        ssh_challenges: Default::default(),
     };
 
     // SPA static dir: VEILWAY_WEB_DIST, else ./web/dist when it exists.

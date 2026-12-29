@@ -16,6 +16,8 @@ import {
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseFeedback from '../../components/base/BaseFeedback.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
+import SshCheckDialog from '../ssh/SshCheckDialog.vue'
+import { useSshCheck } from '../ssh/useSshCheck'
 
 const props = defineProps<{ workspaceSlug: string; review: HostKeyReview }>()
 const saving = defineModel<boolean>('saving', { required: true })
@@ -34,9 +36,11 @@ const verified = ref(false)
 const error = ref('')
 const panel = ref<HTMLElement>()
 const trigger = ref<InstanceType<typeof BaseButton>>()
+const { pending: pendingCheck, cancelCheck, checkConnection } = useSshCheck()
 let generation = 0
 onBeforeUnmount(() => {
   generation++
+  cancelCheck()
 })
 
 async function inspect() {
@@ -74,6 +78,7 @@ async function inspect() {
 
 async function cancel() {
   generation++
+  cancelCheck()
   open.value = false
   loading.value = false
   await nextTick()
@@ -99,7 +104,7 @@ async function apply() {
     })
     if (version !== generation) return
     try {
-      const checked = await api.checkApplication(slug, id)
+      const checked = await checkConnection(slug, id, saved.config, saved.config_version)
       if (checked.config_version !== saved.config_version) {
         throw new ApiError(
           'CONFLICT',
@@ -213,4 +218,5 @@ async function apply() {
       </BaseButton>
     </div>
   </section>
+  <SshCheckDialog :pending="pendingCheck" @cancel="cancelCheck" />
 </template>

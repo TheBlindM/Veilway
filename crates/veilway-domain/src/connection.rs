@@ -34,6 +34,115 @@ impl std::str::FromStr for SshAuthentication {
     }
 }
 
+/// Vendor-neutral SSH `keyboard-interactive` policy (`ADR-0032`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SshInteractionPolicy {
+    #[default]
+    Off,
+    IfRequested,
+    RequireInput,
+}
+
+impl SshInteractionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::IfRequested => "if_requested",
+            Self::RequireInput => "require_input",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+}
+
+impl std::fmt::Display for SshInteractionPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SshInteractionPolicy {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "off" => Ok(Self::Off),
+            "if_requested" => Ok(Self::IfRequested),
+            "require_input" => Ok(Self::RequireInput),
+            _ => Err(DomainError::validation(
+                "invalid SSH interactive_auth policy",
+            )),
+        }
+    }
+}
+
+/// Validated interactive authentication and connection-reuse settings for an `ssh-tunnel` application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshInteractiveSettings {
+    pub authentication: SshAuthentication,
+    pub interactive_auth: SshInteractionPolicy,
+    pub interactive_timeout_seconds: u64,
+    pub ssh_reuse: bool,
+}
+
+impl SshInteractiveSettings {
+    pub fn from_application(app: &crate::Application) -> Result<Self, DomainError> {
+        Self::parse(&app.config)
+    }
+
+    pub fn parse(config: &serde_json::Value) -> Result<Self, DomainError> {
+        let authentication: SshAuthentication = match config.get("authentication") {
+            None | Some(serde_json::Value::Null) => SshAuthentication::PrivateKey,
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| DomainError::validation("$.authentication must be of type string"))?
+                .parse()?,
+        };
+        let interactive_auth = match config.get("interactive_auth") {
+            None | Some(serde_json::Value::Null) => SshInteractionPolicy::Off,
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| {
+                    DomainError::validation("$.interactive_auth must be of type string")
+                })?
+                .parse()?,
+        };
+        let interactive_timeout_seconds = match config.get("interactive_timeout_seconds") {
+            None | Some(serde_json::Value::Null) => 120,
+            Some(value) => {
+                let secs = value.as_u64().ok_or_else(|| {
+                    DomainError::validation("$.interactive_timeout_seconds must be of type integer")
+                })?;
+                if !(15..=300).contains(&secs) {
+                    return Err(DomainError::validation(
+                        "$.interactive_timeout_seconds must be between 15 and 300",
+                    ));
+                }
+                secs
+            }
+        };
+        let ssh_reuse = match config.get("ssh_reuse") {
+            None | Some(serde_json::Value::Null) => interactive_auth.is_enabled(),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| DomainError::validation("$.ssh_reuse must be of type boolean"))?,
+        };
+        Ok(Self {
+            authentication,
+            interactive_auth,
+            interactive_timeout_seconds,
+            ssh_reuse,
+        })
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.interactive_auth.is_enabled()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkEndpoint {

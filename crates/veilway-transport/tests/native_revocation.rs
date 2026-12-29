@@ -294,6 +294,7 @@ async fn start_gateway() -> (
         proxy_credential,
         admin_auth: veilway_transport::admin_auth::AdminAuth::local("http://127.0.0.1:8080", true)
             .expect("loopback local admin auth"),
+        ssh_challenges: Default::default(),
     };
     let ssh_host_key = SshHostKey::load(dir.path()).unwrap();
     let router =

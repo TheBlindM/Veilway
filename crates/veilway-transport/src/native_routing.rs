@@ -76,7 +76,7 @@ pub(crate) async fn dialer_with_ephemeral(
     ephemeral_secrets: BTreeMap<CredentialId, CredentialData>,
 ) -> Result<ConnectionDialer, DomainError> {
     let mut policy = ConnectionAddressPolicy {
-        allow_loopback: matches!(&state.admin_auth, crate::admin_auth::AdminAuth::Local(auth) if auth.loopback_development),
+        allow_loopback: state.admin_auth.loopback_development(),
         ..Default::default()
     };
     let listen = std::env::var("VEILWAY_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());

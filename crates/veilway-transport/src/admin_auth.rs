@@ -36,9 +36,17 @@ pub struct OidcAdminAuth {
     settings: OidcAdminSettings,
     authority: String,
     secure: bool,
+    pub(crate) loopback_development: bool,
 }
 
 impl AdminAuth {
+    pub(crate) fn loopback_development(&self) -> bool {
+        match self {
+            Self::Local(auth) => auth.loopback_development,
+            Self::Oidc(auth) => auth.loopback_development,
+        }
+    }
+
     pub fn allows_device_approver(&self, actor: &veilway_domain::DeviceApprover) -> bool {
         match self {
             Self::Local(_) => {
@@ -94,11 +102,13 @@ impl AdminAuth {
             ));
         }
         let authority = origin[url::Position::BeforeHost..url::Position::AfterPort].to_string();
+        let loopback_development = settings.allow_insecure_loopback && loopback;
         Ok(Self::Oidc(Arc::new(OidcAdminAuth {
             provider,
             settings,
             authority,
             secure,
+            loopback_development,
         })))
     }
 }
