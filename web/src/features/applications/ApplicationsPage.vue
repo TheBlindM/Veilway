@@ -36,6 +36,7 @@ import BaseSkeleton from '../../components/base/BaseSkeleton.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import EmptyState from '../../components/base/EmptyState.vue'
 import LatencyMeter from '../../components/base/LatencyMeter.vue'
+import ApplicationFolderActionsMenu from './ApplicationFolderActionsMenu.vue'
 import ApplicationIcon from './ApplicationIcon.vue'
 import ApplicationFinderColumns from './ApplicationFinderColumns.vue'
 import ApplicationRouteSummary from './ApplicationRouteSummary.vue'
@@ -106,6 +107,7 @@ const shareOpen = ref(false)
 const expandedCommandId = ref<string | null>(null)
 const expandedDiagnosticIds = ref<Set<string>>(new Set())
 const justCheckedFailedId = ref<string | null>(null)
+const revealedAppId = ref<string | null>(null)
 const checkFilter = ref<'all' | 'verified' | 'failed'>('all')
 const typeFilter = ref<'all' | 'ssh' | 'database' | 'http'>('all')
 const searchScope = ref<'all' | 'current'>('all')
@@ -618,11 +620,12 @@ function summarizeRows(targetRows: ApplicationRow[]) {
 
 const folderStatsById = computed<Map<string, FolderHealthSummary>>(() => {
   const map = new Map<string, FolderHealthSummary>()
+  const baseRows = hasActiveFilters.value ? filteredRows.value : rows.value
   for (const node of orderedGroupNodes.value) {
-    const allInSubtree = rows.value.filter((row) =>
+    const allInSubtree = baseRows.filter((row) =>
       Boolean(row.summary.group_id && node.subtreeIds.has(row.summary.group_id)),
     )
-    const directCount = rows.value.filter((row) => row.summary.group_id === node.id).length
+    const directCount = baseRows.filter((row) => row.summary.group_id === node.id).length
     map.set(node.id, {
       totalCount: allInSubtree.length,
       directCount,
@@ -657,8 +660,15 @@ const showUngroupedPill = computed(
       draggingRowId.value !== null),
 )
 
+// Columns view stays mounted for normal navigation, protocol/health filters,
+// and `Current folder` searches; only cross-folder text searches (`query` with
+// `searchScope === 'all'` inside a subfolder) temporarily project a flat result list.
+const isCrossFolderSearch = computed(
+  () => Boolean(query.value.trim()) && activeGroup.value !== 'all' && searchScope.value === 'all',
+)
+
 const showColumnsView = computed(
-  () => supportsGroups.value && viewMode.value === 'columns' && !hasActiveFilters.value,
+  () => supportsGroups.value && viewMode.value === 'columns' && !isCrossFolderSearch.value,
 )
 
 type TreeListItem =
@@ -879,7 +889,7 @@ async function onGroupDrop(key: string) {
   if (!id) return
   const row = rows.value.find((candidate) => candidate.id === id)
   if (!row || !canManageRowGroup(row)) return
-  await quickMoveToGroup(row, key === 'ungrouped' ? null : key)
+  await quickMoveToGroup(row, key === 'ungrouped' || key === 'all-root' ? null : key)
 }
 function openPopulateGroup(group: ApplicationGroupSummary) {
   populateGroupTarget.value = group
@@ -985,8 +995,16 @@ async function copyEndpointAddress(rowId: string, value: string) {
 }
 
 async function revealApplication(id: string) {
-  clearFilters(true)
+  clearFilters(false)
   const target = rows.value.find((r) => r.id === id)
+  if (viewMode.value === 'columns' && supportsGroups.value) {
+    selectGroup(target?.summary.group_id ?? 'all')
+    revealedAppId.value = null
+    await nextTick()
+    revealedAppId.value = id
+    return
+  }
+  selectGroup('all')
   if (target?.summary.group_id) {
     const next = new Set(expandedGroupIds.value)
     next.add(target.summary.group_id)
@@ -1165,6 +1183,7 @@ watch(
     expandedCommandId.value = null
     expandedDiagnosticIds.value = new Set()
     justCheckedFailedId.value = null
+    revealedAppId.value = null
     searchScope.value = 'all'
     actionError.value = ''
     clearFilters()
@@ -1813,8 +1832,14 @@ function consumeCreatedSignal(): boolean {
           type="button"
           data-breadcrumb-group="all"
           class="finder-crumb"
-          :class="{ 'is-active': activeGroup === 'all' }"
+          :class="{
+            'is-active': activeGroup === 'all',
+            'is-drop-target': dragOverGroupKey === 'all-root',
+          }"
           @click="selectGroup('all')"
+          @dragover.prevent="onGroupDragOver('all-root')"
+          @dragleave="onGroupDragLeave('all-root')"
+          @drop.prevent="onGroupDrop('all-root')"
         >
           <BaseIcon name="layers" :size="13" class="opacity-75" />
           <span>{{ t('All') }}</span>
@@ -1862,83 +1887,23 @@ function consumeCreatedSignal(): boolean {
             </span>
           </span>
 
-          <BasePopover
+          <ApplicationFolderActionsMenu
             v-if="ownsWorkspace || canEditWorkspace"
-            :label="t('More actions for {group}', { group: activeGroupNode.name })"
-            align="start"
-            size="sm"
+            :group="activeGroupNode.group"
+            :name="activeGroupNode.name"
+            :depth="activeGroupNode.depth"
+            :max-group-depth="MAX_GROUP_DEPTH"
+            :can-move-group="orderedGroupNodes.length > 1 || activeGroupNode.depth > 1"
+            :can-add-application="canEditWorkspace"
             :disabled="!!groupBusy"
-          >
-            <template #trigger><BaseIcon name="more" :size="14" /></template>
-            <template #default="{ close }">
-              <div class="grid gap-1" @click="close(true)">
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  class="justify-start"
-                  :disabled="activeGroupNode.depth >= MAX_GROUP_DEPTH"
-                  :title="
-                    activeGroupNode.depth >= MAX_GROUP_DEPTH
-                      ? t('Maximum folder depth (8 levels) reached.')
-                      : undefined
-                  "
-                  @click="openCreateSubgroup(activeGroupNode.group)"
-                >
-                  {{ t('New subgroup') }}
-                </BaseButton>
-                <BaseButton
-                  v-if="canEditWorkspace"
-                  size="sm"
-                  variant="ghost"
-                  class="justify-start"
-                  @click="openNewApplicationForGroup(activeGroupNode.group)"
-                >
-                  {{ t('Add application') }}
-                </BaseButton>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  class="justify-start"
-                  @click="openRenameGroup(activeGroupNode.group)"
-                >
-                  {{ t('Rename group') }}
-                </BaseButton>
-                <BaseButton
-                  v-if="orderedGroupNodes.length > 1 || activeGroupNode.depth > 1"
-                  size="sm"
-                  variant="ghost"
-                  class="justify-start"
-                  @click="openMoveGroup(activeGroupNode.group)"
-                >
-                  {{ t('Move group') }}
-                </BaseButton>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  class="justify-start border-t border-line pt-1"
-                  @click="applySubtreePolicy(activeGroupNode.group, true)"
-                >
-                  {{ t('Enable all in folder') }}
-                </BaseButton>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  class="justify-start"
-                  @click="applySubtreePolicy(activeGroupNode.group, false)"
-                >
-                  {{ t('Disable all in folder') }}
-                </BaseButton>
-                <BaseButton
-                  size="sm"
-                  variant="ghost"
-                  class="justify-start border-t border-line pt-1 !text-danger hover:!bg-danger/10"
-                  @click="openDeleteGroup(activeGroupNode.group)"
-                >
-                  {{ t('Delete group') }}
-                </BaseButton>
-              </div>
-            </template>
-          </BasePopover>
+            align="start"
+            @create-subgroup="openCreateSubgroup"
+            @add-application="openNewApplicationForGroup"
+            @rename-group="openRenameGroup"
+            @move-group="openMoveGroup"
+            @subtree-policy="applySubtreePolicy"
+            @delete-group="openDeleteGroup"
+          />
         </template>
       </nav>
 
@@ -2112,6 +2077,7 @@ function consumeCreatedSignal(): boolean {
       :group-by-id="groupTree.byId"
       :folder-stats-by-id="folderStatsById"
       :active-group="activeGroup"
+      :focused-app-id="revealedAppId"
       :max-group-depth="MAX_GROUP_DEPTH"
       :can-edit-workspace="canEditWorkspace"
       :owns-workspace="ownsWorkspace"
@@ -2268,76 +2234,23 @@ function consumeCreatedSignal(): boolean {
                   {{ t('Open folder') }}
                 </button>
 
-                <BasePopover
+                <ApplicationFolderActionsMenu
                   v-if="ownsWorkspace || canEditWorkspace"
-                  :label="t('More actions for {group}', { group: item.node.name })"
-                  align="end"
-                  size="sm"
+                  :group="item.node.group"
+                  :name="item.node.name"
+                  :depth="item.node.depth"
+                  :max-group-depth="MAX_GROUP_DEPTH"
+                  :can-move-group="orderedGroupNodes.length > 1 || item.node.depth > 1"
+                  :can-add-application="canEditWorkspace"
                   :disabled="!!groupBusy"
-                >
-                  <template #trigger><BaseIcon name="more" :size="15" /></template>
-                  <template #default="{ close }">
-                    <div class="grid gap-1" @click="close(true)">
-                      <BaseButton
-                        size="sm"
-                        variant="ghost"
-                        class="justify-start"
-                        :disabled="item.node.depth >= MAX_GROUP_DEPTH"
-                        :title="
-                          item.node.depth >= MAX_GROUP_DEPTH
-                            ? t('Maximum folder depth (8 levels) reached.')
-                            : undefined
-                        "
-                        @click="openCreateSubgroup(item.node.group)"
-                        >{{ t('New subgroup') }}</BaseButton
-                      >
-                      <BaseButton
-                        v-if="canEditWorkspace"
-                        size="sm"
-                        variant="ghost"
-                        class="justify-start"
-                        @click="openNewApplicationForGroup(item.node.group)"
-                        >{{ t('Add application') }}</BaseButton
-                      >
-                      <BaseButton
-                        size="sm"
-                        variant="ghost"
-                        class="justify-start"
-                        @click="openRenameGroup(item.node.group)"
-                        >{{ t('Rename group') }}</BaseButton
-                      >
-                      <BaseButton
-                        v-if="orderedGroupNodes.length > 1 || item.node.depth > 1"
-                        size="sm"
-                        variant="ghost"
-                        class="justify-start"
-                        @click="openMoveGroup(item.node.group)"
-                        >{{ t('Move group') }}</BaseButton
-                      >
-                      <BaseButton
-                        size="sm"
-                        variant="ghost"
-                        class="justify-start border-t border-line pt-1"
-                        @click="applySubtreePolicy(item.node.group, true)"
-                        >{{ t('Enable all in folder') }}</BaseButton
-                      >
-                      <BaseButton
-                        size="sm"
-                        variant="ghost"
-                        class="justify-start"
-                        @click="applySubtreePolicy(item.node.group, false)"
-                        >{{ t('Disable all in folder') }}</BaseButton
-                      >
-                      <BaseButton
-                        size="sm"
-                        variant="ghost"
-                        class="justify-start border-t border-line pt-1 !text-danger hover:!bg-danger/10"
-                        @click="openDeleteGroup(item.node.group)"
-                        >{{ t('Delete group') }}</BaseButton
-                      >
-                    </div>
-                  </template>
-                </BasePopover>
+                  :icon-size="15"
+                  @create-subgroup="openCreateSubgroup"
+                  @add-application="openNewApplicationForGroup"
+                  @rename-group="openRenameGroup"
+                  @move-group="openMoveGroup"
+                  @subtree-policy="applySubtreePolicy"
+                  @delete-group="openDeleteGroup"
+                />
               </div>
             </div>
           </li>

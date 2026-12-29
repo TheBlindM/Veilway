@@ -14,6 +14,7 @@ import BaseIdentifier from '../../components/base/BaseIdentifier.vue'
 import BasePopover from '../../components/base/BasePopover.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import LatencyMeter from '../../components/base/LatencyMeter.vue'
+import ApplicationFolderActionsMenu from './ApplicationFolderActionsMenu.vue'
 import ApplicationIcon from './ApplicationIcon.vue'
 import ApplicationRouteSummary from './ApplicationRouteSummary.vue'
 import type { ApplicationRow, FolderHealthSummary, GroupNode } from './finder-types'
@@ -24,6 +25,7 @@ const props = defineProps<{
   groupById: Map<string, GroupNode>
   folderStatsById: Map<string, FolderHealthSummary>
   activeGroup: 'all' | 'ungrouped' | string
+  focusedAppId?: string | null
   maxGroupDepth: number
   canEditWorkspace: boolean
   ownsWorkspace: boolean
@@ -84,6 +86,16 @@ const trackRef = ref<HTMLElement | null>(null)
 const rowsById = computed(() => new Map(props.rows.map((r) => [r.id, r] as const)))
 const selectedRow = computed(() =>
   selectedAppId.value ? (rowsById.value.get(selectedAppId.value) ?? null) : null,
+)
+
+watch(
+  () => props.focusedAppId,
+  (nextId) => {
+    if (nextId && rowsById.value.has(nextId)) {
+      selectedAppId.value = nextId
+    }
+  },
+  { immediate: true },
 )
 
 watch(rowsById, (map) => {
@@ -289,83 +301,22 @@ watch(
               >
                 <BaseIcon name="plus" :size="13" />
               </button>
-              <BasePopover
+              <ApplicationFolderActionsMenu
                 v-else-if="col.folderNode && (ownsWorkspace || canEditWorkspace)"
-                :label="t('More actions for {group}', { group: col.folderNode.name })"
-                align="end"
-                size="sm"
+                :group="col.folderNode.group"
+                :name="col.folderNode.name"
+                :depth="col.folderNode.depth"
+                :max-group-depth="maxGroupDepth"
+                :can-move-group="orderedGroupNodes.length > 1 || col.folderNode.depth > 1"
+                :can-add-application="canEditWorkspace"
                 :disabled="groupBusy"
-              >
-                <template #trigger><BaseIcon name="more" :size="14" /></template>
-                <template #default="{ close }">
-                  <div class="grid gap-1" @click="close(true)">
-                    <BaseButton
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      :disabled="col.folderNode.depth >= maxGroupDepth"
-                      :title="
-                        col.folderNode.depth >= maxGroupDepth
-                          ? t('Maximum folder depth (8 levels) reached.')
-                          : undefined
-                      "
-                      @click="emit('createSubgroup', col.folderNode.group)"
-                    >
-                      {{ t('New subgroup') }}
-                    </BaseButton>
-                    <BaseButton
-                      v-if="canEditWorkspace"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="emit('addApplicationInGroup', col.folderNode.group)"
-                    >
-                      {{ t('Add application') }}
-                    </BaseButton>
-                    <BaseButton
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="emit('renameGroup', col.folderNode.group)"
-                    >
-                      {{ t('Rename group') }}
-                    </BaseButton>
-                    <BaseButton
-                      v-if="orderedGroupNodes.length > 1 || col.folderNode.depth > 1"
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="emit('moveGroup', col.folderNode.group)"
-                    >
-                      {{ t('Move group') }}
-                    </BaseButton>
-                    <BaseButton
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start border-t border-line pt-1"
-                      @click="emit('subtreePolicy', col.folderNode.group, true)"
-                    >
-                      {{ t('Enable all in folder') }}
-                    </BaseButton>
-                    <BaseButton
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start"
-                      @click="emit('subtreePolicy', col.folderNode.group, false)"
-                    >
-                      {{ t('Disable all in folder') }}
-                    </BaseButton>
-                    <BaseButton
-                      size="sm"
-                      variant="ghost"
-                      class="justify-start border-t border-line pt-1 !text-danger hover:!bg-danger/10"
-                      @click="emit('deleteGroup', col.folderNode.group)"
-                    >
-                      {{ t('Delete group') }}
-                    </BaseButton>
-                  </div>
-                </template>
-              </BasePopover>
+                @create-subgroup="emit('createSubgroup', $event)"
+                @add-application="emit('addApplicationInGroup', $event)"
+                @rename-group="emit('renameGroup', $event)"
+                @move-group="emit('moveGroup', $event)"
+                @subtree-policy="(g, enabled) => emit('subtreePolicy', g, enabled)"
+                @delete-group="emit('deleteGroup', $event)"
+              />
             </div>
           </header>
 
@@ -470,8 +421,11 @@ watch(
       </div>
 
       <!-- Mobile (< md) Single Active Column List when no app is selected -->
-      <div v-if="!selectedRow && activeColumn" class="border-b border-line p-2 md:hidden">
-        <ul class="space-y-1">
+      <div v-if="!selectedRow && activeColumn" class="flex-1 p-2 md:hidden">
+        <ul
+          v-if="activeColumn.childFolders.length > 0 || activeColumn.directApps.length > 0"
+          class="space-y-1"
+        >
           <li v-for="folder in activeColumn.childFolders" :key="'m-folder-' + folder.id">
             <button
               type="button"
@@ -501,6 +455,29 @@ watch(
             </button>
           </li>
         </ul>
+        <div v-else class="space-y-3 px-4 py-10 text-center">
+          <p class="text-sm font-medium text-subtle-ink">{{ t('Empty folder') }}</p>
+          <div
+            v-if="activeFolderNode && (ownsWorkspace || canEditWorkspace)"
+            class="flex flex-wrap justify-center gap-2"
+          >
+            <BaseButton
+              v-if="canEditWorkspace"
+              size="sm"
+              @click="emit('addApplicationInGroup', activeFolderNode.group)"
+            >
+              <BaseIcon name="plus" :size="14" />{{ t('Add application') }}
+            </BaseButton>
+            <BaseButton
+              v-if="activeFolderNode.depth < maxGroupDepth"
+              size="sm"
+              variant="secondary"
+              @click="emit('createSubgroup', activeFolderNode.group)"
+            >
+              <BaseIcon name="folder" :size="14" />{{ t('New subgroup') }}
+            </BaseButton>
+          </div>
+        </div>
       </div>
 
       <!-- Rightmost Finder Inspector Preview Pane -->

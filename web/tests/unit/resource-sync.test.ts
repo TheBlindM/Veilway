@@ -301,6 +301,13 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
     expect(modal.find('[data-allow-insecure-http]').exists()).toBe(true)
     await modal.get('[data-allow-insecure-http]').setValue(true)
 
+    // Switching back to https:// hides and resets the plain-HTTP checkbox
+    await modal.get('[data-sync-api-url]').setValue('https://10.10.20.15:8443')
+    expect(modal.find('[data-allow-insecure-http]').exists()).toBe(false)
+    await modal.get('[data-sync-api-url]').setValue('http://10.10.20.15:8080')
+    expect(modal.find('[data-allow-insecure-http]').exists()).toBe(true)
+    await modal.get('[data-allow-insecure-http]').setValue(true)
+
     // KoKo SSH gateway host auto-derives from Web API URL until manually edited
     expect((modal.get('[data-sync-gateway-host]').element as HTMLInputElement).value).toBe(
       '10.10.20.15',
@@ -326,8 +333,8 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
     const intervalInput = modal.get('[data-sync-schedule-interval]')
     expect((intervalInput.element as HTMLInputElement).value).toBe('60')
 
-    // First submit triggers 409 insecure_http_risk_confirmation_required
-    await modal.get('[data-sync-source-form]').trigger('submit')
+    // Save only triggers 409 insecure_http_risk_confirmation_required without firing /sync
+    await modal.get('[data-save-only-sync-source]').trigger('click')
     await flushPromises()
 
     expect(createPayloads).toHaveLength(1)
@@ -466,7 +473,8 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
     await modal.get('[data-inline-ak-id]').setValue('AK_INLINE_01')
     await modal.get('[data-inline-ak-secret]').setValue('SK_INLINE_SECRET_01')
 
-    await modal.get('[data-save-and-sync-source]').trigger('click')
+    // Default form submit (Enter key / primary CTA) runs Create & sync now
+    await modal.get('[data-sync-source-form]').trigger('submit')
     await flushPromises()
 
     expect(credentialCreates).toEqual([
@@ -524,7 +532,8 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
     await modal.get('[data-new-sync-source]').trigger('click')
     await modal.get('[data-sync-name]').setValue('JMS Manual')
     await modal.get('[data-sync-api-url]').setValue('https://jms.manual.internal')
-    await modal.get('[data-save-and-sync-source]').trigger('click')
+    // Default form submit (Enter key / primary CTA) runs Create & sync now
+    await modal.get('[data-sync-source-form]').trigger('submit')
     await flushPromises()
 
     // Immediately opens the single-run authentication dialog ready for Web password / Bearer token

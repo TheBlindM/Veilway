@@ -638,7 +638,7 @@ it('moves an application into a group via modal, inline switcher, and drag-and-d
     group_id: 'g-fev',
   })
 
-  // 3. Drag a row directly onto a Finder folder row (`pro`) to move it.
+  // 3. Drag a row directly onto a Finder folder row (`pro`) to move it, then onto root `All` breadcrumb to ungroup it.
   const rowTile = wrapper.get('#catalog-application-plugin-pro')
   await rowTile.trigger('dragstart')
   const proFolderRow = wrapper.get('[data-folder-row="g-pro"]')
@@ -647,6 +647,15 @@ it('moves an application into a group via modal, inline switcher, and drag-and-d
   await flushPromises()
   expect(fx.requests.filter((r) => r.path.endsWith('/plugin-pro/group')).at(-1)?.body).toEqual({
     group_id: 'g-pro',
+  })
+
+  await wrapper.get('#catalog-application-plugin-pro').trigger('dragstart')
+  const allCrumb = wrapper.get('[data-breadcrumb-group="all"]')
+  await allCrumb.trigger('dragover')
+  await allCrumb.trigger('drop')
+  await flushPromises()
+  expect(fx.requests.filter((r) => r.path.endsWith('/plugin-pro/group')).at(-1)?.body).toEqual({
+    group_id: null,
   })
   wrapper.unmount()
 })
