@@ -1079,12 +1079,16 @@ fn validated_head_content_length(headers: &HeaderMap) -> Result<Option<HeaderVal
     Ok(parsed_len.and_then(|v| HeaderValue::from_str(&v.to_string()).ok()))
 }
 
-fn set_buffered_content_length(method: &Method, body: &Bytes, headers: &mut HeaderMap) {
-    if (!body.is_empty() || matches!(*method, Method::POST | Method::PUT | Method::PATCH))
-        && let Ok(len_hdr) = HeaderValue::from_str(&body.len().to_string())
+fn set_content_length_for_len(method: &Method, len: u64, headers: &mut HeaderMap) {
+    if (len > 0 || matches!(*method, Method::POST | Method::PUT | Method::PATCH))
+        && let Ok(len_hdr) = HeaderValue::from_str(&len.to_string())
     {
         headers.insert(header::CONTENT_LENGTH, len_hdr);
     }
+}
+
+fn set_buffered_content_length(method: &Method, body: &Bytes, headers: &mut HeaderMap) {
+    set_content_length_for_len(method, body.len() as u64, headers);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1245,6 +1249,17 @@ pub(super) async fn dispatch_request(
         .unwrap_or(32 * 1024 * 1024) as usize;
 
     if let OutboundHttpAuth::TokenExchange(spec) = &auth {
+        if request
+            .body()
+            .size_hint()
+            .exact()
+            .is_some_and(|n| n > max_request as u64)
+        {
+            if let Some(a) = audit {
+                a.set_outcome("request_limit");
+            }
+            return Err(DispatchFailure::PayloadTooLarge);
+        }
         let dialer = crate::native_routing::dialer(state, app.workspace_id).await?;
         let exchanged = state
             .token_exchange()
@@ -1316,6 +1331,18 @@ pub(super) async fn dispatch_request(
             } else {
                 None
             };
+            if aws_chunked_len.is_none()
+                && request
+                    .body()
+                    .size_hint()
+                    .exact()
+                    .is_some_and(|n| n > max_request as u64)
+            {
+                if let Some(a) = audit {
+                    a.set_outcome("request_limit");
+                }
+                return Err(DispatchFailure::PayloadTooLarge);
+            }
             let mut cleaned_headers;
             let effective_headers = if aws_chunked_len.is_some() {
                 cleaned_headers = request.headers().clone();
@@ -1650,6 +1677,16 @@ pub(super) async fn forward(
     let (mut parts, body) = request.into_parts();
     parts.uri = uri;
     parts.headers = headers;
+    // Preserve Hyper's already-validated exact body length when streaming through
+    // `Limited<Incoming>`, whose `size_hint().exact()` is `None` and would otherwise
+    // cause Hyper's HTTP/1.1 client to emit `Transfer-Encoding: chunked` (breaking
+    // strict upstreams like S3/MinIO `DeleteObjects` and `CompleteMultipartUpload`).
+    if let Some(exact_len) = body.size_hint().exact()
+        && exact_len <= max_request as u64
+        && !parts.headers.contains_key(header::CONTENT_LENGTH)
+    {
+        set_content_length_for_len(&parts.method, exact_len, &mut parts.headers);
+    }
     let (mut sender, connection) = tokio::time::timeout_at(
         deadline,
         hyper::client::conn::http1::handshake(TokioIo::new(stream)),
@@ -3617,6 +3654,172 @@ mod tests {
         );
         assert!(received_wire.ends_with("\r\n\r\n0123456789abcdef"));
         http_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_forward_preserves_exact_content_length_for_s3_post_and_zero_length_uploads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn run_case(method: Method, uri_str: &str, body_bytes: &'static [u8]) -> String {
+            let app = test_http_app(serde_json::json!({
+                "scheme": "https",
+                "host": "s3.internal.example",
+                "port": 9000,
+                "allowed_path_prefix": "/bucket",
+                "allowed_methods": "GET,POST,PUT,DELETE",
+                "authentication": "request_signing",
+                "request_signing": {
+                    "dialect": "s3_sigv4",
+                    "region": "us-east-1",
+                    "payload_signing": "unsigned_payload"
+                }
+            }));
+            let target = NetworkEndpoint {
+                host: "s3.internal.example".into(),
+                port: 9000,
+            };
+            let uri: Uri = uri_str.parse().unwrap();
+            let mut in_headers = HeaderMap::new();
+            in_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:41234"));
+            if !body_bytes.is_empty() {
+                in_headers.insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&body_bytes.len().to_string()).unwrap(),
+                );
+            }
+            let plan = RequestPlan::build_with_client_auth(
+                &app,
+                &target,
+                &method,
+                &uri,
+                &in_headers,
+                None,
+                Some(CredentialData::AccessKey {
+                    access_key_id: "AK_REAL".into(),
+                    secret_access_key: "SK_REAL".into(),
+                    session_token: None,
+                }),
+                None,
+                ClientHttpAuthSource::TunnelTokenHeader,
+                OffsetDateTime::from_unix_timestamp(1_767_000_000).unwrap(),
+                |_| {},
+            )
+            .expect("plan builds");
+
+            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+            let (mut client_tx, client_conn) =
+                hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = client_conn.await;
+            });
+
+            let (up_proxy_io, mut fake_upstream) = tokio::io::duplex(32 * 1024);
+            let expected_len = body_bytes.len();
+            let upstream_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = fake_upstream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        && buf.len() >= pos + 4 + expected_len
+                    {
+                        break;
+                    }
+                }
+                fake_upstream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                String::from_utf8(buf).unwrap()
+            });
+
+            let (req_tx, req_rx) = tokio::sync::oneshot::channel::<Request<Incoming>>();
+            let req_tx = Arc::new(std::sync::Mutex::new(Some(req_tx)));
+            let http_srv = tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(server_io),
+                        hyper::service::service_fn(move |req: Request<Incoming>| {
+                            if let Some(tx) = req_tx.lock().unwrap().take() {
+                                let _ = tx.send(req);
+                            }
+                            async {
+                                Ok::<_, std::convert::Infallible>(Response::new(Body::empty()))
+                            }
+                        }),
+                    )
+                    .await;
+            });
+
+            let sdk_req = Request::builder()
+                .method(method.clone())
+                .uri(uri_str)
+                .body(Body::from(Bytes::from_static(body_bytes)))
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = client_tx.send_request(sdk_req).await;
+            });
+
+            let incoming_req = req_rx.await.unwrap();
+            let mut audit = Some(RequestAudit::start(
+                ActivityEmitter::disabled("http"),
+                &app,
+                &method,
+                &uri,
+            ));
+            let resp = forward(
+                incoming_req,
+                plan,
+                Box::new(up_proxy_io),
+                1024 * 1024,
+                1024 * 1024,
+                Duration::from_secs(5),
+                &mut audit,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let wire = upstream_task.await.unwrap();
+            http_srv.abort();
+            wire
+        }
+
+        // 1. S3 DeleteObjects / CompleteMultipartUpload fixed-length POST preserves Content-Length
+        let xml = br#"<Delete><Object><Key>a.txt</Key></Object></Delete>"#;
+        let post_wire = run_case(Method::POST, "/bucket/?delete=", xml).await;
+        let post_lower = post_wire.to_ascii_lowercase();
+        assert!(
+            post_lower.contains(&format!("content-length: {}\r\n", xml.len())),
+            "expected exact Content-Length on streamed POST, got: {post_wire}"
+        );
+        assert!(
+            !post_lower.contains("transfer-encoding: chunked"),
+            "must not downgrade fixed-length POST to chunked: {post_wire}"
+        );
+        assert!(post_wire.ends_with(&format!("\r\n\r\n{}", std::str::from_utf8(xml).unwrap())));
+
+        // 2. Empty POST (?uploads=) emits deterministic Content-Length: 0
+        let empty_post_wire = run_case(Method::POST, "/bucket/obj?uploads=", b"").await;
+        let empty_lower = empty_post_wire.to_ascii_lowercase();
+        assert!(
+            empty_lower.contains("content-length: 0\r\n"),
+            "expected Content-Length: 0 on empty POST, got: {empty_post_wire}"
+        );
+        assert!(!empty_lower.contains("transfer-encoding: chunked"));
+
+        // 3. GET without body does not add Content-Length
+        let get_wire = run_case(Method::GET, "/bucket/obj", b"").await;
+        let get_lower = get_wire.to_ascii_lowercase();
+        assert!(
+            !get_lower.contains("content-length:"),
+            "GET with empty body should omit Content-Length: {get_wire}"
+        );
     }
 
     #[test]
