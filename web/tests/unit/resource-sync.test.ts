@@ -319,9 +319,21 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
     const scheduleSwitch = () => modal.get('[data-sync-schedule-enabled] button[role="switch"]')
     expect(scheduleSwitch().attributes('disabled')).toBeDefined()
 
+    // Create mode always defaults SSH to direct entry instead of pre-selecting unrelated credentials
+    expect(modal.find('[data-inline-ssh-card]').exists()).toBe(true)
+
+    await modal.get('[data-toggle-existing-ssh]').trigger('click')
+    await modal.get('[data-toggle-existing-access-key]').trigger('click')
+    await modal.get('[data-toggle-existing-totp]').trigger('click')
+    await flushPromises()
+
     const selects = modal.findAllComponents(BaseSelect)
-    const totpSelect = selects.find((s) => s.props('label') === 'TOTP credential (optional)')!
-    const akSelect = selects.find((s) => s.props('label') === 'Access key credential (optional)')!
+    const sshSelect = selects.find((s) => s.props('ariaLabel') === 'SSH login credential')!
+    const totpSelect = selects.find((s) => s.props('ariaLabel') === 'TOTP credential (optional)')!
+    const akSelect = selects.find(
+      (s) => s.props('ariaLabel') === 'Access key credential (optional)',
+    )!
+    sshSelect.vm.$emit('update:modelValue', sshCred.id)
     totpSelect.vm.$emit('update:modelValue', totpCred.id)
     akSelect.vm.$emit('update:modelValue', accessKeyCred.id)
     await flushPromises()
@@ -465,7 +477,6 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
       'koko.cloud.example',
     )
 
-    await modal.get('[data-inline-ssh-username]').setValue('ops_admin')
     await modal.get('[data-inline-ssh-password]').setValue('ssh-s3cr3t!')
 
     // Toggle Access Key to inline creation mode as well
@@ -481,7 +492,7 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
       {
         name: 'JMS Cloud · SSH',
         kind: 'password',
-        data: { type: 'password', username: 'ops_admin', password: 'ssh-s3cr3t!' },
+        data: { type: 'password', password: 'ssh-s3cr3t!' },
       },
       {
         name: 'JMS Cloud · Access Key',
@@ -532,6 +543,13 @@ describe('ResourceSyncSourcesModal creation, HTTP risk confirmation, and schedul
     await modal.get('[data-new-sync-source]').trigger('click')
     await modal.get('[data-sync-name]').setValue('JMS Manual')
     await modal.get('[data-sync-api-url]').setValue('https://jms.manual.internal')
+    await modal.get('[data-toggle-existing-ssh]').trigger('click')
+    await flushPromises()
+    const sshSelect = modal
+      .findAllComponents(BaseSelect)
+      .find((s) => s.props('ariaLabel') === 'SSH login credential')!
+    sshSelect.vm.$emit('update:modelValue', sshCred.id)
+    await flushPromises()
     // Default form submit (Enter key / primary CTA) runs Create & sync now
     await modal.get('[data-sync-source-form]').trigger('submit')
     await flushPromises()

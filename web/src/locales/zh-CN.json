@@ -2358,5 +2358,9 @@
   "Signature encoding": "签名输出编码",
   "Lowercase hex": "小写十六进制（Hex）",
   "Standard Base64": "标准 Base64",
-  "Signature prefix (optional)": "签名值固定前缀（可选）"
+  "Signature prefix (optional)": "签名值固定前缀（可选）",
+  "Unbound": "不绑定",
+  "Used to sign in to the JumpServer KoKo gateway (shared by all synced hosts).": "用于登录 JumpServer KoKo 网关连接主机（所有同步主机共用）。",
+  "Used to call the JumpServer Web API for one-click & scheduled sync. Leave unbound to enter Web credentials on manual sync.": "用于调用 JumpServer Web API 实现一键同步与定时同步；不绑定时，手动同步再输入 Web 账号密码。",
+  "Used for automatic MFA during JumpServer sync and KoKo SSH login.": "用于 JumpServer 同步与 KoKo SSH 登录时的自动 MFA 验证。"
 }
