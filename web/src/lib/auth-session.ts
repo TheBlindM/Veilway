@@ -23,6 +23,7 @@ const state = shallowReactive({
   mode: null as AuthMode | null,
   needsSetup: false,
   allowRegistration: false,
+  passkeyAvailable: false,
   experimentalApprovalEnabled: false,
   authenticated: false,
   user: null as AdminIdentity | null,
@@ -201,6 +202,7 @@ export function discoverAuthentication(force = false): Promise<void> {
       state.needsSetup = mode === 'local' ? (config.needs_setup as boolean) : false
       state.allowRegistration =
         typeof config.allow_registration === 'boolean' ? config.allow_registration : false
+      state.passkeyAvailable = mode === 'local' && config.passkey_available === true
       const session = parseSession(await (await authFetch('/api/v1/auth/session')).json(), mode)
       if (started !== generation) return
       state.expired = false
@@ -211,6 +213,7 @@ export function discoverAuthentication(force = false): Promise<void> {
       Object.assign(state, {
         status: 'error',
         mode: null,
+        passkeyAvailable: false,
         authenticated: false,
         user: null,
         expiresAt: null,
@@ -295,10 +298,14 @@ export async function signInWithPassword(
 export async function signInWithPasskey(): Promise<void> {
   if (state.status !== 'ready' || state.mode !== 'local')
     throw new Error('Local sign-in unavailable')
-  const optionsRes = await authFetch('/api/v1/auth/passkey/options', {
+  const optionsRes = await fetch('/api/v1/auth/passkey/options', {
     method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
     headers: { 'content-type': 'application/json' },
     body: '{}',
+    signal: AbortSignal.timeout(15_000),
   })
   if (!optionsRes.ok) {
     const err = await optionsRes.json().catch(() => ({}))
@@ -313,10 +320,14 @@ export async function signInWithPasskey(): Promise<void> {
   )
     throw new Error('The gateway returned invalid passkey options')
   const credential = await getPasskey(options.publicKey as unknown as RequestOptions)
-  const verifyRes = await authFetch('/api/v1/auth/passkey/verify', {
+  const verifyRes = await fetch('/api/v1/auth/passkey/verify', {
     method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ceremony_id: options.ceremony_id, response: credential }),
+    signal: AbortSignal.timeout(15_000),
   })
   if (!verifyRes.ok) {
     const err = await verifyRes.json().catch(() => ({}))

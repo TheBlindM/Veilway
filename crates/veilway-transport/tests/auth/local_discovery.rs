@@ -14,6 +14,7 @@ async fn default_auth_discovery_uses_local_setup_and_rejects_bearer_tokens() {
             "login_url": null,
             "needs_setup": true,
             "allow_registration": false,
+            "passkey_available": true,
         })
     );
     let (status, anonymous) = get(&app, "/api/v1/auth/session", None).await;
@@ -113,4 +114,30 @@ async fn default_auth_discovery_uses_local_setup_and_rejects_bearer_tokens() {
     let (status, default_config) = get(&default_app, "/api/v1/auth/config", None).await;
     assert_eq!(status, 200);
     assert_eq!(default_config["mode"], "local");
+}
+
+#[tokio::test]
+async fn auth_config_reports_passkey_availability_for_local_origins_and_oidc() {
+    for (origin, allow_loopback, expected) in [
+        ("https://gateway.test", false, true),
+        ("http://localhost:8088", true, true),
+        ("http://127.0.0.1:8088", true, false),
+        ("https://10.0.0.5:8443", false, false),
+    ] {
+        let auth = veilway_transport::admin_auth::AdminAuth::local(origin, allow_loopback).unwrap();
+        let (app, _) = app_with_auth(None, auth).await;
+        let (status, config) = get(&app, "/api/v1/auth/config", None).await;
+        assert_eq!(status, 200, "origin={origin}");
+        assert_eq!(
+            config["passkey_available"], expected,
+            "unexpected passkey_available for origin={origin}: {config}"
+        );
+    }
+
+    let fixture = super::oidc_identity::provider::Fixture::start().await;
+    let (oidc_app, _) = super::oidc_identity::oidc_app(&fixture).await;
+    let (status, oidc_config) = get(&oidc_app, "/api/v1/auth/config", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(oidc_config["mode"], "oidc");
+    assert_eq!(oidc_config["passkey_available"], false);
 }

@@ -115,20 +115,29 @@ impl AdminAuth {
 
 pub async fn config(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     match &state.admin_auth {
-        AdminAuth::Local(_) => {
+        AdminAuth::Local(auth) => {
             let allow_registration = state.store.is_registration_allowed().await.unwrap_or(false);
             let needs_setup = !state
                 .store
                 .local_initialized()
                 .await
                 .map_err(|e| ApiError::new(e, "auth-config"))?;
-            Ok(Json(
-                json!({"mode":"local","login_url":null,"needs_setup":needs_setup,"allow_registration":allow_registration}),
-            ))
+            let passkey_available =
+                crate::webauthn::RelyingParty::from_origin(&auth.origin).is_ok();
+            Ok(Json(json!({
+                "mode": "local",
+                "login_url": null,
+                "needs_setup": needs_setup,
+                "allow_registration": allow_registration,
+                "passkey_available": passkey_available,
+            })))
         }
-        AdminAuth::Oidc(_) => Ok(Json(
-            json!({"mode":"oidc","login_url":"/api/v1/auth/login","allow_registration":false}),
-        )),
+        AdminAuth::Oidc(_) => Ok(Json(json!({
+            "mode": "oidc",
+            "login_url": "/api/v1/auth/login",
+            "allow_registration": false,
+            "passkey_available": false,
+        }))),
     }
 }
 

@@ -310,19 +310,18 @@ async function handleOpenRegister() {
             <BaseButton type="submit" class="mt-5 w-full" :loading="loading">{{
               t('Sign in')
             }}</BaseButton>
-            <div class="mt-4 border-t border-line pt-4">
+            <div
+              v-if="passkeySupported && authState.passkeyAvailable"
+              class="mt-4 border-t border-line pt-4"
+            >
               <BaseButton
                 variant="secondary"
                 class="w-full"
                 :loading="passkeyBusy"
-                :disabled="!passkeySupported"
                 @click="handlePasskeySignIn"
               >
                 <BaseIcon name="key" :size="16" />{{ t('Sign in with a passkey') }}
               </BaseButton>
-              <p v-if="!passkeySupported" class="mt-2 text-center text-xs text-muted">
-                {{ t('Passkeys require HTTPS or a localhost origin.') }}
-              </p>
               <p
                 v-if="passkeyError"
                 role="alert"
