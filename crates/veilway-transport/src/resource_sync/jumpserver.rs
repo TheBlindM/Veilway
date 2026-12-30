@@ -269,6 +269,7 @@ async fn resolve_auth(
             let CredentialData::AccessKey {
                 access_key_id,
                 secret_access_key,
+                ..
             } = resolved
             else {
                 return Err(ResourceSyncError::Validation(DomainError::validation(

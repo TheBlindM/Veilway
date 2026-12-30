@@ -14,7 +14,7 @@ pub mod onboarding;
 pub mod resource_sync;
 pub mod revocations;
 pub use audit_context::AuditFilter;
-pub use revocations::NativeRevocationWatch;
+pub use revocations::{EphemeralAuthCache, NativeRevocationWatch};
 pub mod applications;
 mod capability_quota;
 pub mod credential_encryption;

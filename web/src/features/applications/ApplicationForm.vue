@@ -47,9 +47,26 @@ import BaseSwitch from '../../components/base/BaseSwitch.vue'
 import BaseModal from '../../components/base/BaseModal.vue'
 import BaseTextarea from '../../components/base/BaseTextarea.vue'
 import ApplicationConfigFields from './ApplicationConfigFields.vue'
+import HttpAuthConfigSection from './HttpAuthConfigSection.vue'
 import InlineCredentialField from './InlineCredentialField.vue'
 import type { ApplicationSaveOutcome } from './useApplications'
 import { parseHttpBaseUrl, formatHttpBaseUrl } from '../../lib/http-base-url'
+import {
+  PRESET_DEFAULT_BASE_URLS,
+  createRequestSigningFormState,
+  createTokenExchangeFormState,
+  getRequestSigningPreset,
+  getTokenExchangePreset,
+  hydrateRequestSigningFormState,
+  hydrateTokenExchangeFormState,
+  inferHttpAuthFromUrl,
+  serializeRequestSigningConfig,
+  serializeTokenExchangeConfig,
+  validateRequestSigningEndpoint,
+  type RequestSigningFormState,
+  type TokenExchangeFormState,
+  type TokenExchangePresetId,
+} from '../../lib/http-auth-presets'
 import ConnectionRouteEditor from '../../components/domain/ConnectionRouteEditor.vue'
 import CredentialEditorModal from '../workspaces/CredentialEditorModal.vue'
 import { personalWorkspace } from '../../app/workspace'
@@ -129,6 +146,14 @@ const inlineSlots = reactive<Record<string, InlineSlotState>>({})
 const jumpInlineSlots = reactive<Record<number, InlineSlotState>>({})
 const enabled = ref(true)
 const httpUrl = ref('')
+const httpAuthManuallyChosen = ref(false)
+const signingFieldsManuallyEdited = ref(false)
+const lastInferredHost = ref('')
+const tokenExchangeState = ref<TokenExchangeFormState>(createTokenExchangeFormState())
+const tokenExchangeCustomOpen = ref(false)
+const requestSigningState = ref<RequestSigningFormState>(createRequestSigningFormState())
+const requestSigningCustomOpen = ref(false)
+const feishuBotSigningSuggested = ref(false)
 const persisted = ref<ApplicationDetail | null>(null)
 const maxDuration = ref(30)
 const saveAsDraft = ref(false)
@@ -180,7 +205,7 @@ const isHttp = computed(() => props.type.type_id === 'http-tunnel')
 const isPlainHttp = computed(() => isHttp.value && /^http:\/\//i.test(httpUrl.value.trim()))
 const isMysql = computed(() => props.type.type_id === 'mysql-tunnel')
 const isSsh = computed(() => props.type.type_id === 'ssh-tunnel')
-const maxDurationLimit = computed(() => (isSsh.value ? 28_800 : 120))
+const maxDurationLimit = computed(() => (isSsh.value ? 28_800 : isHttp.value ? 600 : 120))
 
 /**
  * Positive grouping prevents newly added protocol switches or limits from
@@ -213,7 +238,17 @@ const LIMIT_FIELDS = new Set([
   'max_connections',
   'max_output_bytes',
 ])
-const HTTP_ADDRESS_FIELDS = new Set(['scheme', 'host', 'port', 'allowed_path_prefix'])
+const HTTP_ADDRESS_FIELDS = new Set([
+  'scheme',
+  'host',
+  'port',
+  'allowed_path_prefix',
+  'authentication',
+  'injection_name',
+  'healthcheck_path',
+  'token_exchange',
+  'request_signing',
+])
 
 const schema = computed<ApplicationFieldSchema | null>(
   () => selectedType.value?.declaration.config_schema ?? null,
@@ -708,10 +743,86 @@ function setRouteMode(mode: string) {
   routeMode.value = mode
   if (mode === 'proxy' && !route.value.proxy) route.value.proxy = { url: '' }
 }
+const httpAllowedAuthModes = computed<string[]>(() => {
+  const enumVals = schema.value?.properties?.authentication?.enum
+  return Array.isArray(enumVals) ? enumVals.map(String) : []
+})
+
+const httpRequiredCredentialKind = computed<'password' | 'token' | 'access_key' | undefined>(() => {
+  if (!isHttp.value) return undefined
+  const mode = String(draft.authentication ?? '')
+  if (mode === 'basic') return 'password'
+  if (mode === 'token_exchange') return 'access_key'
+  if (mode === 'request_signing') {
+    return getRequestSigningPreset(requestSigningState.value.preset).credentialKind
+  }
+  if (mode && mode !== 'none') return 'token'
+  return undefined
+})
+
+const httpAccessKeyLabels = computed(() => {
+  if (!isHttp.value) return undefined
+  const mode = String(draft.authentication ?? '')
+  if (mode === 'token_exchange') {
+    return getTokenExchangePreset(tokenExchangeState.value.preset).labels
+  }
+  if (mode === 'request_signing') {
+    return getRequestSigningPreset(requestSigningState.value.preset).labels
+  }
+  return undefined
+})
+
+const parsedUpstreamHost = computed(() => {
+  if (!isHttp.value || !httpUrl.value.trim()) return ''
+  try {
+    return parseHttpBaseUrl(httpUrl.value).host
+  } catch {
+    return ''
+  }
+})
+
+watch(httpUrl, (nextUrl) => {
+  if (!isHttp.value || initializing) return
+  if (!httpAllowedAuthModes.value.includes('request_signing')) return
+  const inferred = inferHttpAuthFromUrl(nextUrl)
+  feishuBotSigningSuggested.value = Boolean(inferred?.suggestSigningPrompt)
+  if (!inferred) return
+  if (inferred.allowedMethods && !String(draft.allowed_methods ?? '').trim()) {
+    draft.allowed_methods = inferred.allowedMethods
+  }
+  const nextHost = parsedUpstreamHost.value.toLowerCase()
+  const hostChanged = Boolean(nextHost) && nextHost !== lastInferredHost.value
+  const userChoseOtherCategory =
+    httpAuthManuallyChosen.value && draft.authentication !== 'request_signing'
+  if (!userChoseOtherCategory && (hostChanged || !signingFieldsManuallyEdited.value)) {
+    lastInferredHost.value = nextHost
+    signingFieldsManuallyEdited.value = false
+    requestSigningState.value = inferred.signing
+    if (inferred.authentication) {
+      draft.authentication = inferred.authentication
+    }
+  }
+})
+
+function onTokenExchangePresetSelected(presetId: TokenExchangePresetId) {
+  const meta = getTokenExchangePreset(presetId)
+  const trimmed = httpUrl.value.trim()
+  if (
+    meta.defaultBaseUrl &&
+    (!trimmed || PRESET_DEFAULT_BASE_URLS.has(trimmed.replace(/\/+$/, '')))
+  ) {
+    httpUrl.value = meta.defaultBaseUrl
+  }
+}
+
 function slotContext(slot: ApplicationCredentialSlot): InlineSlotContext {
   return {
     typeId: props.type.type_id,
     httpAuthentication: isHttp.value ? String(draft.authentication ?? '') : undefined,
+    httpRequiredKind:
+      isHttp.value && slot.alias === 'primary' ? httpRequiredCredentialKind.value : undefined,
+    accessKeyLabels:
+      isHttp.value && slot.alias === 'primary' ? httpAccessKeyLabels.value : undefined,
     externalUsername:
       isSsh.value && slot.alias === 'primary' ? String(draft.user ?? '') : undefined,
   }
@@ -1051,6 +1162,9 @@ function syncSavedInlineBindings(saved: ApplicationDetail) {
       state.privateKey = ''
       state.passphrase = ''
       state.token = ''
+      state.accessKeyId = ''
+      state.secretAccessKey = ''
+      state.sessionToken = ''
       state.totpSecret = ''
       state.totpAlgorithm = 'SHA1'
       state.totpDigits = 6
@@ -1132,6 +1246,14 @@ function clearDraftState() {
   enabled.value = true
   persisted.value = null
   httpUrl.value = ''
+  httpAuthManuallyChosen.value = false
+  signingFieldsManuallyEdited.value = false
+  lastInferredHost.value = ''
+  tokenExchangeState.value = createTokenExchangeFormState()
+  tokenExchangeCustomOpen.value = false
+  requestSigningState.value = createRequestSigningFormState()
+  requestSigningCustomOpen.value = false
+  feishuBotSigningSuggested.value = false
   maxDuration.value = 30
   saveAsDraft.value = false
   activeTab.value = 'general'
@@ -1203,6 +1325,27 @@ function applyEditing(editing: ApplicationTemplate) {
     // Stored references are `cred_<uuid>` while the select lists credential
     // ids; normalizing here keeps an already-bound slot visibly selected.
     credentialRefs[alias] = binding.credential_ref.replace(/^cred_/, '')
+  }
+  if (isHttp.value) {
+    httpAuthManuallyChosen.value = Boolean(
+      editing.config.authentication && editing.config.authentication !== 'none',
+    )
+    signingFieldsManuallyEdited.value = Boolean(editing.config.request_signing)
+    lastInferredHost.value =
+      typeof editing.config.host === 'string' ? editing.config.host.trim().toLowerCase() : ''
+  }
+  if (isHttp.value && editing.config.token_exchange) {
+    const hydrated = hydrateTokenExchangeFormState(editing.config.token_exchange)
+    tokenExchangeState.value = hydrated.state
+    tokenExchangeCustomOpen.value = hydrated.hasCustomOverrides
+  }
+  if (isHttp.value && editing.config.request_signing) {
+    const hydrated = hydrateRequestSigningFormState(
+      editing.config.request_signing,
+      typeof editing.config.host === 'string' ? editing.config.host : undefined,
+    )
+    requestSigningState.value = hydrated.state
+    requestSigningCustomOpen.value = hydrated.hasCustomOverrides
   }
   for (const slot of genericSlots.value) {
     inlineSlots[slot.alias] = createInlineSlotState(
@@ -1323,6 +1466,7 @@ function buildConfig(): Record<string, unknown> {
   for (const { name: fieldName, field } of orderedFields.value) {
     if (
       fieldName === 'experimental_approval' ||
+      (isHttp.value && (fieldName === 'token_exchange' || fieldName === 'request_signing')) ||
       !showConfigField(fieldName) ||
       (routeSupport.value && fieldName === 'route')
     )
@@ -1368,6 +1512,36 @@ function buildConfig(): Record<string, unknown> {
   }
   if (experimentalApproval.value !== null) {
     config.experimental_approval = JSON.parse(JSON.stringify(experimentalApproval.value))
+  }
+  if (isHttp.value) {
+    const authMode = String(draft.authentication || 'none')
+    config.authentication = authMode
+    if (['header', 'query'].includes(authMode) && String(draft.injection_name ?? '').trim()) {
+      config.injection_name = String(draft.injection_name).trim()
+    } else {
+      delete config.injection_name
+    }
+    if (authMode === 'token_exchange') {
+      config.token_exchange = serializeTokenExchangeConfig(
+        tokenExchangeState.value,
+        typeof config.host === 'string' ? config.host : undefined,
+        typeof config.port === 'number' ? config.port : undefined,
+      )
+    } else {
+      delete config.token_exchange
+    }
+    if (authMode === 'request_signing') {
+      const signingProblem = validateRequestSigningEndpoint(
+        requestSigningState.value,
+        typeof config.host === 'string' ? config.host : '',
+      )
+      if (signingProblem) {
+        throw new Error(t(signingProblem))
+      }
+      config.request_signing = serializeRequestSigningConfig(requestSigningState.value)
+    } else {
+      delete config.request_signing
+    }
   }
   return config
 }
@@ -1827,6 +2001,37 @@ async function submit(asDraft = false, confirmedAutoTotpShare = false) {
           required
         />
 
+        <HttpAuthConfigSection
+          v-if="isHttp"
+          :authentication="String(draft.authentication || 'none')"
+          :injection-name="String(draft.injection_name || '')"
+          :healthcheck-path="String(draft.healthcheck_path || '')"
+          :allowed-modes="httpAllowedAuthModes"
+          :upstream-host="parsedUpstreamHost"
+          :token-exchange="tokenExchangeState"
+          :request-signing="requestSigningState"
+          :initial-custom-expanded="tokenExchangeCustomOpen"
+          :initial-signing-expanded="requestSigningCustomOpen"
+          :feishu-bot-signing-suggested="feishuBotSigningSuggested"
+          @update:authentication="
+            (val) => {
+              httpAuthManuallyChosen = true
+              setDraftField('authentication', val)
+            }
+          "
+          @update:injection-name="setDraftField('injection_name', $event)"
+          @update:healthcheck-path="setDraftField('healthcheck_path', $event)"
+          @update:token-exchange="tokenExchangeState = $event"
+          @update:request-signing="
+            (val) => {
+              signingFieldsManuallyEdited = true
+              requestSigningState = val
+            }
+          "
+          @signing-preset-selected="signingFieldsManuallyEdited = true"
+          @preset-selected="onTokenExchangePresetSelected"
+        />
+
         <ApplicationConfigFields
           v-if="connectionFields.length"
           :fields="connectionFields"
@@ -2276,7 +2481,11 @@ async function submit(asDraft = false, confirmedAutoTotpShare = false) {
     v-if="credentialSlot"
     v-model="credentialEditorOpen"
     :slug="workspace.slug"
-    :accepted-kinds="(credentialSlot?.accepted_kinds as CredentialKind[]) ?? []"
+    :accepted-kinds="
+      isHttp && credentialSlot?.alias === 'primary' && httpRequiredCredentialKind
+        ? [httpRequiredCredentialKind]
+        : ((credentialSlot?.accepted_kinds as CredentialKind[]) ?? [])
+    "
     :initial-name="
       credentialJumpIndex !== null
         ? suggestPromotedCredentialName({

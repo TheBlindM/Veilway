@@ -671,6 +671,12 @@ export type InlineCredentialData =
   | { type: 'keypair'; private_key: string; passphrase?: string }
   | { type: 'token'; secret: string }
   | {
+      type: 'access_key'
+      access_key_id: string
+      secret_access_key: string
+      session_token?: string
+    }
+  | {
       type: 'totp'
       secret: string
       algorithm: 'SHA1' | 'SHA256' | 'SHA512'
@@ -919,6 +925,7 @@ export type CredentialData =
       type: 'access_key'
       access_key_id: string
       secret_access_key: string
+      session_token?: string
     }
 
 export type ResourceSyncProviderKind = 'jumpserver'

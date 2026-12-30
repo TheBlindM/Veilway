@@ -63,6 +63,14 @@ impl AppState {
         })
     }
 
+    pub(crate) fn token_exchange(
+        &self,
+    ) -> Arc<crate::native_connection::token_exchange::TokenExchangeBroker> {
+        self.store.get_or_init_token_exchange_cache(|| {
+            Arc::new(crate::native_connection::token_exchange::TokenExchangeBroker::default())
+        })
+    }
+
     /// Resolve application credentials from SQLite and expand any `secret://` Vault references.
     pub async fn resolved_application_secrets(
         &self,

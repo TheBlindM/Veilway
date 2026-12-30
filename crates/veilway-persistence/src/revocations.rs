@@ -31,10 +31,17 @@ struct Listener {
     signal: oneshot::Sender<&'static str>,
 }
 
+pub trait EphemeralAuthCache: Send + Sync + 'static {
+    fn evict_application(&self, app: ConnectorId);
+    fn evict_credential(&self, credential: CredentialId);
+    fn clear(&self);
+}
+
 #[derive(Default)]
 pub(crate) struct Revocations {
     next_token: AtomicU64,
     listeners: Mutex<Vec<Listener>>,
+    caches: Mutex<Vec<Arc<dyn EphemeralAuthCache>>>,
 }
 
 pub(crate) fn parse_local_credential_ref(reference: &str) -> Option<CredentialId> {
@@ -137,27 +144,52 @@ impl Revocations {
         }
     }
 
+    pub(crate) fn register_cache(&self, cache: Arc<dyn EphemeralAuthCache>) {
+        let mut caches = self
+            .caches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        caches.push(cache);
+    }
+
+    fn notify_caches(&self, f: impl Fn(&dyn EphemeralAuthCache)) {
+        let snapshot: Vec<Arc<dyn EphemeralAuthCache>> = self
+            .caches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for cache in snapshot {
+            f(cache.as_ref());
+        }
+    }
+
     pub(crate) fn disable(&self, app: ConnectorId) {
+        self.notify_caches(|c| c.evict_application(app));
         self.close(|l| l.app == app, "application_disabled");
     }
 
     pub(crate) fn changed(&self, app: ConnectorId) {
+        self.notify_caches(|c| c.evict_application(app));
         self.close(|l| l.app == app, "application_changed");
     }
 
     pub(crate) fn removed(&self, app: ConnectorId) {
+        self.notify_caches(|c| c.evict_application(app));
         self.close(|l| l.app == app, "application_removed");
     }
 
     pub(crate) fn unshare(&self, share: ApplicationShareId) {
+        self.notify_caches(|c| c.clear());
         self.close(|l| l.share == Some(share), "access_revoked");
     }
 
     pub(crate) fn revoke_device(&self, device: AgentId) {
+        self.notify_caches(|c| c.clear());
         self.close(|l| l.device == device, "device_revoked");
     }
 
     pub(crate) fn member_removed(&self, workspace: WorkspaceId, user: UserId) {
+        self.notify_caches(|c| c.clear());
         self.close(
             |l| {
                 l.facts
@@ -168,7 +200,12 @@ impl Revocations {
         );
     }
 
+    pub(crate) fn credential_deleted(&self, credential: CredentialId) {
+        self.notify_caches(|c| c.evict_credential(credential));
+    }
+
     pub(crate) fn credential_rotated(&self, credential: CredentialId) {
+        self.notify_caches(|c| c.evict_credential(credential));
         self.close(
             |l| {
                 l.facts
@@ -180,6 +217,7 @@ impl Revocations {
     }
 
     pub(crate) fn credential_disabled(&self, credential: CredentialId) {
+        self.notify_caches(|c| c.evict_credential(credential));
         self.close(
             |l| {
                 l.facts
@@ -191,6 +229,7 @@ impl Revocations {
     }
 
     pub(crate) fn user_deactivated(&self, user: UserId) {
+        self.notify_caches(|c| c.clear());
         self.close(
             |l| l.facts.as_ref().is_some_and(|f| f.user == user),
             "device_revoked",
@@ -198,6 +237,7 @@ impl Revocations {
     }
 
     pub(crate) fn user_deleted(&self, user: UserId) {
+        self.notify_caches(|c| c.clear());
         self.close(
             |l| l.facts.as_ref().is_some_and(|f| f.user == user),
             "device_revoked",

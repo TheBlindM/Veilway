@@ -830,12 +830,18 @@ impl SecretBackendRegistry {
             CredentialData::AccessKey {
                 access_key_id,
                 secret_access_key,
+                session_token,
             } => {
                 let access_key_id = self.resolve_maybe_ref(access_key_id).await?;
                 let secret_access_key = self.resolve_maybe_ref(secret_access_key).await?;
+                let session_token = match session_token {
+                    Some(token) => Some(self.resolve_maybe_ref(token).await?),
+                    None => None,
+                };
                 Ok(CredentialData::AccessKey {
                     access_key_id,
                     secret_access_key,
+                    session_token,
                 })
             }
             other @ (CredentialData::SshCa { .. } | CredentialData::Totp { .. }) => Ok(other),

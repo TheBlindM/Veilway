@@ -136,8 +136,14 @@ _Avoid_: 本地账号两步验证（保护 Veilway 登录而非上游主机）�
 **TOTP 凭证（TOTP Credential）**：受控加密保管的上游时间同步动态口令种子及生成参数，可作为应用内联凭据或可复用凭证存在。支持网关在通用 SSH 交互认证中自动或经确认代填当期动态码（含同时间步拒绝熔断保护），凭证所有者本人可在控制台查看当期动态码但永不回显种子；将启用自动 TOTP 的应用共享至共享空间须经所有者显式确认风险，空间其他成员不可查看种子或当期动态码。见 [ADR-0032](docs/adr/0032-universal-ssh-interactive-auth-and-totp.md)。
 _Avoid_: 本地两步验证种子（人类账号自身登录因子）、主登录凭据（TOTP 仅响应多因素挑战，不单独替代 SSH 密码或密钥）
 
-**访问密钥凭证（Access Key Credential）**：由访问密钥标识（Access Key ID）与秘密密钥（Secret Access Key，可引用外部密钥后端）组成的通用 API 签名凭据类型，由网关加密保存并在向外部资源同步源发起受控 API 请求时内部计算签名，永不向 Agent 或前端回显秘密密钥。见 [ADR-0033](docs/adr/0033-hierarchical-groups-and-resource-sync-sources.md)。
-_Avoid_: 厂商专属密钥（同一凭证类型通用于各类堡垒机与云平台目录同步 API）、代理上游连接凭据（不注入普通数据面应用槽位）
+**访问密钥凭证（Access Key Credential）**：由访问密钥标识（Access Key ID）、秘密密钥（Secret Access Key）及可选临时会话令牌组成、支持引用外部密钥后端的通用双元 API 凭据类型。由网关加密保存，通用于向外部资源同步源发起受控 API 请求，以及在 HTTP 应用中执行出站动态请求签名或动态换票，永不向 Agent 或前端回显秘密密钥。见 [ADR-0033](docs/adr/0033-hierarchical-groups-and-resource-sync-sources.md)、[ADR-0036](docs/adr/0036-http-outbound-dynamic-auth-and-signing.md)。
+_Avoid_: 厂商专属密钥（同一凭证类型通用于资源同步源、云 API 请求代签与应用动态换票）、非 HTTP 原生协议登录凭据（不绑定数据库或 SSH 应用槽位）
+
+**HTTP 动态换票（HTTP Dynamic Token Exchange）**：网关使用 HTTP 应用绑定的访问密钥凭证向指定换票端点换取并受控缓存短期访问令牌、在有效期内透明注入出站请求的认证模式；长期秘密与换出的短期访问令牌均不向 Agent 披露。见 [ADR-0036](docs/adr/0036-http-outbound-dynamic-auth-and-signing.md)。
+_Avoid_: 凭据中介下发（不把换出的短期令牌返回给 Agent 自持）、自定义换票脚本（仅使用闭合声明式规则与内建预设）
+
+**HTTP 动态请求签名（HTTP Dynamic Request Signing）**：网关在转发 HTTP 请求时使用应用绑定的凭证对规范化请求要素实时计算并注入密码学签名（含剥离客户端占位签名重签）的认证模式，使 Agent 无需持有上游签名密钥即可通过裸 HTTP 或标准 SDK 调用受保护接口。见 [ADR-0036](docs/adr/0036-http-outbound-dynamic-auth-and-signing.md)。
+_Avoid_: 客户端离线预签名（网关不支持离线生成带真实密钥的预签名 URL）
 
 **凭证（Credential）**：由用户拥有、由用户配置或由应用内联凭据提升的可复用身份凭据实体，可被多个应用或连接路由复用绑定，并可随应用或独立共享到共享空间。凭据由 Veilway 受控保存，其明文由网关用于该应用的上游认证，但不向 Agent 披露。
 _Avoid_: Secret（密文字节本身，而非凭据实体）、Password（仅为具体凭证类型之一，不能概括整体）、应用内联凭据（未提升前仅归属单个应用，不进入可复用凭证目录）

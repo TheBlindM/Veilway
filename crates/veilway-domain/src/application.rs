@@ -65,10 +65,10 @@ impl ApplicationPolicy {
     }
 
     pub fn validate_for_type(&self, type_id: &str) -> Result<(), DomainError> {
-        if type_id == "ssh-tunnel" {
-            self.validate_duration(28_800)
-        } else {
-            self.validate()
+        match type_id {
+            "ssh-tunnel" => self.validate_duration(28_800),
+            "http-tunnel" => self.validate_duration(600),
+            _ => self.validate(),
         }
     }
 
@@ -135,11 +135,6 @@ impl ApplicationCredentialSlot {
                 "credential slot must accept between 1 and 4 credential kinds",
             ));
         }
-        if self.accepted_kinds.contains(&CredentialKind::AccessKey) {
-            return Err(DomainError::validation(
-                "access_key credentials cannot be bound to application credential slots",
-            ));
-        }
         let distinct: BTreeSet<CredentialKind> = self.accepted_kinds.iter().copied().collect();
         if distinct.len() != self.accepted_kinds.len() {
             return Err(DomainError::validation(
@@ -166,6 +161,8 @@ pub struct ApplicationNetworkSlot {
     pub transport: NetworkTransport,
     pub host_pointer: String,
     pub port_pointer: String,
+    #[serde(default = "default_true")]
+    pub required: bool,
 }
 
 impl ApplicationNetworkSlot {
@@ -321,6 +318,13 @@ impl ApplicationType {
         let mut aliases = BTreeSet::new();
         for slot in &self.credential_slots {
             slot.validate()?;
+            if slot.accepted_kinds.contains(&CredentialKind::AccessKey)
+                && !(self.id == "http-tunnel" && slot.alias == "primary")
+            {
+                return Err(DomainError::validation(
+                    "access_key credentials can only be bound to the http-tunnel primary credential slot",
+                ));
+            }
             if !aliases.insert(slot.alias.as_str()) {
                 return Err(DomainError::validation(
                     "application credential slot aliases must be distinct",
@@ -428,15 +432,28 @@ impl ApplicationType {
     ) -> Result<BTreeMap<String, NetworkBinding>, DomainError> {
         let mut endpoints = BTreeMap::new();
         for slot in &self.network_slots {
-            let host = resolve_json_pointer(config, &slot.host_pointer)
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    DomainError::validation(
-                        "application configuration is missing a network host value",
-                    )
-                })?;
+            let host_val = resolve_json_pointer(config, &slot.host_pointer);
+            if !slot.required
+                && host_val
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            {
+                continue;
+            }
+            let host = host_val.and_then(Value::as_str).ok_or_else(|| {
+                DomainError::validation("application configuration is missing a network host value")
+            })?;
             let port = resolve_json_pointer(config, &slot.port_pointer)
                 .and_then(Value::as_u64)
+                .or_else(|| {
+                    if !slot.required {
+                        resolve_schema_default(&self.config_schema, &slot.port_pointer)
+                            .and_then(|v| v.as_u64())
+                    } else {
+                        None
+                    }
+                })
                 .filter(|port| (1..=65535).contains(port))
                 .ok_or_else(|| {
                     DomainError::validation(
@@ -1555,8 +1572,12 @@ pub fn resolve_json_pointer<'a>(document: &'a Value, pointer: &str) -> Option<&'
 
 /// Whether a pointer resolves to a declared property in a schema tree.
 pub fn schema_pointer_exists(schema: &Value, pointer: &str) -> bool {
+    resolve_schema_node(schema, pointer).is_some()
+}
+
+fn resolve_schema_node(schema: &Value, pointer: &str) -> Option<Value> {
     if !pointer.starts_with('/') {
-        return false;
+        return None;
     }
     let segments: Vec<String> = pointer
         .split('/')
@@ -1565,18 +1586,20 @@ pub fn schema_pointer_exists(schema: &Value, pointer: &str) -> bool {
         .collect();
     let mut node = schema.clone();
     for segment in segments {
-        let Some(next) = node
+        node = node
             .as_object()
             .and_then(|object| object.get("properties"))
             .and_then(Value::as_object)
             .and_then(|properties| properties.get(&segment))
-            .cloned()
-        else {
-            return false;
-        };
-        node = next;
+            .cloned()?;
     }
-    true
+    Some(node)
+}
+
+fn resolve_schema_default(schema: &Value, pointer: &str) -> Option<Value> {
+    resolve_schema_node(schema, pointer)?
+        .get("default")
+        .cloned()
 }
 
 #[cfg(test)]
@@ -1786,16 +1809,93 @@ mod tests {
     }
 
     #[test]
-    fn only_native_ssh_can_opt_into_a_longer_execution_limit() {
+    fn only_native_ssh_and_http_can_opt_into_longer_execution_limits() {
         let mut policy = ApplicationPolicy {
             enabled: true,
             max_duration_seconds: 600,
         };
         assert!(policy.validate_for_type("ssh-tunnel").is_ok());
+        assert!(policy.validate_for_type("http-tunnel").is_ok());
         assert!(policy.validate_for_type("ssh").is_err());
         assert!(policy.validate_for_type("mysql-tcp").is_err());
+        policy.max_duration_seconds = 601;
+        assert!(policy.validate_for_type("http-tunnel").is_err());
+        assert!(policy.validate_for_type("ssh-tunnel").is_ok());
         policy.max_duration_seconds = 28_801;
         assert!(policy.validate_for_type("ssh-tunnel").is_err());
+    }
+
+    #[test]
+    fn access_key_slot_only_permitted_on_http_tunnel_primary_and_optional_network_slots_resolve() {
+        let mut non_http = mongodb_type();
+        non_http.credential_slots[0]
+            .accepted_kinds
+            .push(CredentialKind::AccessKey);
+        assert!(non_http.validate().is_err());
+
+        let mut http_type = mongodb_type();
+        http_type.id = "http-tunnel".into();
+        http_type.config_schema["properties"]["token_exchange"] = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "host": {"type": "string"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 443}
+            }
+        });
+        http_type.credential_slots = vec![
+            ApplicationCredentialSlot {
+                alias: "primary".into(),
+                accepted_kinds: vec![
+                    CredentialKind::Password,
+                    CredentialKind::Token,
+                    CredentialKind::AccessKey,
+                ],
+                required: false,
+                display_name: None,
+                description: None,
+            },
+            ApplicationCredentialSlot {
+                alias: "tls_client".into(),
+                accepted_kinds: vec![CredentialKind::Certificate],
+                required: false,
+                display_name: None,
+                description: None,
+            },
+        ];
+        http_type.network_slots.push(ApplicationNetworkSlot {
+            alias: "token_endpoint".into(),
+            transport: NetworkTransport::Tcp,
+            host_pointer: "/token_exchange/host".into(),
+            port_pointer: "/token_exchange/port".into(),
+            required: false,
+        });
+        http_type.validate().unwrap();
+
+        let without_token_host = http_type
+            .network_endpoints(&json!({"host": "api.example.test", "port": 443, "database": "d"}))
+            .unwrap();
+        assert_eq!(without_token_host.len(), 1);
+        assert!(without_token_host.contains_key("primary"));
+
+        let with_token_host = http_type
+            .network_endpoints(&json!({
+                "host": "api.example.test",
+                "port": 443,
+                "database": "d",
+                "token_exchange": {"host": "sso.example.test"}
+            }))
+            .unwrap();
+        assert_eq!(with_token_host.len(), 2);
+        assert_eq!(
+            with_token_host["token_endpoint"].authority(),
+            "sso.example.test:443"
+        );
+
+        http_type.credential_slots[1]
+            .accepted_kinds
+            .push(CredentialKind::AccessKey);
+        assert!(http_type.validate().is_err());
     }
 
     #[test]

@@ -158,7 +158,7 @@ It removes its gateway, devices and data when it exits.
 MCP 返回的 `handle` 可交给同一进程的 `veilway_tunnel_close`。
 
 每个监听器有独立的临时客户端凭据。SSH 继续使用 `parameters.ssh_config_path`，
-其他协议使用 `parameters.client_config_path`。CLI 启动时也会打印配置路径。
+其他协议使用 `parameters.client_config_path`（HTTP 隧道还在同一 `0600` 私有目录额外生成 `parameters.aws_credentials_path` 供标准 S3/云 SDK 直接挂载）。CLI 启动时也会打印配置路径。
 关闭隧道会断开活跃连接并清理配置。使用保护该文件的本机账号运行客户端，
 并把本机明文回环链路限制在可信环境中。升级后需同时使用支持本机鉴权的网关和 Agent。
 
@@ -171,10 +171,10 @@ HTTP 客户端可从网关错误响应读取 `error.request_id` 和 `error.detai
 | --- | --- |
 | Redis 7.0.15，redis-cli RESP2 / RESP3 | `REDISCLI_AUTH="$(cat '<client_config_path>')" redis-cli -3 -h 127.0.0.1 -p <port>`。RESP2 用 `-2`。 |
 | PostgreSQL 17.4，psql / Node.js pg 8.16.3 | `PGPASSFILE='<client_config_path>' psql "host=127.0.0.1 port=<port> user=veilway dbname=local sslmode=disable gssencmode=disable"`。 |
-| HTTP/1.1，curl / HTTP SDK | `curl --config '<client_config_path>' 'http://127.0.0.1:<port>/<path>'`。SDK 每次请求都需设置配置中的 Authorization 头。保持自动跟随重定向关闭。 |
+| HTTP/1.1，curl / HTTP & S3 SDK | `curl --config '<client_config_path>' 'http://127.0.0.1:<port>/<path>'`；或对原生 S3/云 SDK 传入 `AWS_SHARED_CREDENTIALS_FILE='<aws_credentials_path>' aws --endpoint-url 'http://127.0.0.1:<port>' ...`（亦支持 `Veilway-Tunnel-Token` 头）。保持自动跟随重定向关闭。 |
 | SSH，OpenSSH 客户端 | 用 `ssh -F <ssh_config_path> -T -p <port> veilway@127.0.0.1 <command>`。MCP 返回 `parameters.ssh_config_path`，CLI 在启动时打印该路径。 |
 
-HTTP 请求默认上限 8 MiB，响应默认 32 MiB。响应只支持 identity 编码。
+HTTP 请求默认上限 8 MiB，响应默认 32 MiB（流式路径最高可配置 1 GiB，网关内存缓冲签名路径单请求上限 64 MiB）。响应只支持 identity 编码。
 网关拒绝已注入凭据的可识别回显。下载中断时客户端应把文件视为不完整。
 SSH 本机需要 OpenSSH 的 `ssh` 和 `ssh-keygen`。适配器为每个监听器生成临时客户端密钥，
 通过独立的 OpenSSH 配置固定网关主机公钥。网关使用已保存的凭据登录配置好的目标，并校验目标及跳板的主机指纹。

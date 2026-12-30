@@ -125,6 +125,7 @@ const savedKindLabel = computed(() => {
   if (kind === 'keypair') return t('Inline private key saved')
   if (kind === 'token') return t('Inline secret token saved')
   if (kind === 'totp') return t('Inline TOTP secret saved')
+  if (kind === 'access_key') return t('Inline access key saved')
   return t('Inline password saved')
 })
 
@@ -138,7 +139,9 @@ const inlineKindOptions = computed(() =>
           ? t('Token')
           : kind === 'totp'
             ? t('TOTP')
-            : t('Password'),
+            : kind === 'access_key'
+              ? t('Access key')
+              : t('Password'),
   })),
 )
 
@@ -147,6 +150,13 @@ const reusableOptions = computed(() => {
   const jumpAuth = props.reusableAuthentication
   const matchesKind = (kind: CredentialKind) => {
     if (!props.slotDef.accepted_kinds.includes(kind)) return false
+    if (
+      props.context.typeId === 'http-tunnel' &&
+      props.slotDef.alias === 'primary' &&
+      props.context.httpRequiredKind
+    ) {
+      return kind === props.context.httpRequiredKind
+    }
     if (!jumpAuth) return true
     if (jumpAuth === 'private_key') return kind === 'keypair'
     if (jumpAuth === 'certificate') return kind === 'certificate' || kind === 'ssh_ca'
@@ -224,6 +234,9 @@ function clearTypedMaterial() {
   state.value.privateKey = ''
   state.value.passphrase = ''
   state.value.token = ''
+  state.value.accessKeyId = ''
+  state.value.secretAccessKey = ''
+  state.value.sessionToken = ''
   state.value.totpSecret = ''
   state.value.totpAlgorithm = 'SHA1'
   state.value.totpDigits = 6
@@ -587,6 +600,51 @@ async function submitPromote() {
             </button>
           </template>
         </TotpMaterialFields>
+
+        <!-- Inline Access Key -->
+        <div v-else-if="activeInlineKind === 'access_key'" class="grid min-w-0 gap-3">
+          <div class="grid min-w-0 gap-3 sm:grid-cols-2">
+            <BaseInput
+              v-model="state.accessKeyId"
+              data-inline-access-key-id
+              :label="t(context.accessKeyLabels?.idLabel || 'Access Key ID')"
+              autocomplete="off"
+              :placeholder="context.accessKeyLabels?.idPlaceholder || 'AKIA...'"
+              :maxlength="256"
+              :required="required"
+            />
+            <BaseInput
+              v-model="state.secretAccessKey"
+              data-inline-secret-access-key
+              :label="t(context.accessKeyLabels?.secretLabel || 'Secret Access Key')"
+              type="password"
+              autocomplete="new-password"
+              placeholder="••••••••••••"
+              :required="required"
+            >
+              <template v-if="!hasInlineTopBar && !promoteOpen" #label-action>
+                <button
+                  type="button"
+                  data-promote-inline
+                  class="text-xs font-medium text-accent hover:underline"
+                  @click="openPromote"
+                >
+                  {{ t('Save as credential') }}
+                </button>
+              </template>
+            </BaseInput>
+          </div>
+          <BaseInput
+            v-if="context.accessKeyLabels?.showSessionToken !== false"
+            v-model="state.sessionToken"
+            data-inline-session-token
+            :label="t('Session Token (optional)')"
+            type="password"
+            autocomplete="new-password"
+            placeholder="••••••••••••"
+            :hint="t('Optional temporary STS session token; supports Vault secret:// references.')"
+          />
+        </div>
 
         <!-- Inline Token / API Key -->
         <BaseInput

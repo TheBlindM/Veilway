@@ -233,6 +233,22 @@ test("open tunnels include protocol-specific secretless usage guidance without e
       const extractedSecret = secretMatch ? secretMatch[1] : rawConfig.trim();
       assert.ok(extractedSecret.length >= 20);
       assert.ok(!opened.usage.includes(extractedSecret), `${spec.protocol} usage must never leak local secret`);
+      if (spec.protocol === "http") {
+        const awsCredsPath = opened.parameters.aws_credentials_path;
+        assert.equal(typeof awsCredsPath, "string");
+        assert.ok(opened.usage.includes(awsCredsPath));
+        const rawAwsCreds = await readFile(awsCredsPath, "utf8");
+        if (process.platform !== "win32") {
+          assert.equal((await stat(awsCredsPath)).mode & 0o777, 0o600);
+        }
+        assert.match(rawAwsCreds, /^\[default\]\n/);
+        assert.ok(rawAwsCreds.includes(`aws_access_key_id = ${extractedSecret}\n`));
+        assert.ok(rawAwsCreds.includes("aws_secret_access_key = veilway-local-tunnel\n"));
+        assert.ok(!JSON.stringify(opened).includes(extractedSecret));
+        await tunnels.close(opened.handle);
+        await assert.rejects(readFile(configPath), { code: "ENOENT" });
+        await assert.rejects(readFile(awsCredsPath), { code: "ENOENT" });
+      }
     }
   }
 });

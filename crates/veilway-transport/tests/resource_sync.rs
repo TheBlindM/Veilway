@@ -3294,6 +3294,7 @@ async fn oidc_ownerless_compatibility_name_disambiguation_and_org_forbidden_auto
             &CredentialData::AccessKey {
                 access_key_id: "81ffe42f-3485-433b-a799-ad66133b0a20".into(),
                 secret_access_key: "oidc-hmac-secret".into(),
+                session_token: None,
             },
         )
         .await

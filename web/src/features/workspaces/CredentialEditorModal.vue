@@ -88,6 +88,7 @@ const formTotpPeriod = ref(30)
 // Access key fields
 const formAccessKeyId = ref('')
 const formSecretAccessKey = ref('')
+const formSessionToken = ref('')
 
 const isPersonalScope = computed(
   () => authState.mode !== 'local' || props.slug === personalWorkspace.value?.slug,
@@ -132,6 +133,7 @@ function resetCreateForm() {
   formTotpPeriod.value = 30
   formAccessKeyId.value = ''
   formSecretAccessKey.value = ''
+  formSessionToken.value = ''
   createError.value = ''
 }
 
@@ -257,6 +259,7 @@ async function handleCreate() {
       type: 'access_key',
       access_key_id: formAccessKeyId.value.trim(),
       secret_access_key: formSecretAccessKey.value.trim(),
+      session_token: formSessionToken.value.trim() || undefined,
     }
   } else if (writeMaterial && formKind.value === 'certificate') {
     if (!formClientCert.value.trim() || !formCertPrivateKey.value.trim()) {
@@ -469,6 +472,16 @@ async function handleCreate() {
               placeholder="••••••••••••"
               :hint="t('Supports Vault references: secret://backend/mount/path#field')"
               required
+            />
+            <BaseInput
+              v-model="formSessionToken"
+              data-session-token
+              :label="t('Session Token (optional)')"
+              type="password"
+              placeholder="••••••••••••"
+              :hint="
+                t('Optional temporary STS session token; supports Vault secret:// references.')
+              "
             />
           </template>
 

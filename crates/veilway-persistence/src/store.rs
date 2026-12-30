@@ -205,6 +205,7 @@ pub struct DatabaseStore {
     connection_audit_failures: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) live_feed: std::sync::Arc<crate::live_feed::LiveFeedHub>,
     secret_backend_cache: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    token_exchange_cache: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl DatabaseStore {
@@ -221,6 +222,7 @@ impl DatabaseStore {
             connection_audit_failures: Default::default(),
             live_feed: Default::default(),
             secret_backend_cache: std::sync::OnceLock::new(),
+            token_exchange_cache: std::sync::OnceLock::new(),
         }
     }
 
@@ -236,6 +238,7 @@ impl DatabaseStore {
             connection_audit_failures: Default::default(),
             live_feed: Default::default(),
             secret_backend_cache: std::sync::OnceLock::new(),
+            token_exchange_cache: std::sync::OnceLock::new(),
         }
     }
 
@@ -294,6 +297,31 @@ impl DatabaseStore {
             return Ok(typed);
         }
         Ok(created)
+    }
+
+    pub fn get_or_init_token_exchange_cache<T: crate::revocations::EphemeralAuthCache>(
+        &self,
+        init: impl FnOnce() -> std::sync::Arc<T>,
+    ) -> std::sync::Arc<T> {
+        if let Some(existing) = self.token_exchange_cache.get()
+            && let Ok(typed) = std::sync::Arc::downcast::<T>(existing.clone())
+        {
+            return typed;
+        }
+        let created = init();
+        let erased: std::sync::Arc<dyn std::any::Any + Send + Sync> = created.clone();
+        if self.token_exchange_cache.set(erased).is_ok() {
+            let as_cache: std::sync::Arc<dyn crate::revocations::EphemeralAuthCache> =
+                created.clone();
+            self.revocations.register_cache(as_cache);
+            return created;
+        }
+        if let Some(stored) = self.token_exchange_cache.get()
+            && let Ok(typed) = std::sync::Arc::downcast::<T>(stored.clone())
+        {
+            return typed;
+        }
+        created
     }
 
     pub fn with_master_key(pool: Pool<Any>, master_key: MasterKey) -> Self {
@@ -1780,6 +1808,7 @@ impl DatabaseStore {
             .await?;
         }
         tx.commit().await.map_err(db_err)?;
+        self.revocations.credential_deleted(id);
         Ok(())
     }
 

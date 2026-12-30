@@ -118,6 +118,8 @@ pub enum CredentialData {
     AccessKey {
         access_key_id: String,
         secret_access_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
     },
 }
 
@@ -187,9 +189,13 @@ impl CredentialData {
             Self::AccessKey {
                 access_key_id,
                 secret_access_key,
+                session_token,
             } => {
                 push_ref(access_key_id);
                 push_ref(secret_access_key);
+                if let Some(token) = session_token {
+                    push_ref(token);
+                }
             }
         }
         backends
@@ -311,6 +317,7 @@ impl CredentialData {
             Self::AccessKey {
                 access_key_id,
                 secret_access_key,
+                session_token,
             } => {
                 let trimmed_id = access_key_id.trim();
                 if trimmed_id.is_empty()
@@ -332,6 +339,18 @@ impl CredentialData {
                     ));
                 }
                 check_ref_syntax(secret_access_key)?;
+                if let Some(token) = session_token {
+                    let trimmed_token = token.trim();
+                    if trimmed_token.is_empty()
+                        || trimmed_token.chars().count() > 16384
+                        || token.chars().any(char::is_control)
+                    {
+                        return Err(DomainError::validation(
+                            "session_token must be between 1 and 16384 characters without control characters",
+                        ));
+                    }
+                    check_ref_syntax(token)?;
+                }
             }
         }
         Ok(())
@@ -616,6 +635,7 @@ mod tests {
         let ak = CredentialData::AccessKey {
             access_key_id: "81ffe42f-3485-433b-a799-ad66133b0a20".into(),
             secret_access_key: "secret://vault/kv/jms#secret".into(),
+            session_token: None,
         };
         assert_eq!(ak.kind(), CredentialKind::AccessKey);
         assert_eq!(ak.kind().to_string(), "access_key");
@@ -627,29 +647,81 @@ mod tests {
         assert_eq!(ak.referenced_secret_backends(), vec!["vault".to_string()]);
         let ak_json = serde_json::to_string(&ak).unwrap();
         assert!(ak_json.contains(r#""type":"access_key""#));
+        assert!(!ak_json.contains("session_token"));
         let ak_decoded: CredentialData = serde_json::from_str(&ak_json).unwrap();
         assert_eq!(ak, ak_decoded);
+
+        // Legacy access_key JSON without session_token continues to deserialize cleanly.
+        let legacy_ak: CredentialData = serde_json::from_str(
+            r#"{"type":"access_key","access_key_id":"AKID","secret_access_key":"SK"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_ak,
+            CredentialData::AccessKey {
+                session_token: None,
+                ..
+            }
+        ));
+
+        let sts_ak = CredentialData::AccessKey {
+            access_key_id: "ASIA123456".into(),
+            secret_access_key: "secret://vault/kv/aws#sk".into(),
+            session_token: Some("secret://vault-sts/kv/aws#session_token".into()),
+        };
+        assert!(sts_ak.validate().is_ok());
+        assert_eq!(
+            sts_ak.referenced_secret_backends(),
+            vec!["vault".to_string(), "vault-sts".to_string()]
+        );
+
+        let max_sts_ak = CredentialData::AccessKey {
+            access_key_id: "ASIA123456".into(),
+            secret_access_key: "secret".into(),
+            session_token: Some("t".repeat(16_384)),
+        };
+        assert!(max_sts_ak.validate().is_ok());
 
         for invalid in [
             CredentialData::AccessKey {
                 access_key_id: "   ".into(),
                 secret_access_key: "secret".into(),
+                session_token: None,
             },
             CredentialData::AccessKey {
                 access_key_id: "a".repeat(257),
                 secret_access_key: "secret".into(),
+                session_token: None,
             },
             CredentialData::AccessKey {
                 access_key_id: "has\nnewline".into(),
                 secret_access_key: "secret".into(),
+                session_token: None,
             },
             CredentialData::AccessKey {
                 access_key_id: "valid-id".into(),
                 secret_access_key: "   ".into(),
+                session_token: None,
             },
             CredentialData::AccessKey {
                 access_key_id: "valid-id".into(),
                 secret_access_key: "s".repeat(4097),
+                session_token: None,
+            },
+            CredentialData::AccessKey {
+                access_key_id: "valid-id".into(),
+                secret_access_key: "secret".into(),
+                session_token: Some("   ".into()),
+            },
+            CredentialData::AccessKey {
+                access_key_id: "valid-id".into(),
+                secret_access_key: "secret".into(),
+                session_token: Some("has\rcontrol".into()),
+            },
+            CredentialData::AccessKey {
+                access_key_id: "valid-id".into(),
+                secret_access_key: "secret".into(),
+                session_token: Some("t".repeat(16_385)),
             },
         ] {
             assert!(invalid.validate().is_err());

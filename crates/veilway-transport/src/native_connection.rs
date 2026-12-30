@@ -3,6 +3,8 @@
 mod cancellation;
 mod client_auth;
 mod http;
+mod http_auth;
+mod http_signing;
 mod observers;
 mod postgres;
 pub(crate) use cancellation::CancelRegistry;
@@ -13,6 +15,7 @@ mod renewal;
 pub(crate) use renewal::{RenewalRegistry, renew};
 pub(crate) mod ssh;
 mod tcp;
+pub(crate) mod token_exchange;
 mod upstream;
 
 use upstream::{Target, target};
@@ -73,8 +76,112 @@ pub(crate) fn http_declaration() -> ApplicationType {
         .expect("built-in schema");
     properties.extend([
         ("scheme".into(), json!({"type":"string","enum":["https","http"],"default":"https","title":"Upstream scheme"})),
-        ("authentication".into(), json!({"type":"string","enum":["none","bearer","header","query","basic"],"default":"none","title":"HTTP authentication"})),
+        ("authentication".into(), json!({"type":"string","enum":["none","bearer","header","query","basic","token_exchange","request_signing"],"default":"none","title":"HTTP authentication"})),
         ("injection_name".into(), json!({"type":"string","maxLength":128,"title":"Authentication header or query name"})),
+        ("healthcheck_path".into(), json!({"type":"string","maxLength":2048,"title":"Read-only healthcheck path (optional)"})),
+        (
+            "request_signing".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "title": "Dynamic request signing",
+                "properties": {
+                    "dialect": {
+                        "type": "string",
+                        "enum": [
+                            "aws_sigv4",
+                            "s3_sigv4",
+                            "volcengine_v4",
+                            "volcengine_tos",
+                            "tc3_hmac_sha256",
+                            "hmac_sha256_header",
+                            "feishu_bot_sign"
+                        ],
+                        "default": "s3_sigv4"
+                    },
+                    "region": { "type": "string", "maxLength": 128 },
+                    "service": { "type": "string", "maxLength": 128 },
+                    "payload_signing": {
+                        "type": "string",
+                        "enum": ["hashed", "unsigned_payload"],
+                        "default": "hashed"
+                    },
+                    "virtual_hosted_bucket": { "type": "string", "maxLength": 128 },
+                    "signature_header": { "type": "string", "maxLength": 128 },
+                    "timestamp_header": { "type": "string", "maxLength": 128 },
+                    "payload_template": {
+                        "type": "string",
+                        "enum": ["raw_body", "timestamp_dot_body", "timestamp_newline_body"],
+                        "default": "raw_body"
+                    },
+                    "output_encoding": {
+                        "type": "string",
+                        "enum": ["hex_lower", "base64"],
+                        "default": "hex_lower"
+                    },
+                    "signature_prefix": { "type": "string", "maxLength": 32 }
+                }
+            }),
+        ),
+        (
+            "token_exchange".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "title": "Dynamic token exchange",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": [
+                            "feishu_internal",
+                            "oauth2_client_credentials",
+                            "wecom_corp",
+                            "dingtalk_internal",
+                            "custom"
+                        ],
+                        "default": "feishu_internal"
+                    },
+                    "host": { "type": "string", "maxLength": 253 },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 443 },
+                    "path": { "type": "string", "minLength": 1, "maxLength": 2048 },
+                    "method": { "type": "string", "enum": ["POST", "GET"], "default": "POST" },
+                    "credential_encoding": {
+                        "type": "string",
+                        "enum": ["basic_auth", "form_body", "json_body", "query_params"],
+                        "default": "json_body"
+                    },
+                    "id_field": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "secret_field": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "scope": { "type": "string", "maxLength": 1024 },
+                    "audience": { "type": "string", "maxLength": 512 },
+                    "resource": { "type": "string", "maxLength": 512 },
+                    "extra_params": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["name", "value"],
+                            "properties": {
+                                "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                                "value": { "type": "string", "maxLength": 1024 }
+                            }
+                        }
+                    },
+                    "token_pointer": { "type": "string", "minLength": 2, "maxLength": 256 },
+                    "expires_in_pointer": { "type": "string", "maxLength": 256 },
+                    "default_ttl_seconds": { "type": "integer", "minimum": 30, "maximum": 86400, "default": 3600 },
+                    "success_code_pointer": { "type": "string", "maxLength": 256 },
+                    "success_code_value": { "type": "string", "maxLength": 64 },
+                    "injection_mode": {
+                        "type": "string",
+                        "enum": ["bearer", "header", "query"],
+                        "default": "bearer"
+                    },
+                    "injection_name": { "type": "string", "maxLength": 128 }
+                }
+            }),
+        ),
         (
             "allowed_methods".into(),
             json!({
@@ -96,11 +203,15 @@ pub(crate) fn http_declaration() -> ApplicationType {
             }),
         ),
         ("allowed_path_prefix".into(), json!({"type":"string","minLength":1,"maxLength":2048,"default":"/","title":"Allowed path prefix"})),
-        ("max_request_bytes".into(), json!({"type":"integer","minimum":1,"maximum":67108864,"default":8388608,"title":"Maximum request bytes"})),
-        ("max_response_bytes".into(), json!({"type":"integer","minimum":1,"maximum":268435456,"default":33554432,"title":"Maximum response bytes"})),
+        ("max_request_bytes".into(), json!({"type":"integer","minimum":1,"maximum":1073741824,"default":8388608,"title":"Maximum request bytes"})),
+        ("max_response_bytes".into(), json!({"type":"integer","minimum":1,"maximum":1073741824,"default":33554432,"title":"Maximum response bytes"})),
     ]);
     let primary = &mut selected.credential_slots[0];
-    primary.accepted_kinds = vec![CredentialKind::Password, CredentialKind::Token];
+    primary.accepted_kinds = vec![
+        CredentialKind::Password,
+        CredentialKind::Token,
+        CredentialKind::AccessKey,
+    ];
     primary.required = false;
     primary.display_name = Some("HTTP authentication credential".into());
     selected.credential_slots.push(ApplicationCredentialSlot {
@@ -109,6 +220,13 @@ pub(crate) fn http_declaration() -> ApplicationType {
         required: false,
         display_name: Some("TLS client certificate".into()),
         description: None,
+    });
+    selected.network_slots.push(ApplicationNetworkSlot {
+        alias: "token_endpoint".into(),
+        transport: NetworkTransport::Tcp,
+        host_pointer: "/token_exchange/host".into(),
+        port_pointer: "/token_exchange/port".into(),
+        required: false,
     });
     selected
 }
@@ -219,6 +337,7 @@ pub(super) fn definition(
             transport: NetworkTransport::Tcp,
             host_pointer: "/host".into(),
             port_pointer: "/port".into(),
+            required: true,
         }],
         connection_check: Some(ApplicationConnectionCheck {
             action: operation.into(),
@@ -355,25 +474,7 @@ pub(crate) async fn check(state: &AppState, app: &Application) -> Result<(), Dom
     tokio::time::timeout(limits.authentication, async {
         let dialer = native_routing::dialer(state, app.workspace_id).await?;
         if is_http(app) {
-            let mut material = state.resolved_application_secrets(app).await?;
-            let method =
-                http::AllowedMethods::parse(app.config["allowed_methods"].as_str())?.probe_method();
-            let uri = app.config["allowed_path_prefix"]
-                .as_str()
-                .unwrap_or("/")
-                .parse()
-                .map_err(|_| DomainError::validation("Invalid HTTP path prefix"))?;
-            let plan = http::RequestPlan::build(
-                app,
-                &target.endpoint,
-                &method,
-                &uri,
-                &HeaderMap::new(),
-                material.remove("primary"),
-            )?;
-            let stream =
-                http::connect(app, &target, &dialer, material.remove("tls_client")).await?;
-            http::check(plan, stream).await?;
+            http::check_application(state, app, &target, &dialer).await?;
         } else {
             let adapter = tcp::for_type(&app.type_id)
                 .ok_or_else(|| DomainError::validation("Unknown native connection type"))?;
@@ -1086,7 +1187,9 @@ async fn run(
                                         ),
                                     );
                                 }
-                                if !verifier.matches_http(request.headers()) {
+                                let Some(client_auth) =
+                                    verifier.authenticate_http(request.headers())
+                                else {
                                     request_audit.rejected(ErrorCode::AuthRequired);
                                     if request_audit.finish().await.is_err() {
                                         return Ok::<_, std::convert::Infallible>(
@@ -1101,71 +1204,50 @@ async fn run(
                                             [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
                                         )),
                                     );
-                                }
+                                };
                                 let mut request_audit = Some(request_audit);
-                                let result = async {
-                                    if access_ref.invalidated().await.is_some() {
-                                        if let Some(audit) = &mut request_audit {
-                                            audit.set_outcome("access_revoked");
-                                        }
-                                        return Err(DomainError::capability_denied(
-                                            "HTTP application access expired",
-                                        ));
-                                    }
-                                    let mut material =
-                                        state_ref.resolved_application_secrets(app_ref).await?;
-                                    let plan = http::RequestPlan::build_with_audit(
-                                        app_ref,
-                                        &target_ref.endpoint,
-                                        request.method(),
-                                        request.uri(),
-                                        request.headers(),
-                                        material.remove("primary"),
-                                        |outcome| {
-                                            if let Some(audit) = &mut request_audit {
-                                                audit.set_outcome(outcome);
-                                            }
-                                        },
-                                    )?;
-                                    let dialer =
-                                        native_routing::dialer(state_ref, app_ref.workspace_id)
-                                            .await?;
-                                    let stream = tokio::time::timeout(
-                                        limits.authentication,
-                                        http::connect(
-                                            app_ref,
-                                            target_ref,
-                                            &dialer,
-                                            material.remove("tls_client"),
-                                        ),
-                                    )
-                                    .await
-                                    .map_err(|_| {
-                                        unavailable().at_connection_stage(ConnectionStage::Timeout)
-                                    })??;
-                                    http::forward(
-                                        request,
-                                        plan,
-                                        stream,
-                                        app_ref.config["max_request_bytes"]
-                                            .as_u64()
-                                            .unwrap_or(8 * 1024 * 1024)
-                                            as usize,
-                                        app_ref.config["max_response_bytes"]
-                                            .as_u64()
-                                            .unwrap_or(32 * 1024 * 1024)
-                                            as usize,
-                                        limits
-                                            .lifetime
-                                            .expect("HTTP has a default session lifetime"),
-                                        &mut request_audit,
-                                    )
-                                    .await
-                                }
-                                .await;
-                                let response = match result {
+                                let response = match http::dispatch_request(
+                                    state_ref,
+                                    app_ref,
+                                    target_ref,
+                                    access_ref,
+                                    client_auth,
+                                    request,
+                                    limits.authentication,
+                                    limits
+                                        .lifetime
+                                        .expect("HTTP has a default session lifetime"),
+                                    &mut request_audit,
+                                )
+                                .await
+                                {
                                     Ok(response) => response,
-                                    Err(error) => {
+                                    Err(http::DispatchFailure::PayloadTooLarge) => {
+                                        if let Some(audit) = &mut request_audit {
+                                            audit.set_outcome("request_limit");
+                                            audit.metadata.status = Some(
+                                                axum::http::StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                                            );
+                                        }
+                                        let failure = ApiError::new(
+                                            DomainError::validation(
+                                                "HTTP request body exceeds maximum buffered size",
+                                            ),
+                                            request_id.to_string(),
+                                        );
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                                            axum::Json(serde_json::json!({
+                                                "error": {
+                                                    "code": "PAYLOAD_TOO_LARGE",
+                                                    "message": failure.domain.message,
+                                                    "request_id": request_id.to_string(),
+                                                    "details": { "connection_id": session }
+                                                }
+                                            })),
+                                        ))
+                                    }
+                                    Err(http::DispatchFailure::Domain(error)) => {
                                         if let Some(audit) = &mut request_audit {
                                             audit.rejected(error.code);
                                         }

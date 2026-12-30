@@ -2,12 +2,21 @@ import type { ApplicationCredentialSlot, CredentialKind, InlineCredentialData } 
 import { truncateApplicationName } from './application-copy'
 import { parseTotpMaterial, type TotpAlgorithm, type TotpDigits } from './credential-totp'
 
-export type InlineCapableKind = 'password' | 'keypair' | 'token' | 'totp'
+export type InlineCapableKind = 'password' | 'keypair' | 'token' | 'totp' | 'access_key'
 export type InlineUsernameMode = 'external' | 'required' | 'optional'
+
+export interface AccessKeyFieldLabels {
+  idLabel?: string
+  idPlaceholder?: string
+  secretLabel?: string
+  showSessionToken?: boolean
+}
 
 export interface InlineSlotContext {
   typeId: string
   httpAuthentication?: string
+  httpRequiredKind?: 'password' | 'token' | 'access_key'
+  accessKeyLabels?: AccessKeyFieldLabels
   externalUsername?: string
 }
 
@@ -19,6 +28,9 @@ export interface InlineSlotState {
   privateKey: string
   passphrase: string
   token: string
+  accessKeyId: string
+  secretAccessKey: string
+  sessionToken: string
   totpSecret: string
   totpAlgorithm: TotpAlgorithm
   totpDigits: TotpDigits
@@ -28,7 +40,13 @@ export interface InlineSlotState {
   replacing: boolean
 }
 
-const INLINE_KINDS: readonly InlineCapableKind[] = ['password', 'keypair', 'token', 'totp']
+const INLINE_KINDS: readonly InlineCapableKind[] = [
+  'password',
+  'keypair',
+  'token',
+  'totp',
+  'access_key',
+]
 const PUBLIC_KEY_PREFIX = /^(?:ssh-(?:ed25519|rsa)\s|ecdsa-sha2-|sk-ssh-|sk-ecdsa-)/
 
 export function inlineKindsForSlot(
@@ -39,8 +57,14 @@ export function inlineKindsForSlot(
     slot.accepted_kinds.includes(kind as CredentialKind),
   )
   if (context.typeId === 'http-tunnel' && slot.alias === 'primary') {
+    if (context.httpRequiredKind && supported.includes(context.httpRequiredKind)) {
+      return [context.httpRequiredKind]
+    }
     if (context.httpAuthentication === 'basic' && supported.includes('password')) {
       return ['password']
+    }
+    if (context.httpAuthentication === 'token_exchange' && supported.includes('access_key')) {
+      return ['access_key']
     }
     if (
       context.httpAuthentication &&
@@ -131,6 +155,9 @@ export function createInlineSlotState(
     privateKey: '',
     passphrase: '',
     token: '',
+    accessKeyId: '',
+    secretAccessKey: '',
+    sessionToken: '',
     totpSecret: '',
     totpAlgorithm: 'SHA1',
     totpDigits: 6,
@@ -266,6 +293,33 @@ export function resolveInlineSlotSubmission(
         kind: 'error',
         message: cause instanceof Error ? cause.message : 'TOTP secret must be valid Base32.',
       }
+    }
+  }
+
+  if (activeKind === 'access_key') {
+    const id = state.accessKeyId.trim()
+    const secret = state.secretAccessKey.trim()
+    const sessionToken = state.sessionToken.trim()
+    if (!id && !secret && !sessionToken && (allowEmpty || !slot.required)) {
+      return { kind: 'empty' }
+    }
+    if (!id || !secret) {
+      return {
+        kind: 'error',
+        message: 'Access key ID and secret access key are required.',
+      }
+    }
+    return {
+      kind: 'inline',
+      credentialKind: 'access_key',
+      data: {
+        type: 'access_key',
+        access_key_id: id,
+        secret_access_key: secret,
+        ...(sessionToken && context.accessKeyLabels?.showSessionToken !== false
+          ? { session_token: sessionToken }
+          : {}),
+      },
     }
   }
 

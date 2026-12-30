@@ -2,18 +2,15 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use axum::{
     body::{Body, Bytes},
-    http::{
-        HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
-    },
+    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{TryStreamExt, stream};
 use http_body_util::{BodyDataStream, BodyExt, Limited};
 use hyper::body::{Body as _, Incoming};
@@ -22,14 +19,24 @@ use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
+use time::OffsetDateTime;
 use veilway_connect::{ConnectionDialer, ConnectionStream};
 use veilway_domain::{
-    Application, CredentialData, DomainError, ErrorCode, NetworkEndpoint, SessionActivityPayload,
+    Application, ConnectionStage, CredentialData, DomainError, ErrorCode, NetworkEndpoint,
+    SessionActivityPayload,
 };
 use veilway_persistence::session_recording::ActivityEmitter;
 use zeroize::Zeroizing;
 
-use super::upstream::Target;
+use super::{
+    client_auth::ClientHttpAuthSource,
+    http_auth::{
+        MAX_BUFFERED_REQUEST_BYTES, OutboundHttpAuth, PayloadRequirement,
+        has_unsafe_path_traversal_bytes, host_header_value, is_reserved_transport_header,
+    },
+    http_signing::strip_volatile_client_signing_headers,
+    upstream::Target,
+};
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -93,11 +100,7 @@ impl RequestAudit {
             path: redact_request_path(uri),
             metadata: RequestAuditMetadata {
                 route_id: "configured_path".into(),
-                authentication: app.config["authentication"]
-                    .as_str()
-                    .filter(|mode| matches!(*mode, "header" | "bearer" | "query" | "basic"))
-                    .unwrap_or("none")
-                    .into(),
+                authentication: OutboundHttpAuth::audit_label_for(app).into(),
                 status: None,
                 outcome: "request_interrupted".into(),
             },
@@ -182,13 +185,22 @@ pub(super) async fn connect(
     dialer: &ConnectionDialer,
     identity: Option<CredentialData>,
 ) -> Result<Box<dyn ConnectionStream>, DomainError> {
-    let stream = dialer.connect(&target.endpoint, &target.route).await?;
     if app.config["scheme"].as_str() == Some("http") {
+        let stream = dialer.connect(&target.endpoint, &target.route).await?;
         if identity.is_some() || target.ca_pem.is_some() {
             return Err(invalid("TLS material requires an HTTPS upstream"));
         }
         return Ok(Box::new(stream));
     }
+    connect_https_target(target, dialer, identity).await
+}
+
+pub(super) async fn connect_https_target(
+    target: &Target,
+    dialer: &ConnectionDialer,
+    identity: Option<CredentialData>,
+) -> Result<Box<dyn ConnectionStream>, DomainError> {
+    let stream = dialer.connect(&target.endpoint, &target.route).await?;
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(pem) = &target.ca_pem {
         let mut count = 0;
@@ -292,6 +304,16 @@ impl AllowedMethods {
             Self::Allowlist(methods) => methods.first().cloned().unwrap_or(Method::GET),
         }
     }
+
+    pub(super) fn read_only_probe_method(&self) -> Option<Method> {
+        if self.permits(&Method::HEAD) {
+            Some(Method::HEAD)
+        } else if self.permits(&Method::GET) {
+            Some(Method::GET)
+        } else {
+            None
+        }
+    }
 }
 
 fn hop_by_hop_headers(headers: &HeaderMap) -> Vec<String> {
@@ -323,13 +345,319 @@ fn request_header_allowed(config: Option<&str>, name: &str) -> bool {
     !saw_entry
 }
 
+fn is_safe_relative_request_uri(requested: &Uri) -> bool {
+    requested.authority().is_none()
+        && requested.scheme().is_none()
+        && !has_unsafe_path_traversal_bytes(requested.path())
+}
+
+pub(super) fn align_sdk_bucket_uri(
+    auth: &OutboundHttpAuth,
+    client_auth: ClientHttpAuthSource,
+    requested: &Uri,
+    mut on_policy_block: impl FnMut(&'static str),
+) -> Result<Uri, DomainError> {
+    if !is_safe_relative_request_uri(requested) {
+        on_policy_block("path_blocked");
+        return Err(DomainError::capability_denied(
+            "HTTP path is not permitted by this application",
+        ));
+    }
+    if client_auth == ClientHttpAuthSource::SdkSignatureCredential
+        && let Some(bucket) = auth.virtual_hosted_bucket()
+    {
+        let path = requested.path();
+        let bucket_root = format!("/{bucket}");
+        let bucket_slash = format!("/{bucket}/");
+        let stripped_path = if path == bucket_root {
+            "/".to_owned()
+        } else if let Some(rest) = path.strip_prefix(&bucket_slash) {
+            format!("/{rest}")
+        } else {
+            on_policy_block("path_blocked");
+            return Err(DomainError::capability_denied(
+                "S3 request targets an unauthorized bucket",
+            ));
+        };
+        if stripped_path.starts_with("//") {
+            on_policy_block("path_blocked");
+            return Err(DomainError::capability_denied(
+                "HTTP path is not permitted by this application",
+            ));
+        }
+        let next_pq = match requested.query() {
+            Some(q) => format!("{stripped_path}?{q}"),
+            None => stripped_path,
+        };
+        return next_pq
+            .parse()
+            .map_err(|_| invalid("Invalid HTTP request path"));
+    }
+    Ok(requested.clone())
+}
+
+const MAX_AWS_CHUNK_HEADER_LINE: usize = 512;
+const MAX_AWS_TRAILER_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwsChunkStage {
+    HeaderLine,
+    Data { remaining: usize },
+    DataCr,
+    DataLf,
+    TrailerLine,
+    Done,
+}
+
+pub(super) struct AwsChunkedParser {
+    stage: AwsChunkStage,
+    line_buf: Vec<u8>,
+    trailer_bytes: usize,
+    decoded_total: usize,
+    declared_len: usize,
+    max_len: usize,
+}
+
+impl AwsChunkedParser {
+    pub(super) fn new(declared_len: usize, max_len: usize) -> Self {
+        Self {
+            stage: AwsChunkStage::HeaderLine,
+            line_buf: Vec::with_capacity(128),
+            trailer_bytes: 0,
+            decoded_total: 0,
+            declared_len,
+            max_len,
+        }
+    }
+
+    pub(super) fn feed(&mut self, mut input: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        while !input.is_empty() {
+            match &mut self.stage {
+                AwsChunkStage::HeaderLine => {
+                    let take = input
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(input.len(), |i| i + 1);
+                    if self.line_buf.len() + take > MAX_AWS_CHUNK_HEADER_LINE {
+                        return Err("aws-chunked header line exceeds maximum length");
+                    }
+                    self.line_buf.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if self.line_buf.last() == Some(&b'\n') {
+                        if self.line_buf.len() < 2
+                            || self.line_buf[self.line_buf.len() - 2] != b'\r'
+                        {
+                            return Err("aws-chunked header line missing CRLF");
+                        }
+                        let line = std::str::from_utf8(&self.line_buf[..self.line_buf.len() - 2])
+                            .map_err(|_| "aws-chunked header line is not valid ASCII")?;
+                        let size_hex = line.split(';').next().unwrap_or("");
+                        if size_hex.is_empty()
+                            || size_hex.len() > 16
+                            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            return Err("aws-chunked header has invalid hex size");
+                        }
+                        let chunk_size = usize::from_str_radix(size_hex, 16)
+                            .map_err(|_| "aws-chunked size overflow")?;
+                        self.line_buf.clear();
+                        if chunk_size == 0 {
+                            if self.decoded_total != self.declared_len {
+                                return Err(
+                                    "aws-chunked decoded size does not match declared decoded-content-length",
+                                );
+                            }
+                            self.stage = AwsChunkStage::TrailerLine;
+                        } else {
+                            let next_total = self
+                                .decoded_total
+                                .checked_add(chunk_size)
+                                .ok_or("aws-chunked decoded size overflow")?;
+                            if next_total > self.declared_len || next_total > self.max_len {
+                                return Err(
+                                    "aws-chunked payload exceeds declared or maximum request size",
+                                );
+                            }
+                            self.stage = AwsChunkStage::Data {
+                                remaining: chunk_size,
+                            };
+                        }
+                    }
+                }
+                AwsChunkStage::Data { remaining } => {
+                    let take = input.len().min(*remaining);
+                    out.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    self.decoded_total += take;
+                    *remaining -= take;
+                    if *remaining == 0 {
+                        self.stage = AwsChunkStage::DataCr;
+                    }
+                }
+                AwsChunkStage::DataCr => {
+                    if input[0] != b'\r' {
+                        return Err("aws-chunked data missing trailing CR");
+                    }
+                    input = &input[1..];
+                    self.stage = AwsChunkStage::DataLf;
+                }
+                AwsChunkStage::DataLf => {
+                    if input[0] != b'\n' {
+                        return Err("aws-chunked data missing trailing LF");
+                    }
+                    input = &input[1..];
+                    self.stage = AwsChunkStage::HeaderLine;
+                }
+                AwsChunkStage::TrailerLine => {
+                    let take = input
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(input.len(), |i| i + 1);
+                    self.trailer_bytes = self.trailer_bytes.saturating_add(take);
+                    if self.trailer_bytes > MAX_AWS_TRAILER_BYTES {
+                        return Err("aws-chunked trailer section exceeds maximum size");
+                    }
+                    self.line_buf.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if self.line_buf.last() == Some(&b'\n') {
+                        if self.line_buf.len() < 2
+                            || self.line_buf[self.line_buf.len() - 2] != b'\r'
+                        {
+                            return Err("aws-chunked trailer missing CRLF");
+                        }
+                        if self.line_buf.len() == 2 {
+                            self.line_buf.clear();
+                            self.stage = AwsChunkStage::Done;
+                        } else {
+                            if !self.line_buf[..self.line_buf.len() - 2].contains(&b':') {
+                                return Err("aws-chunked trailer line is malformed");
+                            }
+                            self.line_buf.clear();
+                        }
+                    }
+                }
+                AwsChunkStage::Done => {
+                    return Err("aws-chunked stream contains unexpected trailing bytes");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&self) -> Result<(), &'static str> {
+        if self.stage == AwsChunkStage::Done && self.decoded_total == self.declared_len {
+            Ok(())
+        } else {
+            Err("aws-chunked stream ended before terminal chunk")
+        }
+    }
+}
+
+fn is_aws_chunked_request(headers: &HeaderMap) -> bool {
+    let sha_streaming = ["x-amz-content-sha256", "x-tos-content-sha256"]
+        .into_iter()
+        .filter_map(|name| headers.get(name))
+        .filter_map(|v| v.to_str().ok())
+        .any(|val| {
+            let trimmed = val.trim();
+            trimmed.eq_ignore_ascii_case("STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+                || trimmed.eq_ignore_ascii_case("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
+                || trimmed.eq_ignore_ascii_case("STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD")
+                || trimmed.eq_ignore_ascii_case("STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER")
+                || trimmed.eq_ignore_ascii_case("STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+                || trimmed.eq_ignore_ascii_case("STREAMING-TOS4-HMAC-SHA256-PAYLOAD")
+                || trimmed.eq_ignore_ascii_case("STREAMING-TOS4-HMAC-SHA256-PAYLOAD-TRAILER")
+        });
+    if sha_streaming {
+        return true;
+    }
+    headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|enc| enc.trim().eq_ignore_ascii_case("aws-chunked"))
+}
+
+fn detect_aws_chunked_decoded_length(
+    headers: &HeaderMap,
+    max_request: usize,
+) -> Result<Option<usize>, DispatchFailure> {
+    if !is_aws_chunked_request(headers) {
+        return Ok(None);
+    }
+    let mut parsed_len: Option<u64> = None;
+    for name in [
+        "x-amz-decoded-content-length",
+        "x-tos-decoded-content-length",
+    ] {
+        for val in headers.get_all(name) {
+            let raw = val
+                .to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .ok_or_else(|| {
+                    DispatchFailure::Domain(invalid(
+                        "Invalid decoded-content-length header on aws-chunked upload",
+                    ))
+                })?;
+            if let Some(prev) = parsed_len
+                && prev != raw
+            {
+                return Err(DispatchFailure::Domain(invalid(
+                    "Conflicting decoded-content-length headers on aws-chunked upload",
+                )));
+            }
+            parsed_len = Some(raw);
+        }
+    }
+    let Some(len_u64) = parsed_len else {
+        return Err(DispatchFailure::Domain(invalid(
+            "aws-chunked upload requires x-amz-decoded-content-length or x-tos-decoded-content-length",
+        )));
+    };
+    if len_u64 > max_request as u64 {
+        return Err(DispatchFailure::PayloadTooLarge);
+    }
+    Ok(Some(len_u64 as usize))
+}
+
+fn strip_aws_chunked_framing_headers(headers: &mut HeaderMap) {
+    let remaining_encodings: Vec<String> = headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("aws-chunked"))
+        .map(ToOwned::to_owned)
+        .collect();
+    headers.remove(header::CONTENT_ENCODING);
+    if !remaining_encodings.is_empty()
+        && let Ok(hv) = HeaderValue::from_str(&remaining_encodings.join(", "))
+    {
+        headers.insert(header::CONTENT_ENCODING, hv);
+    }
+    for name in [
+        "x-amz-trailer",
+        "x-tos-trailer",
+        "x-amz-sdk-checksum-algorithm",
+        "x-tos-sdk-checksum-algorithm",
+    ] {
+        headers.remove(name);
+    }
+}
+
 pub(super) struct RequestPlan {
-    uri: Uri,
-    headers: HeaderMap,
-    secrets: Vec<Zeroizing<Vec<u8>>>,
+    pub(super) method: Method,
+    pub(super) uri: Uri,
+    pub(super) headers: HeaderMap,
+    pub(super) mutated_body: Option<Bytes>,
+    pub(super) secrets: Vec<Zeroizing<Vec<u8>>>,
 }
 
 impl RequestPlan {
+    #[cfg(test)]
     pub(super) fn build(
         app: &Application,
         target: &NetworkEndpoint,
@@ -338,16 +666,60 @@ impl RequestPlan {
         received: &HeaderMap,
         credential: Option<CredentialData>,
     ) -> Result<Self, DomainError> {
-        Self::build_with_audit(app, target, method, requested, received, credential, |_| {})
+        Self::build_with_body_and_clock(
+            app,
+            target,
+            method,
+            requested,
+            received,
+            None,
+            credential,
+            None,
+            OffsetDateTime::now_utc(),
+            |_| {},
+        )
     }
 
-    pub(super) fn build_with_audit(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_with_body_and_clock(
         app: &Application,
         target: &NetworkEndpoint,
         method: &Method,
         requested: &Uri,
         received: &HeaderMap,
+        body: Option<&Bytes>,
         credential: Option<CredentialData>,
+        exchanged: Option<&super::token_exchange::ResolvedExchangedToken>,
+        now: OffsetDateTime,
+        on_policy_block: impl FnMut(&'static str),
+    ) -> Result<Self, DomainError> {
+        Self::build_with_client_auth(
+            app,
+            target,
+            method,
+            requested,
+            received,
+            body,
+            credential,
+            exchanged,
+            ClientHttpAuthSource::Bearer,
+            now,
+            on_policy_block,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_with_client_auth(
+        app: &Application,
+        target: &NetworkEndpoint,
+        method: &Method,
+        requested: &Uri,
+        received: &HeaderMap,
+        body: Option<&Bytes>,
+        credential: Option<CredentialData>,
+        exchanged: Option<&super::token_exchange::ResolvedExchangedToken>,
+        client_auth: ClientHttpAuthSource,
+        now: OffsetDateTime,
         mut on_policy_block: impl FnMut(&'static str),
     ) -> Result<Self, DomainError> {
         let allowed_methods = AllowedMethods::parse(app.config["allowed_methods"].as_str())?;
@@ -357,25 +729,15 @@ impl RequestPlan {
                 "HTTP method is not permitted by this application",
             ));
         }
+        let auth = OutboundHttpAuth::from_application(app)?;
+        let effective_uri =
+            align_sdk_bucket_uri(&auth, client_auth, requested, &mut on_policy_block)?;
         let prefix = app.config["allowed_path_prefix"]
             .as_str()
             .unwrap_or("/")
             .trim_end_matches('/');
-        let path = requested.path();
-        if requested.authority().is_some()
-            || requested.scheme().is_some()
-            || !path.starts_with('/')
-            || path.starts_with("//")
-            || path.contains('\\')
-            || path.split('/').any(|segment| matches!(segment, "." | ".."))
-            || path.as_bytes().windows(3).any(|part| {
-                part[0] == b'%'
-                    && (part[1..].eq_ignore_ascii_case(b"2e")
-                        || part[1..].eq_ignore_ascii_case(b"2f")
-                        || part[1..].eq_ignore_ascii_case(b"5c")
-                        || part[1..].eq_ignore_ascii_case(b"25")
-                        || part[1..] == *b"00")
-            })
+        let path = effective_uri.path();
+        if !is_safe_relative_request_uri(&effective_uri)
             || !(path == prefix
                 || path
                     .strip_prefix(prefix)
@@ -389,164 +751,210 @@ impl RequestPlan {
 
         let allowed = app.config["allowed_headers"].as_str();
         let hop_headers = hop_by_hop_headers(received);
-        let sensitive = |name: &str| {
-            matches!(
-                name,
-                "authorization"
-                    | "proxy-authorization"
-                    | super::client_auth::VERIFIER_HEADER
-                    | "cookie"
-                    | "dpop"
-                    | "host"
-                    | "connection"
-                    | "keep-alive"
-                    | "transfer-encoding"
-                    | "te"
-                    | "trailer"
-                    | "upgrade"
-                    | "proxy-connection"
-                    | "accept-encoding"
-                    | "content-length"
-            ) || name.starts_with("x-forwarded-")
-                || name == "forwarded"
-        };
         let mut headers = HeaderMap::new();
         for (name, value) in received {
-            if !sensitive(name.as_str())
+            if !is_reserved_transport_header(name.as_str())
                 && !hop_headers.iter().any(|hop| hop == name.as_str())
                 && request_header_allowed(allowed, name.as_str())
             {
                 headers.append(name.clone(), value.clone());
             }
         }
+        strip_volatile_client_signing_headers(&mut headers);
+        let scheme = app.config["scheme"].as_str().unwrap_or("https");
+        let host_hdr = host_header_value(scheme, target);
         headers.insert(
             header::HOST,
-            HeaderValue::from_str(&target.authority()).map_err(|_| invalid("Invalid HTTP host"))?,
+            HeaderValue::from_str(&host_hdr).map_err(|_| invalid("Invalid HTTP host"))?,
         );
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
         );
-        let mut path_and_query = Zeroizing::new(
-            requested
-                .path_and_query()
-                .map(|value| value.as_str())
-                .unwrap_or("/")
-                .to_owned(),
-        );
-        let mut secrets = Vec::new();
-        let mode = app.config["authentication"].as_str().unwrap_or("none");
-        let injection_name = || {
-            app.config["injection_name"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| invalid("HTTP authentication requires a configured name"))
-        };
-        if mode != "none" {
-            if app.config["scheme"].as_str() == Some("http") {
-                return Err(invalid("HTTP credentials require an HTTPS upstream"));
-            }
-            match (mode, credential) {
-                (
-                    "basic",
-                    Some(CredentialData::Password {
-                        username: Some(username),
-                        password,
-                    }),
-                ) => {
-                    let password = Zeroizing::new(password);
-                    if username.is_empty()
-                        || username.contains(':')
-                        || username.chars().any(char::is_control)
-                        || password.is_empty()
-                        || password.len() > 4096
-                    {
-                        return Err(invalid("Invalid Basic Auth credentials"));
-                    }
-                    let pair = Zeroizing::new(format!("{username}:{}", password.as_str()));
-                    let encoded = Zeroizing::new(STANDARD.encode(pair.as_bytes()));
-                    secrets.extend([
-                        Zeroizing::new(password.as_bytes().to_vec()),
-                        Zeroizing::new(encoded.as_bytes().to_vec()),
-                    ]);
-                    headers.insert(
-                        header::AUTHORIZATION,
-                        HeaderValue::from_str(&format!("Basic {}", encoded.as_str()))
-                            .map_err(|_| invalid("Invalid Basic Auth credentials"))?,
-                    );
-                }
-                ("bearer" | "header" | "query", Some(CredentialData::Token { secret })) => {
-                    let secret = Zeroizing::new(secret);
-                    if secret.is_empty() || secret.len() > 4096 {
-                        return Err(invalid("Invalid HTTP token length"));
-                    }
-                    secrets.push(Zeroizing::new(secret.as_bytes().to_vec()));
-                    match mode {
-                        "bearer" => {
-                            let value = Zeroizing::new(format!("Bearer {}", secret.as_str()));
-                            headers.insert(
-                                header::AUTHORIZATION,
-                                HeaderValue::from_str(&value)
-                                    .map_err(|_| invalid("Invalid bearer token"))?,
-                            );
-                        }
-                        "header" => {
-                            let name = HeaderName::from_bytes(injection_name()?.as_bytes())
-                                .map_err(|_| invalid("Invalid credential header"))?;
-                            if sensitive(name.as_str()) {
-                                return Err(invalid("Header is reserved for HTTP transport"));
-                            }
-                            headers.insert(
-                                name,
-                                HeaderValue::from_str(&secret)
-                                    .map_err(|_| invalid("Invalid header token"))?,
-                            );
-                        }
-                        _ => {
-                            let name = injection_name()?;
-                            if url::form_urlencoded::parse(
-                                requested.query().unwrap_or("").as_bytes(),
-                            )
-                            .any(|(key, _)| key == name)
-                            {
-                                return Err(invalid(
-                                    "Request already contains the configured authentication field",
-                                ));
-                            }
-                            let pair = Zeroizing::new(
-                                url::form_urlencoded::Serializer::new(String::new())
-                                    .append_pair(name, &secret)
-                                    .finish(),
-                            );
-                            let encoded = pair
-                                .split_once('=')
-                                .map(|(_, value)| value)
-                                .unwrap_or_default();
-                            secrets.push(Zeroizing::new(encoded.as_bytes().to_vec()));
-                            path_and_query.push(if requested.query().is_some() {
-                                '&'
-                            } else {
-                                '?'
-                            });
-                            path_and_query.push_str(&pair);
-                        }
-                    }
-                }
-                _ => {
-                    return Err(invalid(
-                        "HTTP authentication credential is unavailable or incompatible",
-                    ));
-                }
-            }
-        }
-        let uri = path_and_query
+
+        let applied = auth.apply(
+            method,
+            &effective_uri,
+            &mut headers,
+            body,
+            credential,
+            exchanged,
+            now,
+        )?;
+        let uri = applied
+            .path_and_query
             .parse()
             .map_err(|_| invalid("Invalid HTTP request path"))?;
         Ok(Self {
+            method: method.clone(),
             uri,
             headers,
-            secrets,
+            mutated_body: applied.mutated_body,
+            secrets: applied.echo_needles,
         })
+    }
+}
+
+fn configured_healthcheck_uri(app: &Application) -> Result<Option<Uri>, DomainError> {
+    let Some(raw) = app.config["healthcheck_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let clean =
+        super::token_exchange::validate_safe_relative_path(raw, "Invalid HTTP healthcheck_path")?;
+    let prefix = app.config["allowed_path_prefix"]
+        .as_str()
+        .unwrap_or("/")
+        .trim_end_matches('/');
+    if !(clean == prefix
+        || clean
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.starts_with('/')))
+    {
+        return Err(invalid(
+            "healthcheck_path must reside under allowed_path_prefix",
+        ));
+    }
+    clean
+        .parse()
+        .map(Some)
+        .map_err(|_| invalid("Invalid HTTP healthcheck_path"))
+}
+
+pub(super) async fn check_application(
+    state: &crate::AppState,
+    app: &Application,
+    target: &Target,
+    dialer: &ConnectionDialer,
+) -> Result<(), DomainError> {
+    let auth = OutboundHttpAuth::from_application(app)?;
+    let allowed = AllowedMethods::parse(app.config["allowed_methods"].as_str())?;
+    let explicit_hc = configured_healthcheck_uri(app)?;
+
+    if let OutboundHttpAuth::TokenExchange(spec) = &auth {
+        // Stage 1: Force a real, uncached live token exchange (validates credentials,
+        // SSRF/route/TLS on token endpoint, HTTP status & business code pointer, and warms cache).
+        let exchanged = state
+            .token_exchange()
+            .acquire_token(
+                state,
+                app,
+                spec,
+                target,
+                dialer,
+                Duration::from_secs(10),
+                true,
+            )
+            .await?;
+        let mut material = state.resolved_application_secrets(app).await?;
+        let tls_client = material.remove("tls_client");
+        // Stage 2: If an explicit healthcheck_path was provided and GET/HEAD is allowed,
+        // probe it with the fresh token; otherwise verify primary API route dial & TLS handshake.
+        if let Some(hc_uri) = explicit_hc {
+            let probe_method = if allowed.permits(&Method::GET) {
+                Method::GET
+            } else if allowed.permits(&Method::HEAD) {
+                Method::HEAD
+            } else {
+                return Err(invalid(
+                    "healthcheck_path requires GET or HEAD in allowed_methods",
+                ));
+            };
+            let empty_body = Bytes::new();
+            let plan = RequestPlan::build_with_body_and_clock(
+                app,
+                &target.endpoint,
+                &probe_method,
+                &hc_uri,
+                &HeaderMap::new(),
+                Some(&empty_body),
+                None,
+                Some(&exchanged),
+                OffsetDateTime::now_utc(),
+                |_| {},
+            )?;
+            let stream = connect(app, target, dialer, tls_client).await?;
+            return check(plan, stream).await;
+        }
+        let _stream = connect(app, target, dialer, tls_client).await?;
+        return Ok(());
+    }
+
+    let mut material = state.resolved_application_secrets(app).await?;
+    let uri: Uri = match &explicit_hc {
+        Some(hc) => hc.clone(),
+        None => app.config["allowed_path_prefix"]
+            .as_str()
+            .unwrap_or("/")
+            .parse()
+            .map_err(|_| DomainError::validation("Invalid HTTP path prefix"))?,
+    };
+    let empty_body = Bytes::new();
+    let now = OffsetDateTime::now_utc();
+    let probe_opt = if explicit_hc.is_some() {
+        if auth.payload_requirement() == PayloadRequirement::MutateJsonBody {
+            return Err(invalid(
+                "healthcheck_path is not supported for JSON-body-mutating webhooks",
+            ));
+        }
+        if allowed.permits(&Method::GET) {
+            Some(Method::GET)
+        } else if allowed.permits(&Method::HEAD) {
+            Some(Method::HEAD)
+        } else {
+            return Err(invalid(
+                "healthcheck_path requires GET or HEAD in allowed_methods",
+            ));
+        }
+    } else if auth.prefers_tls_only_default_probe() {
+        None
+    } else {
+        allowed.read_only_probe_method()
+    };
+    if let Some(probe_method) = probe_opt {
+        let plan = RequestPlan::build_with_body_and_clock(
+            app,
+            &target.endpoint,
+            &probe_method,
+            &uri,
+            &HeaderMap::new(),
+            Some(&empty_body),
+            material.remove("primary"),
+            None,
+            now,
+            |_| {},
+        )?;
+        let stream = connect(app, target, dialer, material.remove("tls_client")).await?;
+        check(plan, stream).await
+    } else {
+        let (dry_method, dry_body) =
+            if auth.payload_requirement() == PayloadRequirement::MutateJsonBody {
+                if !allowed.permits(&Method::POST) {
+                    return Err(invalid(
+                        "Feishu signed bot webhook requires POST in allowed_methods",
+                    ));
+                }
+                (Method::POST, Bytes::from_static(b"{}"))
+            } else {
+                (allowed.probe_method(), empty_body)
+            };
+        let _ = RequestPlan::build_with_body_and_clock(
+            app,
+            &target.endpoint,
+            &dry_method,
+            &uri,
+            &HeaderMap::new(),
+            Some(&dry_body),
+            material.remove("primary"),
+            None,
+            now,
+            |_| {},
+        )?;
+        let _stream = connect(app, target, dialer, material.remove("tls_client")).await?;
+        Ok(())
     }
 }
 
@@ -562,7 +970,7 @@ pub(super) async fn check(
     });
     let _driver = AbortOnDrop(driver);
     let mut request = Request::new(Body::empty());
-    *request.method_mut() = Method::HEAD;
+    *request.method_mut() = plan.method;
     *request.uri_mut() = plan.uri;
     *request.headers_mut() = plan.headers;
     let response = sender
@@ -582,6 +990,7 @@ struct ResponseStream {
     data: BodyDataStream<Incoming>,
     pending: Zeroizing<Vec<u8>>,
     secrets: Vec<Zeroizing<Vec<u8>>>,
+    no_newline_in_secrets: bool,
     retained: usize,
     remaining: usize,
     deadline: tokio::time::Instant,
@@ -622,6 +1031,7 @@ fn is_blocked_response_header(name: &str) -> bool {
             | "authorization"
             | "dpop"
             | super::client_auth::VERIFIER_HEADER
+            | super::client_auth::TUNNEL_TOKEN_HEADER
     )
 }
 
@@ -645,60 +1055,68 @@ fn filter_response_headers(
     Ok(allowed)
 }
 
-pub(super) async fn forward(
-    request: Request<Incoming>,
-    plan: RequestPlan,
-    stream: Box<dyn ConnectionStream>,
-    max_request: usize,
+/// Validates upstream `Content-Length` headers on a `HEAD` response (RFC 9110 §9.3.2 & §8.6).
+/// A `HEAD` response carries zero body bytes on the wire while reporting representation size
+/// required by S3/TOS `HeadObject` / `StatObject`. Rejects malformed or conflicting values.
+fn validated_head_content_length(headers: &HeaderMap) -> Result<Option<HeaderValue>, DomainError> {
+    let mut parsed_len: Option<u64> = None;
+    for raw in headers.get_all(header::CONTENT_LENGTH) {
+        let s = raw.to_str().map_err(|_| upstream_failure())?;
+        for item in s.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(upstream_failure());
+            }
+            let val = trimmed.parse::<u64>().map_err(|_| upstream_failure())?;
+            if let Some(prev) = parsed_len
+                && prev != val
+            {
+                return Err(upstream_failure());
+            }
+            parsed_len = Some(val);
+        }
+    }
+    Ok(parsed_len.and_then(|v| HeaderValue::from_str(&v.to_string()).ok()))
+}
+
+fn set_buffered_content_length(method: &Method, body: &Bytes, headers: &mut HeaderMap) {
+    if (!body.is_empty() || matches!(*method, Method::POST | Method::PUT | Method::PATCH))
+        && let Ok(len_hdr) = HeaderValue::from_str(&body.len().to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, len_hdr);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_filtered_response(
+    is_head: bool,
+    mut parts: axum::http::response::Parts,
+    body: Incoming,
+    secrets: Vec<Zeroizing<Vec<u8>>>,
     max_response: usize,
-    duration: Duration,
+    deadline: tokio::time::Instant,
+    connection: AbortOnDrop,
     audit: &mut Option<RequestAudit>,
 ) -> Result<Response<Body>, DomainError> {
-    let deadline = tokio::time::Instant::now() + duration;
-    let RequestPlan {
-        uri,
-        headers,
-        secrets,
-    } = plan;
-    let (mut parts, body) = request.into_parts();
-    parts.uri = uri;
-    parts.headers = headers;
-    let (mut sender, connection) = tokio::time::timeout_at(
-        deadline,
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
-    )
-    .await
-    .map_err(|_| upstream_failure())?
-    .map_err(|_| upstream_failure())?;
-    let connection = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
     let metadata = audit.as_mut().ok_or_else(DomainError::internal)?;
-    let uploaded = metadata.uploaded.clone();
-    let body = Limited::new(body, max_request).map_frame(move |frame| {
-        if let Some(bytes) = frame.data_ref() {
-            uploaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        }
-        frame
-    });
-    let request = Request::from_parts(parts, body);
-    let response = match tokio::time::timeout_at(deadline, sender.send_request(request)).await {
-        Ok(Ok(response)) => response,
-        _ => return Err(upstream_failure()),
-    };
-    let (mut parts, body) = response.into_parts();
     metadata.metadata.status = Some(parts.status.as_u16());
     let identity_encoding = parts
         .headers
         .get_all(header::CONTENT_ENCODING)
         .iter()
         .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
-    let known_length_exceeds_budget = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|size| size > max_response);
+    let head_content_length = if is_head {
+        validated_head_content_length(&parts.headers)?
+    } else {
+        None
+    };
+    let known_length_exceeds_budget = !is_head
+        && parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|size| size > max_response);
     if !identity_encoding || known_length_exceeds_budget {
         return Err(upstream_failure());
     }
@@ -712,7 +1130,10 @@ pub(super) async fn forward(
             return Err(error);
         }
     };
-    if body.is_end_stream() {
+    if is_head || body.is_end_stream() {
+        if let Some(cl) = head_content_length {
+            parts.headers.insert(header::CONTENT_LENGTH, cl);
+        }
         metadata.metadata.outcome = "completed".into();
         return Ok(Response::from_parts(parts, Body::empty()));
     }
@@ -721,10 +1142,12 @@ pub(super) async fn forward(
         .map(|secret| secret.len().saturating_sub(1))
         .max()
         .unwrap_or(0);
+    let no_newline_in_secrets = secrets.iter().all(|secret| !secret.contains(&b'\n'));
     let state = ResponseStream {
         data: body.into_data_stream(),
         pending: Zeroizing::new(Vec::new()),
         secrets,
+        no_newline_in_secrets,
         retained,
         remaining: max_response,
         deadline,
@@ -751,7 +1174,18 @@ pub(super) async fn forward(
                 if contains_secret(&state.pending, &state.secrets) {
                     return Err(state.fail("credential_echo_blocked"));
                 }
-                let count = state.pending.len().saturating_sub(state.retained);
+                let effective_retain = if state.no_newline_in_secrets {
+                    let tail_after_nl = state
+                        .pending
+                        .iter()
+                        .rev()
+                        .position(|&b| b == b'\n')
+                        .unwrap_or(state.pending.len());
+                    state.retained.min(tail_after_nl)
+                } else {
+                    state.retained
+                };
+                let count = state.pending.len().saturating_sub(effective_retain);
                 if count > 0 {
                     let remainder = state.pending.split_off(count);
                     let result = Bytes::from(std::mem::replace(&mut *state.pending, remainder));
@@ -771,6 +1205,486 @@ pub(super) async fn forward(
         }
     });
     Ok(Response::from_parts(parts, Body::from_stream(stream)))
+}
+
+pub(super) enum DispatchFailure {
+    PayloadTooLarge,
+    Domain(DomainError),
+}
+
+impl From<DomainError> for DispatchFailure {
+    fn from(value: DomainError) -> Self {
+        Self::Domain(value)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn dispatch_request(
+    state: &crate::AppState,
+    app: &Application,
+    target: &Target,
+    access: &crate::connection_lifecycle::ConnectionAccess<'_>,
+    client_auth: ClientHttpAuthSource,
+    request: Request<Incoming>,
+    auth_timeout: Duration,
+    duration: Duration,
+    audit: &mut Option<RequestAudit>,
+) -> Result<Response<Body>, DispatchFailure> {
+    if access.invalidated().await.is_some() {
+        if let Some(a) = audit {
+            a.set_outcome("access_revoked");
+        }
+        return Err(DomainError::capability_denied("HTTP application access expired").into());
+    }
+    let auth = OutboundHttpAuth::from_application(app)?;
+    let max_request = app.config["max_request_bytes"]
+        .as_u64()
+        .unwrap_or(8 * 1024 * 1024) as usize;
+    let max_response = app.config["max_response_bytes"]
+        .as_u64()
+        .unwrap_or(32 * 1024 * 1024) as usize;
+
+    if let OutboundHttpAuth::TokenExchange(spec) = &auth {
+        let dialer = crate::native_routing::dialer(state, app.workspace_id).await?;
+        let exchanged = state
+            .token_exchange()
+            .acquire_token(state, app, spec, target, &dialer, auth_timeout, false)
+            .await?;
+        let tls_client = if app.credential_bindings.contains_key("tls_client") {
+            state
+                .resolved_application_secrets(app)
+                .await?
+                .remove("tls_client")
+        } else {
+            None
+        };
+        let plan = RequestPlan::build_with_client_auth(
+            app,
+            &target.endpoint,
+            request.method(),
+            request.uri(),
+            request.headers(),
+            None,
+            None,
+            Some(&exchanged),
+            client_auth,
+            OffsetDateTime::now_utc(),
+            |outcome| {
+                if let Some(a) = audit {
+                    a.set_outcome(outcome);
+                }
+            },
+        )?;
+        let stream = tokio::time::timeout(auth_timeout, connect(app, target, &dialer, tls_client))
+            .await
+            .map_err(|_| super::unavailable().at_connection_stage(ConnectionStage::Timeout))??;
+        let resp = forward(
+            request,
+            plan,
+            stream,
+            max_request,
+            max_response,
+            duration,
+            audit,
+        )
+        .await
+        .map_err(DispatchFailure::Domain)?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            state
+                .token_exchange()
+                .invalidate_on_unauthorized(&exchanged.cache_key, exchanged.generation)
+                .await;
+        }
+        return Ok(resp);
+    }
+
+    match auth.payload_requirement() {
+        PayloadRequirement::StreamPassthrough => {
+            let aws_chunked_len = if auth.supports_aws_chunked_streaming() {
+                match detect_aws_chunked_decoded_length(request.headers(), max_request) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(a) = audit {
+                            match &err {
+                                DispatchFailure::PayloadTooLarge => a.set_outcome("request_limit"),
+                                DispatchFailure::Domain(_) => a.set_outcome("request_invalid"),
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+            let mut cleaned_headers;
+            let effective_headers = if aws_chunked_len.is_some() {
+                cleaned_headers = request.headers().clone();
+                strip_aws_chunked_framing_headers(&mut cleaned_headers);
+                &cleaned_headers
+            } else {
+                request.headers()
+            };
+            let mut material = state.resolved_application_secrets(app).await?;
+            let mut plan = RequestPlan::build_with_client_auth(
+                app,
+                &target.endpoint,
+                request.method(),
+                request.uri(),
+                effective_headers,
+                None,
+                material.remove("primary"),
+                None,
+                client_auth,
+                OffsetDateTime::now_utc(),
+                |outcome| {
+                    if let Some(a) = audit {
+                        a.set_outcome(outcome);
+                    }
+                },
+            )?;
+            if let Some(decoded_len) = aws_chunked_len {
+                plan.headers.insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&decoded_len.to_string())
+                        .map_err(|_| DomainError::internal())?,
+                );
+            }
+            let dialer = crate::native_routing::dialer(state, app.workspace_id).await?;
+            let stream = tokio::time::timeout(
+                auth_timeout,
+                connect(app, target, &dialer, material.remove("tls_client")),
+            )
+            .await
+            .map_err(|_| super::unavailable().at_connection_stage(ConnectionStage::Timeout))??;
+            if let Some(decoded_len) = aws_chunked_len {
+                forward_aws_chunked(
+                    request,
+                    plan,
+                    decoded_len,
+                    stream,
+                    max_request,
+                    max_response,
+                    duration,
+                    audit,
+                )
+                .await
+                .map_err(DispatchFailure::Domain)
+            } else {
+                forward(
+                    request,
+                    plan,
+                    stream,
+                    max_request,
+                    max_response,
+                    duration,
+                    audit,
+                )
+                .await
+                .map_err(DispatchFailure::Domain)
+            }
+        }
+        PayloadRequirement::ReadOnlyBuffer | PayloadRequirement::MutateJsonBody => {
+            let buf_limit = max_request.min(MAX_BUFFERED_REQUEST_BYTES);
+            let aws_chunked_len = detect_aws_chunked_decoded_length(request.headers(), buf_limit)
+                .inspect_err(|err| {
+                if let Some(a) = audit {
+                    match err {
+                        DispatchFailure::PayloadTooLarge => a.set_outcome("request_limit"),
+                        DispatchFailure::Domain(_) => a.set_outcome("request_invalid"),
+                    }
+                }
+            })?;
+            let (mut parts, incoming) = request.into_parts();
+            // Allow small framing overhead for aws-chunked headers/signatures when buffered.
+            let wire_limit = if aws_chunked_len.is_some() {
+                buf_limit.saturating_add(1024 * 1024)
+            } else {
+                buf_limit
+            };
+            let raw_collected = match Limited::new(incoming, wire_limit).collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => return Err(DispatchFailure::PayloadTooLarge),
+            };
+            let collected = if let Some(decoded_len) = aws_chunked_len {
+                strip_aws_chunked_framing_headers(&mut parts.headers);
+                let mut parser = AwsChunkedParser::new(decoded_len, buf_limit);
+                let mut out = Vec::with_capacity(decoded_len.min(64 * 1024));
+                if let Err(reason) = parser
+                    .feed(&raw_collected, &mut out)
+                    .and_then(|()| parser.finish())
+                {
+                    if let Some(a) = audit {
+                        a.set_outcome("request_invalid");
+                    }
+                    return Err(invalid(reason).into());
+                }
+                Bytes::from(out)
+            } else {
+                raw_collected
+            };
+            if let Some(a) = audit {
+                a.uploaded.store(collected.len() as u64, Ordering::Relaxed);
+            }
+            let mut material = state.resolved_application_secrets(app).await?;
+            let plan = RequestPlan::build_with_client_auth(
+                app,
+                &target.endpoint,
+                &parts.method,
+                &parts.uri,
+                &parts.headers,
+                Some(&collected),
+                material.remove("primary"),
+                None,
+                client_auth,
+                OffsetDateTime::now_utc(),
+                |outcome| {
+                    if let Some(a) = audit {
+                        a.set_outcome(outcome);
+                    }
+                },
+            )?;
+            let final_body = plan.mutated_body.clone().unwrap_or(collected);
+            if let Some(a) = audit {
+                a.uploaded.store(final_body.len() as u64, Ordering::Relaxed);
+            }
+            let dialer = crate::native_routing::dialer(state, app.workspace_id).await?;
+            let stream = tokio::time::timeout(
+                auth_timeout,
+                connect(app, target, &dialer, material.remove("tls_client")),
+            )
+            .await
+            .map_err(|_| super::unavailable().at_connection_stage(ConnectionStage::Timeout))??;
+            forward_buffered(
+                parts.method,
+                final_body,
+                plan,
+                stream,
+                max_response,
+                duration,
+                audit,
+            )
+            .await
+            .map_err(DispatchFailure::Domain)
+        }
+    }
+}
+
+pub(super) async fn forward_buffered(
+    method: Method,
+    body_bytes: Bytes,
+    plan: RequestPlan,
+    stream: Box<dyn ConnectionStream>,
+    max_response: usize,
+    duration: Duration,
+    audit: &mut Option<RequestAudit>,
+) -> Result<Response<Body>, DomainError> {
+    let deadline = tokio::time::Instant::now() + duration;
+    let RequestPlan {
+        uri,
+        mut headers,
+        secrets,
+        ..
+    } = plan;
+    set_buffered_content_length(&method, &body_bytes, &mut headers);
+    let (mut sender, connection) = tokio::time::timeout_at(
+        deadline,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| upstream_failure())?
+    .map_err(|_| upstream_failure())?;
+    let connection = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let is_head = method == Method::HEAD;
+    let mut outbound = Request::new(Body::from(body_bytes));
+    *outbound.method_mut() = method;
+    *outbound.uri_mut() = uri;
+    *outbound.headers_mut() = headers;
+    let response = match tokio::time::timeout_at(deadline, sender.send_request(outbound)).await {
+        Ok(Ok(response)) => response,
+        _ => return Err(upstream_failure()),
+    };
+    let (parts, body) = response.into_parts();
+    stream_filtered_response(
+        is_head,
+        parts,
+        body,
+        secrets,
+        max_response,
+        deadline,
+        connection,
+        audit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn forward_aws_chunked(
+    request: Request<Incoming>,
+    plan: RequestPlan,
+    declared_len: usize,
+    stream: Box<dyn ConnectionStream>,
+    max_request: usize,
+    max_response: usize,
+    duration: Duration,
+    audit: &mut Option<RequestAudit>,
+) -> Result<Response<Body>, DomainError> {
+    let deadline = tokio::time::Instant::now() + duration;
+    let RequestPlan {
+        uri,
+        headers,
+        secrets,
+        ..
+    } = plan;
+    let (mut parts, incoming) = request.into_parts();
+    parts.uri = uri;
+    parts.headers = headers;
+
+    let (mut sender, connection) = tokio::time::timeout_at(
+        deadline,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| upstream_failure())?
+    .map_err(|_| upstream_failure())?;
+    let connection = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+
+    let metadata = audit.as_mut().ok_or_else(DomainError::internal)?;
+    let uploaded = metadata.uploaded.clone();
+    let invalid_frame = Arc::new(AtomicBool::new(false));
+    let invalid_flag = invalid_frame.clone();
+
+    struct UnwrapState {
+        data: BodyDataStream<Incoming>,
+        parser: AwsChunkedParser,
+        uploaded: Arc<AtomicU64>,
+        invalid_flag: Arc<AtomicBool>,
+        done: bool,
+    }
+
+    let unwrap_state = UnwrapState {
+        data: incoming.into_data_stream(),
+        parser: AwsChunkedParser::new(declared_len, max_request),
+        uploaded,
+        invalid_flag,
+        done: false,
+    };
+
+    let decoded_stream = stream::try_unfold(unwrap_state, |mut st| async move {
+        if st.done {
+            return Ok(None);
+        }
+        loop {
+            match st.data.try_next().await {
+                Ok(Some(chunk)) => {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    if let Err(reason) = st.parser.feed(&chunk, &mut out) {
+                        st.invalid_flag.store(true, Ordering::Release);
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                    }
+                    if !out.is_empty() {
+                        st.uploaded.fetch_add(out.len() as u64, Ordering::Relaxed);
+                        return Ok(Some((Bytes::from(out), st)));
+                    }
+                }
+                Ok(None) => {
+                    st.done = true;
+                    if let Err(reason) = st.parser.finish() {
+                        st.invalid_flag.store(true, Ordering::Release);
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                    }
+                    return Ok(None);
+                }
+                Err(err) => {
+                    return Err(io::Error::other(err));
+                }
+            }
+        }
+    });
+
+    let is_head = parts.method == Method::HEAD;
+    let outbound = Request::from_parts(parts, Body::from_stream(decoded_stream));
+    let response = match tokio::time::timeout_at(deadline, sender.send_request(outbound)).await {
+        Ok(Ok(response)) if !invalid_frame.load(Ordering::Acquire) => response,
+        _ => {
+            if invalid_frame.load(Ordering::Acquire) {
+                if let Some(a) = audit {
+                    a.set_outcome("request_invalid");
+                }
+                return Err(invalid("Invalid or truncated aws-chunked request stream"));
+            }
+            return Err(upstream_failure());
+        }
+    };
+    let (parts, body) = response.into_parts();
+    stream_filtered_response(
+        is_head,
+        parts,
+        body,
+        secrets,
+        max_response,
+        deadline,
+        connection,
+        audit,
+    )
+}
+
+pub(super) async fn forward(
+    request: Request<Incoming>,
+    plan: RequestPlan,
+    stream: Box<dyn ConnectionStream>,
+    max_request: usize,
+    max_response: usize,
+    duration: Duration,
+    audit: &mut Option<RequestAudit>,
+) -> Result<Response<Body>, DomainError> {
+    let deadline = tokio::time::Instant::now() + duration;
+    let RequestPlan {
+        uri,
+        headers,
+        secrets,
+        ..
+    } = plan;
+    let (mut parts, body) = request.into_parts();
+    parts.uri = uri;
+    parts.headers = headers;
+    let (mut sender, connection) = tokio::time::timeout_at(
+        deadline,
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| upstream_failure())?
+    .map_err(|_| upstream_failure())?;
+    let connection = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let metadata = audit.as_mut().ok_or_else(DomainError::internal)?;
+    let uploaded = metadata.uploaded.clone();
+    let body = Limited::new(body, max_request).map_frame(move |frame| {
+        if let Some(bytes) = frame.data_ref() {
+            uploaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        frame
+    });
+    let is_head = parts.method == Method::HEAD;
+    let request = Request::from_parts(parts, body);
+    let response = match tokio::time::timeout_at(deadline, sender.send_request(request)).await {
+        Ok(Ok(response)) => response,
+        _ => return Err(upstream_failure()),
+    };
+    let (parts, body) = response.into_parts();
+    stream_filtered_response(
+        is_head,
+        parts,
+        body,
+        secrets,
+        max_response,
+        deadline,
+        connection,
+        audit,
+    )
 }
 
 #[cfg(feature = "experimental-approval")]
@@ -809,13 +1723,15 @@ pub(super) async fn forward_guarded(
     let RequestPlan {
         uri,
         mut headers,
+        mutated_body,
         secrets,
+        ..
     } = plan;
-    if !canonical_body.is_empty()
-        && let Ok(len_hdr) = HeaderValue::from_str(&canonical_body.len().to_string())
-    {
-        headers.insert(header::CONTENT_LENGTH, len_hdr);
-    }
+    let outbound_body = mutated_body.unwrap_or(canonical_body);
+    audit
+        .uploaded
+        .store(outbound_body.len() as u64, Ordering::Relaxed);
+    set_buffered_content_length(&method, &outbound_body, &mut headers);
     let (mut sender, connection) = tokio::time::timeout_at(
         deadline,
         hyper::client::conn::http1::handshake(TokioIo::new(stream)),
@@ -826,7 +1742,8 @@ pub(super) async fn forward_guarded(
     let _connection = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
     }));
-    let mut outbound = Request::new(Body::from(canonical_body));
+    let is_head = method == Method::HEAD;
+    let mut outbound = Request::new(Body::from(outbound_body));
     *outbound.method_mut() = method;
     *outbound.uri_mut() = uri;
     *outbound.headers_mut() = headers;
@@ -841,12 +1758,18 @@ pub(super) async fn forward_guarded(
         .get_all(header::CONTENT_ENCODING)
         .iter()
         .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
-    let known_length_exceeds_budget = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|size| size > max_response);
+    let head_content_length = if is_head {
+        validated_head_content_length(&parts.headers)?
+    } else {
+        None
+    };
+    let known_length_exceeds_budget = !is_head
+        && parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|size| size > max_response);
     if !identity_encoding
         || known_length_exceeds_budget
         || parts.status == StatusCode::SWITCHING_PROTOCOLS
@@ -860,6 +1783,14 @@ pub(super) async fn forward_guarded(
             return Err(error);
         }
     };
+    if is_head {
+        if let Some(cl) = head_content_length {
+            parts.headers.insert(header::CONTENT_LENGTH, cl);
+        }
+        audit.downloaded = 0;
+        audit.metadata.outcome = "completed".into();
+        return Ok((Response::from_parts(parts, Body::empty()), 0));
+    }
     let raw_resp_bytes =
         match tokio::time::timeout_at(deadline, Limited::new(body, max_response).collect()).await {
             Ok(Ok(collected)) => collected.to_bytes(),
@@ -941,7 +1872,7 @@ pub(super) async fn serve_guarded(
                     StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 );
             }
-            if !verifier.matches_http(request.headers()) {
+            let Some(client_auth) = verifier.authenticate_http(request.headers()) else {
                 request_audit.rejected(ErrorCode::AuthRequired);
                 if request_audit.finish().await.is_err() {
                     return Ok::<_, std::convert::Infallible>(
@@ -955,14 +1886,31 @@ pub(super) async fn serve_guarded(
                     )
                         .into_response(),
                 );
-            }
-            let max_request = app.config["max_request_bytes"]
+            };
+            let max_request = (app.config["max_request_bytes"]
                 .as_u64()
-                .unwrap_or(8 * 1024 * 1024) as usize;
+                .unwrap_or(8 * 1024 * 1024) as usize)
+                .min(MAX_BUFFERED_REQUEST_BYTES);
             let max_response = app.config["max_response_bytes"]
                 .as_u64()
                 .unwrap_or(32 * 1024 * 1024) as usize;
-            let (parts, incoming_body) = request.into_parts();
+            let (mut parts, incoming_body) = request.into_parts();
+            strip_volatile_client_signing_headers(&mut parts.headers);
+            if client_auth == ClientHttpAuthSource::SdkSignatureCredential
+                && let Ok(auth_cfg) = OutboundHttpAuth::from_application(app)
+            {
+                match align_sdk_bucket_uri(&auth_cfg, client_auth, &parts.uri, |outcome| {
+                    request_audit.set_outcome(outcome);
+                }) {
+                    Ok(aligned) => parts.uri = aligned,
+                    Err(error) => {
+                        request_audit.rejected(error.code);
+                        let failure = ApiError::new(error, request_id.to_string());
+                        let _ = request_audit.finish().await;
+                        return Ok::<_, std::convert::Infallible>(failure.into_response());
+                    }
+                }
+            }
             let raw_body =
                 match collect_request_body(incoming_body, max_request, &mut request_audit).await {
                     Ok(bytes) => bytes,
@@ -1051,19 +1999,37 @@ pub(super) async fn serve_guarded(
                         "HTTP application access expired",
                     ));
                 }
+                let dialer = crate::native_routing::dialer(state, app.workspace_id).await?;
+                let auth = OutboundHttpAuth::from_application(app)?;
                 let mut material = state.resolved_application_secrets(app).await?;
-                let plan = RequestPlan::build_with_audit(
+                let exchanged = if let OutboundHttpAuth::TokenExchange(spec) = &auth {
+                    Some(
+                        state
+                            .token_exchange()
+                            .acquire_token(state, app, spec, target, &dialer, auth_timeout, false)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let plan = RequestPlan::build_with_body_and_clock(
                     app,
                     &target.endpoint,
                     &parts.method,
                     &canonical_uri,
                     &parts.headers,
-                    material.remove("primary"),
+                    Some(&canonical_body),
+                    if exchanged.is_some() {
+                        None
+                    } else {
+                        material.remove("primary")
+                    },
+                    exchanged.as_ref(),
+                    OffsetDateTime::now_utc(),
                     |outcome| {
                         request_audit.set_outcome(outcome);
                     },
                 )?;
-                let dialer = crate::native_routing::dialer(state, app.workspace_id).await?;
                 let stream = tokio::time::timeout(
                     auth_timeout,
                     connect(app, target, &dialer, material.remove("tls_client")),
@@ -1072,7 +2038,7 @@ pub(super) async fn serve_guarded(
                 .map_err(|_| {
                     super::unavailable().at_connection_stage(ConnectionStage::Timeout)
                 })??;
-                forward_guarded(
+                let res = forward_guarded(
                     parts.method,
                     canonical_body,
                     plan,
@@ -1082,7 +2048,16 @@ pub(super) async fn serve_guarded(
                     &response_fields,
                     &mut request_audit,
                 )
-                .await
+                .await;
+                if let (Ok((resp, _)), Some(ex)) = (&res, &exchanged)
+                    && resp.status() == StatusCode::UNAUTHORIZED
+                {
+                    state
+                        .token_exchange()
+                        .invalidate_on_unauthorized(&ex.cache_key, ex.generation)
+                        .await;
+                }
+                res
             }
             .await;
 
@@ -1405,7 +2380,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![&HeaderValue::from_static("managed-upstream-secret")]
             );
-            assert_eq!(plan.headers[header::HOST], "api.example.test:443");
+            assert_eq!(plan.headers[header::HOST], "api.example.test");
             assert_eq!(plan.headers[header::ACCEPT_ENCODING], "identity");
             for stripped in [
                 "authorization",
@@ -1615,5 +2590,1064 @@ mod tests {
         .await
         .expect_err("secret echo in custom response header must be blocked");
         assert_eq!(err.code, ErrorCode::UpstreamUnavailable);
+    }
+
+    #[test]
+    fn host_header_elides_default_ports_and_preserves_custom_ports_and_ipv6() {
+        let https_default = NetworkEndpoint {
+            host: "api.example.test".into(),
+            port: 443,
+        };
+        assert_eq!(
+            host_header_value("https", &https_default),
+            "api.example.test"
+        );
+        assert_eq!(
+            host_header_value("http", &https_default),
+            "api.example.test:443"
+        );
+
+        let http_default = NetworkEndpoint {
+            host: "api.example.test".into(),
+            port: 80,
+        };
+        assert_eq!(host_header_value("http", &http_default), "api.example.test");
+        assert_eq!(
+            host_header_value("https", &http_default),
+            "api.example.test:80"
+        );
+
+        let ipv6 = NetworkEndpoint {
+            host: "2001:db8::1".into(),
+            port: 443,
+        };
+        assert_eq!(host_header_value("https", &ipv6), "[2001:db8::1]");
+        let ipv6_custom = NetworkEndpoint {
+            host: "2001:db8::1".into(),
+            port: 8443,
+        };
+        assert_eq!(
+            host_header_value("https", &ipv6_custom),
+            "[2001:db8::1]:8443"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_transmits_exact_planned_method_and_forward_buffered_sets_zero_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/v1",
+            "allowed_methods": "GET,POST"
+        }));
+        let allowed = AllowedMethods::parse(app.config["allowed_methods"].as_str()).unwrap();
+        assert_eq!(allowed.read_only_probe_method(), Some(Method::GET));
+
+        let uri: Uri = "/v1".parse().unwrap();
+        let plan = RequestPlan::build(
+            &app,
+            &test_target(),
+            &Method::GET,
+            &uri,
+            &HeaderMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.method, Method::GET);
+
+        let (proxy_io, mut fake_up) = tokio::io::duplex(4096);
+        let upstream_capture = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1024];
+            let n = fake_up.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+            fake_up
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            req_str
+        });
+        check(plan, Box::new(proxy_io)).await.unwrap();
+        let wire_req = upstream_capture.await.unwrap();
+        assert!(
+            wire_req.starts_with("GET /v1 HTTP/1.1\r\n"),
+            "expected GET probe matching RequestPlan, got: {wire_req}"
+        );
+
+        // 0-byte buffered POST writes deterministic Content-Length: 0.
+        let post_plan = RequestPlan::build(
+            &app,
+            &test_target(),
+            &Method::POST,
+            &uri,
+            &HeaderMap::new(),
+            None,
+        )
+        .unwrap();
+        let (buf_io, mut fake_post_up) = tokio::io::duplex(4096);
+        let post_capture = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1024];
+            let n = fake_post_up.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+            fake_post_up
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            req_str
+        });
+        let mut audit = Some(RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            &app,
+            &Method::POST,
+            &uri,
+        ));
+        let resp = forward_buffered(
+            Method::POST,
+            Bytes::new(),
+            post_plan,
+            Box::new(buf_io),
+            1024 * 1024,
+            Duration::from_secs(5),
+            &mut audit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let wire_post = post_capture.await.unwrap();
+        assert!(
+            wire_post
+                .to_ascii_lowercase()
+                .contains("\r\ncontent-length: 0\r\n"),
+            "expected Content-Length: 0 on empty buffered POST, got: {wire_post}"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_jwt_token_streams_small_sse_events_immediately_while_blocking_cross_chunk_echo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "allowed_path_prefix": "/v1",
+            "authentication": "bearer"
+        }));
+        let long_jwt = format!(
+            "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.{}.{}",
+            "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY".repeat(70),
+            "SIG_UNIQUE_TAIL_9876543210_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789abcd"
+        );
+        assert!(long_jwt.len() > 2300);
+
+        let uri: Uri = "/v1/stream".parse().unwrap();
+        let plan = RequestPlan::build(
+            &app,
+            &test_target(),
+            &Method::POST,
+            &uri,
+            &HeaderMap::new(),
+            Some(CredentialData::Token {
+                secret: long_jwt.clone(),
+            }),
+        )
+        .unwrap();
+        assert!(
+            plan.secrets.iter().all(|s| s.len() <= 64),
+            "all echo needles must be bounded to <= 64 bytes"
+        );
+
+        let (proxy_io, mut fake_up) = tokio::io::duplex(4096);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream_sse = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let _ = fake_up.read(&mut buf).await;
+            fake_up
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let event1 = b"data: {\"delta\":\"hi\"}\n\n";
+            fake_up
+                .write_all(format!("{:x}\r\n", event1.len()).as_bytes())
+                .await
+                .unwrap();
+            fake_up.write_all(event1).await.unwrap();
+            fake_up.write_all(b"\r\n").await.unwrap();
+            fake_up.flush().await.unwrap();
+
+            // Wait until the downstream caller actually receives event1 BEFORE closing stream!
+            ack_rx.await.unwrap();
+            fake_up.write_all(b"0\r\n\r\n").await.unwrap();
+            fake_up.shutdown().await.unwrap();
+        });
+
+        let mut audit = Some(RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            &app,
+            &Method::POST,
+            &uri,
+        ));
+        let resp = forward_buffered(
+            Method::POST,
+            Bytes::from_static(b"{}"),
+            plan,
+            Box::new(proxy_io),
+            1024 * 1024,
+            Duration::from_secs(5),
+            &mut audit,
+        )
+        .await
+        .unwrap();
+
+        let mut body_stream = resp.into_body().into_data_stream();
+        let first_chunk = tokio::time::timeout(Duration::from_millis(500), body_stream.try_next())
+            .await
+            .expect("small SSE event must flush immediately without waiting for 2 KiB buffer")
+            .unwrap()
+            .expect("expected first SSE chunk");
+        assert_eq!(&first_chunk[..], b"data: {\"delta\":\"hi\"}\n\n");
+        let _ = ack_tx.send(());
+        let _ = upstream_sse.await;
+
+        // Now verify cross-chunk echo of the JWT tail signature is still caught and blocked!
+        let plan2 = RequestPlan::build(
+            &app,
+            &test_target(),
+            &Method::POST,
+            &uri,
+            &HeaderMap::new(),
+            Some(CredentialData::Token {
+                secret: long_jwt.clone(),
+            }),
+        )
+        .unwrap();
+        let tail = &long_jwt.as_bytes()[long_jwt.len() - 64..];
+        let (part_a_slice, part_b_slice) = tail.split_at(31);
+        let part_a = part_a_slice.to_vec();
+        let part_b = part_b_slice.to_vec();
+        let (proxy_io2, mut fake_up2) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let _ = fake_up2.read(&mut buf).await;
+            fake_up2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            fake_up2
+                .write_all(format!("{:x}\r\n", part_a.len()).as_bytes())
+                .await
+                .unwrap();
+            fake_up2.write_all(&part_a).await.unwrap();
+            fake_up2.write_all(b"\r\n").await.unwrap();
+            fake_up2
+                .write_all(format!("{:x}\r\n", part_b.len()).as_bytes())
+                .await
+                .unwrap();
+            fake_up2.write_all(&part_b).await.unwrap();
+            fake_up2.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        });
+        let mut audit2 = Some(RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            &app,
+            &Method::POST,
+            &uri,
+        ));
+        let resp2 = forward_buffered(
+            Method::POST,
+            Bytes::from_static(b"{}"),
+            plan2,
+            Box::new(proxy_io2),
+            1024 * 1024,
+            Duration::from_secs(5),
+            &mut audit2,
+        )
+        .await
+        .unwrap();
+        let collect_res = resp2.into_body().collect().await;
+        assert!(
+            collect_res.is_err(),
+            "cross-chunk echo of long JWT signature slice must abort the response stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_request_signing_streams_unsigned_s3_and_buffers_hashed_volcengine_v4() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. S3 UNSIGNED-PAYLOAD streaming passthrough + STS session_token + read-only probe eligibility
+        let s3_app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "host": "my-bucket.s3.us-east-1.amazonaws.com",
+            "port": 443,
+            "allowed_path_prefix": "/",
+            "authentication": "request_signing",
+            "request_signing": {
+                "dialect": "s3_sigv4",
+                "region": "us-east-1",
+                "payload_signing": "unsigned_payload"
+            }
+        }));
+        let s3_auth = OutboundHttpAuth::from_application(&s3_app).unwrap();
+        assert_eq!(
+            s3_auth.payload_requirement(),
+            PayloadRequirement::StreamPassthrough
+        );
+        assert!(!s3_auth.prefers_tls_only_default_probe());
+
+        let put_uri: Uri = "/uploads/chunk.bin".parse().unwrap();
+        let mut in_headers = HeaderMap::new();
+        in_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        in_headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("11"));
+        // Stale client signing headers must be stripped and overwritten by gateway signing:
+        in_headers.insert(
+            axum::http::HeaderName::from_static("x-amz-security-token"),
+            HeaderValue::from_static("spoofed-token"),
+        );
+        let s3_plan = RequestPlan::build_with_body_and_clock(
+            &s3_app,
+            &NetworkEndpoint {
+                host: "my-bucket.s3.us-east-1.amazonaws.com".into(),
+                port: 443,
+            },
+            &Method::PUT,
+            &put_uri,
+            &in_headers,
+            None,
+            Some(CredentialData::AccessKey {
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                session_token: Some("STS_REAL_SESSION_TOKEN".into()),
+            }),
+            None,
+            OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(s3_plan.headers["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
+        assert_eq!(
+            s3_plan.headers["x-amz-security-token"],
+            "STS_REAL_SESSION_TOKEN"
+        );
+        assert!(
+            s3_plan.headers[header::AUTHORIZATION]
+                .to_str()
+                .unwrap()
+                .starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/")
+        );
+
+        // 2. Volcengine OpenAPI V4 (`volcSMS`, POST-only) uses ReadOnlyBuffer + TLS-only default probe
+        let sms_app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "host": "sms.volcengineapi.com",
+            "port": 443,
+            "allowed_path_prefix": "/",
+            "allowed_methods": "POST",
+            "authentication": "request_signing",
+            "request_signing": {
+                "dialect": "volcengine_v4",
+                "region": "cn-north-1",
+                "service": "volcSMS",
+                "payload_signing": "hashed"
+            }
+        }));
+        let sms_auth = OutboundHttpAuth::from_application(&sms_app).unwrap();
+        assert_eq!(
+            sms_auth.payload_requirement(),
+            PayloadRequirement::ReadOnlyBuffer
+        );
+        assert!(!sms_auth.prefers_tls_only_default_probe());
+        assert_eq!(
+            AllowedMethods::parse(sms_app.config["allowed_methods"].as_str())
+                .unwrap()
+                .read_only_probe_method(),
+            None
+        );
+
+        let sms_uri: Uri = "/?Action=SendSms&Version=2020-01-01".parse().unwrap();
+        let sms_body = Bytes::from_static(br#"{"SmsAccount":"acc1"}"#);
+        let mut sms_headers = HeaderMap::new();
+        sms_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let sms_plan = RequestPlan::build_with_body_and_clock(
+            &sms_app,
+            &NetworkEndpoint {
+                host: "sms.volcengineapi.com".into(),
+                port: 443,
+            },
+            &Method::POST,
+            &sms_uri,
+            &sms_headers,
+            Some(&sms_body),
+            Some(CredentialData::AccessKey {
+                access_key_id: "AKLTVOLC123".into(),
+                secret_access_key: "SKVOLCSECRET456".into(),
+                session_token: None,
+            }),
+            None,
+            OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            |_| {},
+        )
+        .unwrap();
+
+        let (proxy_io, mut fake_up) = tokio::io::duplex(4096);
+        let up_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let n = fake_up.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            fake_up
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            req
+        });
+        let mut audit = Some(RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            &sms_app,
+            &Method::POST,
+            &sms_uri,
+        ));
+        let resp = forward_buffered(
+            Method::POST,
+            sms_body.clone(),
+            sms_plan,
+            Box::new(proxy_io),
+            1024 * 1024,
+            Duration::from_secs(5),
+            &mut audit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let wire = up_task.await.unwrap();
+        assert!(wire.starts_with("POST /?Action=SendSms&Version=2020-01-01 HTTP/1.1\r\n"));
+        assert!(
+            wire.contains("HMAC-SHA256 Credential=AKLTVOLC123/20231114/cn-north-1/volcSMS/request")
+        );
+        assert!(wire.to_ascii_lowercase().contains(&format!(
+            "x-content-sha256: {}",
+            super::super::http_signing::sha256_hex(&sms_body)
+        )));
+    }
+
+    #[cfg(feature = "experimental-approval")]
+    #[tokio::test]
+    async fn guarded_feishu_signed_webhook_evaluates_raw_json_before_mutating_body_and_blocks_sign_echo()
+     {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use veilway_approval::{
+            ApprovalDecisionChoice, ApprovalPrincipal, ApprovalRuntime, ConnectionScopeKind,
+            ExperimentalApprovalConfig, GuardPolicy, HttpGuardEvaluation, HttpGuardPolicy,
+            HttpRouteRule, PermissionRules, UpdateExperimentalApprovalSettings,
+        };
+
+        let runtime = ApprovalRuntime::lazy_in_memory(None, None);
+        runtime
+            .update_settings(&UpdateExperimentalApprovalSettings {
+                enabled: Some(true),
+                ai_enabled: None,
+                endpoint_url: None,
+                model: None,
+                api_key: None,
+                clear_api_key: false,
+                include_redacted_summary: None,
+            })
+            .await
+            .unwrap();
+
+        let owner = ApprovalPrincipal {
+            issuer: "local".into(),
+            subject: "owner@example.test".into(),
+        };
+        let guard_cfg = ExperimentalApprovalConfig {
+            enabled: true,
+            // Allowlist ONLY business fields `msg_type` and `text` (NOT `timestamp` or `sign`!):
+            // if signing happened before guard evaluation, `validate_flat_json_body` would reject it!
+            policy: Some(GuardPolicy::HttpRoutes(HttpGuardPolicy {
+                routes: vec![HttpRouteRule {
+                    method: "POST".into(),
+                    path: "/open-apis/bot/v2/hook/test".into(),
+                    query_fields: vec![],
+                    request_fields: vec!["msg_type".into(), "text".into()],
+                    response_fields: vec!["code".into(), "msg".into()],
+                }],
+            })),
+            rules: PermissionRules {
+                deny: vec![],
+                approve: vec!["post".into()],
+                ai: false,
+            },
+            template_binding: None,
+            owner: Some(owner.clone()),
+        };
+
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "host": "open.feishu.cn",
+            "port": 443,
+            "allowed_path_prefix": "/open-apis/bot/v2/hook/test",
+            "allowed_methods": "POST",
+            "authentication": "request_signing",
+            "request_signing": {
+                "dialect": "feishu_bot_sign"
+            },
+            "experimental_approval": guard_cfg
+        }));
+
+        let (guarded_ctx, policy_enum) = runtime
+            .prepare_guarded_session(
+                &app,
+                uuid::Uuid::new_v4(),
+                app.workspace_id,
+                Some(owner.clone()),
+                owner.clone(),
+                "dev-test".into(),
+                ConnectionScopeKind::Personal,
+                Arc::new(|| Box::pin(async { None })),
+            )
+            .await
+            .unwrap();
+        let GuardPolicy::HttpRoutes(http_policy) = policy_enum else {
+            panic!("expected HttpRoutes policy");
+        };
+
+        // Spawn human approver verifying pending summary sees ONLY raw business JSON (no timestamp/sign)
+        let rt_approver = runtime.clone();
+        let approver_owner = owner.clone();
+        let approver_task = tokio::spawn(async move {
+            for _ in 0..50 {
+                let pending = rt_approver.queue().list_for_approver(&approver_owner, &[]);
+                if let Some(item) = pending.first() {
+                    assert!(!item.summary.contains("sign"));
+                    assert!(!item.summary.contains("timestamp"));
+                    rt_approver
+                        .queue()
+                        .decide(
+                            item.id,
+                            &approver_owner,
+                            false,
+                            ApprovalDecisionChoice::AllowOnce,
+                        )
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("expected pending approval request");
+        });
+
+        let uri: Uri = "/open-apis/bot/v2/hook/test".parse().unwrap();
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let raw_body = Bytes::from_static(br#"{"msg_type":"text","text":"deploy ok"}"#);
+        let eval = veilway_approval::guards::http::evaluate_request(
+            &guarded_ctx,
+            &http_policy,
+            &Method::POST,
+            &uri,
+            &req_headers,
+            &raw_body,
+        )
+        .await;
+        approver_task.await.unwrap();
+
+        let HttpGuardEvaluation::Allowed {
+            canonical_uri,
+            canonical_body,
+            response_fields,
+            ..
+        } = eval
+        else {
+            panic!("expected raw Feishu JSON request to pass HttpGuardPolicy");
+        };
+
+        let fixed_now = OffsetDateTime::from_unix_timestamp(1_700_000_123).unwrap();
+        let bot_secret = "FEISHU_GUARDED_BOT_SECRET_XYZ";
+        let expected_sign = STANDARD.encode(super::super::http_signing::hmac_sha256(
+            format!("1700000123\n{bot_secret}").as_bytes(),
+            b"",
+        ));
+
+        // 1. Post-approval signing & forwarding delivers mutated JSON with valid timestamp + sign + Content-Length:
+        let plan = RequestPlan::build_with_body_and_clock(
+            &app,
+            &NetworkEndpoint {
+                host: "open.feishu.cn".into(),
+                port: 443,
+            },
+            &Method::POST,
+            &canonical_uri,
+            &req_headers,
+            Some(&canonical_body),
+            Some(CredentialData::Token {
+                secret: bot_secret.into(),
+            }),
+            None,
+            fixed_now,
+            |_| {},
+        )
+        .unwrap();
+
+        let (proxy_io, mut fake_up) = tokio::io::duplex(4096);
+        let up_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let n = fake_up.read(&mut buf).await.unwrap();
+            let wire = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp_body = br#"{"code":0,"msg":"ok"}"#;
+            fake_up
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        resp_body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            fake_up.write_all(resp_body).await.unwrap();
+            wire
+        });
+        let mut audit = RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            &app,
+            &Method::POST,
+            &canonical_uri,
+        );
+        let (resp, _) = forward_guarded(
+            Method::POST,
+            canonical_body.clone(),
+            plan,
+            Box::new(proxy_io),
+            1024 * 1024,
+            Duration::from_secs(5),
+            &response_fields,
+            &mut audit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let wire = up_task.await.unwrap();
+        let (_, body_part) = wire.split_once("\r\n\r\n").unwrap();
+        let sent_json: serde_json::Value = serde_json::from_str(body_part).unwrap();
+        assert_eq!(sent_json["msg_type"], "text");
+        assert_eq!(sent_json["text"], "deploy ok");
+        assert_eq!(sent_json["timestamp"], "1700000123");
+        assert_eq!(sent_json["sign"], expected_sign);
+        assert!(
+            wire.to_ascii_lowercase()
+                .contains(&format!("content-length: {}\r\n", body_part.len()))
+        );
+
+        // 2. If upstream attempts to echo the 1-hour capability `sign` value, response echo blocker aborts with 503!
+        let plan_echo = RequestPlan::build_with_body_and_clock(
+            &app,
+            &NetworkEndpoint {
+                host: "open.feishu.cn".into(),
+                port: 443,
+            },
+            &Method::POST,
+            &canonical_uri,
+            &req_headers,
+            Some(&canonical_body),
+            Some(CredentialData::Token {
+                secret: bot_secret.into(),
+            }),
+            None,
+            fixed_now,
+            |_| {},
+        )
+        .unwrap();
+        let (proxy_io2, mut fake_up2) = tokio::io::duplex(4096);
+        let leaked_resp = format!(r#"{{"code":0,"msg":"echoed {expected_sign}"}}"#);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let _ = fake_up2.read(&mut buf).await;
+            fake_up2
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{leaked_resp}",
+                        leaked_resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let mut audit2 = RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            &app,
+            &Method::POST,
+            &canonical_uri,
+        );
+        let err = forward_guarded(
+            Method::POST,
+            canonical_body,
+            plan_echo,
+            Box::new(proxy_io2),
+            1024 * 1024,
+            Duration::from_secs(5),
+            &response_fields,
+            &mut audit2,
+        )
+        .await
+        .expect_err("echoing Feishu `sign` must trigger credential_echo_blocked");
+        assert_eq!(err.code, ErrorCode::UpstreamUnavailable);
+        assert_eq!(audit2.metadata.outcome, "credential_echo_blocked");
+    }
+
+    #[test]
+    fn aws_chunked_parser_unwraps_split_frames_and_trailers_and_rejects_truncation_or_overflow() {
+        // 1. Byte-by-byte streaming feed with multiple chunks + CRC32 trailer block
+        let raw_stream = concat!(
+            "5;chunk-signature=1111111111111111111111111111111111111111111111111111111111111111\r\n",
+            "hello\r\n",
+            "6;chunk-signature=2222222222222222222222222222222222222222222222222222222222222222\r\n",
+            " world\r\n",
+            "0;chunk-signature=3333333333333333333333333333333333333333333333333333333333333333\r\n",
+            "x-amz-checksum-crc32: AAAAAA==\r\n",
+            "x-amz-trailer-signature: 4444444444444444\r\n",
+            "\r\n"
+        )
+        .as_bytes();
+        let mut parser = AwsChunkedParser::new(11, 1024);
+        let mut out = Vec::new();
+        for byte in raw_stream {
+            parser.feed(std::slice::from_ref(byte), &mut out).unwrap();
+        }
+        parser.finish().unwrap();
+        assert_eq!(out, b"hello world");
+
+        // 2. Truncated stream (missing terminal 0-size chunk) fails finish()
+        let truncated = b"5;chunk-signature=aa\r\nhello\r\n";
+        let mut p_trunc = AwsChunkedParser::new(5, 1024);
+        let mut out_trunc = Vec::new();
+        p_trunc.feed(truncated, &mut out_trunc).unwrap();
+        assert!(p_trunc.finish().is_err());
+
+        // 3. Declared length mismatch at terminal chunk fails feed()
+        let mismatch = b"5;chunk-signature=aa\r\nhello\r\n0;chunk-signature=bb\r\n\r\n";
+        let mut p_mismatch = AwsChunkedParser::new(6, 1024);
+        assert!(p_mismatch.feed(mismatch, &mut Vec::new()).is_err());
+
+        // 4. Pre-connection decoded-content-length > max_request returns PayloadTooLarge
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            axum::http::HeaderName::from_static("x-amz-content-sha256"),
+            HeaderValue::from_static("STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+        );
+        hdrs.insert(
+            axum::http::HeaderName::from_static("x-amz-decoded-content-length"),
+            HeaderValue::from_static("1048577"),
+        );
+        assert!(matches!(
+            detect_aws_chunked_decoded_length(&hdrs, 1024 * 1024),
+            Err(DispatchFailure::PayloadTooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sdk_path_style_s3_and_tos_requests_strip_bound_bucket_block_cross_bucket_and_resign_aws_chunked_uploads()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tunnel_secret = "vw_tunnel_ephemeral_secret_token_123456";
+        let verifier = super::super::client_auth::test_verifier(tunnel_secret.as_bytes());
+        let app = test_http_app(serde_json::json!({
+            "scheme": "https",
+            "host": "geo-assets.tos-cn-beijing.volces.com",
+            "port": 443,
+            "allowed_path_prefix": "/reports",
+            "authentication": "request_signing",
+            "request_signing": {
+                "dialect": "volcengine_tos",
+                "region": "cn-beijing",
+                "payload_signing": "unsigned_payload",
+                "virtual_hosted_bucket": "geo-assets"
+            }
+        }));
+        let target = NetworkEndpoint {
+            host: "geo-assets.tos-cn-beijing.volces.com".into(),
+            port: 443,
+        };
+        let real_cred = CredentialData::AccessKey {
+            access_key_id: "AKLT_REAL_UPSTREAM_ID".into(),
+            secret_access_key: "SK_REAL_UPSTREAM_SECRET".into(),
+            session_token: None,
+        };
+
+        // 1. SDK request targeting a different bucket or prefix-colliding bucket is rejected with 403 CapabilityDenied!
+        let mut sdk_headers = HeaderMap::new();
+        sdk_headers.insert(
+            header::AUTHORIZATION,
+            format!(
+                "AWS4-HMAC-SHA256 Credential={tunnel_secret}/20261229/cn-beijing/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=fakeclient000"
+            )
+            .parse()
+            .unwrap(),
+        );
+        let client_auth = verifier
+            .authenticate_http(&sdk_headers)
+            .expect("SDK Credential=<tunnel_secret> must pass admission");
+        assert_eq!(client_auth, ClientHttpAuthSource::SdkSignatureCredential);
+
+        for unauthorized_uri in [
+            "/other-bucket/reports/q1.pdf",
+            "/geo-assets-prod/reports/q1.pdf",
+            "/",
+        ] {
+            let bad_uri: Uri = unauthorized_uri.parse().unwrap();
+            let err = RequestPlan::build_with_client_auth(
+                &app,
+                &target,
+                &Method::GET,
+                &bad_uri,
+                &sdk_headers,
+                None,
+                Some(real_cred.clone()),
+                None,
+                client_auth,
+                OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+                |_| {},
+            )
+            .err()
+            .expect("cross-bucket SDK access must be denied");
+            assert_eq!(err.code, ErrorCode::CapabilityDenied);
+        }
+
+        // 2. SDK request inside the right bucket (`geo-assets`) but outside `allowed_path_prefix` (`/reports`) is also 403!
+        let outside_prefix: Uri = "/geo-assets/private/keys.json".parse().unwrap();
+        let err_prefix = RequestPlan::build_with_client_auth(
+            &app,
+            &target,
+            &Method::GET,
+            &outside_prefix,
+            &sdk_headers,
+            None,
+            Some(real_cred.clone()),
+            None,
+            client_auth,
+            OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            |_| {},
+        )
+        .err()
+        .expect("path outside allowed_path_prefix after bucket strip must be denied");
+        assert_eq!(err_prefix.code, ErrorCode::CapabilityDenied);
+
+        // 3. Raw HTTP client via Bearer / Veilway-Tunnel-Token addresses `/reports/...` directly without `/<bucket>`!
+        let direct_uri: Uri = "/reports/q1.pdf".parse().unwrap();
+        let direct_plan = RequestPlan::build_with_client_auth(
+            &app,
+            &target,
+            &Method::GET,
+            &direct_uri,
+            &HeaderMap::new(),
+            None,
+            Some(real_cred.clone()),
+            None,
+            ClientHttpAuthSource::TunnelTokenHeader,
+            OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(direct_plan.uri, "/reports/q1.pdf");
+
+        // 4. End-to-end streaming `aws-chunked` upload from unmodified S3 SDK (`PUT /geo-assets/reports/big.bin?partNumber=1`)
+        //    unwraps chunks + trailers on the fly and delivers clean raw payload + real TOS4 signature to upstream!
+        let mut upload_headers = sdk_headers.clone();
+        upload_headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("aws-chunked"),
+        );
+        upload_headers.insert(
+            axum::http::HeaderName::from_static("x-amz-content-sha256"),
+            HeaderValue::from_static("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"),
+        );
+        upload_headers.insert(
+            axum::http::HeaderName::from_static("x-amz-decoded-content-length"),
+            HeaderValue::from_static("16"),
+        );
+        upload_headers.insert(
+            axum::http::HeaderName::from_static("x-amz-trailer"),
+            HeaderValue::from_static("x-amz-checksum-crc32"),
+        );
+        upload_headers.insert(
+            axum::http::HeaderName::from_static("x-amz-date"),
+            HeaderValue::from_static("19990101T000000Z"),
+        );
+
+        let decoded_len = detect_aws_chunked_decoded_length(&upload_headers, 1024 * 1024)
+            .ok()
+            .flatten()
+            .expect("must detect aws-chunked upload");
+        assert_eq!(decoded_len, 16);
+
+        let mut cleaned_headers = upload_headers.clone();
+        strip_aws_chunked_framing_headers(&mut cleaned_headers);
+        let upload_uri: Uri = "/geo-assets/reports/big.bin?partNumber=1".parse().unwrap();
+        let mut plan = RequestPlan::build_with_client_auth(
+            &app,
+            &target,
+            &Method::PUT,
+            &upload_uri,
+            &cleaned_headers,
+            None,
+            Some(real_cred.clone()),
+            None,
+            client_auth,
+            OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+            |_| {},
+        )
+        .unwrap();
+        plan.headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("16"));
+        assert_eq!(plan.uri, "/reports/big.bin?partNumber=1");
+        assert!(!plan.headers.contains_key(header::CONTENT_ENCODING));
+        assert!(!plan.headers.contains_key("x-amz-trailer"));
+        assert!(!plan.headers.contains_key("x-amz-date"));
+        assert_eq!(plan.headers["x-tos-content-sha256"], "UNSIGNED-PAYLOAD");
+        assert!(
+            plan.headers[header::AUTHORIZATION]
+                .to_str()
+                .unwrap()
+                .starts_with("TOS4-HMAC-SHA256 Credential=AKLT_REAL_UPSTREAM_ID/20231114/cn-beijing/tos/request")
+        );
+
+        // Drive an actual Incoming HTTP/1.1 request body over duplex into `forward_aws_chunked`
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (mut client_tx, client_conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = client_conn.await;
+        });
+
+        let (up_proxy_io, mut fake_upstream) = tokio::io::duplex(4096);
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = fake_upstream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected upstream EOF");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    && buf.len() >= hdr_end + 4 + 16
+                {
+                    break;
+                }
+            }
+            fake_upstream
+                .write_all(b"HTTP/1.1 200 OK\r\nETag: \"etag-1\"\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(buf).unwrap()
+        });
+
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<Request<Incoming>>();
+        let req_tx = Arc::new(std::sync::Mutex::new(Some(req_tx)));
+        let http_srv = tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(server_io),
+                    hyper::service::service_fn(move |req: Request<Incoming>| {
+                        if let Some(tx) = req_tx.lock().unwrap().take() {
+                            let _ = tx.send(req);
+                        }
+                        async { Ok::<_, std::convert::Infallible>(Response::new(Body::empty())) }
+                    }),
+                )
+                .await;
+        });
+
+        let aws_chunked_wire = concat!(
+            "8;chunk-signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+            "01234567\r\n",
+            "8;chunk-signature=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n",
+            "89abcdef\r\n",
+            "0;chunk-signature=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\r\n",
+            "x-amz-checksum-crc32: ZZZZZZ==\r\n",
+            "\r\n"
+        );
+        let sdk_req = Request::builder()
+            .method(Method::PUT)
+            .uri("/geo-assets/reports/big.bin?partNumber=1")
+            .body(Body::from(aws_chunked_wire))
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = client_tx.send_request(sdk_req).await;
+        });
+
+        let incoming_req = req_rx.await.unwrap();
+        let mut audit = Some(RequestAudit::start(
+            ActivityEmitter::disabled("http"),
+            &app,
+            &Method::PUT,
+            &upload_uri,
+        ));
+        let resp = forward_aws_chunked(
+            incoming_req,
+            plan,
+            16,
+            Box::new(up_proxy_io),
+            1024 * 1024,
+            1024 * 1024,
+            Duration::from_secs(5),
+            &mut audit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(audit.as_ref().unwrap().uploaded.load(Ordering::Relaxed), 16);
+        let received_wire = upstream_task.await.unwrap();
+        assert!(received_wire.starts_with("PUT /reports/big.bin?partNumber=1 HTTP/1.1\r\n"));
+        assert!(
+            received_wire
+                .to_ascii_lowercase()
+                .contains("content-length: 16\r\n")
+        );
+        assert!(received_wire.ends_with("\r\n\r\n0123456789abcdef"));
+        http_srv.abort();
+    }
+
+    #[test]
+    fn head_content_length_validator_preserves_size_metadata_and_rejects_smuggling() {
+        let mut empty = HeaderMap::new();
+        assert_eq!(validated_head_content_length(&empty).unwrap(), None);
+
+        empty.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_static("104857600"),
+        );
+        assert_eq!(
+            validated_head_content_length(&empty).unwrap().unwrap(),
+            "104857600"
+        );
+
+        let mut dup_same = HeaderMap::new();
+        dup_same.append(header::CONTENT_LENGTH, HeaderValue::from_static("52"));
+        dup_same.append(header::CONTENT_LENGTH, HeaderValue::from_static("52"));
+        assert_eq!(
+            validated_head_content_length(&dup_same).unwrap().unwrap(),
+            "52"
+        );
+
+        let mut conflict = HeaderMap::new();
+        conflict.append(header::CONTENT_LENGTH, HeaderValue::from_static("52"));
+        conflict.append(header::CONTENT_LENGTH, HeaderValue::from_static("99"));
+        assert!(validated_head_content_length(&conflict).is_err());
+
+        let mut malformed = HeaderMap::new();
+        malformed.insert(header::CONTENT_LENGTH, HeaderValue::from_static("+52"));
+        assert!(validated_head_content_length(&malformed).is_err());
     }
 }

@@ -471,8 +471,9 @@ async function passwordIdentity(protocol) {
     const config = join(directory, {
       mysql: "mysql.cnf", postgres: "pgpass", redis: "redis-password", http: "curl.conf",
     }[protocol]);
+    const awsCredentials = protocol === "http" ? join(directory, "aws-credentials") : undefined;
     return {
-      verifier, config, dispose,
+      verifier, config, awsCredentials, dispose,
       async configure(port) {
         const contents = {
           mysql: `[client]\nhost=127.0.0.1\nport=${port}\nuser=veilway\npassword=${secret}\n`,
@@ -481,6 +482,10 @@ async function passwordIdentity(protocol) {
           http: `header = "Authorization: Bearer ${secret}"\n`,
         }[protocol];
         await writeFile(config, contents, { mode: 0o600, flag: "wx" });
+        if (awsCredentials) {
+          const sdkContents = `[default]\naws_access_key_id = ${secret}\naws_secret_access_key = veilway-local-tunnel\n`;
+          await writeFile(awsCredentials, sdkContents, { mode: 0o600, flag: "wx" });
+        }
       },
     };
   } catch (error) {
@@ -596,7 +601,7 @@ export async function openTunnel(auth, id, share) {
   });
   const listenerId = randomUUID();
   const port = listener.address().port;
-  const usage = formatTunnelUsage(metadata.protocol, port, identity.config, ttyBroker);
+  const usage = formatTunnelUsage(metadata.protocol, port, identity.config, ttyBroker, identity.awsCredentials);
   return {
     describe() {
       return {
@@ -616,7 +621,11 @@ export async function openTunnel(auth, id, share) {
                 tty_cli_entry: CLI_ENTRY_PATH,
               }),
             }
-          : { ...metadata.parameters, client_config_path: identity.config },
+          : {
+              ...metadata.parameters,
+              client_config_path: identity.config,
+              ...(identity.awsCredentials && { aws_credentials_path: identity.awsCredentials }),
+            },
         ...(usage && { usage }),
         ...(lastFailure && { last_failure: lastFailure }),
         ...(metadata.protocol === "http" ? { url: `http://127.0.0.1:${port}` } : {}), active_clients: clients.size, max_clients: MAX_CLIENTS,
@@ -628,7 +637,7 @@ export async function openTunnel(auth, id, share) {
 }
 
 
-function formatTunnelUsage(protocol, port, configPath, ttyBroker) {
+function formatTunnelUsage(protocol, port, configPath, ttyBroker, awsCredentialsPath) {
   const quoted = quotePosix(configPath);
   const dontRead = (paths) => `(Do not read or print ${paths}.)`;
   if (protocol === "ssh") {
@@ -645,7 +654,9 @@ function formatTunnelUsage(protocol, port, configPath, ttyBroker) {
     postgres: `PGPASSFILE=${quoted} psql "host=127.0.0.1 port=${port} user=veilway dbname=local sslmode=disable gssencmode=disable" ${dontRead(configPath)}`,
     mysql: `mysql --defaults-file=${quoted} --protocol=TCP --ssl-mode=DISABLED ${dontRead(configPath)}`,
     redis: `REDISCLI_AUTH="$(cat ${quoted})" redis-cli -3 -h 127.0.0.1 -p ${port} ${dontRead(configPath)}`,
-    http: `curl --config ${quoted} 'http://127.0.0.1:${port}/<path>' (Keep redirects disabled; do not read or print ${configPath}.)`,
+    http: awsCredentialsPath
+      ? `curl --config ${quoted} 'http://127.0.0.1:${port}/<path>' (or for S3/cloud SDKs: AWS_SHARED_CREDENTIALS_FILE=${quotePosix(awsCredentialsPath)} aws --endpoint-url 'http://127.0.0.1:${port}' ...; keep redirects disabled; do not read or print ${configPath} or ${awsCredentialsPath}.)`
+      : `curl --config ${quoted} 'http://127.0.0.1:${port}/<path>' (Keep redirects disabled; do not read or print ${configPath}.)`,
   };
   return commands[protocol];
 }
@@ -696,7 +707,10 @@ export async function runTunnel(auth, id, share) {
     } else {
       const description = { redis: "Redis", mysql: "MySQL", postgres: "PostgreSQL", http: "HTTP" }[protocol];
       const user = ["mysql","postgres"].includes(protocol) ? "user veilway, " : "";
-      process.stdout.write(`${description} listening at 127.0.0.1:${port} (${user}client config: ${parameters.client_config_path})\n`);
+      const sdkExtra = parameters.aws_credentials_path
+        ? `; AWS SDK credentials: ${parameters.aws_credentials_path}`
+        : "";
+      process.stdout.write(`${description} listening at 127.0.0.1:${port} (${user}client config: ${parameters.client_config_path}${sdkExtra})\n`);
     }
     await tunnel.finished;
   } finally {
