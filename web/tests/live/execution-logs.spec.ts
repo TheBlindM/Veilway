@@ -149,7 +149,7 @@ test('a native connection appears in the built console with metadata only', asyn
     expect(approved.ok()).toBe(true)
     expect((await pairing.done)[0]).toBe(0)
     const tunnel = runAgent(['tunnel', id], agentEnv)
-    const addressPattern = /127\.0\.0\.1:(\d+) \(client config: ([^)]+)\)/
+    const addressPattern = /127\.0\.0\.1:(\d+) \(client config: ([^);]+)(?:;[^)]*)?\)/
     await expect.poll(() => tunnel.output()).toMatch(addressPattern)
     const [, tunnelPort, clientConfigPath] = tunnel.output().match(addressPattern)!
     const clientConfig = await readFile(clientConfigPath, 'utf8')
