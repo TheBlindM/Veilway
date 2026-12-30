@@ -220,7 +220,7 @@ async function exerciseHost(t, { expireFirst = false, denyCall = false } = {}) {
     replies.map((reply) => reply.id),
     [1, 2, 3],
   );
-  assert.equal(replies[0].result.serverInfo.version, "0.1.1");
+  assert.equal(replies[0].result.serverInfo.version, "0.2.0");
   assert.ok(
     replies[1].result.tools.some((tool) => tool.name === "applications_list"),
   );
