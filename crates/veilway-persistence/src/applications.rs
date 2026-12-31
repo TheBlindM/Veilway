@@ -1138,6 +1138,18 @@ impl DatabaseStore {
             ));
         }
 
+        let mut affected = Vec::new();
+        if current.parent_id != target_parent {
+            affected = crate::group_guards::guarded_subtree_tx(&mut tx, workspace, id).await?;
+            crate::group_guards::check_reparent_tx(
+                &mut tx,
+                workspace,
+                id,
+                current.parent_id,
+                target_parent,
+            )
+            .await?;
+        }
         let now = time::OffsetDateTime::now_utc();
         sqlx::query(
             "UPDATE application_groups SET name = $3, parent_id = $4, updated_at = $5 WHERE workspace_id = $1 AND id = $2",
@@ -1157,6 +1169,9 @@ impl DatabaseStore {
             .cloned()
             .ok_or_else(DomainError::internal)?;
         tx.commit().await.map_err(db)?;
+        for app in affected {
+            self.notify_policy_revocation(app, true, true);
+        }
         Ok(summary)
     }
 
@@ -1171,7 +1186,7 @@ impl DatabaseStore {
         let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
         let existing_row = sqlx::query(
-            "SELECT parent_id FROM application_groups WHERE workspace_id = $1 AND id = $2",
+            "SELECT parent_id, guard_config FROM application_groups WHERE workspace_id = $1 AND id = $2",
         )
         .bind(workspace.to_string())
         .bind(id.to_string())
@@ -1181,12 +1196,29 @@ impl DatabaseStore {
         let Some(existing_row) = existing_row else {
             return Err(DomainError::not_found("application group not found"));
         };
+        if existing_row
+            .try_get::<Option<String>, _>(1)
+            .map_err(db)?
+            .is_some()
+        {
+            return Err(DomainError::conflict(
+                "Remove this folder's template bindings before deleting it.",
+            ));
+        }
         let mapped: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resource_sync_folder_mappings WHERE destination_group_id = $1)")
             .bind(id.to_string()).fetch_one(&mut *tx).await.map_err(db)?;
         if mapped != 0 {
             return Err(DomainError::conflict(
                 "This folder is a sync destination. Change the mapping before deleting it.",
             ));
+        }
+        let guarded_members: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM application_group_members m JOIN applications a ON m.application_id = a.id
+             WHERE m.group_id = $1 AND a.workspace_id = $2 AND json_extract(a.config, '$.experimental_approval.enabled') = 1)"
+        ).bind(id.to_string()).bind(workspace.to_string()).fetch_one(&mut *tx).await.map_err(db)?;
+        if guarded_members != 0 {
+            crate::group_guards::check_group_transition_tx(&mut tx, workspace, Some(id), None)
+                .await?;
         }
         let target_parent_id: Option<String> = existing_row
             .try_get(0)
@@ -1246,9 +1278,19 @@ impl DatabaseStore {
     ) -> Result<(), DomainError> {
         let _writer = self.writer.lock().await;
         let mut tx = self.application_transaction(workspace).await?;
-        get_application_tx(&mut tx, workspace, application_id)
+        let application = get_application_tx(&mut tx, workspace, application_id)
             .await?
             .ok_or_else(|| DomainError::not_found("application not found"))?;
+        let guarded =
+            application.config["experimental_approval"]["enabled"].as_bool() == Some(true);
+        let mut policy_change = false;
+        if guarded {
+            let from =
+                crate::group_guards::membership_tx(&mut tx, workspace, application_id).await?;
+            crate::group_guards::check_group_transition_tx(&mut tx, workspace, from, group_id)
+                .await?;
+            policy_change = from != group_id;
+        }
         match group_id {
             Some(group) => {
                 let group_exists: Option<String> = sqlx::query_scalar(
@@ -1301,7 +1343,11 @@ impl DatabaseStore {
             .await
             .map_err(db)?;
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await.map_err(db)?;
+        if policy_change {
+            self.notify_policy_revocation(application_id, true, true);
+        }
+        Ok(())
     }
 
     /// List all owned applications currently assigned to `id` or any of its

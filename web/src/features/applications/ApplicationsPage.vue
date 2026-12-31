@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   canEditScope,
@@ -88,6 +88,14 @@ const inSharedSpace = computed(() =>
 const supportsGroups = computed(
   () => !props.embedded && !(authState.mode === 'local' && inSharedSpace.value),
 )
+
+const FolderTemplatesModal = defineAsyncComponent(
+  () => import('../experimental-approval/FolderTemplatesModal.vue'),
+)
+const canManageTemplates = computed(
+  () => supportsGroups.value && ownsWorkspace.value && authState.experimentalApprovalEnabled,
+)
+const templateTarget = ref<ApplicationGroupSummary | null>(null)
 
 const router = useRouter(),
   route = useRoute()
@@ -1159,6 +1167,7 @@ watch(
     populateError.value = ''
     groupDialogOpen.value = false
     groupTarget.value = null
+    templateTarget.value = null
     groupParentId.value = ''
     groupName.value = ''
     groupError.value = ''
@@ -1884,6 +1893,8 @@ function consumeCreatedSignal(): boolean {
           <ApplicationFolderActionsMenu
             v-if="ownsWorkspace || canEditWorkspace"
             :group="activeGroupNode.group"
+            :can-manage-templates="canManageTemplates"
+            @manage-templates="templateTarget = $event"
             :name="activeGroupNode.name"
             :depth="activeGroupNode.depth"
             :max-group-depth="MAX_GROUP_DEPTH"
@@ -2075,6 +2086,8 @@ function consumeCreatedSignal(): boolean {
       :max-group-depth="MAX_GROUP_DEPTH"
       :can-edit-workspace="canEditWorkspace"
       :owns-workspace="ownsWorkspace"
+      :can-manage-templates="canManageTemplates"
+      @manage-templates="templateTarget = $event"
       :group-busy="groupBusy"
       :application-busy-id="applicationBusyId"
       :application-checking-id="applicationCheckingId"
@@ -2231,6 +2244,8 @@ function consumeCreatedSignal(): boolean {
                 <ApplicationFolderActionsMenu
                   v-if="ownsWorkspace || canEditWorkspace"
                   :group="item.node.group"
+                  :can-manage-templates="canManageTemplates"
+                  @manage-templates="templateTarget = $event"
                   :name="item.node.name"
                   :depth="item.node.depth"
                   :max-group-depth="MAX_GROUP_DEPTH"
@@ -2827,6 +2842,14 @@ function consumeCreatedSignal(): boolean {
       :workspace="currentWorkspace"
       :application="shareRow.summary"
       @changed="load"
+    />
+    <FolderTemplatesModal
+      v-if="currentWorkspace && canManageTemplates && templateTarget"
+      :key="templateTarget.id"
+      :model-value="true"
+      :group="templateTarget"
+      :workspace-slug="currentWorkspace.slug"
+      @update:model-value="templateTarget = null"
     />
     <BaseModal
       v-if="currentWorkspace"

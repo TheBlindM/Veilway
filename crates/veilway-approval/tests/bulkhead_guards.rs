@@ -1122,3 +1122,169 @@ async fn versioned_templates_unbind_preservation_and_ai_privacy_circuit_breaker(
         .await;
     assert_eq!(verdict_off, AiVerdict::Off);
 }
+
+#[tokio::test]
+async fn folder_ancestors_tighten_rules_and_session_audit_preserves_resolved_versions() {
+    use veilway_domain::ApplicationGroupId;
+    use veilway_persistence::group_guards::GroupGuardEntry;
+
+    let runtime = ApprovalRuntime::lazy_in_memory(Some(make_keyring()), None);
+    runtime
+        .update_settings(&UpdateExperimentalApprovalSettings {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let owner = ApprovalPrincipal::new("https://idp.test", "alice");
+    let published = runtime
+        .publish_template(
+            &owner,
+            None,
+            "Audit reads",
+            "http",
+            &PermissionRules {
+                deny: vec!["read".into()],
+                ai: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.template_epoch(), 1);
+    let group = |name: &str, template: &str, follow: bool| GroupGuardEntry {
+        group_id: ApplicationGroupId::new(),
+        name: name.into(),
+        revision: 2,
+        config: Some(json!({
+            "owner": owner,
+            "templates": {
+                "http": {"template_id": template, "version": 1, "follow_latest": follow},
+                "sql": {"template_id": "sql-review", "version": 1}
+            }
+        })),
+    };
+    let mut groups = vec![
+        group("Production", &published.id, true),
+        group("API", "http-read", false),
+    ];
+    let guard = ExperimentalApprovalConfig {
+        enabled: true,
+        policy: Some(GuardPolicy::HttpRoutes(HttpGuardPolicy {
+            routes: vec![HttpRouteRule {
+                method: "GET".into(),
+                path: "/status".into(),
+                query_fields: vec![],
+                request_fields: vec![],
+                response_fields: vec!["status".into()],
+            }],
+        })),
+        rules: PermissionRules {
+            approve: vec!["read".into()],
+            ..Default::default()
+        },
+        template_binding: Some(TemplateBinding {
+            template_id: "http-review".into(),
+            version: 1,
+            follow_latest: false,
+        }),
+        owner: Some(owner.clone()),
+    };
+    let app = dummy_application("http-tunnel", guard.clone());
+    let (session, _) = runtime
+        .prepare_guarded_session_with_groups(
+            &app,
+            Uuid::new_v4(),
+            app.workspace_id,
+            None,
+            owner.clone(),
+            "device".into(),
+            ConnectionScopeKind::Personal,
+            Arc::new(|| Box::pin(async { None })),
+            &groups,
+        )
+        .await
+        .unwrap();
+    assert!(session.effective_rules.denies("read"));
+    assert!(session.effective_rules.denies("delete"));
+    assert!(session.effective_rules.approve.is_empty());
+    assert!(session.effective_rules.ai);
+    assert_eq!(session.template_sources.len(), 3);
+    assert_eq!(
+        session.template_sources[0].group_id,
+        Some(groups[0].group_id)
+    );
+    assert_eq!(session.template_sources[1].group_revision, Some(2));
+    assert_eq!(session.template_sources[2].group_id, None);
+    let decision = session
+        .evaluate_and_record(GuardedOperationRequest {
+            protocol: "http",
+            operation: "GET",
+            groups: &["read"],
+            statement_kind: None,
+            summary_label: "GET /status".into(),
+            raw_operation: None,
+            static_denial: None,
+            denied_object: None,
+            reusable_ssh_command: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(decision.denial, Some("TEMPLATE_DENIED"));
+    runtime
+        .publish_template(
+            &owner,
+            Some(&published.id),
+            "Audit reads",
+            "http",
+            &PermissionRules::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.template_epoch(), 2);
+    let store = runtime.store().await.unwrap();
+    let current = store
+        .application_effective_rules(&owner, &guard, &groups)
+        .await
+        .unwrap();
+    assert_eq!(current.sources[0].version, 2);
+    assert!(current.rules.reviews("read"));
+    assert!(current.rules.denies("delete"));
+    let decisions = runtime
+        .list_operations(app.workspace_id, &OperationAuditFilter::default(), true)
+        .await
+        .unwrap();
+    let snapshot = decisions[0].effective.as_ref().unwrap();
+    assert_eq!(snapshot.sources[0].version, 1);
+    assert_eq!(snapshot.rules, *session.effective_rules);
+
+    groups[0].config.as_mut().unwrap()["templates"]["http"]["follow_latest"] = json!(false);
+    let pinned = store
+        .application_effective_rules(&owner, &guard, &groups)
+        .await
+        .unwrap();
+    assert_eq!(pinned.sources[0].version, 1);
+    groups[0].config.as_mut().unwrap()["owner"]["subject"] = json!("other");
+    assert!(
+        store
+            .application_effective_rules(&owner, &guard, &groups)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime
+            .prepare_guarded_session_with_groups(
+                &app,
+                Uuid::new_v4(),
+                app.workspace_id,
+                None,
+                owner.clone(),
+                "device".into(),
+                ConnectionScopeKind::Personal,
+                Arc::new(|| Box::pin(async { None })),
+                &groups,
+            )
+            .await
+            .is_err()
+    );
+}

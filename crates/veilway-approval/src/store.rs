@@ -22,6 +22,7 @@ use veilway_persistence::{Keyring, MasterKey};
 use zeroize::Zeroizing;
 
 use crate::{
+    EffectiveRules,
     ai_reviewer::AiReviewerConfig,
     policy::{
         ApprovalPrincipal, DeniedObject, ExperimentalApprovalConfig, PermissionRules,
@@ -59,6 +60,14 @@ const SCHEMA_SQL: &[&str] = &[
         effective_rules_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         PRIMARY KEY (application_id, revision)
+    )
+    "#,
+    r#"
+    CREATE TABLE IF NOT EXISTS session_group_snapshots (
+        session_id TEXT PRIMARY KEY,
+        owner_workspace_id TEXT NOT NULL,
+        application_id TEXT NOT NULL,
+        effective_json TEXT NOT NULL
     )
     "#,
     r#"
@@ -223,6 +232,8 @@ pub struct OperationAuditRecord {
     pub template_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective: Option<EffectiveRules>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -697,10 +708,21 @@ impl ApprovalStore {
         binding: &TemplateBinding,
         expected_family: &str,
     ) -> Result<PermissionTemplate, DomainError> {
+        if binding.version == 0
+            || binding.template_id.trim().is_empty()
+            || binding.template_id.len() > 128
+        {
+            return Err(DomainError::validation(
+                "Invalid permission template binding",
+            ));
+        }
         if let Some(builtin) = builtin_templates()
             .into_iter()
             .find(|t| t.id == binding.template_id)
         {
+            if builtin.version != binding.version {
+                return Err(DomainError::validation("Invalid built-in template version"));
+            }
             if builtin.family != expected_family {
                 return Err(DomainError::validation(
                     "Bound permission template family does not match application protocol",
@@ -742,6 +764,11 @@ impl ApprovalStore {
         .ok_or_else(|| DomainError::not_found("Bound permission template version not found"))?;
 
         let version = row.try_get::<i64, _>(0).map_err(db_err)? as u32;
+        if version < binding.version {
+            return Err(DomainError::validation(
+                "Invalid permission template version",
+            ));
+        }
         let name: String = row.try_get(1).map_err(db_err)?;
         let family: String = row.try_get(2).map_err(db_err)?;
         if family != expected_family {
@@ -837,6 +864,38 @@ impl ApprovalStore {
         let issuer: String = row.try_get(0).ok()?;
         let subject: String = row.try_get(1).ok()?;
         Some(ApprovalPrincipal { issuer, subject })
+    }
+
+    /// Group revisions can change independently of an application's connection settings.
+    /// Keep one immutable snapshot per guarded session, not one copy per operation.
+    pub(crate) async fn record_group_snapshot(
+        &self,
+        session_id: Uuid,
+        owner_workspace_id: WorkspaceId,
+        application_id: ConnectorId,
+        effective: &EffectiveRules,
+    ) -> Result<(), DomainError> {
+        let encoded = serde_json::to_string(effective).map_err(|_| DomainError::internal())?;
+        let _guard = timeout(WRITE_LOCK_TIMEOUT, self.writer.lock())
+            .await
+            .map_err(|_| DomainError::internal())?;
+        timeout(
+            QUERY_TIMEOUT,
+            sqlx::query(
+                "INSERT INTO session_group_snapshots
+                    (session_id, owner_workspace_id, application_id, effective_json)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(session_id.to_string())
+            .bind(owner_workspace_id.to_string())
+            .bind(application_id.to_string())
+            .bind(encoded)
+            .execute(&self.pool),
+        )
+        .await
+        .map_err(|_| DomainError::internal())?
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn record_decision(
@@ -963,9 +1022,12 @@ impl ApprovalStore {
                     d.decision, d.reason, d.template_id, d.template_version, d.review_json,
                     d.actor_issuer, d.actor_subject, d.device_id,
                     d.denied_object_ciphertext, d.denied_object_nonce, d.occurred_at,
-                    o.outcome, o.row_count, o.byte_count, o.latency_ms, o.delivery_interrupted
+                    o.outcome, o.row_count, o.byte_count, o.latency_ms, o.delivery_interrupted,
+                    g.effective_json
                  FROM operation_decisions d
                  LEFT JOIN operation_outcomes o ON o.operation_id = d.id
+                 LEFT JOIN session_group_snapshots g ON g.session_id = d.session_id
+                     AND g.owner_workspace_id = d.workspace_id AND g.application_id = d.application_id
                  WHERE d.workspace_id = $1
                    AND (CAST($2 AS TEXT) IS NULL OR d.application_id = $2)
                    AND (CAST($3 AS TEXT) IS NULL OR d.session_id = $3)
@@ -1043,6 +1105,12 @@ impl ApprovalStore {
                 reason: row.try_get(12).map_err(db_err)?,
                 template_id: row.try_get(13).map_err(db_err)?,
                 template_version: row.try_get(14).map_err(db_err)?,
+                effective: row
+                    .try_get::<Option<String>, _>(27)
+                    .map_err(db_err)?
+                    .map(|s| serde_json::from_str(&s))
+                    .transpose()
+                    .map_err(|_| DomainError::internal())?,
                 review,
                 actor_issuer: row.try_get(16).map_err(db_err)?,
                 actor_subject: row.try_get(17).map_err(db_err)?,

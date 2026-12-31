@@ -3931,3 +3931,74 @@ async fn mapped_sync_fetches_membership_from_detail_and_refuses_incomplete_snaps
     assert_eq!(f.run("sync", json!({}), 200).await["out_of_scope_count"], 1);
     assert_eq!(f.list("applications").await[0]["policy"]["enabled"], false);
 }
+
+#[cfg(feature = "experimental-approval")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_paths_do_not_cancel_a_verified_revocation_of_another_host() {
+    let f = MappingTest::start().await;
+    let mapping = json!({"folder_mappings":[f.mapping(),
+        {"source_node_id":"backup","destination_group_id":null}]});
+    f.run("sync", mapping, 200).await;
+    let apps = f.list("applications").await;
+    let backup = apps
+        .iter()
+        .find(|app| app["group_path"] == "Backup")
+        .unwrap();
+    let id = backup["id"].as_str().unwrap();
+    f.request(
+        "PUT",
+        &format!(
+            "/api/v1/workspaces/{}/applications/{id}/policy",
+            f.workspace.slug
+        ),
+        json!({"enabled":true,"max_duration_seconds":300}),
+        204,
+    )
+    .await;
+    f.request(
+        "PUT",
+        "/api/v1/system-settings/experimental-approval",
+        json!({"enabled":true}),
+        200,
+    )
+    .await;
+    let template = f
+        .request(
+            "POST",
+            "/api/v1/experimental/approval/templates",
+            json!({
+                "name":"Ops exec","family":"fixed","rules":{"approve":["exec"],"deny":[],"ai":false}
+            }),
+            201,
+        )
+        .await;
+    f.request("PUT", &format!("/api/v1/experimental/approval/workspaces/{}/application-groups/{}/templates", f.workspace.slug, f.destination), json!({
+        "expected_revision":0, "bindings":{"fixed":{"template_id":template["id"],"version":1,"follow_latest":false}}
+    }),200).await;
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        data.nodes_by_org.get_mut(MAPPING_ORG).unwrap()[1]["value"] = json!("Renamed");
+        let assets = data.assets_by_org.get_mut(MAPPING_ORG).unwrap();
+        assets.remove(1);
+        assets[0]["nodes"] = json!(["web", "backup"]);
+    }
+    f.run("preview", json!({}), 409).await;
+    let lookup = async || {
+        f.list("applications")
+            .await
+            .into_iter()
+            .find(|app| app["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(lookup().await["policy"]["enabled"], true);
+    f.schedule().await;
+    let revoked = lookup().await;
+    assert_eq!(revoked["upstream_unavailable"], true);
+    assert_eq!(revoked["policy"]["enabled"], false);
+    assert!(
+        f.list("application-groups")
+            .await
+            .iter()
+            .any(|group| group["path"] == "Ops/Production")
+    );
+}

@@ -99,6 +99,29 @@ export interface TemplateBinding {
   follow_latest: boolean
 }
 
+export interface EffectiveRules {
+  family: string
+  rules: PermissionRules
+  sources: {
+    group_id: string | null
+    group_name: string | null
+    group_revision: number | null
+    template_id: string
+    template_name: string
+    version: number
+    follow_latest: boolean
+  }[]
+}
+
+export interface FolderGuardSettings {
+  bindings: Record<string, TemplateBinding>
+}
+
+export interface FolderGuardView extends FolderGuardSettings {
+  revision: number
+  effective: Record<string, EffectiveRules>
+}
+
 export interface PermissionTemplate {
   id: string
   family: string
@@ -111,6 +134,7 @@ export interface PermissionTemplate {
 
 export interface ExperimentalApprovalConfig {
   enabled: boolean
+  owner?: { issuer: string; subject: string }
   policy?: GuardPolicy
   rules: PermissionRules
   template_binding?: TemplateBinding | null
@@ -161,6 +185,7 @@ export interface OperationAuditRecord {
   reason: string
   template_id?: string
   template_version?: number
+  effective?: EffectiveRules | null
   review?: {
     group?: string
     ai?: string
@@ -305,6 +330,32 @@ export const experimentalApprovalApi = {
   },
   listTemplates(): Promise<{ templates: PermissionTemplate[] }> {
     return apiRequest('GET', '/api/v1/experimental/approval/templates')
+  },
+  folderTemplates(slug: string, groupId: string): Promise<FolderGuardView> {
+    return apiRequest(
+      'GET',
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(groupId)}/templates`,
+    )
+  },
+  updateFolderTemplates(
+    slug: string,
+    groupId: string,
+    input: FolderGuardSettings & { expected_revision: number },
+  ): Promise<FolderGuardView> {
+    return apiRequest(
+      'PUT',
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(groupId)}/templates`,
+      input,
+    )
+  },
+  applicationRules(
+    slug: string,
+    applicationId: string,
+  ): Promise<{ enabled: boolean; effective: EffectiveRules | null }> {
+    return apiRequest(
+      'GET',
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(applicationId)}/effective-rules`,
+    )
   },
   publishTemplate(input: {
     template_id?: string

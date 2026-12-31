@@ -1515,6 +1515,12 @@ impl DatabaseStore {
             for (&app_id, &(group, _)) in &group_memberships {
                 if mapping.moved_subtree.contains(&group) {
                     moved.insert(app_id);
+                    if let Some(app) = get_application_tx(tx, input.workspace_id, app_id).await?
+                        && app.policy.enabled
+                        && app.config["experimental_approval"]["enabled"].as_bool() == Some(true)
+                    {
+                        changed_active_revocations.insert(app_id);
+                    }
                 }
             }
         }
@@ -1532,7 +1538,15 @@ impl DatabaseStore {
             let is_manual_override = binding.is_some_and(|b| b.group_manual_override)
                 || current_membership.is_some_and(|(_, manual)| manual);
             let (target_group_id, extra_paths_json) = if let Some(mapping) = &mapped {
-                let Some((group, extra)) = mapping.placement(&candidate.node_ids, current_gid)
+                let Some((group, extra)) = mapping
+                    .placement(
+                        tx,
+                        input.workspace_id,
+                        &candidate.node_ids,
+                        current_gid,
+                        is_manual_override,
+                    )
+                    .await?
                 else {
                     excluded.insert(candidate.external_id.clone());
                     continue;
@@ -1646,6 +1660,18 @@ impl DatabaseStore {
                 let group_changed = !is_manual_override && current_gid != target_group_id;
                 if group_changed {
                     moved.insert(app.id);
+                    if app.config["experimental_approval"]["enabled"].as_bool() == Some(true) {
+                        crate::group_guards::check_group_transition_tx(
+                            tx,
+                            input.workspace_id,
+                            current_gid,
+                            target_group_id,
+                        )
+                        .await?;
+                        if app.policy.enabled {
+                            changed_active_revocations.insert(app.id);
+                        }
+                    }
                     match target_group_id {
                         Some(gid) => {
                             sqlx::query(

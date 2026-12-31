@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test'
 
-test('map a JumpServer subtree into an existing local folder', async ({ page }) => {
+test('tighten inherited folder permissions and map a JumpServer subtree into that folder', async ({
+  page,
+}) => {
   const workspace = { id: 'personal', slug: 'ws-owner', display_name: 'Owner', role: 'owner' }
   const groups = [
     { id: 'ops', name: 'Ops', path: 'Ops', depth: 1, parent_id: null, application_count: 0 },
@@ -45,10 +47,37 @@ test('map a JumpServer subtree into an existing local folder', async ({ page }) 
     out_of_scope_count: 0,
     deactivated_count: 0,
   }
+  const template = {
+    id: 'shell-diagnostic',
+    name: 'Read-only diagnostics',
+    family: 'shell',
+    version: 1,
+    builtin: true,
+    rules: { deny: ['restart'], approve: [], ai: false },
+  }
+  const parent = {
+    group_id: 'ops',
+    group_name: 'Ops',
+    group_revision: 1,
+    template_id: 'shell-operations',
+    template_name: 'Review service restarts',
+    version: 1,
+    follow_latest: false,
+  }
+  const child = {
+    group_id: 'hosts',
+    group_name: 'Hosts',
+    group_revision: 1,
+    template_id: template.id,
+    template_name: template.name,
+    version: 1,
+    follow_latest: false,
+  }
   const requests: Record<string, unknown> = {}
   await page.route('**/api/v1/**', (route) => {
     const req = route.request()
     const path = new URL(req.url()).pathname
+    const method = req.method()
     let body: unknown = []
     if (path.endsWith('/auth/config')) body = { mode: 'local', needs_setup: false, login_url: null }
     else if (path.endsWith('/auth/session'))
@@ -57,7 +86,7 @@ test('map a JumpServer subtree into an existing local folder', async ({ page }) 
         authenticated: true,
         csrf_token: 'fixture',
         expires_at: '2099-01-01T00:00:00Z',
-        experimental_approval_enabled: false,
+        experimental_approval_enabled: true,
         user: {
           issuer: 'veilway:local',
           subject: 'owner',
@@ -68,7 +97,23 @@ test('map a JumpServer subtree into an existing local folder', async ({ page }) 
       }
     else if (path.endsWith('/workspaces')) body = [workspace]
     else if (path.endsWith('/application-groups')) body = groups
-    else if (path.endsWith('/resource-sync-sources')) body = [source]
+    else if (path.endsWith('/experimental/approval/pending')) body = { items: [] }
+    else if (path.endsWith('/experimental/approval/templates')) body = { templates: [template] }
+    else if (path.endsWith('/application-groups/hosts/templates')) {
+      const saved = method === 'PUT' ? req.postDataJSON() : null
+      if (saved) requests.policy = saved
+      body = {
+        revision: saved ? 1 : 0,
+        bindings: saved?.bindings ?? {},
+        effective: {
+          shell: {
+            family: 'shell',
+            rules: saved ? template.rules : { deny: [], approve: ['restart'], ai: false },
+            sources: saved ? [parent, child] : [parent],
+          },
+        },
+      }
+    } else if (path.endsWith('/resource-sync-sources')) body = [source]
     else if (path.endsWith('/credentials'))
       body = [
         { id: 'key', name: 'API key', kind: 'access_key', enabled: true },
@@ -87,6 +132,26 @@ test('map a JumpServer subtree into an existing local folder', async ({ page }) 
   })
 
   await page.goto('/applications')
+  const root = page.locator('[data-folder-row="ops"]')
+  await expect(root).toBeVisible()
+  if (await root.getByRole('button', { name: 'Expand Ops' }).count())
+    await page.locator('[data-folder-toggle="ops"]').click()
+  await page.getByRole('button', { name: 'More actions for Hosts' }).click()
+  await page.locator('[data-folder-permissions]').click()
+  await expect(page.locator('[data-effective-rules]')).toContainText('Inherited from Ops')
+  await page.locator('[data-folder-template] button').click()
+  await page.getByRole('option', { name: /Read-only diagnostics/ }).click()
+  await expect(page.locator('[data-save-folder-policy]')).toBeDisabled()
+  await page.locator('[data-confirm-folder-policy]').check()
+  await page.locator('[data-save-folder-policy]').click()
+  await expect(page.getByText('Folder permissions saved.')).toBeVisible()
+  await expect(page.locator('[data-effective-rules]')).toContainText('This folder')
+  expect(requests.policy).toMatchObject({
+    expected_revision: 0,
+    bindings: { shell: { template_id: template.id, version: 1, follow_latest: false } },
+  })
+  await page.getByRole('button', { name: 'Done', exact: true }).click()
+
   await page.locator('[data-open-resource-sync]').click()
   await page.locator('[data-map-folders]').click()
   const submit = page.locator('[data-run-sync-submit]')

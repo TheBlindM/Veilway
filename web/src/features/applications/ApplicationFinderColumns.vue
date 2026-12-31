@@ -29,6 +29,7 @@ const props = defineProps<{
   maxGroupDepth: number
   canEditWorkspace: boolean
   ownsWorkspace: boolean
+  canManageTemplates: boolean
   groupBusy: boolean
   applicationBusyId: string
   applicationCheckingId: string
@@ -56,6 +57,7 @@ const emit = defineEmits<{
   selectGroup: [key: 'all' | 'ungrouped' | string]
   createGroup: []
   createSubgroup: [parent: ApplicationGroupSummary]
+  manageTemplates: [group: ApplicationGroupSummary]
   renameGroup: [group: ApplicationGroupSummary]
   moveGroup: [group: ApplicationGroupSummary]
   deleteGroup: [group: ApplicationGroupSummary]
@@ -310,6 +312,8 @@ watch(
                 :can-move-group="orderedGroupNodes.length > 1 || col.folderNode.depth > 1"
                 :can-add-application="canEditWorkspace"
                 :disabled="groupBusy"
+                :can-manage-templates="canManageTemplates"
+                @manage-templates="emit('manageTemplates', $event)"
                 @create-subgroup="emit('createSubgroup', $event)"
                 @add-application="emit('addApplicationInGroup', $event)"
                 @rename-group="emit('renameGroup', $event)"

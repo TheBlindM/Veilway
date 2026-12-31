@@ -12,6 +12,7 @@ defineProps<{
   maxGroupDepth: number
   canMoveGroup: boolean
   canAddApplication: boolean
+  canManageTemplates?: boolean
   disabled?: boolean
   align?: 'start' | 'end'
   iconSize?: number
@@ -20,6 +21,7 @@ defineProps<{
 const emit = defineEmits<{
   createSubgroup: [group: ApplicationGroupSummary]
   addApplication: [group: ApplicationGroupSummary]
+  manageTemplates: [group: ApplicationGroupSummary]
   renameGroup: [group: ApplicationGroupSummary]
   moveGroup: [group: ApplicationGroupSummary]
   subtreePolicy: [group: ApplicationGroupSummary, enabled: boolean]
@@ -57,6 +59,16 @@ const emit = defineEmits<{
           @click="emit('addApplication', group)"
         >
           {{ t('Add application') }}
+        </BaseButton>
+        <BaseButton
+          v-if="canManageTemplates"
+          size="sm"
+          variant="ghost"
+          class="justify-start"
+          data-folder-permissions
+          @click="emit('manageTemplates', group)"
+        >
+          {{ t('Folder permissions (Beta)') }}
         </BaseButton>
         <BaseButton
           size="sm"

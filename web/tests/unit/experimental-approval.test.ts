@@ -5,6 +5,7 @@ import ApprovalSettingsCard from '../../src/features/experimental-approval/Appro
 import PendingApprovalBanner from '../../src/features/experimental-approval/PendingApprovalBanner.vue'
 import PermissionTemplatesPage from '../../src/features/experimental-approval/PermissionTemplatesPage.vue'
 import ApplicationGuardSection from '../../src/features/experimental-approval/ApplicationGuardSection.vue'
+import FolderTemplatesModal from '../../src/features/experimental-approval/FolderTemplatesModal.vue'
 import ActivityPage from '../../src/features/usage/ActivityPage.vue'
 import CommandPalette from '../../src/components/domain/CommandPalette.vue'
 import {
@@ -308,6 +309,149 @@ describe('experimental operation guard & online approval UI (ADR-0034)', () => {
     expect(publishedBodies[0]).toMatchObject({
       name: 'Prod SQL Approval',
       family: 'sql',
+    })
+  })
+})
+
+describe('Folder templates and inherited operation rules', () => {
+  const group = {
+    id: 'g-2',
+    name: 'API',
+    path: 'Prod/API',
+    parent_id: 'g-1',
+    application_count: 1,
+    created_at: '',
+    updated_at: '',
+  }
+  const binding = { template_id: 'tpl-api', version: 2, follow_latest: false }
+  const rules = { deny: ['restart'], approve: ['logs'], ai: true }
+  const template = {
+    id: binding.template_id,
+    name: 'Ops policy',
+    family: 'shell',
+    version: binding.version,
+    rules,
+    builtin: false,
+  }
+  const effective = {
+    family: 'shell',
+    rules,
+    sources: [
+      {
+        group_id: 'g-1',
+        group_name: 'Prod',
+        group_revision: 1,
+        template_id: 'tpl-prod',
+        template_name: 'Restrict production',
+        version: 3,
+        follow_latest: true,
+      },
+    ],
+  }
+  const view = {
+    revision: 4,
+    bindings: { shell: binding },
+    effective: { shell: effective },
+  }
+  const url = '/api/v1/experimental/approval/workspaces/' + personalWs.slug
+
+  function setup(request: (method: string, body: Record<string, unknown>) => Response) {
+    setExperimentalApprovalEnabled(true)
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/approval/templates'))
+        return jsonResponse({ templates: [template] })
+      if (String(input) === url + '/application-groups/g-2/templates')
+        return request(init?.method ?? 'GET', JSON.parse(String(init?.body || '{}')))
+      throw new Error(String(input))
+    })
+    return mount(FolderTemplatesModal, {
+      props: { modelValue: true, workspaceSlug: personalWs.slug, group },
+      global: { stubs: { teleport: true } },
+    })
+  }
+
+  it('shows saved rules and sources, requires confirmation and reloads a stale folder revision before replacing a binding', async () => {
+    const requests: unknown[] = []
+    const modal = setup((method, body) => {
+      if (method === 'GET') return jsonResponse({ ...view, revision: requests.length ? 5 : 4 })
+      requests.push(body)
+      if (requests.length === 1)
+        return jsonResponse({ error: { code: 'CONFLICT', message: 'Stale version' } }, 409)
+      return jsonResponse({ ...view, revision: 6, bindings: {} })
+    })
+    await flushPromises()
+    expect(modal.text()).toContain('Prod/API')
+    const summary = modal.get('[data-effective-rules]')
+    expect(summary.text()).toContain('Inherited from Prod')
+    expect(summary.text()).toContain('Restrict production · v3')
+    expect(summary.text()).toContain('restart')
+    expect(summary.text()).toContain('logs')
+    async function restore() {
+      await modal.get('[data-inherit-template]').trigger('click')
+      expect(modal.get('[data-save-folder-policy]').attributes('disabled')).toBeDefined()
+      await modal.get('[data-confirm-folder-policy]').setValue(true)
+      await modal.get('[data-save-folder-policy]').trigger('click')
+      await flushPromises()
+    }
+    await restore()
+    expect(modal.text()).toContain('Stale version')
+    await modal.get('[data-reload-folder-policy]').trigger('click')
+    await flushPromises()
+    await restore()
+    expect(requests).toEqual(
+      [4, 5].map((expected_revision) => ({ bindings: {}, expected_revision })),
+    )
+    expect(modal.text()).toContain('Folder permissions saved.')
+    expect(modal.get('[data-effective-rules]').text()).toContain('Inherited from Prod')
+  })
+
+  it('restores inherited restrictions without losing the SSH protocol policy or disabling the guard', async () => {
+    setExperimentalApprovalEnabled(true)
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/approval/templates'))
+        return jsonResponse({ templates: [template] })
+      if (String(input) === url + '/applications/app-1/effective-rules')
+        return jsonResponse({ enabled: true, effective })
+      throw new Error(String(input))
+    })
+    const config: ExperimentalApprovalConfig = {
+      enabled: true,
+      owner: { issuer: 'veilway:local', subject: personalWs.id },
+      policy: {
+        kind: 'ssh_restricted',
+        mode: 'controlled',
+        commands: [],
+        controlled: {
+          template: 'diagnostic',
+          services: [],
+          allow_patterns: [],
+          deny: [],
+          approve: [],
+          ai: false,
+        },
+      },
+      template_binding: binding,
+      rules: { deny: ['status'], approve: [], ai: false },
+    }
+    const section = mount(ApplicationGuardSection, {
+      props: {
+        typeId: 'ssh-tunnel',
+        workspaceSlug: personalWs.slug,
+        applicationId: 'app-1',
+        modelValue: config,
+      },
+    })
+    await flushPromises()
+    expect(section.text()).toContain('Restrict production')
+    await section.get('[data-inherit-app]').trigger('click')
+    expect(section.emitted('update:modelValue')).toBeUndefined()
+    await section.get('[data-confirm-inherit]').trigger('click')
+    expect(section.emitted('update:modelValue')?.[0][0]).toEqual({
+      enabled: true,
+      owner: config.owner,
+      policy: config.policy,
+      template_binding: null,
+      rules: { deny: [], approve: [], ai: false },
     })
   })
 })

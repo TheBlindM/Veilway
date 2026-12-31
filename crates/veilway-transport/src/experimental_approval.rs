@@ -9,6 +9,9 @@ use veilway_persistence::AdminMutationContext;
 use crate::AppState;
 
 #[cfg(feature = "experimental-approval")]
+mod groups;
+
+#[cfg(feature = "experimental-approval")]
 pub use enabled::ApprovalRuntime;
 #[cfg(feature = "experimental-approval")]
 pub(crate) use enabled::{
@@ -93,6 +96,14 @@ mod enabled {
             .route(
                 "/experimental/approval/workspaces/{slug}/applications/{id}/template",
                 post(change_application_template),
+            )
+            .route(
+                "/experimental/approval/workspaces/{slug}/application-groups/{id}/templates",
+                get(groups::get_templates).put(groups::update_templates),
+            )
+            .route(
+                "/experimental/approval/workspaces/{slug}/applications/{id}/effective-rules",
+                get(groups::application_rules),
             )
             .route(
                 "/experimental/approval/workspaces/{slug}/applications/{id}/catalog",

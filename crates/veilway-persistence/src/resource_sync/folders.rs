@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use sqlx::{Any, Row, Transaction};
 use veilway_domain::{
-    APPLICATION_GROUP_MAX_DEPTH, ApplicationGroupId, DomainError, validate_application_group_name,
+    APPLICATION_GROUP_MAX_DEPTH, ApplicationGroupId, DomainError, WorkspaceId,
+    validate_application_group_name,
 };
 
 use super::{CommitResourceSyncInput, ResourceSyncSourceRecord, db};
-use crate::applications::ResolvedGroupTree;
+use crate::{applications::ResolvedGroupTree, group_guards::check_group_transition_tx};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,24 +39,34 @@ pub(super) struct MappedFolders {
 }
 
 impl MappedFolders {
-    /// Prefer an existing primary group, then choose by stable node ID.
-    pub fn placement(
+    /// A single account must never be duplicated or silently assigned a weaker
+    /// policy. Prefer its existing primary group, otherwise use stable node IDs.
+    pub async fn placement(
         &self,
+        tx: &mut Transaction<'_, Any>,
+        workspace: WorkspaceId,
         node_ids: &[String],
         current: Option<ApplicationGroupId>,
-    ) -> Option<(ApplicationGroupId, Vec<String>)> {
+        pinned: bool,
+    ) -> Result<Option<(ApplicationGroupId, Vec<String>)>, DomainError> {
         let mut matching: Vec<_> = node_ids
             .iter()
             .filter_map(|id| self.groups.get(id).map(|&group| (id, group)))
             .collect();
         matching.sort_unstable_by_key(|&(id, group)| (Some(group) != current, id));
         matching.dedup();
-        let (_, primary) = matching.first().copied()?;
+        let Some((_, primary)) = matching.first().copied() else {
+            return Ok(None);
+        };
         let mut extra = Vec::new();
         for (_, group) in matching.into_iter().skip(1) {
+            if !pinned {
+                check_group_transition_tx(tx, workspace, Some(group), Some(primary)).await?;
+                check_group_transition_tx(tx, workspace, Some(primary), Some(group)).await?;
+            }
             extra.push(self.paths[&group].clone());
         }
-        Some((primary, extra))
+        Ok(Some((primary, extra)))
     }
 }
 
@@ -276,7 +287,7 @@ pub(super) async fn reconcile(
             )));
         }
         // Reject excessively deep new subtrees before writing thousands
-        // of descendants, and reject cycles before walking the tree.
+        // of descendants, and reject cycles before walking guard ancestry.
         let mut cursor = parent;
         let mut depth = 1;
         while let Some(gid) = cursor {
@@ -292,6 +303,14 @@ pub(super) async fn reconcile(
             let previous = nodes.get(&id).ok_or_else(DomainError::internal)?;
             if previous != &key {
                 if previous.0 != parent {
+                    crate::group_guards::check_reparent_tx(
+                        tx,
+                        input.workspace_id,
+                        id,
+                        previous.0,
+                        parent,
+                    )
+                    .await?;
                     moved.insert(id);
                 }
                 sqlx::query(
