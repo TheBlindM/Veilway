@@ -116,7 +116,7 @@ const defaultSshKeys = computed(() =>
 const knownGroupNames = computed(() => {
   const names = new Set<string>()
   for (const g of detail.value?.groups ?? []) {
-    if (g.name.trim()) names.add(g.name.trim())
+    names.add(g.path || g.name)
   }
   for (const item of detail.value?.batch.items ?? []) {
     if (item.suggested_group?.trim()) names.add(item.suggested_group.trim())
@@ -146,6 +146,7 @@ function onGroupSelectChange(itemId: string, val: string) {
     form.groupSelect = ''
   } else {
     form.customGroupMode = false
+    form.groupSelect = val
   }
 }
 
@@ -381,11 +382,13 @@ async function confirmBatch() {
   try {
     const items: CommitOnboardingItemInput[] = detail.value.batch.items.map((item) => {
       const f = itemForms[item.item_id]!
+      const groupName = effectiveGroupName(f)
+      const group = detail.value?.groups.find((g) => (g.path || g.name) === groupName)
       const entry: CommitOnboardingItemInput = {
         item_id: item.item_id,
         decision: f.decision,
         name: f.name.trim() || item.suggested_name,
-        group_name: effectiveGroupName(f),
+        ...(group ? { group_id: group.id } : { group_name: groupName }),
         host: f.host.trim() || item.host,
         port: Number(f.port) || item.port,
         user: f.user.trim() || item.user,

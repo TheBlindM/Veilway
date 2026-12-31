@@ -14,6 +14,28 @@ fn db(_: sqlx::Error) -> DomainError {
     DomainError::internal()
 }
 
+async fn require_sync_available_tx(
+    tx: &mut Transaction<'_, Any>,
+    id: ConnectorId,
+) -> Result<(), DomainError> {
+    let binding = sqlx::query(
+        "SELECT upstream_unavailable, out_of_scope FROM application_sync_bindings WHERE application_id = $1"
+    ).bind(id.to_string()).fetch_optional(&mut **tx).await.map_err(db)?;
+    if let Some(row) = binding {
+        if row.try_get::<i64, _>(0).map_err(db)? != 0 {
+            return Err(DomainError::conflict(
+                "This synced target is currently unavailable upstream; re-sync after upstream access is restored",
+            ));
+        }
+        if row.try_get::<i64, _>(1).map_err(db)? != 0 {
+            return Err(DomainError::conflict(
+                "This target is outside the sync scope. Update the mapping and sync again.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A group name collision is a user-visible conflict; every other database
 /// failure stays an opaque internal error so SQL details never reach a client.
 fn group_db_error(error: sqlx::Error) -> DomainError {
@@ -665,7 +687,7 @@ impl DatabaseStore {
         // group to still exist, so a stale membership row can never point the
         // console at a group the workspace cannot see.
         let rows = sqlx::query(
-            "SELECT a.id, a.workspace_id, a.name, a.type_id, a.config_schema_version, a.config, a.operations, a.policy, a.config_version, a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at, a.owner_user_id, g.id AS group_id, s.id AS share_id, w.slug AS source_slug, w.display_name AS source_name, owner.display_name AS owner_display_name, sb.source_id AS sync_source_id, rss.name AS sync_source_name, rss.provider_kind AS sync_provider_kind, COALESCE(sb.upstream_unavailable, 0) AS sync_upstream_unavailable, sb.extra_paths_json AS sync_extra_paths_json
+            "SELECT a.id, a.workspace_id, a.name, a.type_id, a.config_schema_version, a.config, a.operations, a.policy, a.config_version, a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at, a.owner_user_id, g.id AS group_id, s.id AS share_id, w.slug AS source_slug, w.display_name AS source_name, owner.display_name AS owner_display_name, sb.source_id AS sync_source_id, rss.name AS sync_source_name, rss.provider_kind AS sync_provider_kind, COALESCE(sb.upstream_unavailable, 0) AS sync_upstream_unavailable, COALESCE(sb.out_of_scope, 0) AS sync_out_of_scope, sb.extra_paths_json AS sync_extra_paths_json
              FROM applications a
              LEFT JOIN application_group_members m ON m.application_id = a.id AND m.workspace_id = $1
              LEFT JOIN application_groups g ON g.id = m.group_id AND g.workspace_id = a.workspace_id
@@ -700,6 +722,7 @@ impl DatabaseStore {
                     .try_get::<i64, _>("sync_upstream_unavailable")
                     .map_err(db)?
                     != 0;
+                summary.out_of_scope = row.try_get::<i64, _>("sync_out_of_scope").map_err(db)? != 0;
                 if let Some(raw_extra) = row
                     .try_get::<Option<String>, _>("sync_extra_paths_json")
                     .map_err(db)?
@@ -1158,6 +1181,13 @@ impl DatabaseStore {
         let Some(existing_row) = existing_row else {
             return Err(DomainError::not_found("application group not found"));
         };
+        let mapped: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resource_sync_folder_mappings WHERE destination_group_id = $1)")
+            .bind(id.to_string()).fetch_one(&mut *tx).await.map_err(db)?;
+        if mapped != 0 {
+            return Err(DomainError::conflict(
+                "This folder is a sync destination. Change the mapping before deleting it.",
+            ));
+        }
         let target_parent_id: Option<String> = existing_row
             .try_get(0)
             .map_err(|_| DomainError::internal())?;
@@ -1353,7 +1383,7 @@ impl DatabaseStore {
                JOIN subtree s ON g.parent_id = s.id AND g.workspace_id = $1
                WHERE s.lvl < $3
              )
-             SELECT a.id, a.policy, a.config, COALESCE(sb.upstream_unavailable, 0)
+             SELECT a.id, a.policy, a.config, COALESCE(sb.upstream_unavailable OR sb.out_of_scope, 0)
              FROM applications a
              JOIN application_group_members m
                ON m.application_id = a.id AND m.workspace_id = a.workspace_id
@@ -1467,6 +1497,20 @@ impl DatabaseStore {
         created_by: Option<UserId>,
         audit: Option<&crate::AdminAuthEvent>,
     ) -> Result<(), DomainError> {
+        self.create_application_in_group(application, None, inline_credentials, created_by, audit)
+            .await
+    }
+
+    /// Membership and application creation must succeed together. Otherwise a
+    /// failed assignment could leave an accessible application outside its policy.
+    pub async fn create_application_in_group(
+        &self,
+        application: &Application,
+        group_id: Option<ApplicationGroupId>,
+        inline_credentials: &[(CredentialId, CredentialData)],
+        created_by: Option<UserId>,
+        audit: Option<&crate::AdminAuthEvent>,
+    ) -> Result<(), DomainError> {
         let mut application = application.clone();
         if application.owner_user_id.is_none() {
             application.owner_user_id = created_by.or(application.created_by);
@@ -1488,6 +1532,17 @@ impl DatabaseStore {
             ));
         }
         insert_application_row_tx(&mut tx, &application).await?;
+        if let Some(group) = group_id {
+            let result = sqlx::query(
+                "INSERT INTO application_group_members(application_id, group_id, workspace_id, manual_override, created_at)
+                 SELECT $1, id, workspace_id, 1, $4 FROM application_groups WHERE workspace_id = $2 AND id = $3"
+            ).bind(application.id.to_string()).bind(application.workspace_id.to_string())
+             .bind(group.to_string()).bind(crate::store::fmt_time(&application.created_at))
+             .execute(&mut *tx).await.map_err(db)?;
+            if result.rows_affected() == 0 {
+                return Err(DomainError::not_found("application group not found"));
+            }
+        }
         let created_by_label = match created_by.or(application.created_by) {
             Some(user) => format!("user:{user}"),
             None => audit
@@ -1565,18 +1620,7 @@ impl DatabaseStore {
             ));
         }
         if application.policy.enabled {
-            let sync_unavailable: Option<i64> = sqlx::query_scalar(
-                "SELECT upstream_unavailable FROM application_sync_bindings WHERE application_id = $1",
-            )
-            .bind(application.id.to_string())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-            if sync_unavailable.unwrap_or(0) != 0 {
-                return Err(DomainError::conflict(
-                    "This synced target is currently unavailable upstream; re-sync after upstream access is restored",
-                ));
-            }
+            require_sync_available_tx(&mut tx, application.id).await?;
         }
         let mut updated = application.clone();
         let configuration_changed = current.config != updated.config
@@ -1681,18 +1725,7 @@ impl DatabaseStore {
             .ok_or_else(|| DomainError::not_found("application not found"))?;
         policy.validate_for_type(&application.type_id)?;
         if policy.enabled {
-            let sync_unavailable: Option<i64> = sqlx::query_scalar(
-                "SELECT upstream_unavailable FROM application_sync_bindings WHERE application_id = $1",
-            )
-            .bind(id.to_string())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-            if sync_unavailable.unwrap_or(0) != 0 {
-                return Err(DomainError::conflict(
-                    "This synced target is currently unavailable upstream; re-sync after upstream access is restored",
-                ));
-            }
+            require_sync_available_tx(&mut tx, id).await?;
         }
         let previous = application.policy.clone();
         application.policy = policy.clone();
@@ -2194,7 +2227,7 @@ impl veilway_policy::ApplicationStore for DatabaseStore {
                     a.connection_state, a.legacy_kind, a.created_by, a.created_at, a.updated_at,
                     a.owner_user_id
              , owner.display_name AS owner_display_name
-             , COALESCE(sb.upstream_unavailable, 0) AS sync_upstream_unavailable
+             , COALESCE(sb.upstream_unavailable OR sb.out_of_scope, 0) AS sync_upstream_unavailable
              , sb.extra_paths_json AS sync_extra_paths_json
              FROM applications a
              LEFT JOIN local_users owner ON owner.id = a.owner_user_id

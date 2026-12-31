@@ -838,6 +838,8 @@ pub struct ApplicationSummary {
     pub sync_provider_kind: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upstream_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_scope: bool,
     /// In-memory description extracted for same-workspace MCP `applications.list`
     /// filtering; never serialized onto public directory responses.
     #[serde(skip)]
@@ -866,6 +868,7 @@ impl ApplicationSummary {
             sync_source_name: None,
             sync_provider_kind: None,
             upstream_unavailable: false,
+            out_of_scope: false,
             description: application
                 .config
                 .get("description")
@@ -877,8 +880,8 @@ impl ApplicationSummary {
 }
 
 /// A workspace-scoped folder that organizes applications in the console.
-/// Membership is stored separately and never changes an application's access
-/// contract.
+/// Membership grants no access. A guarded application can inherit additional
+/// operation restrictions from its ancestors.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplicationGroup {
     pub id: ApplicationGroupId,

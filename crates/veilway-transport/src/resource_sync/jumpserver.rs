@@ -26,14 +26,15 @@ use veilway_domain::{
     APPLICATION_GROUP_MAX_DEPTH, APPLICATION_GROUP_NAME_MAX, CredentialData, CredentialId,
     DomainError, ErrorCode, validate_ssh_user,
 };
+use veilway_persistence::resource_sync::SourceFolder;
 use zeroize::Zeroizing;
 
 use super::{
     ResourceSyncAuthInput,
     http_client::PinnedSyncHttpClient,
     provider::{
-        ProviderContext, ProviderSnapshot, ResourceSyncError, ResourceSyncOrganization,
-        ResourceSyncProvider, SyncedResourceCandidate,
+        ProviderContext, ProviderDirectory, ProviderSnapshot, ResourceSyncError,
+        ResourceSyncOrganization, ResourceSyncProvider, SyncedResourceCandidate,
     },
 };
 
@@ -838,16 +839,24 @@ fn decode_page(
     })
 }
 
+#[derive(Default)]
+struct NodeDirectory {
+    paths: HashMap<String, Vec<String>>,
+    folders: Vec<SourceFolder>,
+}
+
 async fn load_permitted_nodes(
     client: &PinnedSyncHttpClient,
     auth: &ResolvedJmsAuth,
     org_id: &str,
-) -> Result<HashMap<String, Vec<String>>, ResourceSyncError> {
+    require_tree: bool,
+) -> Result<NodeDirectory, ResourceSyncError> {
     struct RawNode {
         id: String,
         key: Option<String>,
         value: Option<String>,
         full_value: Option<String>,
+        parent_id: Option<String>,
     }
 
     let mut raw_nodes: Vec<RawNode> = Vec::new();
@@ -876,7 +885,12 @@ async fn load_permitted_nodes(
                 .await?
                 {
                     Some(b) => b,
-                    None => return Ok(HashMap::new()),
+                    None if !require_tree => return Ok(NodeDirectory::default()),
+                    None => {
+                        return Err(ResourceSyncError::protocol_error(
+                            "This JumpServer does not expose a node directory",
+                        ));
+                    }
                 }
             }
             None => {
@@ -897,6 +911,11 @@ async fn load_permitted_nodes(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
+                if require_tree {
+                    return Err(ResourceSyncError::protocol_error(
+                        "JumpServer folder has no identity",
+                    ));
+                }
                 continue;
             };
             if matches!(id, "favorite" | "ungrouped") {
@@ -927,6 +946,11 @@ async fn load_permitted_nodes(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
+                parent_id: item
+                    .get("parent_id")
+                    .or_else(|| item.get("parent"))
+                    .and_then(|v| v.as_str().or_else(|| v.get("id")?.as_str()))
+                    .map(str::to_owned),
                 full_value: item
                     .get("full_value")
                     .and_then(Value::as_str)
@@ -942,9 +966,17 @@ async fn load_permitted_nodes(
     }
 
     let mut value_by_key: HashMap<&str, String> = HashMap::new();
+    let mut id_by_key = HashMap::new();
     for node in &raw_nodes {
-        if let (Some(k), Some(v)) = (node.key.as_deref(), node.value.as_deref()) {
-            value_by_key.insert(k, v.replace('/', "·"));
+        if let Some(k) = node.key.as_deref() {
+            if id_by_key.insert(k, &node.id).is_some() && require_tree {
+                return Err(ResourceSyncError::protocol_error(
+                    "Duplicate JumpServer folder key",
+                ));
+            }
+            if let Some(v) = node.value.as_deref() {
+                value_by_key.insert(k, v.replace('/', "·"));
+            }
         }
     }
 
@@ -992,10 +1024,49 @@ async fn load_permitted_nodes(
 
         if !segments.is_empty() {
             out.insert(node.id.clone(), segments);
+        } else if require_tree {
+            return Err(ResourceSyncError::protocol_error(
+                "JumpServer folder has no name",
+            ));
         }
     }
 
-    Ok(out)
+    // Some servers return only full_value. Use an exact, unambiguous path
+    // within this snapshot to reconstruct edges, never as a persisted identity.
+    let mut by_path = HashMap::new();
+    for (id, path) in &out {
+        by_path
+            .entry(path.as_slice())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(id));
+    }
+    let mut folders = Vec::with_capacity(out.len());
+    for node in &raw_nodes {
+        let Some(path) = out.get(&node.id) else {
+            continue;
+        };
+        // In a restricted inventory only some ancestors may be visible.
+        // Keep the closest visible key, respecting whole key components.
+        let keyed_parent = node.key.as_deref().and_then(|key| {
+            key.rmatch_indices(':')
+                .find_map(|(end, _)| id_by_key.get(&key[..end]).copied())
+        });
+        let parent_id = keyed_parent
+            .or_else(|| node.parent_id.as_ref().filter(|id| out.contains_key(*id)))
+            .or_else(|| by_path.get(&path[..path.len() - 1]).copied().flatten())
+            .cloned();
+        folders.push(SourceFolder {
+            id: node.id.clone(),
+            name: sanitize_display(&path[path.len() - 1], APPLICATION_GROUP_NAME_MAX),
+            parent_id,
+            path: path.join("/"),
+        });
+    }
+    folders.sort_unstable_by(|a, b| (&a.path, &a.id).cmp(&(&b.path, &b.id)));
+    Ok(NodeDirectory {
+        paths: out,
+        folders,
+    })
 }
 
 fn extract_node_ids(val: Option<&Value>) -> Vec<String> {
@@ -1091,6 +1162,98 @@ fn account_allows_connect(acc: &Value) -> Result<bool, ResourceSyncError> {
     Ok(true)
 }
 
+struct Inventory {
+    client: PinnedSyncHttpClient,
+    auth: ResolvedJmsAuth,
+    username: String,
+    directory: ProviderDirectory,
+    paths: HashMap<String, Vec<String>>,
+}
+
+async fn open_inventory(
+    ctx: &ProviderContext<'_>,
+    requested_organization_id: Option<&str>,
+    require_tree: bool,
+) -> Result<Inventory, ResourceSyncError> {
+    let client = PinnedSyncHttpClient::connect_new(
+        ctx.state,
+        ctx.workspace_id,
+        &ctx.source.api_base_url,
+        ctx.source.allow_insecure_http,
+        ctx.source.tls_ca_pem.as_deref(),
+    )
+    .await?;
+    let auth = resolve_auth(ctx, &client).await?;
+    let (jms_username, orgs) = fetch_profile_and_orgs(&client, &auth).await?;
+
+    let desired_org = requested_organization_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ctx.source
+                .organization_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let selected_org = match desired_org {
+        Some(wanted_id) => orgs
+            .into_iter()
+            .find(|o| o.id == wanted_id)
+            .ok_or_else(|| {
+                ResourceSyncError::org_forbidden(
+                    "Selected JumpServer organization is not accessible with current credentials",
+                )
+            })?,
+        None if orgs.len() == 1 => orgs.into_iter().next().expect("len == 1"),
+        None => {
+            let continuation_bearer = match &auth {
+                ResolvedJmsAuth::Bearer(tok) => Some(tok.clone()),
+                ResolvedJmsAuth::AccessKey { .. } => None,
+            };
+            return Err(ResourceSyncError::OrganizationSelectionRequired {
+                organizations: orgs,
+                continuation_bearer,
+                continuation_token: None,
+            });
+        }
+    };
+
+    // Optional verification against `/api/v1/orgs/orgs/current/` when implemented by upstream.
+    if let Some(current_org) = get_json_optional(
+        &client,
+        &auth,
+        "/api/v1/orgs/orgs/current/",
+        Some(&selected_org.id),
+    )
+    .await?
+        && let Some(actual_id) = current_org.get("id").and_then(Value::as_str)
+        && actual_id != selected_org.id
+    {
+        return Err(ResourceSyncError::org_forbidden(
+            "JumpServer rejected organization header scope",
+        ));
+    }
+
+    let nodes = load_permitted_nodes(&client, &auth, &selected_org.id, require_tree).await?;
+    let continuation_bearer = match &auth {
+        ResolvedJmsAuth::Bearer(token) if ctx.actor.is_some() => Some(token.clone()),
+        _ => None,
+    };
+    Ok(Inventory {
+        client,
+        auth,
+        username: jms_username,
+        directory: ProviderDirectory {
+            organization: selected_org,
+            folders: nodes.folders,
+            continuation_bearer,
+        },
+        paths: nodes.paths,
+    })
+}
+
 #[async_trait]
 impl ResourceSyncProvider for JumpServerProvider {
     fn kind(&self) -> &'static str {
@@ -1114,73 +1277,34 @@ impl ResourceSyncProvider for JumpServerProvider {
         Ok(orgs)
     }
 
+    async fn discover_folders(
+        &self,
+        ctx: &ProviderContext<'_>,
+        requested_organization_id: Option<&str>,
+    ) -> Result<ProviderDirectory, ResourceSyncError> {
+        Ok(open_inventory(ctx, requested_organization_id, true)
+            .await?
+            .directory)
+    }
+
     async fn fetch_snapshot(
         &self,
         ctx: &ProviderContext<'_>,
         requested_organization_id: Option<&str>,
     ) -> Result<ProviderSnapshot, ResourceSyncError> {
-        let client = PinnedSyncHttpClient::connect_new(
-            ctx.state,
-            ctx.workspace_id,
-            &ctx.source.api_base_url,
-            ctx.source.allow_insecure_http,
-            ctx.source.tls_ca_pem.as_deref(),
+        let Inventory {
+            client,
+            auth,
+            username: jms_username,
+            directory,
+            paths: node_map,
+        } = open_inventory(
+            ctx,
+            requested_organization_id,
+            !ctx.source.folder_mappings.is_empty(),
         )
         .await?;
-        let auth = resolve_auth(ctx, &client).await?;
-        let (jms_username, orgs) = fetch_profile_and_orgs(&client, &auth).await?;
-
-        let desired_org = requested_organization_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                ctx.source
-                    .organization_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-
-        let selected_org = match desired_org {
-            Some(wanted_id) => orgs
-                .into_iter()
-                .find(|o| o.id == wanted_id)
-                .ok_or_else(|| {
-                    ResourceSyncError::org_forbidden(
-                        "Selected JumpServer organization is not accessible with current credentials",
-                    )
-                })?,
-            None if orgs.len() == 1 => orgs.into_iter().next().expect("len == 1"),
-            None => {
-                let continuation_bearer = match &auth {
-                    ResolvedJmsAuth::Bearer(tok) => Some(tok.clone()),
-                    ResolvedJmsAuth::AccessKey { .. } => None,
-                };
-                return Err(ResourceSyncError::OrganizationSelectionRequired {
-                    organizations: orgs,
-                    continuation_bearer,
-                    continuation_token: None,
-                });
-            }
-        };
-
-        // Optional verification against `/api/v1/orgs/orgs/current/` when implemented by upstream.
-        if let Some(current_org) = get_json_optional(
-            &client,
-            &auth,
-            "/api/v1/orgs/orgs/current/",
-            Some(&selected_org.id),
-        )
-        .await?
-            && let Some(actual_id) = current_org.get("id").and_then(Value::as_str)
-            && actual_id != selected_org.id
-        {
-            return Err(ResourceSyncError::org_forbidden(
-                "JumpServer rejected organization header scope",
-            ));
-        }
-
-        let node_map = load_permitted_nodes(&client, &auth, &selected_org.id).await?;
+        let selected_org = &directory.organization;
 
         let mut raw_assets: Vec<Value> = Vec::new();
         let mut seen_asset_ids = HashSet::new();
@@ -1230,7 +1354,9 @@ impl ResourceSyncProvider for JumpServerProvider {
             active_assets.push(asset);
         }
 
-        // Resolve per-asset details only when accounts/protocols are not already embedded.
+        // A mapped run also needs explicit node membership. Some JumpServer
+        // installations expose it only on the per-asset detail endpoint.
+        let require_nodes = !ctx.source.folder_mappings.is_empty();
         let mut detail_stream = stream::iter(active_assets)
             .map(|asset| {
                 let client_ref = &client;
@@ -1246,7 +1372,11 @@ impl ResourceSyncProvider for JumpServerProvider {
                         .or_else(|| asset.get("protocols"))
                         .is_some_and(Value::is_array)
                         || asset.get("protocol").is_some_and(Value::is_string);
-                    if has_embedded_accounts && has_embedded_protocols {
+                    let has_nodes = asset.get("nodes").is_some_and(Value::is_array);
+                    if has_embedded_accounts
+                        && has_embedded_protocols
+                        && (!require_nodes || has_nodes)
+                    {
                         return Ok::<(Value, Option<Value>), ResourceSyncError>((asset, None));
                     }
                     let id = asset["id"].as_str().unwrap_or_default();
@@ -1321,8 +1451,30 @@ impl ResourceSyncProvider for JumpServerProvider {
                 .filter(|s| !s.is_empty());
 
             // Resolve all folder paths for this asset.
-            let mut node_ids = extract_node_ids(effective.get("nodes"));
-            if node_ids.is_empty() {
+            let nodes = effective.get("nodes").or_else(|| asset.get("nodes"));
+            let mut node_ids = extract_node_ids(nodes);
+            if require_nodes {
+                // Never interpret a missing or malformed field as an empty
+                // assignment: that would deactivate previously mapped accounts.
+                if nodes.and_then(Value::as_array).map(Vec::len) != Some(node_ids.len()) {
+                    return Err(ResourceSyncError::protocol_error(
+                        "Missing or invalid JumpServer asset folder membership",
+                    ));
+                }
+                node_ids.retain(|id| !matches!(id.as_str(), "favorite" | "ungrouped"));
+                if node_ids.iter().any(|id| !node_map.contains_key(id))
+                    || (node_ids.is_empty()
+                        && effective
+                            .get("nodes_display")
+                            .or_else(|| asset.get("nodes_display"))
+                            .and_then(Value::as_array)
+                            .is_some_and(|paths| !paths.is_empty()))
+                {
+                    return Err(ResourceSyncError::protocol_error(
+                        "Ambiguous asset membership in JumpServer folder snapshot",
+                    ));
+                }
+            } else if node_ids.is_empty() {
                 node_ids = extract_node_ids(asset.get("nodes"));
             }
             let mut ordered_paths: BTreeSet<Vec<String>> = BTreeSet::new();
@@ -1432,6 +1584,7 @@ impl ResourceSyncProvider for JumpServerProvider {
                     target_port: None,
                     ssh_user,
                     primary_folder_segments: primary_folder_segments.clone(),
+                    node_ids: node_ids.clone(),
                     extra_paths: extra_paths.clone(),
                     description: address_desc.clone(),
                     metadata: serde_json::json!({
@@ -1443,7 +1596,7 @@ impl ResourceSyncProvider for JumpServerProvider {
         }
 
         Ok(ProviderSnapshot {
-            organization: selected_org,
+            directory,
             candidates,
             skipped_count,
         })

@@ -14,7 +14,7 @@ import ApplicationIcon from './ApplicationIcon.vue'
 import NewApplicationPanel from './NewApplicationPanel.vue'
 import type { ApplicationSaveOutcome } from './useApplications'
 
-const props = defineProps<{ workspace?: Workspace; groupName?: string }>()
+const props = defineProps<{ groupId?: string; workspace?: Workspace; groupName?: string }>()
 const currentWorkspace = computed(() => props.workspace ?? selectedWorkspace.value)
 const open = defineModel<boolean>({ default: false })
 const emit = defineEmits<{
@@ -143,6 +143,7 @@ const modalContext = computed(() => {
             v-model:busy="saving"
             :actions-target="modal?.actionsTarget"
             :workspace="currentWorkspace"
+            :group-id="props.groupId"
             @changed="emit('changed')"
             @saved="saved"
             @cancel="sharedSpace ? changeStage('existing') : (open = false)"

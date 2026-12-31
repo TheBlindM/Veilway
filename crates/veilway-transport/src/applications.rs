@@ -487,6 +487,8 @@ pub async fn discover_ssh_host_key(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateApplicationRequest {
+    #[serde(default)]
+    pub group_id: Option<ApplicationGroupId>,
     pub name: String,
     pub type_id: String,
     #[serde(default)]
@@ -662,8 +664,9 @@ pub async fn create_application(
     let event = management_event(&context, ws.id, "application.created", application.id, "");
     state
         .store
-        .create_application_with_inline_credentials(
+        .create_application_in_group(
             &application,
+            body.group_id,
             &inline_records,
             application.created_by,
             Some(&event),
@@ -912,6 +915,7 @@ pub async fn get_application(
         detail.sync_source_name = None;
         detail.sync_provider_kind = None;
         detail.upstream_unavailable = false;
+        detail.out_of_scope = false;
     }
     Ok(Json(detail))
 }
@@ -1098,6 +1102,8 @@ pub struct ApplicationDetailResponse {
     pub sync_provider_kind: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub upstream_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_scope: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1202,6 +1208,7 @@ pub(crate) async fn detail_response(
         sync_source_name: sync_meta.as_ref().map(|m| m.sync_source_name.clone()),
         sync_provider_kind: sync_meta.as_ref().map(|m| m.sync_provider_kind.clone()),
         upstream_unavailable: sync_meta.as_ref().is_some_and(|m| m.upstream_unavailable),
+        out_of_scope: sync_meta.as_ref().is_some_and(|m| m.out_of_scope),
         created_at: application
             .created_at
             .format(&time::format_description::well_known::Rfc3339)

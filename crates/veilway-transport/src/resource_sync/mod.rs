@@ -30,7 +30,7 @@ use veilway_domain::{
 use veilway_persistence::{
     AdminAuthEvent, AdminMutationContext,
     resource_sync::{
-        CommitResourceSyncInput, DeleteResourceSyncMode, NewResourceSyncSource,
+        CommitResourceSyncInput, DeleteResourceSyncMode, FolderMapping, NewResourceSyncSource,
         RESOURCE_SYNC_LEASE_DURATION_SECONDS, ResourceSyncSourcePatch, ResourceSyncSourceRecord,
         SyncedApplicationCandidate,
     },
@@ -82,6 +82,7 @@ pub struct ResourceSyncSourceResponse {
     pub organization_id: Option<String>,
     pub organization_name: Option<String>,
     pub root_group_name: Option<String>,
+    pub folder_mappings: Vec<FolderMapping>,
     pub default_enabled: bool,
     pub schedule_enabled: bool,
     pub schedule_interval_minutes: Option<u32>,
@@ -116,6 +117,7 @@ impl ResourceSyncSourceResponse {
             organization_id: rec.organization_id,
             organization_name: rec.organization_name,
             root_group_name: rec.root_group_name,
+            folder_mappings: rec.folder_mappings,
             default_enabled: rec.default_enabled,
             schedule_enabled: rec.schedule_enabled,
             schedule_interval_minutes: rec.schedule_interval_minutes,
@@ -239,6 +241,8 @@ pub struct RunResourceSyncInput {
     pub organization_name: Option<String>,
     #[serde(default)]
     pub save_organization: Option<bool>,
+    #[serde(default)]
+    pub folder_mappings: Option<Vec<FolderMapping>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +260,7 @@ pub struct ResourceSyncRunResult {
     pub unchanged_count: usize,
     pub restored_count: usize,
     pub deactivated_count: usize,
+    pub out_of_scope_count: usize,
     pub groups_created_count: usize,
     pub skipped_count: usize,
     pub synced_at: String,
@@ -350,21 +355,10 @@ fn parse_run_sync_body(raw: &Bytes) -> Result<RunResourceSyncInput, DomainError>
         }
         let auth: ResourceSyncAuthInput = serde_json::from_value(Value::Object(auth_map))
             .map_err(|_| DomainError::validation("invalid resource sync auth input"))?;
-        let organization_id = obj
-            .get("organization_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let organization_name = obj
-            .get("organization_name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let save_organization = obj.get("save_organization").and_then(Value::as_bool);
-        return Ok(RunResourceSyncInput {
-            auth: Some(auth),
-            organization_id,
-            organization_name,
-            save_organization,
-        });
+        let mut input: RunResourceSyncInput = serde_json::from_value(val)
+            .map_err(|_| DomainError::validation("invalid resource sync request payload"))?;
+        input.auth = Some(auth);
+        return Ok(input);
     }
     serde_json::from_value(val)
         .map_err(|_| DomainError::validation("invalid resource sync request payload"))
@@ -881,14 +875,23 @@ pub async fn discover_organizations(
     Ok(Json(DiscoverOrganizationsResponse { organizations }))
 }
 
-/// `POST /api/v1/workspaces/{slug}/resource-sync-sources/{id}/sync`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    Folders,
+    Preview,
+    Apply,
+}
+
+/// All steps use the same upstream authentication, organization check and
+/// single-use continuation handling. Only Apply can commit a snapshot.
 pub async fn sync(
     State(state): State<AppState>,
+    Extension(mode): Extension<SyncMode>,
     Path((slug, id)): Path<(String, ResourceSyncSourceId)>,
     Extension(context): Extension<AdminMutationContext>,
     headers: HeaderMap,
     raw_body: Bytes,
-) -> Result<Json<ResourceSyncRunResult>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let request_id = request_id_from(&headers);
     let fail = |e| ApiError::new(e, &request_id);
     let (ws, _, _) = resolve_authorized_scope(&state, &slug, &context, &request_id).await?;
@@ -901,7 +904,7 @@ pub async fn sync(
     let save_org = input.save_organization.unwrap_or(true);
 
     let now_epoch = OffsetDateTime::now_utc().unix_timestamp();
-    let (source, lease_token) = state
+    let (mut source, lease_token) = state
         .store
         .acquire_resource_sync_lease(ws.id, id, now_epoch, RESOURCE_SYNC_LEASE_DURATION_SECONDS)
         .await
@@ -915,6 +918,9 @@ pub async fn sync(
             }
         })?;
 
+    if let Some(mappings) = &input.folder_mappings {
+        source.folder_mappings.clone_from(mappings);
+    }
     let auth = input.auth.unwrap_or(ResourceSyncAuthInput::AccessKey {
         credential_id: None,
     });
@@ -940,6 +946,12 @@ pub async fn sync(
             auth: &auth,
             actor: Some(actor),
         };
+        if mode == SyncMode::Folders {
+            let directory = provider
+                .discover_folders(&ctx, requested_org_id.as_deref())
+                .await?;
+            return Ok((directory, None));
+        }
         let snapshot = provider
             .fetch_snapshot(&ctx, requested_org_id.as_deref())
             .await?;
@@ -957,17 +969,20 @@ pub async fn sync(
                 workspace_id: ws.id,
                 source_id: id,
                 lease_token: &lease_token,
-                organization_id: Some(snapshot.organization.id.clone()),
-                organization_name: Some(snapshot.organization.name.clone()),
+                organization_id: Some(snapshot.directory.organization.id.clone()),
+                organization_name: Some(snapshot.directory.organization.name.clone()),
                 save_organization: save_org,
                 candidates: &mapped,
+                folders: &snapshot.directory.folders,
+                folder_mappings: input.folder_mappings.as_deref(),
+                preview: mode == SyncMode::Preview,
                 skipped_count: snapshot.skipped_count,
                 now_epoch: commit_now,
                 audit: Some(&event),
             })
             .await
             .map_err(ResourceSyncError::from_domain)?;
-        Ok::<_, ResourceSyncError>((snapshot.organization, committed))
+        Ok::<_, ResourceSyncError>((snapshot.directory, Some(committed)))
     })
     .await
     .map_err(|_| {
@@ -977,11 +992,45 @@ pub async fn sync(
     })
     .and_then(|r| r);
 
+    if mode != SyncMode::Apply {
+        state
+            .store
+            .release_resource_sync_lease(ws.id, id, &lease_token)
+            .await
+            .map_err(fail)?;
+    }
     match outcome {
-        Ok((org, committed)) => {
+        Ok((directory, committed)) => {
+            let org = directory.organization;
+            if mode != SyncMode::Apply {
+                let mut result = match committed {
+                    Some(c) => json!({
+                        "organization": org,
+                        "matched_count": c.matched_count,
+                        "created_count": c.created_count,
+                        "moved_count": c.moved_count,
+                        "groups_created_count": c.groups_created_count,
+                        "manual_override_count": c.manual_override_count,
+                        "out_of_scope_count": c.out_of_scope_count,
+                        "deactivated_count": c.deactivated_count,
+                    }),
+                    None => json!({"organization": org, "folders": directory.folders}),
+                };
+                if let Some(bearer) = directory.continuation_bearer {
+                    let token = state.ssh_challenges.stash_sync_continuation(
+                        ws.id,
+                        id,
+                        actor_for_stash,
+                        bearer,
+                    );
+                    result["continuation_token"] = json!(token.to_string());
+                }
+                return Ok(Json(result));
+            }
+            let committed = committed.ok_or_else(|| fail(DomainError::internal()))?;
             let source_resp =
                 ResourceSyncSourceResponse::from_record(committed.source, committed.synced_at);
-            Ok(Json(ResourceSyncRunResult {
+            Ok(Json(json!(ResourceSyncRunResult {
                 source_id: id.to_string(),
                 organization_id: Some(org.id),
                 organization_name: Some(org.name),
@@ -990,11 +1039,12 @@ pub async fn sync(
                 unchanged_count: committed.unchanged_count,
                 restored_count: committed.restored_count,
                 deactivated_count: committed.deactivated_count,
+                out_of_scope_count: committed.out_of_scope_count,
                 groups_created_count: committed.groups_created_count,
                 skipped_count: committed.skipped_count,
                 synced_at: fmt_epoch_rfc3339(committed.synced_at),
                 source: source_resp,
-            }))
+            })))
         }
         Err(mut err) => {
             if let ResourceSyncError::OrganizationSelectionRequired {
@@ -1011,6 +1061,9 @@ pub async fn sync(
                     bearer,
                 );
                 *continuation_token = Some(cont_id.to_string());
+            }
+            if mode != SyncMode::Apply {
+                return Err(err.into_api_error(&request_id));
             }
             if let Some((code, msg)) = err.persisted_code_and_message() {
                 let auto_pause = source.schedule_enabled

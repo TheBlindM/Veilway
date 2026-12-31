@@ -23,7 +23,11 @@ import type { ApplicationSaveOutcome } from './useApplications'
  * standalone page and the toolbar dialog mount this component; the host only
  * supplies the surrounding page or dialog chrome.
  */
-const props = defineProps<{ actionsTarget?: HTMLElement | null; workspace?: Workspace }>()
+const props = defineProps<{
+  groupId?: string
+  actionsTarget?: HTMLElement | null
+  workspace?: Workspace
+}>()
 const currentWorkspace = computed(
   () =>
     props.workspace ??
@@ -236,6 +240,7 @@ watch(
           v-model:busy="busy"
           :actions-target="actionsTarget"
           :workspace="currentWorkspace"
+          :group-id="props.groupId"
           :type="selectedType"
           @changed="emit('changed')"
           @saved="(outcome, applicationId) => emit('saved', outcome, applicationId)"

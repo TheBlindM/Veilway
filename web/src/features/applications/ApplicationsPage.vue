@@ -1425,14 +1425,8 @@ async function newApplicationSaved(
 ) {
   const targetGroup = newApplicationGroup.value
   newApplicationGroup.value = null
-  const workspace = currentWorkspace.value
-  if (targetGroup && workspace && supportsGroups.value) {
-    try {
-      await api.setApplicationGroup(workspace.slug, applicationId, targetGroup.id)
-      selectGroup(targetGroup.id)
-    } catch {
-      // The application is saved; leave it ungrouped if assignment fails.
-    }
+  if (targetGroup && supportsGroups.value) {
+    selectGroup(targetGroup.id)
   } else if (activeGroup.value !== 'all') {
     selectGroup('all')
   }
@@ -2302,7 +2296,13 @@ function consumeCreatedSignal(): boolean {
                         {{ t('Synced · {source}', { source: item.row.summary.sync_source_name }) }}
                       </span>
                     </template>
-                    <template v-if="item.row.summary.upstream_unavailable">
+                    <template v-if="item.row.summary.out_of_scope">
+                      <span aria-hidden="true">·</span>
+                      <BaseTag data-out-of-scope tone="neutral">{{
+                        t('Outside sync scope')
+                      }}</BaseTag>
+                    </template>
+                    <template v-else-if="item.row.summary.upstream_unavailable">
                       <span aria-hidden="true">·</span>
                       <BaseTag
                         data-upstream-unavailable
@@ -2506,17 +2506,22 @@ function consumeCreatedSignal(): boolean {
                       },
                     )
                   "
-                  :disabled="!!applicationBusyId || Boolean(item.row.summary.upstream_unavailable)"
+                  :disabled="
+                    !!applicationBusyId ||
+                    Boolean(item.row.summary.upstream_unavailable || item.row.summary.out_of_scope)
+                  "
                   :title="
-                    item.row.summary.upstream_unavailable
-                      ? t(
-                          'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
-                        )
-                      : t(
-                          item.row.summary.policy.enabled
-                            ? 'Disable application'
-                            : 'Enable application',
-                        )
+                    item.row.summary.out_of_scope
+                      ? t('Update the folder mapping and sync again before enabling.')
+                      : item.row.summary.upstream_unavailable
+                        ? t(
+                            'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                          )
+                        : t(
+                            item.row.summary.policy.enabled
+                              ? 'Disable application'
+                              : 'Enable application',
+                          )
                   "
                   class="relative h-5 w-9 shrink-0 rounded-full border border-line transition-[background-color,border-color] duration-150 disabled:cursor-not-allowed disabled:opacity-45"
                   :class="item.row.summary.policy.enabled ? 'bg-accent' : 'bg-surface-3'"
@@ -2712,13 +2717,19 @@ function consumeCreatedSignal(): boolean {
                         size="sm"
                         variant="ghost"
                         class="justify-start"
-                        :disabled="Boolean(item.row.summary.upstream_unavailable)"
+                        :disabled="
+                          Boolean(
+                            item.row.summary.upstream_unavailable || item.row.summary.out_of_scope,
+                          )
+                        "
                         :title="
-                          item.row.summary.upstream_unavailable
-                            ? t(
-                                'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
-                              )
-                            : undefined
+                          item.row.summary.out_of_scope
+                            ? t('Update the folder mapping and sync again before enabling.')
+                            : item.row.summary.upstream_unavailable
+                              ? t(
+                                  'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                                )
+                              : undefined
                         "
                         @click="toggleApplication(item.row.summary)"
                         >{{ t(item.row.summary.policy.enabled ? 'Disable' : 'Enable') }}</BaseButton
@@ -2805,7 +2816,8 @@ function consumeCreatedSignal(): boolean {
       v-if="currentWorkspace"
       v-model="newApplicationOpen"
       :workspace="currentWorkspace"
-      :group-name="newApplicationGroup?.name"
+      :group-name="newApplicationGroup?.path || newApplicationGroup?.name"
+      :group-id="newApplicationGroup?.id"
       @changed="load"
       @saved="newApplicationSaved"
     />

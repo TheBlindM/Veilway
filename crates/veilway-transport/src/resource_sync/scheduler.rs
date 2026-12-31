@@ -115,10 +115,13 @@ pub(crate) async fn execute_scheduled_source_once(
                     workspace_id,
                     source_id,
                     lease_token: &lease_token,
-                    organization_id: Some(snapshot.organization.id),
-                    organization_name: Some(snapshot.organization.name),
+                    organization_id: Some(snapshot.directory.organization.id),
+                    organization_name: Some(snapshot.directory.organization.name),
                     save_organization: true,
                     candidates: &mapped,
+                    folders: &snapshot.directory.folders,
+                    folder_mappings: None,
+                    preview: false,
                     skipped_count: snapshot.skipped_count,
                     now_epoch: commit_now,
                     audit: Some(&audit),
@@ -139,6 +142,11 @@ pub(crate) async fn execute_scheduled_source_once(
             ResourceSyncError::OrganizationSelectionRequired { .. } => (
                 SyncErrorCode::OrgForbidden,
                 "Scheduled sync paused because upstream requires explicit organization selection"
+                    .to_string(),
+            ),
+            ResourceSyncError::Validation(_) if !source.folder_mappings.is_empty() => (
+                SyncErrorCode::ConfigChanged,
+                "Scheduled sync paused. Review folder mappings and destination policies."
                     .to_string(),
             ),
             other => other.persisted_code_and_message().unwrap_or((

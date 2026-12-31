@@ -570,6 +570,7 @@ export interface ApplicationSummary {
   sync_source_name?: string | null
   sync_provider_kind?: string | null
   upstream_unavailable?: boolean
+  out_of_scope?: boolean
 }
 
 /// A workspace-scoped folder that organizes applications in the console (up to 8 levels).
@@ -706,6 +707,7 @@ export interface ApplicationDetail {
   sync_source_name?: string | null
   sync_provider_kind?: string | null
   upstream_unavailable?: boolean
+  out_of_scope?: boolean
   created_at: string
   updated_at: string
 }
@@ -720,6 +722,7 @@ export interface ApplicationShare {
 }
 
 export interface CreateApplicationInput {
+  group_id?: string
   name: string
   type_id: string
   config: Record<string, unknown>
@@ -944,6 +947,29 @@ export interface ResourceSyncOrganization {
   name: string
 }
 
+export interface ResourceFolderMapping {
+  source_node_id: string
+  destination_group_id: string | null
+}
+
+export interface ResourceSyncFolders {
+  organization: ResourceSyncOrganization
+  folders: { id: string; name: string; parent_id: string | null; path: string }[]
+  continuation_token?: string
+}
+
+export interface ResourceSyncPreview {
+  organization: ResourceSyncOrganization
+  matched_count: number
+  created_count: number
+  moved_count: number
+  groups_created_count: number
+  manual_override_count: number
+  out_of_scope_count: number
+  deactivated_count: number
+  continuation_token?: string
+}
+
 export interface ResourceSyncSource {
   id: string
   workspace_id: string
@@ -961,6 +987,7 @@ export interface ResourceSyncSource {
   organization_id?: string | null
   organization_name?: string | null
   root_group_name?: string | null
+  folder_mappings?: ResourceFolderMapping[]
   default_enabled: boolean
   schedule_enabled: boolean
   schedule_interval_minutes?: number | null
@@ -1017,6 +1044,7 @@ export interface RunResourceSyncInput {
   auth: ResourceSyncAuthInput
   organization_id?: string | null
   organization_name?: string | null
+  folder_mappings?: ResourceFolderMapping[]
 }
 
 export interface ResourceSyncRunResult {
@@ -1027,6 +1055,7 @@ export interface ResourceSyncRunResult {
   deactivated_count: number
   restored_count: number
   groups_created_count: number
+  out_of_scope_count?: number
   skipped_count?: number
   synced_at?: string
 }
@@ -1465,6 +1494,26 @@ export const api = {
     )
     return Array.isArray(res) ? res : (res?.organizations ?? [])
   },
+  listResourceSyncFolders: (
+    slug: string,
+    id: string,
+    input: Pick<RunResourceSyncInput, 'auth' | 'organization_id'>,
+  ) =>
+    request<ResourceSyncFolders>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}/folders`,
+      input,
+    ),
+  previewResourceSync: (
+    slug: string,
+    id: string,
+    input: RunResourceSyncInput & { folder_mappings: ResourceFolderMapping[] },
+  ) =>
+    request<ResourceSyncPreview>(
+      'POST',
+      `/api/v1/workspaces/${encodeURIComponent(slug)}/resource-sync-sources/${encodeURIComponent(id)}/preview`,
+      input,
+    ),
   runResourceSync: (slug: string, id: string, input: RunResourceSyncInput) =>
     request<ResourceSyncRunResult>(
       'POST',
@@ -1754,6 +1803,7 @@ export interface CommitCredentialOverride {
 }
 
 export interface CommitOnboardingItemInput {
+  group_id?: string
   item_id: string
   decision: 'import' | 'skip' | 'update_existing'
   name?: string

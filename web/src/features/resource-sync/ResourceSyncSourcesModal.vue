@@ -3,12 +3,16 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   api,
   ApiError,
+  type ApplicationGroupSummary,
   type CreateResourceSyncSourceInput,
   type CredentialKind,
   type CredentialSummary,
+  type ResourceFolderMapping,
   type ResourceSyncAuthInput,
   type ResourceSyncErrorCode,
+  type ResourceSyncFolders,
   type ResourceSyncOrganization,
+  type ResourceSyncPreview,
   type ResourceSyncProviderKind,
   type ResourceSyncRunResult,
   type ResourceSyncSource,
@@ -32,6 +36,7 @@ import EmptyState from '../../components/base/EmptyState.vue'
 import CredentialEditorModal from '../workspaces/CredentialEditorModal.vue'
 import CredentialFileInput from '../workspaces/CredentialFileInput.vue'
 import TotpMaterialFields from '../workspaces/TotpMaterialFields.vue'
+import ResourceFolderMappings from './ResourceFolderMappings.vue'
 
 const open = defineModel<boolean>({ default: false })
 const props = defineProps<{ workspace: Workspace }>()
@@ -70,6 +75,7 @@ const formAccessKeyCredentialId = ref('')
 const formOrganizationId = ref('')
 const formOrganizationName = ref('')
 const formRootGroupName = ref('')
+const mapBeforeFirstSync = ref(false)
 const formDefaultEnabled = ref(false)
 const formScheduleEnabled = ref(false)
 const formScheduleInterval = ref<number | string>(60)
@@ -118,6 +124,27 @@ const syncBusy = ref(false)
 const syncDiscoveringOrgs = ref(false)
 const syncError = ref('')
 const syncResult = ref<ResourceSyncRunResult | null>(null)
+const mapFolders = ref(false)
+const syncFolders = ref<ResourceSyncFolders | null>(null)
+const syncGroups = ref<ApplicationGroupSummary[]>([])
+const syncMappings = ref<ResourceFolderMapping[]>([])
+const syncPreview = ref<ResourceSyncPreview | null>(null)
+const syncAction = computed(() => {
+  if (!mapFolders.value) return t('Run sync')
+  if (!syncFolders.value) return t('Load folders')
+  if (!syncPreview.value) return t('Preview changes')
+  if (!syncMappings.value.length) return t('Sync all authorized hosts')
+  return t('Save mappings & sync')
+})
+
+watch(syncMappings, () => {
+  syncPreview.value = null
+  syncError.value = ''
+})
+
+watch(mapBeforeFirstSync, (enabled) => {
+  if (enabled) formScheduleEnabled.value = false
+})
 
 // Delete Dialog State
 const showDeleteModal = ref(false)
@@ -412,6 +439,7 @@ function resetWizardForm() {
   formOrganizationId.value = ''
   formOrganizationName.value = ''
   formRootGroupName.value = ''
+  mapBeforeFirstSync.value = false
   formDefaultEnabled.value = false
   formScheduleEnabled.value = false
   formScheduleInterval.value = 60
@@ -723,7 +751,7 @@ async function submitSourceForm(confirmInsecureHttp = false, syncAfterSave = fal
     }
 
     const effectiveScheduleActive = Boolean(
-      formAccessKeyCredentialId.value && formScheduleEnabled.value,
+      formAccessKeyCredentialId.value && formScheduleEnabled.value && !mapBeforeFirstSync.value,
     )
     const editing = editingSource.value
     let saved: ResourceSyncSource
@@ -805,7 +833,7 @@ async function submitSourceForm(confirmInsecureHttp = false, syncAfterSave = fal
     emit('sources-changed', sources.value.length)
     view.value = 'list'
     if (runImmediateSync) {
-      openSyncModal(saved)
+      openSyncModal(saved, mapBeforeFirstSync.value)
       if (saved.access_key_credential_id) {
         void handleRunSync()
       }
@@ -858,8 +886,15 @@ function clearSyncTransientSecrets() {
   syncContinuationToken.value = ''
 }
 
-function openSyncModal(source: ResourceSyncSource) {
+function openSyncModal(source: ResourceSyncSource, mapping = false) {
   ++syncGeneration
+  mapFolders.value = mapping
+  syncFolders.value = null
+  syncGroups.value = []
+  syncMappings.value = source.folder_mappings?.length
+    ? source.folder_mappings.map((m) => ({ ...m }))
+    : [{ source_node_id: '', destination_group_id: null }]
+  syncPreview.value = null
   syncTarget.value = source
   syncResult.value = null
   syncError.value = ''
@@ -956,6 +991,7 @@ function handleSyncInteractiveChallenge(e: unknown): boolean {
       (organizations && organizations.length > 0))
   ) {
     if (continuationToken) {
+      clearSyncTransientSecrets()
       syncContinuationToken.value = continuationToken
     }
     const list = organizations ?? []
@@ -995,16 +1031,62 @@ async function handleDiscoverSyncOrganizations() {
 
 async function handleRunSync() {
   const target = syncTarget.value
-  if (!target || syncBusy.value) return
+  if (!target || syncBusy.value || syncDiscoveringOrgs.value) return
+  if (mapFolders.value && syncFolders.value) {
+    const visible = new Set(syncFolders.value.folders.map((f) => f.id))
+    const destinations = new Set(syncGroups.value.map((g) => g.id))
+    if (syncMappings.value.some((m) => !visible.has(m.source_node_id))) {
+      syncError.value = t('Select a source folder for each mapping.')
+      return
+    }
+    if (
+      syncMappings.value.some(
+        (m) => m.destination_group_id && !destinations.has(m.destination_group_id),
+      )
+    ) {
+      syncError.value = t('Choose a new destination.')
+      return
+    }
+  }
   const auth = buildSyncAuth()
   if (!auth) return
   const version = ++syncGeneration
+  const slug = props.workspace.slug
   syncBusy.value = true
   try {
     const selectedOrg = syncOrganizations.value.find((o) => o.id === syncSelectedOrgId.value)
     syncContinuationToken.value = ''
-    const result = await api.runResourceSync(props.workspace.slug, target.id, {
+    if (mapFolders.value) {
+      const input = { auth, organization_id: syncSelectedOrgId.value || undefined }
+      if (!syncFolders.value) {
+        const [{ continuation_token, ...catalog }, groups] = await Promise.all([
+          api.listResourceSyncFolders(slug, target.id, input),
+          api.listApplicationGroups(slug),
+        ])
+        if (version !== syncGeneration) return
+        syncGroups.value = groups
+        syncSelectedOrgId.value = catalog.organization.id
+        syncFolders.value = catalog
+        if (continuation_token) {
+          clearSyncTransientSecrets()
+          syncContinuationToken.value = continuation_token
+        }
+        return
+      }
+      if (!syncPreview.value) {
+        const { continuation_token, ...preview } = await api.previewResourceSync(slug, target.id, {
+          ...input,
+          folder_mappings: syncMappings.value,
+        })
+        if (version !== syncGeneration) return
+        syncPreview.value = preview
+        syncContinuationToken.value = continuation_token ?? ''
+        return
+      }
+    }
+    const result = await api.runResourceSync(slug, target.id, {
       auth,
+      ...(mapFolders.value ? { folder_mappings: syncMappings.value } : {}),
       ...(selectedOrg
         ? { organization_id: selectedOrg.id, organization_name: selectedOrg.name }
         : syncSelectedOrgId.value
@@ -1013,13 +1095,27 @@ async function handleRunSync() {
     })
     if (version !== syncGeneration) return
     clearSyncTransientSecrets()
+    syncFolders.value = null
+    syncPreview.value = null
     syncResult.value = result
     sources.value = sources.value.map((s) => (s.id === result.source.id ? result.source : s))
     emit('synced')
   } catch (e) {
     if (version !== syncGeneration) return
-    if (!handleSyncInteractiveChallenge(e)) {
+    const challenged = handleSyncInteractiveChallenge(e)
+    if (mapFolders.value && (auth.mode === 'continuation' || challenged)) {
+      // A continuation is single-use, even on failure. Keep the draft for reauthentication.
+      syncFolders.value = null
+      syncPreview.value = null
+      if (!challenged) syncMfaRequired.value = false
+    }
+    if (!challenged) {
       syncError.value = e instanceof ApiError ? e.message : t('Resource sync failed.')
+      if (mapFolders.value && auth.mode === 'continuation') {
+        syncError.value = t('{reason} Sign in again to continue with your selection.', {
+          reason: t(syncError.value),
+        })
+      }
     }
   } finally {
     if (version === syncGeneration) syncBusy.value = false
@@ -1075,6 +1171,8 @@ watch(
     pendingSyncAfterSave.value = false
     showInsecureHttpConfirm.value = false
     showSyncModal.value = false
+    syncFolders.value = null
+    syncPreview.value = null
     syncTarget.value = null
     clearSyncTransientSecrets()
     clearNewCredentialDrafts()
@@ -1092,6 +1190,8 @@ watch(showSyncModal, (isOpen) => {
   if (!isOpen) {
     ++syncGeneration
     clearSyncTransientSecrets()
+    syncFolders.value = null
+    syncPreview.value = null
     syncTarget.value = null
     syncResult.value = null
   }
@@ -1222,7 +1322,13 @@ onBeforeUnmount(() => {
                       source.organization_name || source.organization_id || t('Default')
                     }}</strong>
                   </span>
-                  <template v-if="source.root_group_name">
+                  <template v-if="source.folder_mappings?.length">
+                    <span aria-hidden="true">·</span>
+                    <span>{{
+                      t('{count} folder mappings', { count: source.folder_mappings.length })
+                    }}</span>
+                  </template>
+                  <template v-else-if="source.root_group_name">
                     <span aria-hidden="true">·</span>
                     <span>
                       {{ t('Root folder:') }}
@@ -1261,6 +1367,15 @@ onBeforeUnmount(() => {
                   @click="openSyncModal(source)"
                 >
                   <BaseIcon name="refresh" :size="14" />{{ t('Sync now') }}
+                </BaseButton>
+                <BaseButton
+                  size="sm"
+                  variant="secondary"
+                  data-map-folders
+                  :disabled="source.sync_in_progress"
+                  @click="openSyncModal(source, true)"
+                >
+                  <BaseIcon name="folder" :size="14" />{{ t('Map folders') }}
                 </BaseButton>
                 <BaseButton
                   v-if="canResumeSchedule(source)"
@@ -1671,6 +1786,18 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <BaseSwitch
+            v-if="!editingSource"
+            v-model="mapBeforeFirstSync"
+            data-map-before-sync
+            :label="t('Choose folders before the first sync')"
+            :hint="
+              t(
+                'Save the source, then map selected folders to Veilway. You can turn on scheduled sync after mapping.',
+              )
+            "
+          />
+
           <!-- Default-Collapsed Bottom Disclosure: Advanced & Schedule Settings -->
           <details
             :open="advancedOpen"
@@ -1698,6 +1825,7 @@ onBeforeUnmount(() => {
             <div class="disclosure-content grid min-w-0 gap-4">
               <!-- Folder root -->
               <BaseInput
+                v-if="!mapBeforeFirstSync && !editingSource?.folder_mappings?.length"
                 v-model="formRootGroupName"
                 data-sync-root-group
                 :label="t('Root folder name (optional)')"
@@ -1885,16 +2013,18 @@ onBeforeUnmount(() => {
                   <BaseSwitch
                     v-model="formScheduleEnabled"
                     data-sync-schedule-enabled
-                    :disabled="!hasEffectiveAccessKey"
+                    :disabled="!hasEffectiveAccessKey || mapBeforeFirstSync"
                     :label="t('Enable scheduled background sync')"
                     :hint="
-                      hasEffectiveAccessKey
-                        ? t(
-                            'Periodically synchronizes applications using the bound Access Key credential.',
-                          )
-                        : t(
-                            'Bind an Access Key credential above to enable background scheduled sync.',
-                          )
+                      mapBeforeFirstSync
+                        ? t('Finish mapping folders before enabling scheduled sync.')
+                        : hasEffectiveAccessKey
+                          ? t(
+                              'Periodically synchronizes applications using the bound Access Key credential.',
+                            )
+                          : t(
+                              'Bind an Access Key credential above to enable background scheduled sync.',
+                            )
                     "
                   />
                   <BaseInput
@@ -1940,7 +2070,9 @@ onBeforeUnmount(() => {
                 data-save-and-sync-source
                 :loading="saving && pendingSyncAfterSave"
               >
-                <BaseIcon name="refresh" :size="14" />{{ t('Create & sync now') }}
+                <BaseIcon :name="mapBeforeFirstSync ? 'folder' : 'refresh'" :size="14" />{{
+                  t(mapBeforeFirstSync ? 'Create & map folders' : 'Create & sync now')
+                }}
               </BaseButton>
             </template>
           </div>
@@ -2009,8 +2141,12 @@ onBeforeUnmount(() => {
   <BaseModal
     v-if="syncTarget && showSyncModal"
     v-model="showSyncModal"
-    :title="t('Sync {name}', { name: syncTarget.name })"
-    size="lg"
+    :title="
+      mapFolders && !syncResult
+        ? t('Map folders for {name}', { name: syncTarget.name })
+        : t('Sync {name}', { name: syncTarget.name })
+    "
+    :size="mapFolders ? '2xl' : 'lg'"
     :dismissible="!syncBusy"
   >
     <div v-if="syncResult" data-sync-run-result class="space-y-4">
@@ -2064,6 +2200,13 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <p v-if="syncResult.out_of_scope_count" class="text-xs text-warn">
+        {{
+          t('{count} applications paused outside the selected folders.', {
+            count: syncResult.out_of_scope_count,
+          })
+        }}
+      </p>
       <p
         v-if="syncResult.created_count > 0 && !syncResult.source.default_enabled"
         class="rounded-lg border border-line bg-surface-2 p-3 text-xs text-muted"
@@ -2083,137 +2226,156 @@ onBeforeUnmount(() => {
     </div>
 
     <form v-else data-run-sync-form @submit.prevent="handleRunSync">
-      <fieldset :disabled="syncBusy" class="grid min-w-0 gap-4">
-        <BaseSegmented
-          v-model="syncAuthMode"
-          :label="t('Upstream authentication')"
-          :options="syncAuthModeOptions"
+      <fieldset :disabled="syncBusy || syncDiscoveringOrgs" class="grid min-w-0 gap-4">
+        <ResourceFolderMappings
+          v-if="mapFolders && syncFolders"
+          v-model="syncMappings"
+          :catalog="syncFolders"
+          :groups="syncGroups"
+          :preview="syncPreview"
         />
-
-        <template v-if="syncAuthMode === 'access_key'">
-          <BaseSelect
-            v-if="syncAccessKeyOptions.length > 1 || !syncTarget.access_key_credential_id"
-            v-model="syncAccessKeyCredentialId"
-            :label="t('Access key credential')"
-            :aria-label="t('Access key credential')"
-            :options="syncAccessKeyOptions"
-          />
-          <p class="rounded-lg border border-line bg-surface-2 p-3 text-xs text-muted">
+        <template v-else>
+          <p v-if="!mapFolders && syncTarget.folder_mappings?.length" class="text-xs text-muted">
             {{
-              t(
-                'Signs upstream API requests in the gateway using your saved Access Key credential.',
-              )
+              t('This sync uses {count} saved folder mappings.', {
+                count: syncTarget.folder_mappings.length,
+              })
             }}
           </p>
-        </template>
+          <template v-if="!syncContinuationToken">
+            <BaseSegmented
+              v-model="syncAuthMode"
+              :label="t('Upstream authentication')"
+              :options="syncAuthModeOptions"
+            />
 
-        <template v-else-if="syncAuthMode === 'web_password'">
-          <div class="grid gap-3 sm:grid-cols-2">
-            <BaseInput
-              v-model="syncWebUsername"
-              data-sync-web-username
-              :label="t('Username')"
-              placeholder="admin"
-              required
-            />
-            <BaseInput
-              v-model="syncWebPassword"
-              data-sync-web-password
-              :label="t('Password')"
-              type="password"
-              placeholder="••••••••••••"
-              required
-            />
-          </div>
+            <template v-if="syncAuthMode === 'access_key'">
+              <BaseSelect
+                v-if="syncAccessKeyOptions.length > 1 || !syncTarget.access_key_credential_id"
+                v-model="syncAccessKeyCredentialId"
+                :label="t('Access key credential')"
+                :aria-label="t('Access key credential')"
+                :options="syncAccessKeyOptions"
+              />
+              <p class="rounded-lg border border-line bg-surface-2 p-3 text-xs text-muted">
+                {{
+                  t(
+                    'Signs upstream API requests in the gateway using your saved Access Key credential.',
+                  )
+                }}
+              </p>
+            </template>
+
+            <template v-else-if="syncAuthMode === 'web_password'">
+              <div class="grid gap-3 sm:grid-cols-2">
+                <BaseInput
+                  v-model="syncWebUsername"
+                  data-sync-web-username
+                  :label="t('Username')"
+                  placeholder="admin"
+                  required
+                />
+                <BaseInput
+                  v-model="syncWebPassword"
+                  data-sync-web-password
+                  :label="t('Password')"
+                  type="password"
+                  placeholder="••••••••••••"
+                  required
+                />
+              </div>
+
+              <div
+                v-if="syncMfaRequired"
+                data-sync-mfa-section
+                class="space-y-3 rounded-lg border border-warn/35 bg-warn/8 p-3"
+              >
+                <p class="text-xs font-medium text-ink">
+                  {{
+                    t(
+                      'Upstream requires MFA verification. Enter a one-time password or use your bound TOTP credential.',
+                    )
+                  }}
+                </p>
+                <label
+                  v-if="syncTarget.totp_credential_id"
+                  class="flex items-center gap-2 text-sm text-ink"
+                >
+                  <input v-model="syncUseBoundTotp" data-sync-use-bound-totp type="checkbox" />
+                  {{ t('Use bound TOTP credential') }}
+                </label>
+                <BaseInput
+                  v-if="!syncUseBoundTotp"
+                  v-model="syncOtpCode"
+                  data-sync-otp-code
+                  :label="t('One-time password (OTP)')"
+                  placeholder="123456"
+                  inputmode="numeric"
+                  autocomplete="one-time-code"
+                  required
+                />
+              </div>
+
+              <p class="text-xs text-muted">
+                {{
+                  t(
+                    'Used once for this synchronization run only. Passwords, OTP codes, and session cookies are never stored.',
+                  )
+                }}
+              </p>
+            </template>
+
+            <template v-else-if="syncAuthMode === 'bearer_token'">
+              <BaseInput
+                v-model="syncBearerToken"
+                data-sync-bearer-token
+                :label="t('Bearer token')"
+                type="password"
+                placeholder="eyJ..."
+                :hint="t('Used once for this synchronization run only and never persisted.')"
+                required
+              />
+            </template>
+          </template>
 
           <div
-            v-if="syncMfaRequired"
-            data-sync-mfa-section
-            class="space-y-3 rounded-lg border border-warn/35 bg-warn/8 p-3"
+            v-if="syncOrganizations.length > 0"
+            data-sync-org-picker
+            class="space-y-2 rounded-xl border border-line bg-surface-2/40 p-3"
           >
-            <p class="text-xs font-medium text-ink">
-              {{
-                t(
-                  'Upstream requires MFA verification. Enter a one-time password or use your bound TOTP credential.',
-                )
-              }}
-            </p>
-            <label
-              v-if="syncTarget.totp_credential_id"
-              class="flex items-center gap-2 text-sm text-ink"
-            >
-              <input v-model="syncUseBoundTotp" data-sync-use-bound-totp type="checkbox" />
-              {{ t('Use bound TOTP credential') }}
-            </label>
-            <BaseInput
-              v-if="!syncUseBoundTotp"
-              v-model="syncOtpCode"
-              data-sync-otp-code
-              :label="t('One-time password (OTP)')"
-              placeholder="123456"
-              inputmode="numeric"
-              autocomplete="one-time-code"
-              required
-            />
+            <p class="text-xs font-semibold text-ink">{{ t('Select organization') }}</p>
+            <div class="grid gap-1.5">
+              <label
+                v-for="org in syncOrganizations"
+                :key="org.id"
+                :data-sync-org-option="org.id"
+                class="flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition"
+                :class="
+                  syncSelectedOrgId === org.id
+                    ? 'border-accent bg-accent-dim/40 font-semibold text-ink'
+                    : 'border-line bg-surface-1 text-ink hover:bg-surface-2'
+                "
+              >
+                <span class="flex items-center gap-2">
+                  <input
+                    v-model="syncSelectedOrgId"
+                    type="radio"
+                    name="sync-organization"
+                    :value="org.id"
+                  />
+                  <span>{{ org.name }}</span>
+                </span>
+                <code class="font-mono text-[11px] text-muted">{{ org.id }}</code>
+              </label>
+            </div>
           </div>
-
-          <p class="text-xs text-muted">
-            {{
-              t(
-                'Used once for this synchronization run only. Passwords, OTP codes, and session cookies are never stored.',
-              )
-            }}
-          </p>
         </template>
-
-        <template v-else-if="syncAuthMode === 'bearer_token'">
-          <BaseInput
-            v-model="syncBearerToken"
-            data-sync-bearer-token
-            :label="t('Bearer token')"
-            type="password"
-            placeholder="eyJ..."
-            :hint="t('Used once for this synchronization run only and never persisted.')"
-            required
-          />
-        </template>
-
-        <div
-          v-if="syncOrganizations.length > 0"
-          data-sync-org-picker
-          class="space-y-2 rounded-xl border border-line bg-surface-2/40 p-3"
-        >
-          <p class="text-xs font-semibold text-ink">{{ t('Select organization') }}</p>
-          <div class="grid gap-1.5">
-            <label
-              v-for="org in syncOrganizations"
-              :key="org.id"
-              :data-sync-org-option="org.id"
-              class="flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition"
-              :class="
-                syncSelectedOrgId === org.id
-                  ? 'border-accent bg-accent-dim/40 font-semibold text-ink'
-                  : 'border-line bg-surface-1 text-ink hover:bg-surface-2'
-              "
-            >
-              <span class="flex items-center gap-2">
-                <input
-                  v-model="syncSelectedOrgId"
-                  type="radio"
-                  name="sync-organization"
-                  :value="org.id"
-                />
-                <span>{{ org.name }}</span>
-              </span>
-              <code class="font-mono text-[11px] text-muted">{{ org.id }}</code>
-            </label>
-          </div>
-        </div>
 
         <p v-if="syncError" role="alert" class="text-xs text-danger">{{ t(syncError) }}</p>
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
           <BaseButton
+            v-if="!syncFolders && !syncContinuationToken"
             type="button"
             size="sm"
             variant="ghost"
@@ -2223,12 +2385,12 @@ onBeforeUnmount(() => {
           >
             {{ t('Fetch organizations') }}
           </BaseButton>
-          <div class="flex items-center gap-2">
+          <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
             <BaseButton type="button" variant="ghost" @click="showSyncModal = false">
               {{ t('Cancel') }}
             </BaseButton>
             <BaseButton type="submit" variant="primary" data-run-sync-submit :loading="syncBusy">
-              {{ t('Run sync') }}
+              {{ syncAction }}
             </BaseButton>
           </div>
         </div>

@@ -511,7 +511,13 @@ watch(
                       {{ t('Synced · {source}', { source: selectedRow.summary.sync_source_name }) }}
                     </span>
                   </template>
-                  <template v-if="selectedRow.summary.upstream_unavailable">
+                  <template v-if="selectedRow.summary.out_of_scope">
+                    <span aria-hidden="true">·</span>
+                    <BaseTag data-out-of-scope tone="neutral">{{
+                      t('Outside sync scope')
+                    }}</BaseTag>
+                  </template>
+                  <template v-else-if="selectedRow.summary.upstream_unavailable">
                     <span aria-hidden="true">·</span>
                     <BaseTag data-upstream-unavailable tone="danger">
                       {{ t('Upstream unavailable') }}
@@ -542,17 +548,24 @@ watch(
                     { application: selectedRow.name },
                   )
                 "
-                :disabled="!!applicationBusyId || Boolean(selectedRow.summary.upstream_unavailable)"
+                :disabled="
+                  !!applicationBusyId ||
+                  Boolean(
+                    selectedRow.summary.upstream_unavailable || selectedRow.summary.out_of_scope,
+                  )
+                "
                 :title="
-                  selectedRow.summary.upstream_unavailable
-                    ? t(
-                        'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
-                      )
-                    : t(
-                        selectedRow.summary.policy.enabled
-                          ? 'Disable application'
-                          : 'Enable application',
-                      )
+                  selectedRow.summary.out_of_scope
+                    ? t('Update the folder mapping and sync again before enabling.')
+                    : selectedRow.summary.upstream_unavailable
+                      ? t(
+                          'Upstream access was revoked or removed in the sync source. Re-grant access upstream and sync again before enabling.',
+                        )
+                      : t(
+                          selectedRow.summary.policy.enabled
+                            ? 'Disable application'
+                            : 'Enable application',
+                        )
                 "
                 class="relative h-5 w-9 shrink-0 rounded-full border border-line transition-[background-color,border-color] duration-150 disabled:cursor-not-allowed disabled:opacity-45"
                 :class="selectedRow.summary.policy.enabled ? 'bg-accent' : 'bg-surface-3'"
