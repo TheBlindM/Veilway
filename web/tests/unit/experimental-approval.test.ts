@@ -457,11 +457,14 @@ describe('Folder templates and inherited operation rules', () => {
 
   it('restores inherited restrictions without losing the SSH protocol policy or disabling the guard', async () => {
     setExperimentalApprovalEnabled(true)
+    const ruleUrls: string[] = []
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       if (String(input).endsWith('/approval/templates'))
         return jsonResponse({ templates: [template] })
-      if (String(input) === url + '/applications/app-1/effective-rules')
+      if (String(input).startsWith(url + '/applications/app-1/effective-rules')) {
+        ruleUrls.push(String(input))
         return jsonResponse({ enabled: true, effective })
+      }
       throw new Error(String(input))
     })
     const config: ExperimentalApprovalConfig = {
@@ -492,6 +495,7 @@ describe('Folder templates and inherited operation rules', () => {
       },
     })
     await flushPromises()
+    expect(ruleUrls[0]).toBe(url + '/applications/app-1/effective-rules?family=shell')
     expect(section.text()).toContain('Restrict production')
     await section.get('[data-inherit-app]').trigger('click')
     expect(section.emitted('update:modelValue')).toBeUndefined()

@@ -44,6 +44,7 @@ pub struct ResourceSyncSourceRecord {
     pub workspace_id: WorkspaceId,
     pub owner_user_id: Option<UserId>,
     pub created_by: String,
+    pub created_by_issuer: Option<String>,
     pub name: String,
     pub provider_kind: String,
     pub api_base_url: String,
@@ -224,7 +225,8 @@ const SOURCE_SELECT_COLUMNS: &str = "
     s.updated_at,
     (SELECT json_group_array(json_object('source_node_id', m.source_node_id,
                                          'destination_group_id', m.destination_group_id))
-     FROM resource_sync_folder_mappings m WHERE m.source_id = s.id)
+     FROM resource_sync_folder_mappings m WHERE m.source_id = s.id),
+    s.created_by_issuer
 ";
 
 fn row_to_source(row: &sqlx::any::AnyRow) -> Result<ResourceSyncSourceRecord, DomainError> {
@@ -255,6 +257,7 @@ fn row_to_source(row: &sqlx::any::AnyRow) -> Result<ResourceSyncSourceRecord, Do
             .map(|raw| raw.parse().map_err(|_| DomainError::internal()))
             .transpose()?,
         created_by: row.try_get(3).map_err(db)?,
+        created_by_issuer: row.try_get(32).map_err(db)?,
         name: row.try_get(4).map_err(db)?,
         provider_kind: row.try_get(5).map_err(db)?,
         api_base_url: row.try_get(6).map_err(db)?,
@@ -698,7 +701,7 @@ impl DatabaseStore {
 
         sqlx::query(
             "INSERT INTO resource_sync_sources (
-                id, workspace_id, owner_user_id, created_by, name, provider_kind,
+                id, workspace_id, owner_user_id, created_by, created_by_issuer, name, provider_kind,
                 api_base_url, allow_insecure_http, tls_ca_pem,
                 gateway_host, gateway_port, gateway_host_key_sha256,
                 ssh_credential_id, totp_credential_id, access_key_credential_id,
@@ -706,19 +709,20 @@ impl DatabaseStore {
                 default_enabled, schedule_enabled, schedule_interval_minutes,
                 next_run_at, created_at, updated_at
              ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9,
-                $10, $11, $12,
-                $13, $14, $15,
-                $16, $17, $18,
-                $19, $20, $21,
-                $22, $23, $24
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10,
+                $11, $12, $13,
+                $14, $15, $16,
+                $17, $18, $19,
+                $20, $21, $22,
+                $23, $24, $25
              )",
         )
         .bind(input.id.to_string())
         .bind(input.workspace_id.to_string())
         .bind(input.owner_user_id.map(|u| u.to_string()))
         .bind(&input.created_by)
+        .bind(audit.and_then(|e| e.issuer.as_deref()))
         .bind(&input.name)
         .bind(&input.provider_kind)
         .bind(&input.api_base_url)
@@ -1392,7 +1396,7 @@ impl DatabaseStore {
                     .iter()
                     .map(|c| c.external_id.clone())
                     .collect();
-                let (_, _, revoked) = deactivate_missing_tx(
+                let (deactivated, _, revoked) = deactivate_missing_tx(
                     &mut tx,
                     &input,
                     &existing_bindings,
@@ -1400,6 +1404,14 @@ impl DatabaseStore {
                     &HashSet::new(),
                 )
                 .await?;
+                if deactivated > 0
+                    && let Some(event) = input.audit
+                {
+                    let mut fallback_event = event.clone();
+                    fallback_event.action = "resource_sync_source.conflict_revoked".into();
+                    fallback_event.outcome = "failure".into();
+                    crate::admin_auth::insert_admin_event(&mut tx, &fallback_event).await?;
+                }
                 tx.commit().await.map_err(db)?;
                 for app in revoked {
                     self.notify_policy_revocation(app, false, false);
@@ -1670,6 +1682,13 @@ impl DatabaseStore {
                             tx,
                             input.workspace_id,
                             current_gid,
+                            target_group_id,
+                        )
+                        .await?;
+                        crate::group_guards::check_application_target_owner_tx(
+                            tx,
+                            input.workspace_id,
+                            &app,
                             target_group_id,
                         )
                         .await?;

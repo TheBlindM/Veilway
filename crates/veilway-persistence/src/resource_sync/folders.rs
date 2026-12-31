@@ -59,12 +59,25 @@ impl MappedFolders {
             return Ok(None);
         };
         let mut extra = Vec::new();
+        if pinned
+            && current != Some(primary)
+            && let Some(primary_path) = self.paths.get(&primary)
+        {
+            extra.push(primary_path.clone());
+        }
         for (_, group) in matching.into_iter().skip(1) {
             if !pinned {
                 check_group_transition_tx(tx, workspace, Some(group), Some(primary)).await?;
                 check_group_transition_tx(tx, workspace, Some(primary), Some(group)).await?;
             }
-            extra.push(self.paths[&group].clone());
+            let path = self
+                .paths
+                .get(&group)
+                .cloned()
+                .ok_or_else(DomainError::internal)?;
+            if !extra.contains(&path) {
+                extra.push(path);
+            }
         }
         Ok(Some((primary, extra)))
     }
@@ -141,7 +154,7 @@ fn selected_subtrees<'a>(
     }
     let mut queue = VecDeque::new();
     for (&id, &dest) in &destinations {
-        let source = by_id[id];
+        let source = *by_id.get(id).ok_or_else(DomainError::internal)?;
         let mut cursor = source.parent_id.as_deref();
         let mut root = true;
         let mut seen = HashSet::new();
@@ -196,10 +209,11 @@ pub(super) async fn reconcile(
         .as_deref()
         .filter(|_| input.save_organization)
         .ok_or_else(|| DomainError::validation("Folder mappings require a saved organization"))?;
-    if source
-        .organization_id
-        .as_deref()
-        .is_some_and(|saved| saved != org)
+    if !source.folder_mappings.is_empty()
+        && source
+            .organization_id
+            .as_deref()
+            .is_some_and(|saved| saved != org)
     {
         return Err(DomainError::conflict(
             "Folder mappings belong to another organization",
@@ -240,6 +254,33 @@ pub(super) async fn reconcile(
             .map_err(|_| DomainError::internal())?;
         bindings.insert(row.try_get::<String, _>(0).map_err(db)?, gid);
     }
+    // Vacate old `(parent, name)` slots in both `index` and SQLite for bound
+    // folders in `selected` before walking top-down in BFS order. Eager BFS
+    // writes ensure newly created parent folders and reparented ancestors are
+    // already committed in `tx` when descendants run `check_reparent_tx`, while
+    // temporary placeholder names prevent transient UNIQUE collisions on swaps.
+    let mut staged_ids = HashSet::new();
+    for sel in &selected {
+        if let Some(&gid) = bindings.get(&sel.folder.id)
+            && staged_ids.insert(gid)
+        {
+            if let Some(prev_key) = nodes.get(&gid)
+                && index.get(prev_key) == Some(&gid)
+            {
+                index.remove(prev_key);
+            }
+            sqlx::query(
+                "UPDATE application_groups SET name = $1
+                 WHERE id = $2 AND workspace_id = $3",
+            )
+            .bind(format!("__vw_sync_{gid}"))
+            .bind(gid.to_string())
+            .bind(input.workspace_id.to_string())
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        }
+    }
     let mut mapped = MappedFolders::default();
     let mut moved = HashSet::new();
     for SelectedFolder {
@@ -251,7 +292,7 @@ pub(super) async fn reconcile(
         let parent = if root {
             if destination.is_some_and(|gid| !nodes.contains_key(&gid)) {
                 return Err(DomainError::validation(
-                    "Destination folder must exist in this workspace",
+                    "Destination folder must exist in this scope",
                 ));
             }
             if input.folder_mappings.is_some() {
@@ -300,8 +341,8 @@ pub(super) async fn reconcile(
             cursor = nodes.get(&gid).and_then(|entry| entry.0);
         }
         let gid = if let Some(id) = bound {
-            let previous = nodes.get(&id).ok_or_else(DomainError::internal)?;
-            if previous != &key {
+            let previous = nodes.get(&id).ok_or_else(DomainError::internal)?.clone();
+            if previous != key {
                 if previous.0 != parent {
                     crate::group_guards::check_reparent_tx(
                         tx,
@@ -315,7 +356,7 @@ pub(super) async fn reconcile(
                 }
                 sqlx::query(
                     "UPDATE application_groups SET name = $1, parent_id = $2, updated_at = $3
-                             WHERE id = $4 AND workspace_id = $5",
+                     WHERE id = $4 AND workspace_id = $5",
                 )
                 .bind(&name)
                 .bind(parent.map(|id| id.to_string()))
@@ -325,15 +366,25 @@ pub(super) async fn reconcile(
                 .execute(&mut **tx)
                 .await
                 .map_err(db)?;
-                index.remove(previous);
+            } else {
+                sqlx::query(
+                    "UPDATE application_groups SET name = $1
+                     WHERE id = $2 AND workspace_id = $3",
+                )
+                .bind(&name)
+                .bind(id.to_string())
+                .bind(input.workspace_id.to_string())
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
             }
             id
         } else {
             let id = ApplicationGroupId::new();
             sqlx::query(
                 "INSERT INTO application_groups
-                         (id, workspace_id, parent_id, name, created_at, updated_at, owner_user_id)
-                         VALUES ($1, $2, $3, $4, $5, $5, $6)",
+                     (id, workspace_id, parent_id, name, created_at, updated_at, owner_user_id)
+                     VALUES ($1, $2, $3, $4, $5, $5, $6)",
             )
             .bind(id.to_string())
             .bind(input.workspace_id.to_string())
@@ -344,10 +395,17 @@ pub(super) async fn reconcile(
             .execute(&mut **tx)
             .await
             .map_err(db)?;
-            sqlx::query("INSERT INTO resource_sync_folders
-                         (source_id, organization_id, source_node_id, group_id) VALUES ($1, $2, $3, $4)")
-                .bind(&source_id).bind(org).bind(&folder.id).bind(id.to_string())
-                .execute(&mut **tx).await.map_err(db)?;
+            sqlx::query(
+                "INSERT INTO resource_sync_folders
+                     (source_id, organization_id, source_node_id, group_id) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(&source_id)
+            .bind(org)
+            .bind(&folder.id)
+            .bind(id.to_string())
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
             id
         };
         nodes.insert(gid, key.clone());

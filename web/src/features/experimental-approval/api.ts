@@ -356,10 +356,12 @@ export const experimentalApprovalApi = {
   applicationRules(
     slug: string,
     applicationId: string,
+    family?: string,
   ): Promise<{ enabled: boolean; effective: EffectiveRules | null }> {
+    const qs = family ? `?family=${encodeURIComponent(family)}` : ''
     return apiRequest(
       'GET',
-      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(applicationId)}/effective-rules`,
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(applicationId)}/effective-rules${qs}`,
     )
   },
   publishTemplate(input: {

@@ -1009,9 +1009,27 @@ impl ApprovalStore {
         filter: &OperationAuditFilter,
         decrypt_denied_objects: bool,
     ) -> Result<Vec<OperationAuditRecord>, DomainError> {
+        self.list_operations_for_viewer(
+            workspace_id,
+            filter,
+            decrypt_denied_objects,
+            Some(workspace_id),
+        )
+        .await
+    }
+
+    pub async fn list_operations_for_viewer(
+        &self,
+        workspace_id: WorkspaceId,
+        filter: &OperationAuditFilter,
+        decrypt_denied_objects: bool,
+        viewer_personal_workspace_id: Option<WorkspaceId>,
+    ) -> Result<Vec<OperationAuditRecord>, DomainError> {
         let limit = filter.limit.unwrap_or(50).clamp(1, 200) as i64;
         let offset = filter.offset.unwrap_or(0).min(100_000) as i64;
         let session_str = filter.session_id.map(|s| s.to_string());
+        let ws_str = workspace_id.to_string();
+        let viewer_ws_str = viewer_personal_workspace_id.map(|w| w.to_string());
 
         let rows = timeout(
             QUERY_TIMEOUT,
@@ -1023,11 +1041,11 @@ impl ApprovalStore {
                     d.actor_issuer, d.actor_subject, d.device_id,
                     d.denied_object_ciphertext, d.denied_object_nonce, d.occurred_at,
                     o.outcome, o.row_count, o.byte_count, o.latency_ms, o.delivery_interrupted,
-                    g.effective_json
+                    g.effective_json, g.owner_workspace_id
                  FROM operation_decisions d
                  LEFT JOIN operation_outcomes o ON o.operation_id = d.id
                  LEFT JOIN session_group_snapshots g ON g.session_id = d.session_id
-                     AND g.owner_workspace_id = d.workspace_id AND g.application_id = d.application_id
+                     AND g.application_id = d.application_id
                  WHERE d.workspace_id = $1
                    AND (CAST($2 AS TEXT) IS NULL OR d.application_id = $2)
                    AND (CAST($3 AS TEXT) IS NULL OR d.session_id = $3)
@@ -1037,7 +1055,7 @@ impl ApprovalStore {
                  ORDER BY d.occurred_at_unix DESC, d.sequence DESC
                  LIMIT $7 OFFSET $8",
             )
-            .bind(workspace_id.to_string())
+            .bind(&ws_str)
             .bind(filter.application_id.as_deref())
             .bind(session_str.as_deref())
             .bind(filter.decision.as_deref())
@@ -1089,6 +1107,23 @@ impl ApprovalStore {
                 .map_err(db_err)?
                 .unwrap_or(0)
                 != 0;
+            let owner_ws_str: Option<String> = row.try_get(28).map_err(db_err)?;
+            let mut effective: Option<EffectiveRules> = row
+                .try_get::<Option<String>, _>(27)
+                .map_err(db_err)?
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|_| DomainError::internal())?;
+            if let (Some(eff), Some(owner_ws)) = (&mut effective, owner_ws_str.as_deref())
+                && owner_ws != ws_str
+                && viewer_ws_str.as_deref() != Some(owner_ws)
+            {
+                for src in &mut eff.sources {
+                    if src.group_id.is_some() {
+                        src.group_name = None;
+                    }
+                }
+            }
             records.push(OperationAuditRecord {
                 id: id_str,
                 workspace_id: row.try_get(1).map_err(db_err)?,
@@ -1105,12 +1140,7 @@ impl ApprovalStore {
                 reason: row.try_get(12).map_err(db_err)?,
                 template_id: row.try_get(13).map_err(db_err)?,
                 template_version: row.try_get(14).map_err(db_err)?,
-                effective: row
-                    .try_get::<Option<String>, _>(27)
-                    .map_err(db_err)?
-                    .map(|s| serde_json::from_str(&s))
-                    .transpose()
-                    .map_err(|_| DomainError::internal())?,
+                effective,
                 review,
                 actor_issuer: row.try_get(16).map_err(db_err)?,
                 actor_subject: row.try_get(17).map_err(db_err)?,

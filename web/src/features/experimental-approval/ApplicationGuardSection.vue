@@ -86,6 +86,11 @@ const local = ref<ExperimentalApprovalConfig>(ensureConfig())
 const effective = ref<EffectiveRules | null>(null)
 const effectiveError = ref('')
 const restoring = ref(false)
+const family = computed(() => familyForGuardPolicy(local.value.policy))
+const groups = computed(() => groupsForFamily(family.value))
+const matchingTemplates = computed(() =>
+  templates.value.filter((tpl) => tpl.family === family.value),
+)
 const hasOverrides = computed(() =>
   Boolean(
     local.value.template_binding ||
@@ -109,8 +114,9 @@ watch(
       props.applicationId,
       authState.experimentalApprovalEnabled,
       local.value.enabled,
+      family.value,
     ] as const,
-  async ([slug, appId, available, enabled], _, onCleanup) => {
+  async ([slug, appId, available, enabled, currentFamily], _, onCleanup) => {
     effective.value = null
     effectiveError.value = ''
     restoring.value = false
@@ -121,7 +127,11 @@ watch(
       active = false
     })
     try {
-      const result = await experimentalApprovalApi.applicationRules(slug, appId)
+      const result = await experimentalApprovalApi.applicationRules(
+        slug,
+        appId,
+        currentFamily || undefined,
+      )
       if (active) effective.value = result.effective
     } catch {
       if (active)
@@ -169,12 +179,6 @@ function toggleEnabled(val: boolean) {
   }
   publishChange()
 }
-
-const family = computed(() => familyForGuardPolicy(local.value.policy))
-const groups = computed(() => groupsForFamily(family.value))
-const matchingTemplates = computed(() =>
-  templates.value.filter((tpl) => tpl.family === family.value),
-)
 
 const selectedTemplateKey = computed({
   get() {

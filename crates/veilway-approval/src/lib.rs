@@ -333,6 +333,24 @@ impl ApprovalRuntime {
             .await
     }
 
+    pub async fn list_operations_for_viewer(
+        &self,
+        workspace_id: WorkspaceId,
+        filter: &OperationAuditFilter,
+        decrypt_denied_objects: bool,
+        viewer_personal_workspace_id: Option<WorkspaceId>,
+    ) -> Result<Vec<OperationAuditRecord>, DomainError> {
+        self.store()
+            .await?
+            .list_operations_for_viewer(
+                workspace_id,
+                filter,
+                decrypt_denied_objects,
+                viewer_personal_workspace_id,
+            )
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_guarded_session(
         self: &Arc<Self>,

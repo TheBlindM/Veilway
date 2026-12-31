@@ -1206,7 +1206,9 @@ async fn open_inventory(
                     "Selected JumpServer organization is not accessible with current credentials",
                 )
             })?,
-        None if orgs.len() == 1 => orgs.into_iter().next().expect("len == 1"),
+        None if orgs.len() == 1 => orgs.into_iter().next().ok_or_else(|| {
+            ResourceSyncError::protocol_error("JumpServer returned empty organization list")
+        })?,
         None => {
             let continuation_bearer = match &auth {
                 ResolvedJmsAuth::Bearer(tok) => Some(tok.clone()),
@@ -1424,8 +1426,9 @@ impl ResourceSyncProvider for JumpServerProvider {
                 .or_else(|| asset.get("accounts"))
                 .and_then(Value::as_array);
             let Some(accounts) = accounts else {
-                skipped_count += 1;
-                continue;
+                return Err(ResourceSyncError::protocol_error(
+                    "JumpServer asset payload is missing accounts array",
+                ));
             };
             if accounts.is_empty() {
                 skipped_count += 1;

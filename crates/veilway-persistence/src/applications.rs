@@ -1281,6 +1281,11 @@ impl DatabaseStore {
         let application = get_application_tx(&mut tx, workspace, application_id)
             .await?
             .ok_or_else(|| DomainError::not_found("application not found"))?;
+        if application.workspace_id != workspace {
+            return Err(DomainError::capability_denied(
+                "Only the application's owning scope can assign its folder",
+            ));
+        }
         let guarded =
             application.config["experimental_approval"]["enabled"].as_bool() == Some(true);
         let mut policy_change = false;
@@ -1289,6 +1294,13 @@ impl DatabaseStore {
                 crate::group_guards::membership_tx(&mut tx, workspace, application_id).await?;
             crate::group_guards::check_group_transition_tx(&mut tx, workspace, from, group_id)
                 .await?;
+            crate::group_guards::check_application_target_owner_tx(
+                &mut tx,
+                workspace,
+                &application,
+                group_id,
+            )
+            .await?;
             policy_change = from != group_id;
         }
         match group_id {
@@ -1588,6 +1600,15 @@ impl DatabaseStore {
             if result.rows_affected() == 0 {
                 return Err(DomainError::not_found("application group not found"));
             }
+            if application.config["experimental_approval"]["enabled"].as_bool() == Some(true) {
+                crate::group_guards::check_application_target_owner_tx(
+                    &mut tx,
+                    application.workspace_id,
+                    &application,
+                    Some(group),
+                )
+                .await?;
+            }
         }
         let created_by_label = match created_by.or(application.created_by) {
             Some(user) => format!("user:{user}"),
@@ -1714,6 +1735,18 @@ impl DatabaseStore {
                 data,
                 &created_by_label,
                 updated.updated_at,
+            )
+            .await?;
+        }
+        if updated.config["experimental_approval"]["enabled"].as_bool() == Some(true) {
+            let current_group =
+                crate::group_guards::membership_tx(&mut tx, updated.workspace_id, updated.id)
+                    .await?;
+            crate::group_guards::check_application_target_owner_tx(
+                &mut tx,
+                updated.workspace_id,
+                &updated,
+                current_group,
             )
             .await?;
         }

@@ -608,7 +608,7 @@ pub async fn create_application(
     kinds.extend(credential_kinds(&state, ws.id, application_id, &existing_bindings).await?);
     let network = derived_network(&definition, &config)?;
     let now = time::OffsetDateTime::now_utc();
-    let application = Application {
+    let mut application = Application {
         id: application_id,
         workspace_id: ws.id,
         name: body.name,
@@ -639,6 +639,14 @@ pub async fn create_application(
         &application.type_id,
         &application.config,
     )
+    .map_err(fail)?;
+    crate::experimental_approval::stamp_application_guard_owner(
+        &state,
+        None,
+        &mut application,
+        &context,
+    )
+    .await
     .map_err(fail)?;
     if !body.save_as_draft
         && application.type_id == "ssh-tunnel"
@@ -852,6 +860,14 @@ pub async fn update_application(
     }
     crate::experimental_approval::validate_application_guard(&updated.type_id, &updated.config)
         .map_err(fail)?;
+    crate::experimental_approval::stamp_application_guard_owner(
+        &state,
+        Some(&current),
+        &mut updated,
+        &context,
+    )
+    .await
+    .map_err(fail)?;
     let event = management_event(&context, ws.id, "application.updated", updated.id, "");
     let saved = state
         .store

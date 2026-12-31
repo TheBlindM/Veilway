@@ -1250,6 +1250,14 @@ async fn folder_ancestors_tighten_rules_and_session_audit_preserves_resolved_ver
     assert_eq!(current.sources[0].version, 2);
     assert!(current.rules.reviews("read"));
     assert!(current.rules.denies("delete"));
+    let root_view = store
+        .group_guard_view(&owner, &groups[..1], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        root_view.bindings["http"].version, 2,
+        "follow_latest folder view must expose resolved active version v2 so unchecking follow_latest pins v2 instead of stale v1"
+    );
     let decisions = runtime
         .list_operations(app.workspace_id, &OperationAuditFilter::default(), true)
         .await
@@ -1257,6 +1265,69 @@ async fn folder_ancestors_tighten_rules_and_session_audit_preserves_resolved_ver
     let snapshot = decisions[0].effective.as_ref().unwrap();
     assert_eq!(snapshot.sources[0].version, 1);
     assert_eq!(snapshot.rules, *session.effective_rules);
+
+    // Shared-space session (`shared_ws != app.workspace_id`) must ALSO retain `effective`
+    // in operation audit without leaking the owner's private folder name to non-owners.
+    let shared_ws = WorkspaceId::new();
+    let member = ApprovalPrincipal::new("https://idp.test", "bob-member");
+    let (shared_session, _) = runtime
+        .prepare_guarded_session_with_groups(
+            &app,
+            Uuid::new_v4(),
+            shared_ws,
+            None,
+            member,
+            "member-dev".into(),
+            ConnectionScopeKind::Shared {
+                shared_workspace_id: shared_ws,
+            },
+            Arc::new(|| Box::pin(async { None })),
+            &groups,
+        )
+        .await
+        .unwrap();
+    shared_session
+        .evaluate_and_record(GuardedOperationRequest {
+            protocol: "http",
+            operation: "DELETE",
+            groups: &["delete"],
+            statement_kind: None,
+            summary_label: "DELETE /status".into(),
+            raw_operation: None,
+            static_denial: None,
+            denied_object: None,
+            reusable_ssh_command: false,
+        })
+        .await
+        .unwrap();
+    let shared_for_member = store
+        .list_operations_for_viewer(shared_ws, &OperationAuditFilter::default(), false, None)
+        .await
+        .unwrap();
+    let member_eff = shared_for_member[0]
+        .effective
+        .as_ref()
+        .expect("shared-space operation audit must preserve effective rule snapshot");
+    assert_eq!(member_eff.sources[0].version, 2);
+    assert_eq!(
+        member_eff.sources[0].group_name, None,
+        "non-owner shared-space audit must redact owner private folder names"
+    );
+    let shared_for_owner = store
+        .list_operations_for_viewer(
+            shared_ws,
+            &OperationAuditFilter::default(),
+            true,
+            Some(app.workspace_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        shared_for_owner[0].effective.as_ref().unwrap().sources[0]
+            .group_name
+            .as_deref(),
+        Some("Production")
+    );
 
     groups[0].config.as_mut().unwrap()["templates"]["http"]["follow_latest"] = json!(false);
     let pinned = store

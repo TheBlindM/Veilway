@@ -180,6 +180,16 @@ impl ResourceSyncError {
                     domain: err,
                 }
             }
+            ErrorCode::Internal => Self::Classified {
+                code: SyncErrorCode::ProtocolError,
+                domain: err,
+            },
+            ErrorCode::Conflict if err.message.contains("Resource sync lease") => {
+                Self::Classified {
+                    code: SyncErrorCode::ProtocolError,
+                    domain: err,
+                }
+            }
             _ => Self::Validation(err),
         }
     }

@@ -131,6 +131,8 @@ impl ApprovalStore {
                 continue;
             };
             let ssh = config.ssh_policy()?;
+            let is_leaf = index + 1 == chain.len();
+            let mut leaf_bindings = BTreeMap::new();
             for (family, binding) in &config.templates {
                 if groups_for_family(family).is_empty() {
                     return Err(DomainError::validation("Unknown folder template family"));
@@ -139,14 +141,19 @@ impl ApprovalStore {
                     continue;
                 }
                 let template = self.resolve_template(owner, binding, family).await?;
+                if is_leaf {
+                    let mut resolved_binding = binding.clone();
+                    resolved_binding.version = template.version;
+                    leaf_bindings.insert(family.clone(), resolved_binding);
+                }
                 result
                     .effective
                     .entry(family.clone())
                     .or_insert_with(|| EffectiveRules::empty(family))
                     .apply(template, binding, Some(group));
             }
-            if index + 1 == chain.len() {
-                result.bindings = config.templates;
+            if is_leaf {
+                result.bindings = leaf_bindings;
                 result.ssh_policy = ssh;
             } else if let Some(ssh) = ssh {
                 result.inherited_ssh_policy = Some(ssh);

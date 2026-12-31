@@ -4147,4 +4147,167 @@ async fn conflicting_paths_do_not_cancel_a_verified_revocation_of_another_host()
             .iter()
             .any(|group| group["path"] == "Ops/Production")
     );
+    let events = f
+        .harness
+        .store
+        .list_admin_auth_events(None, None, 50)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev.action == "resource_sync_source.conflict_revoked"),
+        "fallback conflict revocation must record an admin_auth_events audit trail: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sibling_rename_swaps_org_switch_after_clearing_mappings_and_malformed_accounts_stay_safe()
+{
+    let f = MappingTest::start().await;
+    let initial_mapping = json!({"folder_mappings": [f.mapping()]});
+    f.run("sync", initial_mapping, 200).await;
+
+    let groups_before = f.list("application-groups").await;
+    let web_group_id = groups_before
+        .iter()
+        .find(|g| g["path"] == "Ops/Production/Web")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let empty_group_id = groups_before
+        .iter()
+        .find(|g| g["path"] == "Ops/Production/Empty")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let app_id = f.list("applications").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.request(
+        "PUT",
+        &format!(
+            "/api/v1/workspaces/{}/applications/{app_id}/policy",
+            f.workspace.slug
+        ),
+        json!({"enabled": true, "max_duration_seconds": 300}),
+        204,
+    )
+    .await;
+
+    // 1. Swap sibling folder names (`Web` <-> `Empty`) in a single snapshot:
+    // both local `ApplicationGroupId`s must survive without hitting a transient UNIQUE conflict.
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let nodes = data.nodes_by_org.get_mut(MAPPING_ORG).unwrap();
+        for node in nodes.iter_mut() {
+            if node["id"] == "web" {
+                node["value"] = json!("Empty");
+            } else if node["id"] == "empty" {
+                node["value"] = json!("Web");
+            }
+        }
+    }
+    f.run("sync", json!({}), 200).await;
+    let groups_swapped = f.list("application-groups").await;
+    assert_eq!(
+        groups_swapped
+            .iter()
+            .find(|g| g["id"] == web_group_id)
+            .unwrap()["path"],
+        "Ops/Production/Empty"
+    );
+    assert_eq!(
+        groups_swapped
+            .iter()
+            .find(|g| g["id"] == empty_group_id)
+            .unwrap()["path"],
+        "Ops/Production/Web"
+    );
+
+    // 1b. Move existing bound folder `web` (currently at `Ops/Production/Empty`) under a
+    // brand-new parent folder `new-sub` (`Ops/Production/NewSub/Empty`) while another
+    // brand-new folder `fresh-empty` takes `Ops/Production/Empty` in the SAME snapshot!
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let nodes = data.nodes_by_org.get_mut(MAPPING_ORG).unwrap();
+        for node in nodes.iter_mut() {
+            if node["id"] == "web" {
+                node["key"] = json!("1:2:9:4");
+                node["value"] = json!("Empty");
+            }
+        }
+        nodes.push(json!({"id": "new-sub", "key": "1:2:9", "value": "NewSub"}));
+        nodes.push(json!({"id": "fresh-empty", "key": "1:2:8", "value": "Empty"}));
+    }
+    f.run("sync", json!({}), 200).await;
+    let groups_reparented = f.list("application-groups").await;
+    assert_eq!(
+        groups_reparented
+            .iter()
+            .find(|g| g["id"] == web_group_id)
+            .unwrap()["path"],
+        "Ops/Production/NewSub/Empty"
+    );
+    assert!(
+        groups_reparented
+            .iter()
+            .any(|g| g["path"] == "Ops/Production/Empty" && g["id"] != web_group_id)
+    );
+
+    // 2. Malformed upstream asset with missing/null `permed_accounts` must fail with 502
+    // rather than silently skipping the asset and deactivating the bound application.
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let asset = &mut data.assets_by_org.get_mut(MAPPING_ORG).unwrap()[0];
+        asset.as_object_mut().unwrap().remove("permed_accounts");
+        asset["detail"] = json!({"id": "a", "nodes": [{"id": "web"}], "permed_accounts": null});
+    }
+    f.run("sync", json!({}), 502).await;
+    assert_eq!(f.list("applications").await[0]["policy"]["enabled"], true);
+
+    // Restore valid accounts, clear `folder_mappings: []`, and switch to a second organization.
+    let second_org = "00000000-0000-0000-0000-000000000099";
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let asset = &mut data.assets_by_org.get_mut(MAPPING_ORG).unwrap()[0];
+        asset.as_object_mut().unwrap().remove("detail");
+        asset["permed_accounts"] = json!([jms_account("root")]);
+        data.orgs
+            .push(json!({"id": second_org, "name": "Second Org"}));
+        data.nodes_by_org.insert(
+            second_org.into(),
+            vec![json!({"id": "org2-prod", "key": "1", "value": "Org2Prod"})],
+        );
+        data.assets_by_org.insert(
+            second_org.into(),
+            vec![mapped_asset("org2-host", &["org2-prod"])],
+        );
+    }
+    f.run(
+        "sync",
+        json!({
+            "organization_id": MAPPING_ORG,
+            "save_organization": true,
+            "folder_mappings": []
+        }),
+        200,
+    )
+    .await;
+    let org2_sync = f
+        .run(
+            "sync",
+            json!({
+                "organization_id": second_org,
+                "organization_name": "Second Org",
+                "save_organization": true,
+                "folder_mappings": [{"source_node_id": "org2-prod", "destination_group_id": f.destination}]
+            }),
+            200,
+        )
+        .await;
+    assert_eq!(org2_sync["created_count"], 1);
 }

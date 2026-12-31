@@ -5,7 +5,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{Any, Row, Transaction};
 use veilway_domain::{
-    APPLICATION_GROUP_MAX_DEPTH, ApplicationGroupId, ConnectorId, DomainError, WorkspaceId,
+    APPLICATION_GROUP_MAX_DEPTH, Application, ApplicationGroupId, ConnectorId, DomainError,
+    WorkspaceId,
 };
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -119,6 +120,47 @@ pub(crate) async fn check_group_transition_tx(
     Ok(())
 }
 
+fn application_guard_owner(application: &Application) -> Option<Value> {
+    if let Some(owner) = application
+        .config
+        .get("experimental_approval")
+        .and_then(|v| v.get("owner"))
+        && owner.get("issuer").and_then(Value::as_str).is_some()
+        && owner.get("subject").and_then(Value::as_str).is_some()
+    {
+        return Some(owner.clone());
+    }
+    application
+        .owner_user_id
+        .or(application.created_by)
+        .map(|uid| json!({"issuer": "veilway:local", "subject": uid.to_string()}))
+}
+
+pub(crate) async fn check_application_target_owner_tx(
+    tx: &mut Transaction<'_, Any>,
+    workspace: WorkspaceId,
+    application: &Application,
+    to: Option<ApplicationGroupId>,
+) -> Result<(), DomainError> {
+    let Some(group) = to else {
+        return Ok(());
+    };
+    let Some(app_owner) = application_guard_owner(application) else {
+        return Ok(());
+    };
+    let chain = chain_tx(tx, workspace, Some(group)).await?;
+    if chain
+        .iter()
+        .filter_map(|g| g.config.as_ref())
+        .any(|cfg| cfg.get("owner") != Some(&app_owner))
+    {
+        return Err(DomainError::capability_denied(
+            "Only the folder policy owner can place guarded applications in this folder",
+        ));
+    }
+    Ok(())
+}
+
 /// Prevent two OIDC administrators from creating a chain that neither
 /// principal can resolve, either by binding an ancestor or by reparenting.
 async fn check_subtree_owner_tx(
@@ -127,6 +169,10 @@ async fn check_subtree_owner_tx(
     id: ApplicationGroupId,
     owner: &Value,
 ) -> Result<(), DomainError> {
+    let issuer = owner["issuer"].as_str().ok_or_else(DomainError::internal)?;
+    let subject = owner["subject"]
+        .as_str()
+        .ok_or_else(DomainError::internal)?;
     let conflict: i64 = sqlx::query_scalar(
         "WITH RECURSIVE subtree(id) AS (
            SELECT id FROM application_groups WHERE workspace_id = $1 AND id = $2
@@ -134,25 +180,36 @@ async fn check_subtree_owner_tx(
            SELECT g.id FROM application_groups g JOIN subtree s ON g.parent_id = s.id
            WHERE g.workspace_id = $1
          )
-         SELECT EXISTS(SELECT 1 FROM subtree JOIN application_groups g ON g.id = subtree.id
-          WHERE g.guard_config IS NOT NULL AND
-          (json_extract(g.guard_config, '$.owner.issuer') IS NOT $3 OR
-           json_extract(g.guard_config, '$.owner.subject') IS NOT $4))",
+         SELECT EXISTS(
+           SELECT 1 FROM subtree JOIN application_groups g ON g.id = subtree.id
+           WHERE g.guard_config IS NOT NULL AND
+             (json_extract(g.guard_config, '$.owner.issuer') IS NOT $3 OR
+              json_extract(g.guard_config, '$.owner.subject') IS NOT $4)
+           UNION ALL
+           SELECT 1 FROM subtree
+           JOIN application_group_members m ON m.group_id = subtree.id AND m.workspace_id = $1
+           JOIN applications a ON a.id = m.application_id AND a.workspace_id = $1
+           WHERE json_extract(a.config, '$.experimental_approval.enabled') = 1
+             AND (
+               (json_extract(a.config, '$.experimental_approval.owner.issuer') IS NOT NULL
+                AND (json_extract(a.config, '$.experimental_approval.owner.issuer') IS NOT $3
+                     OR json_extract(a.config, '$.experimental_approval.owner.subject') IS NOT $4))
+               OR (json_extract(a.config, '$.experimental_approval.owner.issuer') IS NULL
+                   AND COALESCE(a.owner_user_id, a.created_by) IS NOT NULL
+                   AND ('veilway:local' IS NOT $3 OR COALESCE(a.owner_user_id, a.created_by) IS NOT $4))
+             )
+         )",
     )
     .bind(workspace.to_string())
     .bind(id.to_string())
-    .bind(owner["issuer"].as_str().ok_or_else(DomainError::internal)?)
-    .bind(
-        owner["subject"]
-            .as_str()
-            .ok_or_else(DomainError::internal)?,
-    )
+    .bind(issuer)
+    .bind(subject)
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
     if conflict != 0 {
         return Err(DomainError::capability_denied(
-            "A descendant folder has a different policy owner",
+            "A descendant folder or guarded application has a different policy owner",
         ));
     }
     Ok(())
@@ -313,11 +370,13 @@ pub(crate) async fn sync_guard_tx(
         }
         // Scheduled runs use a scheduler actor. Only the source creator may
         // pre-authorize automatic adoption of a new host's guard.
+        let issuer = owner["issuer"].as_str().ok_or_else(invalid)?;
         let subject = owner["subject"].as_str().ok_or_else(invalid)?;
         let same_owner = match source.owner_user_id {
-            Some(uid) => owner["issuer"] == "veilway:local" && uid.to_string() == subject,
+            Some(uid) => issuer == "veilway:local" && uid.to_string() == subject,
             None => {
-                owner["issuer"] != "veilway:local"
+                issuer != "veilway:local"
+                    && source.created_by_issuer.as_deref() == Some(issuer)
                     && source.created_by.strip_prefix("user:") == Some(subject)
             }
         };

@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use veilway_approval::{
     ApprovalPrincipal, GroupGuardConfig, GroupGuardView, GuardPolicy, SshGuardPolicy,
-    TemplateBinding, fail_closed_disabled_error, parse_application_guard,
+    TemplateBinding, fail_closed_disabled_error, groups_for_family, parse_application_guard,
 };
 use veilway_domain::{ApplicationGroupId, ConnectorId, DomainError, Workspace, WorkspaceRole};
 use veilway_persistence::{AdminAuthEvent, AdminMutationContext};
@@ -159,9 +159,15 @@ pub(super) async fn update_templates(
     Ok(Json(preview))
 }
 
+#[derive(Default, Deserialize)]
+pub(super) struct ApplicationRulesQuery {
+    family: Option<String>,
+}
+
 pub(super) async fn application_rules(
     State(state): State<AppState>,
     Path((slug, id)): Path<(String, ConnectorId)>,
+    Query(query): Query<ApplicationRulesQuery>,
     actor: Option<Extension<HumanActor>>,
     Extension(ctx): Extension<AdminMutationContext>,
     headers: HeaderMap,
@@ -179,33 +185,67 @@ pub(super) async fn application_rules(
     if actor.is_some() {
         native_connection::require_personal_scope(&app, &ws).map_err(fail)?;
     }
-    let Some(config) = parse_application_guard(&app.type_id, &app.config)
+    let saved_guard = parse_application_guard(&app.type_id, &app.config)
         .map_err(fail)?
-        .filter(|cfg| cfg.enabled)
-    else {
-        return Ok(Json(json!({"enabled": false, "effective": null})));
-    };
-    let store = state.approval.store().await.map_err(fail)?;
-    let recorded_owner = store.policy_owner(app.id, app.config_version).await;
-    if config
-        .owner
-        .as_ref()
-        .or(recorded_owner.as_ref())
-        .is_some_and(|o| o != &owner)
-        || (actor.is_none() && config.owner.is_none() && recorded_owner.is_none())
+        .filter(|cfg| cfg.enabled);
+    let requested_family = query
+        .family
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty());
+    if let Some(fam) = requested_family
+        && groups_for_family(fam).is_empty()
     {
-        return Err(fail(DomainError::capability_denied(
-            "Only the application guard owner may view its rules",
+        return Err(fail(DomainError::validation(
+            "Unknown operation guard protocol family",
         )));
     }
-    let groups = state
-        .store
-        .application_guard_chain(ws.id, id)
-        .await
-        .map_err(fail)?;
-    let effective = store
-        .application_effective_rules(&owner, &config, &groups)
-        .await
-        .map_err(fail)?;
-    Ok(Json(json!({"enabled": true, "effective": effective})))
+    let store = state.approval.store().await.map_err(fail)?;
+    if let Some(config) = &saved_guard {
+        let recorded_owner = store.policy_owner(app.id, app.config_version).await;
+        if config
+            .owner
+            .as_ref()
+            .or(recorded_owner.as_ref())
+            .is_some_and(|o| o != &owner)
+            || (actor.is_none() && config.owner.is_none() && recorded_owner.is_none())
+        {
+            return Err(fail(DomainError::capability_denied(
+                "Only the application guard owner may view its rules",
+            )));
+        }
+        let matches_requested = match (requested_family, config.policy.as_ref()) {
+            (Some(fam), Some(pol)) => pol.family() == fam,
+            _ => true,
+        };
+        if matches_requested {
+            let groups = state
+                .store
+                .application_guard_chain(ws.id, id)
+                .await
+                .map_err(fail)?;
+            let effective = store
+                .application_effective_rules(&owner, config, &groups)
+                .await
+                .map_err(fail)?;
+            return Ok(Json(json!({"enabled": true, "effective": effective})));
+        }
+    }
+    if let Some(fam) = requested_family {
+        let groups = state
+            .store
+            .application_guard_chain(ws.id, id)
+            .await
+            .map_err(fail)?;
+        let mut view = store
+            .group_guard_view(&owner, &groups, Some(fam))
+            .await
+            .map_err(fail)?;
+        let inherited = view.effective.remove(fam).filter(|e| !e.sources.is_empty());
+        return Ok(Json(json!({
+            "enabled": saved_guard.is_some(),
+            "effective": inherited,
+        })));
+    }
+    Ok(Json(json!({"enabled": false, "effective": null})))
 }

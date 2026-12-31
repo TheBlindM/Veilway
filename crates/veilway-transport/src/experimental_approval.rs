@@ -16,7 +16,7 @@ pub use enabled::ApprovalRuntime;
 #[cfg(feature = "experimental-approval")]
 pub(crate) use enabled::{
     fail_closed_disabled_error, is_guarded_application, routes, snapshot_if_guarded,
-    validate_application_guard,
+    stamp_application_guard_owner, validate_application_guard,
 };
 
 #[cfg(not(feature = "experimental-approval"))]
@@ -24,7 +24,7 @@ pub use disabled::ApprovalRuntime;
 #[cfg(not(feature = "experimental-approval"))]
 pub(crate) use disabled::{
     fail_closed_disabled_error, is_guarded_application, routes, snapshot_if_guarded,
-    validate_application_guard,
+    stamp_application_guard_owner, validate_application_guard,
 };
 
 #[cfg(feature = "experimental-approval")]
@@ -62,6 +62,47 @@ mod enabled {
         config: &Value,
     ) -> Result<(), DomainError> {
         parse_application_guard(type_id, config).map(|_| ())
+    }
+
+    pub(crate) async fn stamp_application_guard_owner(
+        state: &AppState,
+        existing: Option<&Application>,
+        app: &mut Application,
+        context: &AdminMutationContext,
+    ) -> Result<(), DomainError> {
+        let caller = ApprovalPrincipal::new(context.issuer.clone(), context.subject.clone());
+        if let Some(prev) = existing
+            && is_guarded_application(prev)
+        {
+            let recorded = match state.approval.store().await {
+                Ok(store) => store.policy_owner(prev.id, prev.config_version).await,
+                Err(_) => None,
+            };
+            let prev_owner = parse_application_guard(&prev.type_id, &prev.config)
+                .ok()
+                .flatten()
+                .and_then(|cfg| cfg.owner)
+                .or(recorded);
+            if let Some(owner) = prev_owner
+                && owner != caller
+            {
+                return Err(DomainError::capability_denied(
+                    "Only the application guard owner may update its operation guard",
+                ));
+            }
+        }
+        if let Some(guard_obj) = app
+            .config
+            .get_mut("experimental_approval")
+            .and_then(Value::as_object_mut)
+            && guard_obj.get("enabled").and_then(Value::as_bool) == Some(true)
+        {
+            guard_obj.insert(
+                "owner".into(),
+                serde_json::to_value(&caller).map_err(|_| DomainError::internal())?,
+            );
+        }
+        Ok(())
     }
 
     pub(crate) async fn snapshot_if_guarded(
@@ -301,8 +342,21 @@ mod enabled {
                 "Enable experimental operation guard on the application before binding a template",
             ))
         })?;
+        let store = state.approval.store().await.map_err(fail)?;
+        let recorded_owner = store.policy_owner(app.id, app.config_version).await;
+        if current_guard
+            .owner
+            .as_ref()
+            .or(recorded_owner.as_ref())
+            .is_some_and(|o| o != &owner)
+            || (actor.is_none() && current_guard.owner.is_none() && recorded_owner.is_none())
+        {
+            return Err(fail(DomainError::capability_denied(
+                "Only the application guard owner may modify its template",
+            )));
+        }
 
-        let (next_guard, expected_version) = match action {
+        let (mut next_guard, expected_version) = match action {
             TemplateBindingAction::Bind {
                 template_id,
                 version,
@@ -319,7 +373,6 @@ mod enabled {
                     version,
                     follow_latest,
                 };
-                let store = state.approval.store().await.map_err(fail)?;
                 store
                     .resolve_template(&owner, &binding, policy.family())
                     .await
@@ -339,6 +392,7 @@ mod enabled {
                 (preserved, expected_config_version)
             }
         };
+        next_guard.owner = Some(owner.clone());
 
         if let Some(obj) = app.config.as_object_mut() {
             obj.insert(
@@ -524,9 +578,18 @@ mod enabled {
                     .await
                     .unwrap_or(false);
         }
+        let viewer_personal_ws = match actor_uid {
+            Some(uid) => state
+                .store
+                .get_workspace_by_slug(&format!("ws-{uid}"))
+                .await
+                .ok()
+                .map(|w| w.id),
+            None => Some(ws.id),
+        };
         let operations = state
             .approval
-            .list_operations(ws.id, &filter, can_decrypt)
+            .list_operations_for_viewer(ws.id, &filter, can_decrypt, viewer_personal_ws)
             .await
             .map_err(fail)?;
         Ok(Json(json!({ "operations": operations })))
@@ -597,6 +660,15 @@ mod disabled {
     pub(crate) async fn snapshot_if_guarded(
         _state: &AppState,
         _app: &Application,
+        _context: &AdminMutationContext,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    pub(crate) async fn stamp_application_guard_owner(
+        _state: &AppState,
+        _existing: Option<&Application>,
+        _app: &mut Application,
         _context: &AdminMutationContext,
     ) -> Result<(), DomainError> {
         Ok(())
