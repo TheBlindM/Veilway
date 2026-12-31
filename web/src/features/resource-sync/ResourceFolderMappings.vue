@@ -2,7 +2,8 @@
 import { computed } from 'vue'
 import BaseButton from '../../components/base/BaseButton.vue'
 import BaseIcon from '../../components/base/BaseIcon.vue'
-import BaseSelect from '../../components/base/BaseSelect.vue'
+import FolderTreeSelect from './FolderTreeSelect.vue'
+import { buildFolderTree } from './folderTree'
 import type {
   ApplicationGroupSummary,
   ResourceFolderMapping,
@@ -18,28 +19,26 @@ const props = defineProps<{
   preview: ResourceSyncPreview | null
 }>()
 
-const sources = computed(() => new Map(props.catalog.folders.map((f) => [f.id, f])))
-const destinations = computed(() => new Map(props.groups.map((g) => [g.id, g.path || g.name])))
-const sourceOptions = computed(() =>
-  props.catalog.folders.map((f) => ({ value: f.id, label: f.path })),
+const sources = computed(() => buildFolderTree(props.catalog.folders))
+const destinations = computed(() =>
+  buildFolderTree([
+    { id: '', name: t('Top level'), parent_id: null },
+    ...props.groups.map((g) => ({
+      ...g,
+      parent_id: g.parent_id ?? '',
+      disabled: (g.depth ?? 1) >= 8,
+    })),
+  ]),
 )
-const destinationOptions = computed(() => [
-  { value: '', label: t('Top level') },
-  ...props.groups.map((g) => ({
-    value: g.id,
-    label: g.path || g.name,
-    disabled: (g.depth ?? 1) >= 8,
-  })),
-])
 
 function update(index: number, patch: Partial<ResourceFolderMapping>) {
   mappings.value = mappings.value.map((item, i) => (i === index ? { ...item, ...patch } : item))
 }
 
 function targetPath(mapping: ResourceFolderMapping) {
-  const node = sources.value.get(mapping.source_node_id)
+  const node = sources.value.byId.get(mapping.source_node_id)
   const parent = mapping.destination_group_id
-    ? destinations.value.get(mapping.destination_group_id)
+    ? destinations.value.byId.get(mapping.destination_group_id)?.path
     : ''
   return node && parent !== undefined ? [parent, node.name].filter(Boolean).join('/') : ''
 }
@@ -84,29 +83,28 @@ const metrics = computed(() => {
       :key="index"
       class="grid min-w-0 gap-2 border-t border-line pt-3"
     >
-      <div class="grid min-w-0 gap-3 sm:grid-cols-2">
-        <BaseSelect
+      <div class="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
+        <FolderTreeSelect
           :model-value="item.source_node_id"
           data-mapping-source
           :label="t('Source folder')"
-          :options="sourceOptions"
-          searchable
+          :tree="sources"
           required
           :error="
-            item.source_node_id && !sources.has(item.source_node_id)
+            item.source_node_id && !sources.byId.has(item.source_node_id)
               ? t('Folder unavailable. Choose a replacement or remove this mapping.')
               : ''
           "
           @update:model-value="update(index, { source_node_id: $event })"
         />
-        <BaseSelect
+        <BaseIcon name="arrow" :size="16" class="mt-[38px] hidden text-muted sm:block" />
+        <FolderTreeSelect
           :model-value="item.destination_group_id ?? ''"
           data-mapping-destination
           :label="t('Destination in Veilway')"
-          :options="destinationOptions"
-          searchable
+          :tree="destinations"
           :error="
-            item.destination_group_id && !destinations.has(item.destination_group_id)
+            item.destination_group_id && !destinations.byId.has(item.destination_group_id)
               ? t('Choose a new destination.')
               : ''
           "
