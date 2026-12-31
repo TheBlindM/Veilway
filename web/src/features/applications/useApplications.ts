@@ -151,7 +151,7 @@ export function useApplications(options: {
     await options.reload()
   }
   async function toggle(application: ApplicationSummary) {
-    if (busyId.value || application.upstream_unavailable) return
+    if (busyId.value || application.upstream_unavailable || application.out_of_scope) return
     const next: ApplicationPolicy = {
       enabled: !application.policy.enabled,
       max_duration_seconds: application.policy.max_duration_seconds,

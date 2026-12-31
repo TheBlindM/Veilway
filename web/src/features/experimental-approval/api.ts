@@ -99,6 +99,31 @@ export interface TemplateBinding {
   follow_latest: boolean
 }
 
+export interface EffectiveRules {
+  family: string
+  rules: PermissionRules
+  sources: {
+    group_id: string | null
+    group_name: string | null
+    group_revision: number | null
+    template_id: string
+    template_name: string
+    version: number
+    follow_latest: boolean
+  }[]
+}
+
+export interface FolderGuardSettings {
+  bindings: Record<string, TemplateBinding>
+  ssh_policy: SshGuardPolicy | null
+}
+
+export interface FolderGuardView extends FolderGuardSettings {
+  revision: number
+  inherited_ssh_policy: SshGuardPolicy | null
+  effective: Record<string, EffectiveRules>
+}
+
 export interface PermissionTemplate {
   id: string
   family: string
@@ -111,6 +136,7 @@ export interface PermissionTemplate {
 
 export interface ExperimentalApprovalConfig {
   enabled: boolean
+  owner?: { issuer: string; subject: string }
   policy?: GuardPolicy
   rules: PermissionRules
   template_binding?: TemplateBinding | null
@@ -161,6 +187,7 @@ export interface OperationAuditRecord {
   reason: string
   template_id?: string
   template_version?: number
+  effective?: EffectiveRules | null
   review?: {
     group?: string
     ai?: string
@@ -271,19 +298,22 @@ export function defaultGuardPolicyForType(typeId: string, databaseHint = ''): Gu
       }
     case 'ssh-tunnel':
     default:
-      return {
-        kind: 'ssh_restricted',
-        mode: 'controlled',
-        commands: [],
-        controlled: {
-          template: 'diagnostic',
-          services: [],
-          allow_patterns: [],
-          deny: [],
-          approve: [],
-          ai: false,
-        },
-      }
+      return { kind: 'ssh_restricted', ...defaultSshGuard() }
+  }
+}
+
+export function defaultSshGuard(): SshGuardPolicy {
+  return {
+    mode: 'controlled',
+    commands: [],
+    controlled: {
+      template: 'diagnostic',
+      services: [],
+      allow_patterns: [],
+      deny: [],
+      approve: [],
+      ai: false,
+    },
   }
 }
 
@@ -305,6 +335,34 @@ export const experimentalApprovalApi = {
   },
   listTemplates(): Promise<{ templates: PermissionTemplate[] }> {
     return apiRequest('GET', '/api/v1/experimental/approval/templates')
+  },
+  folderTemplates(slug: string, groupId: string): Promise<FolderGuardView> {
+    return apiRequest(
+      'GET',
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(groupId)}/templates`,
+    )
+  },
+  updateFolderTemplates(
+    slug: string,
+    groupId: string,
+    input: FolderGuardSettings & { expected_revision: number },
+  ): Promise<FolderGuardView> {
+    return apiRequest(
+      'PUT',
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/application-groups/${encodeURIComponent(groupId)}/templates`,
+      input,
+    )
+  },
+  applicationRules(
+    slug: string,
+    applicationId: string,
+    family?: string,
+  ): Promise<{ enabled: boolean; effective: EffectiveRules | null }> {
+    const qs = family ? `?family=${encodeURIComponent(family)}` : ''
+    return apiRequest(
+      'GET',
+      `/api/v1/experimental/approval/workspaces/${encodeURIComponent(slug)}/applications/${encodeURIComponent(applicationId)}/effective-rules${qs}`,
+    )
   },
   publishTemplate(input: {
     template_id?: string

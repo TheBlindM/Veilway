@@ -99,6 +99,7 @@ const ApplicationGuardSection = defineAsyncComponent(
 type FormTab = 'general' | 'routing' | 'capabilities' | 'advanced'
 
 const props = defineProps<{
+  groupId?: string
   workspace: Workspace
   type: ApplicationTypeView
   editing?: ApplicationDetail | null
@@ -1838,6 +1839,7 @@ async function submit(asDraft = false, confirmedAutoTotpShare = false) {
       })
     } else {
       saved = await api.createApplication(slug, {
+        ...(props.groupId ? { group_id: props.groupId } : {}),
         name: name.value.trim(),
         type_id: selected.type_id,
         config,

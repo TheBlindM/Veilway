@@ -954,9 +954,17 @@ async fn run(
                         shared_workspace_id: *shared_ws,
                     },
                 };
+                let epoch = state_ref.approval.template_epoch();
+                let Ok(groups) = state_ref
+                    .store
+                    .application_guard_chain(app_ref.workspace_id, app_ref.id)
+                    .await
+                else {
+                    return "experimental_guard_error";
+                };
                 match state_ref
                     .approval
-                    .prepare_guarded_session(
+                    .prepare_guarded_session_with_groups(
                         app_ref,
                         session,
                         workspace_id,
@@ -965,10 +973,21 @@ async fn run(
                         principal_ref.agent_id.to_string(),
                         scope_kind,
                         access_ref.live_rechecker(),
+                        &groups,
                     )
                     .await
                 {
-                    Ok(prepared) => Some(prepared),
+                    Ok(prepared) => {
+                        if !access_ref.watch_guard(&groups, epoch, &prepared.0, prepared.1.family())
+                        {
+                            return "experimental_guard_error";
+                        }
+                        // Close the read/compile race before opening any upstream connection.
+                        if let Some(reason) = access_ref.invalidated().await {
+                            return reason;
+                        }
+                        Some(prepared)
+                    }
                     Err(reason) => return reason,
                 }
             } else {

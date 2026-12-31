@@ -1,6 +1,6 @@
 # Experimental Operation Guard & Online Approval (Beta)
 
-> Authoritative decision record: [ADR-0034](adr/0034-isolated-experimental-operation-guard-and-approval.md)
+> See [ADR-0034](adr/0034-isolated-experimental-operation-guard-and-approval.md) and [ADR-0037](adr/0037-folder-mapping-and-inherited-guard-policies.md).
 
 Veilway's default native data plane forwards authorized TCP, HTTP, and SSH tunnels transparently without L7 query rewriting or per-operation persistence. For high-sensitivity environments where an upstream database or host account holds broad privileges that cannot be narrowed upstream, **Operation Guard & Online Approval (Beta)** provides an opt-in, bulkhead-isolated L7 inspection and online human approval pipeline.
 
@@ -8,17 +8,32 @@ Veilway's default native data plane forwards authorized TCP, HTTP, and SSH tunne
 
 1. **Platform Administrator Switch (`Settings -> Operation guard & online approval (Beta)`)**:
    - Disabled (`false`) by default. When disabled, no sidecar `experimental_approval.db` file is created on fresh deployments, and the Console hides experimental navigation and log views.
-2. **Per-Application Opt-In (`Application -> Capabilities -> Enable operation guard`)**:
+2. **Owner opt-in**:
+   - Use **Application → Capabilities → Enable operation guard** for an individual application. For future SSH imports, the owner can authorize a preset in **Folder permissions (Beta)**.
    - Standard applications never traverse `veilway-approval` parsers, semaphores, or sidecar SQLite locks.
    - Application owners can uncheck **Enable operation guard** at any time to return immediately to standard transparent forwarding (no downgrade lock-in).
 3. **Fail-Closed Global Shutdown**:
    - If an administrator turns off the global Beta switch while an application still has `experimental_approval.enabled = true`, new connections and connection checks for that application fail closed with `experimental_feature_disabled` until the application owner unchecks the guard or the global Beta switch is re-enabled.
    - Compiling `veilway-server` or `veilway-transport` with `--no-default-features` omits `veilway-approval` entirely while preserving this Fail-Closed check.
 
+## Map JumpServer folders and inherit restrictions
+
+1. In **Applications**, create a destination folder such as `Ops`. Enable Beta in Settings and publish a permission template for the protocol you want to restrict.
+2. Open **Folder permissions (Beta)** from the folder menu. Choose a template for SQL, Redis, HTTP, fixed SSH or controlled shell. Pin a version or follow the latest publication. A binding applies to guarded applications in this folder and its descendants. It grants no access to a host or shared space.
+3. To guard future imports, select **Set an SSH guard for newly synced hosts** and choose fixed commands or a controlled shell. Select a matching template on this same folder and confirm the change. The preset and sync source must have the same owner. Existing applications keep their SSH settings. To protect them, explicitly enable their guards.
+4. On the JumpServer source, choose **Map folders**. For a new source, select **Choose folders before the first sync**. Load the authorized folders in one organization and map each source to a destination. Mapping `East/Production` to `Ops` creates `Ops/Production` with all visible descendants, including empty folders. The full path can be up to eight levels deep.
+5. Select **Preview changes**. Check the new guarded hosts, manual placements and applications leaving scope. **Save mappings & sync** reads the upstream inventory again. If it changed, the final result can differ. Scheduled runs reuse saved mappings. Removing every mapping restores full sync of authorized hosts in that organization.
+
+An application inherits all matching templates along its primary folder path. A child folder or application can add restrictions. Denials take priority over approvals. Any request for AI review is retained. **Restore inheritance** removes only local selections. An owner must review bindings before moving a protected branch out of their scope. Rule changes can close active sessions and invalidate pending approvals. The operation audit retains the rules and template sources used for the session.
+
+The closest SSH preset initializes each newly synced application before it can be used, even if the source enables new hosts by default. This applies to both manual and scheduled sync. Later syncs preserve edits and explicit opt-outs. A host that leaves the selection or loses upstream access is paused and disconnected. Once it returns, enable it manually.
+
+Local users manage these bindings in their personal scope. OIDC bindings are isolated by issuer and subject. Existing native tunnel requirements still apply, including a local account for the installation and application ownership.
+
 ## Five-Layer Bulkhead Architecture
 
 - **Physical Crate & Lazy UI Boundary**: All L7 SQL/Redis/HTTP/SSH guard compilers, versioned permission templates, AI circuit breaker, and approval queue live in `crates/veilway-approval` and lazy-loaded `web/src/features/experimental-approval/`.
-- **Sidecar SQLite Storage (`<VEILWAY_DATA_DIR>/experimental_approval.db`)**: Policy snapshots, templates, `operation_decisions`, and `operation_outcomes` use an isolated WAL pool and write mutex. Main `veilway.db` contains zero experimental tables and zero experimental `TRIGGER`s on `applications`, `credentials`, or `workspaces`.
+- **Sidecar SQLite storage**. Policy snapshots, templates, session rule sources and operation audit records use an isolated WAL pool and write mutex in `<VEILWAY_DATA_DIR>/experimental_approval.db`. The main database stores the folder's template references, owner, optional SSH preset and revision alongside the folder. No experimental triggers are installed.
 - **Bounded Session & Buffer Semaphores**: `ApprovalRuntime` enforces independent caps on concurrent guarded sessions (`128`), shared response buffer memory (`64 MiB`), and pending human approvals (`256` global, `8` per session, `60s` timeout).
 - **Task-Level Panic Isolation**: Guarded protocol tasks run inside `AssertUnwindSafe(...).catch_unwind()`, closing only the affected experimental connection with `experimental_guard_error` on any unexpected parser fault.
 

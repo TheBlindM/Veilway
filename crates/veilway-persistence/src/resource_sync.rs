@@ -1,10 +1,13 @@
 //! Persistence, 300-second mutual-exclusion lease, and atomic flat-application
 //! snapshot merge for generic Resource Sync Sources (`ADR-0033`).
 
+mod folders;
+pub use folders::{FolderMapping, SourceFolder};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::json;
-use sqlx::{Any, Row, Transaction};
+use sqlx::{Acquire, Any, Row, Transaction};
 use veilway_domain::*;
 
 use crate::{
@@ -41,6 +44,7 @@ pub struct ResourceSyncSourceRecord {
     pub workspace_id: WorkspaceId,
     pub owner_user_id: Option<UserId>,
     pub created_by: String,
+    pub created_by_issuer: Option<String>,
     pub name: String,
     pub provider_kind: String,
     pub api_base_url: String,
@@ -55,6 +59,7 @@ pub struct ResourceSyncSourceRecord {
     pub organization_id: Option<String>,
     pub organization_name: Option<String>,
     pub root_group_name: Option<String>,
+    pub folder_mappings: Vec<FolderMapping>,
     pub default_enabled: bool,
     pub schedule_enabled: bool,
     pub schedule_interval_minutes: Option<u32>,
@@ -82,6 +87,7 @@ pub struct ApplicationSyncMetadata {
     pub sync_source_name: String,
     pub sync_provider_kind: String,
     pub upstream_unavailable: bool,
+    pub out_of_scope: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +151,7 @@ pub struct SyncedApplicationCandidate {
     pub target_port: Option<u16>,
     pub ssh_user: String,
     pub primary_folder_segments: Vec<String>,
+    pub node_ids: Vec<String>,
     pub extra_paths: Vec<String>,
     pub description: Option<String>,
     pub metadata: serde_json::Value,
@@ -158,6 +165,9 @@ pub struct CommitResourceSyncInput<'a> {
     pub organization_name: Option<String>,
     pub save_organization: bool,
     pub candidates: &'a [SyncedApplicationCandidate],
+    pub folders: &'a [SourceFolder],
+    pub folder_mappings: Option<&'a [FolderMapping]>,
+    pub preview: bool,
     pub skipped_count: usize,
     pub now_epoch: i64,
     pub audit: Option<&'a AdminAuthEvent>,
@@ -166,6 +176,11 @@ pub struct CommitResourceSyncInput<'a> {
 #[derive(Debug, Clone)]
 pub struct CommittedResourceSync {
     pub source: ResourceSyncSourceRecord,
+    pub matched_count: usize,
+    pub guarded_count: usize,
+    pub moved_count: usize,
+    pub manual_override_count: usize,
+    pub out_of_scope_count: usize,
     pub created_count: usize,
     pub updated_count: usize,
     pub unchanged_count: usize,
@@ -207,7 +222,11 @@ const SOURCE_SELECT_COLUMNS: &str = "
     s.last_error_code,
     s.last_error_message,
     s.created_at,
-    s.updated_at
+    s.updated_at,
+    (SELECT json_group_array(json_object('source_node_id', m.source_node_id,
+                                         'destination_group_id', m.destination_group_id))
+     FROM resource_sync_folder_mappings m WHERE m.source_id = s.id),
+    s.created_by_issuer
 ";
 
 fn row_to_source(row: &sqlx::any::AnyRow) -> Result<ResourceSyncSourceRecord, DomainError> {
@@ -238,6 +257,7 @@ fn row_to_source(row: &sqlx::any::AnyRow) -> Result<ResourceSyncSourceRecord, Do
             .map(|raw| raw.parse().map_err(|_| DomainError::internal()))
             .transpose()?,
         created_by: row.try_get(3).map_err(db)?,
+        created_by_issuer: row.try_get(32).map_err(db)?,
         name: row.try_get(4).map_err(db)?,
         provider_kind: row.try_get(5).map_err(db)?,
         api_base_url: row.try_get(6).map_err(db)?,
@@ -271,6 +291,8 @@ fn row_to_source(row: &sqlx::any::AnyRow) -> Result<ResourceSyncSourceRecord, Do
         last_error_message: row.try_get(28).map_err(db)?,
         created_at: row.try_get(29).map_err(db)?,
         updated_at: row.try_get(30).map_err(db)?,
+        folder_mappings: serde_json::from_str(&row.try_get::<String, _>(31).map_err(db)?)
+            .map_err(|_| DomainError::internal())?,
     })
 }
 
@@ -476,6 +498,80 @@ async fn ensure_folder_path_tx(
     Ok(parent)
 }
 
+struct PendingSync {
+    result: CommittedResourceSync,
+    disabled_revocations: Vec<ConnectorId>,
+    changed_active_revocations: HashSet<ConnectorId>,
+}
+
+struct ExistingBinding {
+    application_id: ConnectorId,
+    upstream_unavailable: bool,
+    out_of_scope: bool,
+    group_manual_override: bool,
+    extra_paths_json: String,
+}
+
+async fn deactivate_missing_tx(
+    tx: &mut Transaction<'_, Any>,
+    input: &CommitResourceSyncInput<'_>,
+    existing_bindings: &HashMap<String, ExistingBinding>,
+    seen_external_ids: &HashSet<String>,
+    excluded: &HashSet<String>,
+) -> Result<(usize, usize, Vec<ConnectorId>), DomainError> {
+    let mut deactivated_count = 0;
+    let mut out_of_scope_count = 0;
+    let mut disabled_revocations = Vec::new();
+    // Handle vanished bound applications absent from this complete snapshot.
+    for (ext_id, existing) in existing_bindings {
+        // All accounts were observed before applying mappings. A change of
+        // scope disables the target without claiming that upstream revoked it.
+        let out_of_scope = excluded.contains(ext_id);
+        if seen_external_ids.contains(ext_id) && !out_of_scope {
+            continue;
+        }
+        let Some(mut app) =
+            get_application_tx(tx, input.workspace_id, existing.application_id).await?
+        else {
+            continue;
+        };
+        let was_enabled = app.policy.enabled;
+        if existing.out_of_scope != out_of_scope
+            || existing.upstream_unavailable == out_of_scope
+            || was_enabled
+        {
+            if was_enabled {
+                app.policy.enabled = false;
+                app.updated_at = time::OffsetDateTime::from_unix_timestamp(input.now_epoch)
+                    .map_err(|_| DomainError::internal())?;
+                update_application_tx(tx, &app).await?;
+                disabled_revocations.push(app.id);
+            }
+            sqlx::query(
+                "UPDATE application_sync_bindings
+                     SET upstream_unavailable = $3,
+                         out_of_scope = $4,
+                         updated_at = $2
+                     WHERE application_id = $1",
+            )
+            .bind(app.id.to_string())
+            .bind(input.now_epoch)
+            .bind(i64::from(!out_of_scope))
+            .bind(i64::from(out_of_scope))
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+            if out_of_scope {
+                out_of_scope_count += 1;
+            } else {
+                deactivated_count += 1;
+            }
+        }
+    }
+
+    Ok((deactivated_count, out_of_scope_count, disabled_revocations))
+}
+
 impl DatabaseStore {
     pub async fn get_application_sync_metadata(
         &self,
@@ -483,7 +579,7 @@ impl DatabaseStore {
         application_id: ConnectorId,
     ) -> Result<Option<ApplicationSyncMetadata>, DomainError> {
         let row = sqlx::query(
-            "SELECT sb.source_id, rss.name, rss.provider_kind, sb.upstream_unavailable
+            "SELECT sb.source_id, rss.name, rss.provider_kind, sb.upstream_unavailable, sb.out_of_scope
              FROM application_sync_bindings sb
              JOIN resource_sync_sources rss
                ON rss.id = sb.source_id AND rss.workspace_id = $1
@@ -504,6 +600,7 @@ impl DatabaseStore {
             sync_source_name: row.try_get(1).map_err(db)?,
             sync_provider_kind: row.try_get(2).map_err(db)?,
             upstream_unavailable: row.try_get::<i64, _>(3).map_err(db)? != 0,
+            out_of_scope: row.try_get::<i64, _>(4).map_err(db)? != 0,
         }))
     }
 
@@ -604,7 +701,7 @@ impl DatabaseStore {
 
         sqlx::query(
             "INSERT INTO resource_sync_sources (
-                id, workspace_id, owner_user_id, created_by, name, provider_kind,
+                id, workspace_id, owner_user_id, created_by, created_by_issuer, name, provider_kind,
                 api_base_url, allow_insecure_http, tls_ca_pem,
                 gateway_host, gateway_port, gateway_host_key_sha256,
                 ssh_credential_id, totp_credential_id, access_key_credential_id,
@@ -612,19 +709,20 @@ impl DatabaseStore {
                 default_enabled, schedule_enabled, schedule_interval_minutes,
                 next_run_at, created_at, updated_at
              ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9,
-                $10, $11, $12,
-                $13, $14, $15,
-                $16, $17, $18,
-                $19, $20, $21,
-                $22, $23, $24
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10,
+                $11, $12, $13,
+                $14, $15, $16,
+                $17, $18, $19,
+                $20, $21, $22,
+                $23, $24, $25
              )",
         )
         .bind(input.id.to_string())
         .bind(input.workspace_id.to_string())
         .bind(input.owner_user_id.map(|u| u.to_string()))
         .bind(&input.created_by)
+        .bind(audit.and_then(|e| e.issuer.as_deref()))
         .bind(&input.name)
         .bind(&input.provider_kind)
         .bind(&input.api_base_url)
@@ -719,6 +817,29 @@ impl DatabaseStore {
             Some(v) => v,
             None => current.schedule_interval_minutes,
         };
+
+        if current.sync_in_progress(patch.now_epoch) {
+            return Err(DomainError::conflict(
+                "Cannot edit a sync source during synchronization",
+            ));
+        }
+        if !current.folder_mappings.is_empty()
+            && (organization_id != current.organization_id || api_base_url != current.api_base_url)
+        {
+            return Err(DomainError::conflict(
+                "Clear folder mappings before changing the upstream site or organization",
+            ));
+        }
+
+        if api_base_url != current.api_base_url {
+            // After a return to full sync, another installation may reuse
+            // upstream organization and node IDs. Leave the local folders intact.
+            sqlx::query("DELETE FROM resource_sync_folders WHERE source_id = $1")
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
 
         let connection_config_changed = api_base_url != current.api_base_url
             || allow_insecure_http != current.allow_insecure_http
@@ -1202,67 +1323,9 @@ impl DatabaseStore {
             .await?;
         }
 
-        let now_dt = time::OffsetDateTime::from_unix_timestamp(input.now_epoch)
-            .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-        let now_rfc3339 = crate::store::fmt_time(&now_dt);
-
-        // Load existing workspace groups into a fast `(parent_id, name) -> id` cache.
-        let group_tree = load_group_tree_tx(&mut tx, input.workspace_id).await?;
-        let mut folder_cache: HashMap<(Option<ApplicationGroupId>, String), ApplicationGroupId> =
-            HashMap::with_capacity(group_tree.rows.len());
-        for g in &group_tree.rows {
-            folder_cache.insert((g.parent_id, g.name.clone()), g.id);
-        }
-        let initial_folder_count = folder_cache.len();
-
-        // Load all existing workspace application names to prevent collisions.
-        let existing_name_rows =
-            sqlx::query("SELECT id, name FROM applications WHERE workspace_id = $1")
-                .bind(input.workspace_id.to_string())
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db)?;
-        let mut used_names: HashSet<String> = HashSet::with_capacity(existing_name_rows.len());
-        for row in existing_name_rows {
-            let app_name: String = row.try_get(1).map_err(db)?;
-            used_names.insert(app_name);
-        }
-
-        // Load existing group memberships & manual_override flags in this workspace.
-        let member_rows = sqlx::query(
-            "SELECT application_id, group_id, manual_override
-             FROM application_group_members
-             WHERE workspace_id = $1",
-        )
-        .bind(input.workspace_id.to_string())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
-        let mut group_memberships: HashMap<ConnectorId, (ApplicationGroupId, bool)> =
-            HashMap::with_capacity(member_rows.len());
-        for row in member_rows {
-            if let (Ok(app_id), Ok(gid)) = (
-                row.try_get::<String, _>(0)
-                    .map_err(db)?
-                    .parse::<ConnectorId>(),
-                row.try_get::<String, _>(1)
-                    .map_err(db)?
-                    .parse::<ApplicationGroupId>(),
-            ) {
-                let manual = row.try_get::<i64, _>(2).map_err(db)? != 0;
-                group_memberships.insert(app_id, (gid, manual));
-            }
-        }
-
         // Load existing bindings for this sync source.
-        struct ExistingBinding {
-            application_id: ConnectorId,
-            upstream_unavailable: bool,
-            group_manual_override: bool,
-            extra_paths_json: String,
-        }
         let binding_rows = sqlx::query(
-            "SELECT external_id, application_id, upstream_unavailable, group_manual_override, extra_paths_json
+            "SELECT external_id, application_id, upstream_unavailable, group_manual_override, extra_paths_json, out_of_scope
              FROM application_sync_bindings
              WHERE source_id = $1",
         )
@@ -1287,11 +1350,161 @@ impl DatabaseStore {
                 ExistingBinding {
                     application_id: app_id,
                     upstream_unavailable: unavailable,
+                    out_of_scope: row.try_get::<i64, _>(5).map_err(db)? != 0,
                     group_manual_override: group_override,
                     extra_paths_json: extra_json,
                 },
             );
         }
+
+        // Keep verified upstream revocations even if another asset or folder
+        // conflicts with an existing mapping. A preview or an attempt to change
+        // the selection must never have side effects on failure.
+        let mut changes = tx.begin().await.map_err(db)?;
+        let PendingSync {
+            result,
+            disabled_revocations,
+            mut changed_active_revocations,
+        } = match Self::merge_inventory_tx(
+            &mut changes,
+            &input,
+            &source,
+            &existing_bindings,
+            ssh_auth,
+        )
+        .await
+        {
+            Ok(pending) => {
+                changes.commit().await.map_err(db)?;
+                pending
+            }
+            Err(error)
+                if !input.preview
+                    && input.folder_mappings.is_none()
+                    && !source.folder_mappings.is_empty()
+                    && source.organization_id == input.organization_id
+                    && matches!(
+                        error.code,
+                        ErrorCode::Conflict
+                            | ErrorCode::ValidationFailed
+                            | ErrorCode::CapabilityDenied
+                    ) =>
+            {
+                changes.rollback().await.map_err(db)?;
+                let seen = input
+                    .candidates
+                    .iter()
+                    .map(|c| c.external_id.clone())
+                    .collect();
+                let (deactivated, _, revoked) = deactivate_missing_tx(
+                    &mut tx,
+                    &input,
+                    &existing_bindings,
+                    &seen,
+                    &HashSet::new(),
+                )
+                .await?;
+                if deactivated > 0
+                    && let Some(event) = input.audit
+                {
+                    let mut fallback_event = event.clone();
+                    fallback_event.action = "resource_sync_source.conflict_revoked".into();
+                    fallback_event.outcome = "failure".into();
+                    crate::admin_auth::insert_admin_event(&mut tx, &fallback_event).await?;
+                }
+                tx.commit().await.map_err(db)?;
+                for app in revoked {
+                    self.notify_policy_revocation(app, false, false);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+
+        if input.preview {
+            // Simulate exactly the same validation, identity reconciliation
+            // and application changes. No audit event or notification escapes.
+            tx.rollback().await.map_err(db)?;
+        } else {
+            tx.commit().await.map_err(db)?;
+            for app_id in disabled_revocations {
+                changed_active_revocations.remove(&app_id);
+                self.notify_policy_revocation(app_id, false, false);
+            }
+            for app_id in changed_active_revocations {
+                self.notify_policy_revocation(app_id, true, true);
+            }
+        }
+        Ok(result)
+    }
+
+    async fn merge_inventory_tx(
+        tx: &mut Transaction<'_, Any>,
+        input: &CommitResourceSyncInput<'_>,
+        source: &ResourceSyncSourceRecord,
+        existing_bindings: &HashMap<String, ExistingBinding>,
+        ssh_auth: SshAuthentication,
+    ) -> Result<PendingSync, DomainError> {
+        let now_dt = time::OffsetDateTime::from_unix_timestamp(input.now_epoch)
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let now_rfc3339 = crate::store::fmt_time(&now_dt);
+
+        // Load existing workspace groups into a fast `(parent_id, name) -> id` cache.
+        let group_tree = load_group_tree_tx(tx, input.workspace_id).await?;
+        let mut folder_cache: HashMap<(Option<ApplicationGroupId>, String), ApplicationGroupId> =
+            HashMap::with_capacity(group_tree.rows.len());
+        for g in &group_tree.rows {
+            folder_cache.insert((g.parent_id, g.name.clone()), g.id);
+        }
+        let initial_folder_count = folder_cache.len();
+        // Load all existing workspace application names to prevent collisions.
+        let existing_name_rows =
+            sqlx::query("SELECT id, name FROM applications WHERE workspace_id = $1")
+                .bind(input.workspace_id.to_string())
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db)?;
+        let mut used_names: HashSet<String> = HashSet::with_capacity(existing_name_rows.len());
+        for row in existing_name_rows {
+            let app_name: String = row.try_get(1).map_err(db)?;
+            used_names.insert(app_name);
+        }
+
+        // Load existing group memberships & manual_override flags in this workspace.
+        let member_rows = sqlx::query(
+            "SELECT application_id, group_id, manual_override
+             FROM application_group_members
+             WHERE workspace_id = $1",
+        )
+        .bind(input.workspace_id.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        let mut group_memberships: HashMap<ConnectorId, (ApplicationGroupId, bool)> =
+            HashMap::with_capacity(member_rows.len());
+        for row in member_rows {
+            if let (Ok(app_id), Ok(gid)) = (
+                row.try_get::<String, _>(0)
+                    .map_err(db)?
+                    .parse::<ConnectorId>(),
+                row.try_get::<String, _>(1)
+                    .map_err(db)?
+                    .parse::<ApplicationGroupId>(),
+            ) {
+                let manual = row.try_get::<i64, _>(2).map_err(db)? != 0;
+                group_memberships.insert(app_id, (gid, manual));
+            }
+        }
+
+        let mapped = folders::reconcile(
+            tx,
+            input,
+            source,
+            &group_tree,
+            &mut folder_cache,
+            &now_rfc3339,
+        )
+        .await?;
 
         let mut desired_cred_bindings = BTreeMap::new();
         desired_cred_bindings.insert(
@@ -1307,25 +1520,72 @@ impl DatabaseStore {
         let mut updated_count = 0usize;
         let mut unchanged_count = 0usize;
         let mut restored_count = 0usize;
-        let mut deactivated_count = 0usize;
-        let mut disabled_revocations: Vec<ConnectorId> = Vec::new();
-        let mut changed_active_revocations: Vec<ConnectorId> = Vec::new();
+        let mut changed_active_revocations = HashSet::new();
+        let mut moved = HashSet::new();
+        let mut manual_override_count = 0;
+        let mut guarded_count = 0;
+        // Resolve the preset once per destination after the folder tree has
+        // been reconciled. This cache never survives the current merge.
+        let mut ssh_presets = HashMap::new();
+        let mut excluded = HashSet::new();
+        if let Some(mapping) = &mapped {
+            for (&app_id, &(group, _)) in &group_memberships {
+                if mapping.moved_subtree.contains(&group) {
+                    moved.insert(app_id);
+                    if let Some(app) = get_application_tx(tx, input.workspace_id, app_id).await?
+                        && app.policy.enabled
+                        && app.config["experimental_approval"]["enabled"].as_bool() == Some(true)
+                    {
+                        changed_active_revocations.insert(app_id);
+                    }
+                }
+            }
+        }
 
         for candidate in input.candidates {
             if !seen_external_ids.insert(candidate.external_id.clone()) {
                 continue;
             }
             validate_ssh_user(&candidate.ssh_user)?;
-            let target_group_id = ensure_folder_path_tx(
-                &mut tx,
-                input.workspace_id,
-                &candidate.primary_folder_segments,
-                &mut folder_cache,
-                &now_rfc3339,
-            )
-            .await?;
-            let extra_paths_json = serde_json::to_string(&candidate.extra_paths)
-                .map_err(|_| DomainError::internal())?;
+            let binding = existing_bindings.get(&candidate.external_id);
+            let current_membership = binding
+                .and_then(|b| group_memberships.get(&b.application_id))
+                .copied();
+            let current_gid = current_membership.map(|(gid, _)| gid);
+            let is_manual_override = binding.is_some_and(|b| b.group_manual_override)
+                || current_membership.is_some_and(|(_, manual)| manual);
+            let (target_group_id, extra_paths_json) = if let Some(mapping) = &mapped {
+                let Some((group, extra)) = mapping
+                    .placement(
+                        tx,
+                        input.workspace_id,
+                        &candidate.node_ids,
+                        current_gid,
+                        is_manual_override,
+                    )
+                    .await?
+                else {
+                    excluded.insert(candidate.external_id.clone());
+                    continue;
+                };
+                (Some(group), serde_json::to_string(&extra))
+            } else {
+                (
+                    ensure_folder_path_tx(
+                        tx,
+                        input.workspace_id,
+                        &candidate.primary_folder_segments,
+                        &mut folder_cache,
+                        &now_rfc3339,
+                    )
+                    .await?,
+                    serde_json::to_string(&candidate.extra_paths),
+                )
+            };
+            let extra_paths_json = extra_paths_json.map_err(|_| DomainError::internal())?;
+            if is_manual_override {
+                manual_override_count += 1;
+            }
 
             let effective_host = candidate
                 .target_host
@@ -1347,9 +1607,9 @@ impl DatabaseStore {
 
             if let Some(existing) = existing_bindings.get(&candidate.external_id)
                 && let Some(mut app) =
-                    get_application_tx(&mut tx, input.workspace_id, existing.application_id).await?
+                    get_application_tx(tx, input.workspace_id, existing.application_id).await?
             {
-                let was_unavailable = existing.upstream_unavailable;
+                let was_unavailable = existing.upstream_unavailable || existing.out_of_scope;
                 if was_unavailable {
                     // Never silently re-enable an application returning from upstream revocation.
                     app.policy.enabled = false;
@@ -1407,24 +1667,38 @@ impl DatabaseStore {
 
                 if config_or_binding_changed || needs_connected_state || was_unavailable {
                     app.updated_at = now_dt;
-                    update_application_tx(&mut tx, &app).await?;
+                    update_application_tx(tx, &app).await?;
                     if app.policy.enabled && config_or_binding_changed {
-                        changed_active_revocations.push(app.id);
+                        changed_active_revocations.insert(app.id);
                     }
                 }
 
                 // Update folder placement only if user has not manually overridden it (`manual_override == 0`).
-                let current_membership = group_memberships.get(&app.id).copied();
-                let mut group_changed = false;
-                let is_manual_override = existing.group_manual_override
-                    || current_membership.is_some_and(|(_, manual)| manual);
-                if !is_manual_override {
-                    let current_gid = current_membership.map(|(gid, _)| gid);
-                    if current_gid != target_group_id {
-                        group_changed = true;
-                        match target_group_id {
-                            Some(gid) => {
-                                sqlx::query(
+                let group_changed = !is_manual_override && current_gid != target_group_id;
+                if group_changed {
+                    moved.insert(app.id);
+                    if app.config["experimental_approval"]["enabled"].as_bool() == Some(true) {
+                        crate::group_guards::check_group_transition_tx(
+                            tx,
+                            input.workspace_id,
+                            current_gid,
+                            target_group_id,
+                        )
+                        .await?;
+                        crate::group_guards::check_application_target_owner_tx(
+                            tx,
+                            input.workspace_id,
+                            &app,
+                            target_group_id,
+                        )
+                        .await?;
+                        if app.policy.enabled {
+                            changed_active_revocations.insert(app.id);
+                        }
+                    }
+                    match target_group_id {
+                        Some(gid) => {
+                            sqlx::query(
                                     "INSERT INTO application_group_members (application_id, group_id, workspace_id, manual_override, created_at)
                                      VALUES ($1, $2, $3, 0, $4)
                                      ON CONFLICT (application_id) DO UPDATE SET
@@ -1437,22 +1711,21 @@ impl DatabaseStore {
                                 .bind(gid.to_string())
                                 .bind(input.workspace_id.to_string())
                                 .bind(&now_rfc3339)
-                                .execute(&mut *tx)
+                                .execute(&mut **tx)
                                 .await
                                 .map_err(db)?;
-                                group_memberships.insert(app.id, (gid, false));
-                            }
-                            None => {
-                                sqlx::query(
+                            group_memberships.insert(app.id, (gid, false));
+                        }
+                        None => {
+                            sqlx::query(
                                     "DELETE FROM application_group_members WHERE application_id = $1 AND workspace_id = $2",
                                 )
                                 .bind(app.id.to_string())
                                 .bind(input.workspace_id.to_string())
-                                .execute(&mut *tx)
+                                .execute(&mut **tx)
                                 .await
                                 .map_err(db)?;
-                                group_memberships.remove(&app.id);
-                            }
+                            group_memberships.remove(&app.id);
                         }
                     }
                 }
@@ -1461,7 +1734,7 @@ impl DatabaseStore {
                 if was_unavailable || extra_changed {
                     sqlx::query(
                         "UPDATE application_sync_bindings
-                         SET upstream_unavailable = 0,
+                         SET upstream_unavailable = 0, out_of_scope = 0,
                              extra_paths_json = $2,
                              updated_at = $3
                          WHERE application_id = $1",
@@ -1469,7 +1742,7 @@ impl DatabaseStore {
                     .bind(app.id.to_string())
                     .bind(&extra_paths_json)
                     .bind(input.now_epoch)
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await
                     .map_err(db)?;
                 }
@@ -1515,6 +1788,15 @@ impl DatabaseStore {
                 obj.insert("ssh_reuse".into(), json!(true));
             }
 
+            let preset = match ssh_presets.entry(target_group_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry
+                    .insert(crate::group_guards::sync_guard_tx(tx, source, target_group_id).await?),
+            };
+            if let Some(guard) = preset {
+                config["experimental_approval"] = guard.clone();
+                guarded_count += 1;
+            }
             let new_app = Application {
                 id: app_id,
                 workspace_id: input.workspace_id,
@@ -1543,8 +1825,8 @@ impl DatabaseStore {
                 updated_at: now_dt,
             };
 
-            insert_application_row_tx(&mut tx, &new_app).await?;
-            insert_application_bindings_tx(&mut tx, &new_app).await?;
+            insert_application_row_tx(tx, &new_app).await?;
+            insert_application_bindings_tx(tx, &new_app).await?;
             if let Some(owner) = source.owner_user_id {
                 sqlx::query(
                     "INSERT INTO workspace_resource_creators (workspace_id, resource_id, user_id)
@@ -1553,7 +1835,7 @@ impl DatabaseStore {
                 .bind(input.workspace_id.to_string())
                 .bind(app_id.to_string())
                 .bind(owner.to_string())
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(db)?;
             }
@@ -1566,7 +1848,7 @@ impl DatabaseStore {
                 .bind(gid.to_string())
                 .bind(input.workspace_id.to_string())
                 .bind(&now_rfc3339)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(db)?;
             }
@@ -1582,45 +1864,16 @@ impl DatabaseStore {
             .bind(&extra_paths_json)
             .bind(input.now_epoch)
             .bind(input.now_epoch)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db)?;
 
             created_count += 1;
         }
 
-        // Handle vanished bound applications absent from this complete snapshot.
-        for (ext_id, existing) in &existing_bindings {
-            if seen_external_ids.contains(ext_id) {
-                continue;
-            }
-            let Some(mut app) =
-                get_application_tx(&mut tx, input.workspace_id, existing.application_id).await?
-            else {
-                continue;
-            };
-            let was_enabled = app.policy.enabled;
-            if !existing.upstream_unavailable || was_enabled {
-                if was_enabled {
-                    app.policy.enabled = false;
-                    app.updated_at = now_dt;
-                    update_application_tx(&mut tx, &app).await?;
-                    disabled_revocations.push(app.id);
-                }
-                sqlx::query(
-                    "UPDATE application_sync_bindings
-                     SET upstream_unavailable = 1,
-                         updated_at = $2
-                     WHERE application_id = $1",
-                )
-                .bind(app.id.to_string())
-                .bind(input.now_epoch)
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
-                deactivated_count += 1;
-            }
-        }
+        let (deactivated_count, out_of_scope_count, disabled_revocations) =
+            deactivate_missing_tx(tx, input, existing_bindings, &seen_external_ids, &excluded)
+                .await?;
 
         let effective_org_id = if input.save_organization && input.organization_id.is_some() {
             input.organization_id.clone()
@@ -1660,7 +1913,7 @@ impl DatabaseStore {
         .bind(&effective_org_name)
         .bind(input.now_epoch)
         .bind(next_run_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
 
@@ -1671,34 +1924,34 @@ impl DatabaseStore {
         }
 
         if let Some(event) = input.audit {
-            crate::admin_auth::insert_admin_event(&mut tx, event).await?;
+            crate::admin_auth::insert_admin_event(tx, event).await?;
         }
 
-        let refreshed_source = get_source_tx(&mut tx, input.workspace_id, input.source_id)
+        let refreshed_source = get_source_tx(tx, input.workspace_id, input.source_id)
             .await?
             .ok_or_else(DomainError::internal)?;
 
-        tx.commit().await.map_err(db)?;
-
-        for app_id in disabled_revocations {
-            self.notify_policy_revocation(app_id, false, false);
-        }
-        for app_id in changed_active_revocations {
-            self.notify_policy_revocation(app_id, true, true);
-        }
         let groups_created_count = folder_cache.len().saturating_sub(initial_folder_count);
-        drop(_writer);
 
-        Ok(CommittedResourceSync {
-            source: refreshed_source,
-            created_count,
-            updated_count,
-            unchanged_count,
-            restored_count,
-            deactivated_count,
-            groups_created_count,
-            skipped_count: input.skipped_count,
-            synced_at: input.now_epoch,
+        Ok(PendingSync {
+            disabled_revocations,
+            changed_active_revocations,
+            result: CommittedResourceSync {
+                source: refreshed_source,
+                matched_count: seen_external_ids.len() - excluded.len(),
+                guarded_count,
+                moved_count: moved.len(),
+                manual_override_count,
+                out_of_scope_count,
+                created_count,
+                updated_count,
+                unchanged_count,
+                restored_count,
+                deactivated_count,
+                groups_created_count,
+                skipped_count: input.skipped_count,
+                synced_at: input.now_epoch,
+            },
         })
     }
 }

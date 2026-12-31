@@ -14,6 +14,7 @@
 //!    single experimental connection with `"experimental_guard_error"`.
 
 pub mod ai_reviewer;
+mod groups;
 pub mod guards;
 pub mod policy;
 pub mod queue;
@@ -42,12 +43,13 @@ use tokio::{
 use uuid::Uuid;
 use veilway_connect::{ConnectionStream, SshConnection};
 use veilway_domain::{Application, ConnectorId, DomainError, ErrorCode, WorkspaceId};
-use veilway_persistence::{Keyring, live_feed::LiveFeedHub};
+use veilway_persistence::{Keyring, group_guards::GroupGuardEntry, live_feed::LiveFeedHub};
 
 pub use ai_reviewer::{
     AiReviewer, AiReviewerConfig, AiTestResult, AiVerdict, redact_operation_skeleton,
     resolve_ai_env_fallback, resolve_automatic_decision,
 };
+pub use groups::{EffectiveRules, GroupGuardConfig, GroupGuardView, TemplateSource};
 pub use guards::http::{
     HttpGuardEvaluation, denied_json_body as http_denied_json_body,
     filter_response_body as filter_http_response_body,
@@ -86,6 +88,7 @@ pub type LiveAccessRecheckFn =
 /// Runtime bulkhead owned by `AppState` (`pub approval: Arc<ApprovalRuntime>`).
 pub struct ApprovalRuntime {
     enabled: AtomicBool,
+    template_epoch: AtomicU64,
     db_url: String,
     keyring: Option<Keyring>,
     store_cell: OnceCell<ApprovalStore>,
@@ -99,6 +102,7 @@ impl Default for ApprovalRuntime {
     fn default() -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            template_epoch: AtomicU64::new(0),
             db_url: "sqlite::memory:".into(),
             keyring: None,
             store_cell: OnceCell::new(),
@@ -146,6 +150,7 @@ impl ApprovalRuntime {
         };
         Ok(Arc::new(Self {
             enabled: AtomicBool::new(enabled),
+            template_epoch: AtomicU64::new(0),
             db_url: db_url.to_owned(),
             keyring,
             store_cell: cell,
@@ -164,6 +169,7 @@ impl ApprovalRuntime {
     ) -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(false),
+            template_epoch: AtomicU64::new(0),
             db_url: "sqlite::memory:".into(),
             keyring,
             store_cell: OnceCell::new(),
@@ -265,10 +271,18 @@ impl ApprovalRuntime {
         family: &str,
         rules: &PermissionRules,
     ) -> Result<PermissionTemplate, DomainError> {
-        self.store()
+        let published = self
+            .store()
             .await?
             .publish_template(owner, template_id, name, family, rules)
-            .await
+            .await?;
+        self.template_epoch.fetch_add(1, Ordering::Release);
+        Ok(published)
+    }
+
+    /// Sessions following the latest version must recheck after a successful publication.
+    pub fn template_epoch(&self) -> u64 {
+        self.template_epoch.load(Ordering::Acquire)
     }
 
     /// Unbind any template from `guard_cfg` while preserving the effective merged rules
@@ -319,6 +333,24 @@ impl ApprovalRuntime {
             .await
     }
 
+    pub async fn list_operations_for_viewer(
+        &self,
+        workspace_id: WorkspaceId,
+        filter: &OperationAuditFilter,
+        decrypt_denied_objects: bool,
+        viewer_personal_workspace_id: Option<WorkspaceId>,
+    ) -> Result<Vec<OperationAuditRecord>, DomainError> {
+        self.store()
+            .await?
+            .list_operations_for_viewer(
+                workspace_id,
+                filter,
+                decrypt_denied_objects,
+                viewer_personal_workspace_id,
+            )
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_guarded_session(
         self: &Arc<Self>,
@@ -330,6 +362,33 @@ impl ApprovalRuntime {
         device_id: String,
         scope_kind: ConnectionScopeKind,
         recheck_access: LiveAccessRecheckFn,
+    ) -> Result<(GuardedSessionContext, GuardPolicy), &'static str> {
+        self.prepare_guarded_session_with_groups(
+            app,
+            session_id,
+            workspace_id,
+            fallback_app_owner,
+            initiator,
+            device_id,
+            scope_kind,
+            recheck_access,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_guarded_session_with_groups(
+        self: &Arc<Self>,
+        app: &Application,
+        session_id: Uuid,
+        workspace_id: WorkspaceId,
+        fallback_app_owner: Option<ApprovalPrincipal>,
+        initiator: ApprovalPrincipal,
+        device_id: String,
+        scope_kind: ConnectionScopeKind,
+        recheck_access: LiveAccessRecheckFn,
+        groups: &[GroupGuardEntry],
     ) -> Result<(GuardedSessionContext, GuardPolicy), &'static str> {
         if !self.is_enabled() {
             return Err("experimental_feature_disabled");
@@ -346,7 +405,6 @@ impl ApprovalRuntime {
             .filter(|c| c.enabled)
             .ok_or("experimental_guard_error")?;
         let policy = guard_cfg.policy.clone().ok_or("experimental_guard_error")?;
-        let family = policy.family();
 
         let recorded_owner = store.policy_owner(app.id, app.config_version).await;
         let app_owner = if let Some(explicit) = &guard_cfg.owner {
@@ -372,16 +430,20 @@ impl ApprovalRuntime {
                 .map_err(|_| "experimental_guard_error")?;
         }
 
-        let mut effective_rules = guard_cfg.rules.clone();
-        let mut resolved_tpl: Option<(String, u32)> = None;
-        if let Some(binding) = &guard_cfg.template_binding {
-            let tpl = store
-                .resolve_template(&app_owner, binding, family)
+        let resolved = store
+            .application_effective_rules(&app_owner, &guard_cfg, groups)
+            .await
+            .map_err(|_| "experimental_guard_error")?;
+        if resolved.sources.iter().any(|s| s.group_id.is_some()) {
+            store
+                .record_group_snapshot(session_id, app.workspace_id, app.id, &resolved)
                 .await
                 .map_err(|_| "experimental_guard_error")?;
-            effective_rules = effective_rules.tighten(&tpl.rules);
-            resolved_tpl = Some((tpl.id, tpl.version));
         }
+        let resolved_tpl = resolved
+            .sources
+            .last()
+            .map(|t| (t.template_id.clone(), t.version));
 
         let ctx = GuardedSessionContext {
             runtime: self.clone(),
@@ -392,8 +454,9 @@ impl ApprovalRuntime {
             application_id: app.id,
             application_name: app.name.clone(),
             policy_revision: app.config_version,
-            effective_rules: Arc::new(effective_rules),
+            effective_rules: Arc::new(resolved.rules),
             template_meta: resolved_tpl,
+            template_sources: resolved.sources,
             app_owner,
             initiator,
             device_id,
@@ -503,6 +566,7 @@ pub struct GuardedSessionContext {
     pub policy_revision: u64,
     pub effective_rules: Arc<PermissionRules>,
     pub template_meta: Option<(String, u32)>,
+    pub template_sources: Vec<TemplateSource>,
     pub app_owner: ApprovalPrincipal,
     pub initiator: ApprovalPrincipal,
     pub device_id: String,

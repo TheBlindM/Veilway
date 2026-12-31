@@ -6,6 +6,7 @@ import BaseTag from '../../components/base/BaseTag.vue'
 import { formatDateTime, t } from '../../lib/i18n'
 import { shortId } from '../../lib/principal'
 import { experimentalApprovalApi, type DeniedObjectView, type OperationAuditRecord } from './api'
+import EffectiveRulesSummary from './EffectiveRulesSummary.vue'
 
 const props = defineProps<{
   workspaceSlugs: string[]
@@ -190,6 +191,12 @@ defineExpose({ load, loading })
               </span>
               <span v-if="rec.device_id">· {{ t('Device') }} {{ shortId(rec.device_id) }}</span>
             </div>
+            <details v-if="rec.effective" class="mt-1">
+              <summary class="cursor-pointer text-accent">
+                {{ t('Rules at decision time') }}
+              </summary>
+              <EffectiveRulesSummary class="mt-2" :effective="rec.effective" />
+            </details>
           </div>
           <div class="text-right font-mono text-muted">
             <span v-if="rec.latency_ms !== null && rec.latency_ms !== undefined"

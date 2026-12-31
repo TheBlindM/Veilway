@@ -7,12 +7,16 @@ import BaseSwitch from '../../components/base/BaseSwitch.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import { authState } from '../../lib/auth-session'
 import { t } from '../../lib/i18n'
+import SshGuardFields from './SshGuardFields.vue'
+import EffectiveRulesSummary from './EffectiveRulesSummary.vue'
 import {
   REDIS_READ_COMMANDS,
   defaultGuardPolicyForType,
   experimentalApprovalApi,
   familyForGuardPolicy,
   groupsForFamily,
+  type EffectiveRules,
+  type SshGuardPolicy,
   type ExperimentalApprovalConfig,
   type PermissionTemplate,
 } from './api'
@@ -65,18 +69,79 @@ async function loadDatabaseCatalog() {
 }
 
 function ensureConfig(): ExperimentalApprovalConfig {
-  if (props.modelValue && props.modelValue.policy) {
-    return JSON.parse(JSON.stringify(props.modelValue)) as ExperimentalApprovalConfig
-  }
+  // Automatically guarded SSH hosts can have an empty rules object.
+  const config = JSON.parse(
+    JSON.stringify(props.modelValue ?? {}),
+  ) as Partial<ExperimentalApprovalConfig>
   return {
-    enabled: Boolean(props.modelValue?.enabled),
-    policy: defaultGuardPolicyForType(props.typeId, props.databaseHint),
-    rules: props.modelValue?.rules ?? { deny: [], approve: [], ai: false },
-    template_binding: props.modelValue?.template_binding ?? null,
+    ...config,
+    enabled: Boolean(config.enabled),
+    policy: config.policy ?? defaultGuardPolicyForType(props.typeId, props.databaseHint),
+    rules: { deny: [], approve: [], ai: false, ...config.rules },
+    template_binding: config.template_binding ?? null,
   }
 }
 
 const local = ref<ExperimentalApprovalConfig>(ensureConfig())
+const effective = ref<EffectiveRules | null>(null)
+const effectiveError = ref('')
+const restoring = ref(false)
+const family = computed(() => familyForGuardPolicy(local.value.policy))
+const groups = computed(() => groupsForFamily(family.value))
+const matchingTemplates = computed(() =>
+  templates.value.filter((tpl) => tpl.family === family.value),
+)
+const hasOverrides = computed(() =>
+  Boolean(
+    local.value.template_binding ||
+    local.value.rules.ai ||
+    local.value.rules.approve.length ||
+    local.value.rules.deny.length,
+  ),
+)
+
+function restoreInheritance() {
+  local.value.template_binding = null
+  local.value.rules = { deny: [], approve: [], ai: false }
+  restoring.value = false
+  publishChange()
+}
+
+watch(
+  () =>
+    [
+      props.workspaceSlug,
+      props.applicationId,
+      authState.experimentalApprovalEnabled,
+      local.value.enabled,
+      family.value,
+    ] as const,
+  async ([slug, appId, available, enabled, currentFamily], _, onCleanup) => {
+    effective.value = null
+    effectiveError.value = ''
+    restoring.value = false
+    if (!available || !enabled || !appId || !slug) return
+    if (authState.mode === 'local' && slug !== 'ws-' + authState.user?.id) return
+    let active = true
+    onCleanup(() => {
+      active = false
+    })
+    try {
+      const result = await experimentalApprovalApi.applicationRules(
+        slug,
+        appId,
+        currentFamily || undefined,
+      )
+      if (active) effective.value = result.effective
+    } catch {
+      if (active)
+        effectiveError.value = t(
+          'Could not load the saved rules. Reopen this application to retry.',
+        )
+    }
+  },
+  { immediate: true },
+)
 
 watch(
   () => [props.typeId, props.modelValue] as const,
@@ -114,12 +179,6 @@ function toggleEnabled(val: boolean) {
   }
   publishChange()
 }
-
-const family = computed(() => familyForGuardPolicy(local.value.policy))
-const groups = computed(() => groupsForFamily(family.value))
-const matchingTemplates = computed(() =>
-  templates.value.filter((tpl) => tpl.family === family.value),
-)
 
 const selectedTemplateKey = computed({
   get() {
@@ -162,6 +221,16 @@ const selectedTemplateKey = computed({
     publishChange()
   },
 })
+
+function updateSshPolicy(policy: SshGuardPolicy) {
+  if (local.value.policy?.kind !== 'ssh_restricted') return
+  if (local.value.policy.mode !== policy.mode) {
+    local.value.rules = { deny: [], approve: [], ai: local.value.rules.ai }
+    local.value.template_binding = null
+  }
+  local.value.policy = { kind: 'ssh_restricted', ...policy }
+  publishChange()
+}
 
 function splitCsv(raw: string): string[] {
   return raw
@@ -554,91 +623,62 @@ onMounted(async () => {
         </div>
       </template>
 
-      <!-- SSH -->
-      <template v-else-if="local.policy.kind === 'ssh_restricted'">
-        <BaseSelect
-          :model-value="local.policy.mode"
-          :label="t('SSH guard mode')"
-          :options="[
-            { value: 'controlled', label: t('Controlled interactive shell') },
-            { value: 'fixed', label: t('Fixed exec command allowlist') },
-          ]"
-          @update:model-value="
-            (v) => {
-              if (local.policy?.kind === 'ssh_restricted') {
-                local.policy.mode = v === 'fixed' ? 'fixed' : 'controlled'
-                if (local.policy.mode === 'controlled' && !local.policy.controlled) {
-                  local.policy.controlled = {
-                    template: 'diagnostic',
-                    services: [],
-                    allow_patterns: [],
-                    deny: [],
-                    approve: [],
-                    ai: false,
-                  }
-                }
-                local.rules = { deny: [], approve: [], ai: local.rules.ai }
-                local.template_binding = null
-                publishChange()
-              }
-            }
-          "
-        />
-        <BaseInput
-          v-if="local.policy.mode === 'fixed'"
-          :model-value="local.policy.commands.join(', ')"
-          :label="t('Allowed fixed commands (comma-separated)')"
-          placeholder="uptime, df -h"
-          @update:model-value="
-            (v) => {
-              if (local.policy?.kind === 'ssh_restricted') {
-                local.policy.commands = splitCsv(String(v ?? ''))
-                publishChange()
-              }
-            }
-          "
-        />
-        <div v-else-if="local.policy.controlled" class="grid gap-3 sm:grid-cols-2">
-          <BaseSelect
-            :model-value="local.policy.controlled.template"
-            :label="t('Shell preset')"
-            :options="[
-              { value: 'diagnostic', label: t('Read-only diagnostics') },
-              { value: 'operations', label: t('Service operations (restart requires approval)') },
-            ]"
-            @update:model-value="
-              (v) => {
-                if (local.policy?.kind === 'ssh_restricted' && local.policy.controlled) {
-                  local.policy.controlled.template =
-                    v === 'operations' ? 'operations' : 'diagnostic'
-                  publishChange()
-                }
-              }
-            "
-          />
-          <BaseInput
-            :model-value="local.policy.controlled.services.join(', ')"
-            :label="t('Allowed systemd services (comma-separated)')"
-            placeholder="orders.service, nginx.service"
-            @update:model-value="
-              (v) => {
-                if (local.policy?.kind === 'ssh_restricted' && local.policy.controlled) {
-                  local.policy.controlled.services = splitCsv(String(v ?? ''))
-                  publishChange()
-                }
-              }
-            "
-          />
-        </div>
-      </template>
+      <SshGuardFields
+        v-else-if="local.policy.kind === 'ssh_restricted'"
+        :model-value="local.policy"
+        @update:model-value="updateSshPolicy"
+      />
 
       <!-- Template Binding & Group Approval Overrides -->
       <div class="grid gap-3 border-t border-line pt-3">
+        <p v-if="effectiveError" role="alert" class="text-xs text-warn">{{ effectiveError }}</p>
+        <section
+          v-else-if="effective"
+          class="grid gap-2 rounded-lg border border-line bg-surface-1 p-3"
+        >
+          <h4 class="text-xs font-semibold">{{ t('Currently effective rules') }}</h4>
+          <EffectiveRulesSummary :effective="effective" />
+          <p class="text-xs text-muted">
+            {{
+              t(
+                'These are the saved rules. Local changes can only add restrictions to inherited rules.',
+              )
+            }}
+          </p>
+          <div
+            v-if="hasOverrides && effective.sources.some((s) => s.group_id)"
+            class="flex flex-wrap items-center gap-2"
+          >
+            <template v-if="restoring">
+              <p class="w-full text-xs text-warn">
+                {{
+                  t(
+                    'Clear this application’s template and local rules on save? Folder rules and protocol limits will remain.',
+                  )
+                }}
+              </p>
+              <BaseButton size="sm" variant="secondary" @click="restoring = false">{{
+                t('Cancel')
+              }}</BaseButton>
+              <BaseButton size="sm" data-confirm-inherit @click="restoreInheritance">{{
+                t('Clear local rules')
+              }}</BaseButton>
+            </template>
+            <BaseButton
+              v-else
+              size="sm"
+              variant="secondary"
+              data-inherit-app
+              @click="restoring = true"
+              >{{ t('Restore inheritance') }}</BaseButton
+            >
+          </div>
+        </section>
         <BaseSelect
           v-model="selectedTemplateKey"
           :label="t('Permission template')"
           :options="[
-            { value: '', label: t('None (use application rules only)') },
+            { value: '', label: t('No application template') },
             ...matchingTemplates.map((tpl) => ({
               value: `${tpl.id}@${tpl.version}`,
               label: `${tpl.name} · v${tpl.version}`,

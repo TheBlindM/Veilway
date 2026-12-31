@@ -17,6 +17,72 @@ use veilway_domain::{
 };
 
 use crate::AppState;
+#[cfg(feature = "experimental-approval")]
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+#[cfg(feature = "experimental-approval")]
+use veilway_persistence::group_guards::GroupGuardEntry;
+
+#[cfg(feature = "experimental-approval")]
+struct GuardSnapshot {
+    // IDs and revisions are authoritative. Renaming a folder is not a policy change.
+    revisions: Vec<(veilway_domain::ApplicationGroupId, u64)>,
+    follows: Vec<veilway_approval::TemplateSource>,
+    owner: veilway_approval::ApprovalPrincipal,
+    family: &'static str,
+    epoch: AtomicU64,
+}
+
+#[cfg(feature = "experimental-approval")]
+impl GuardSnapshot {
+    fn revisions(groups: &[GroupGuardEntry]) -> Vec<(veilway_domain::ApplicationGroupId, u64)> {
+        groups
+            .iter()
+            .filter(|g| g.config.is_some())
+            .map(|g| (g.group_id, g.revision))
+            .collect()
+    }
+
+    async fn valid(&self, state: &AppState, app: &Application) -> bool {
+        if !state.approval.is_enabled() {
+            return false;
+        }
+        let Ok(groups) = state
+            .store
+            .application_guard_chain(app.workspace_id, app.id)
+            .await
+        else {
+            return false;
+        };
+        if self.revisions != Self::revisions(&groups) {
+            return false;
+        }
+        let epoch = state.approval.template_epoch();
+        if !self.follows.is_empty() && epoch != self.epoch.load(Ordering::Acquire) {
+            let Ok(store) = state.approval.store().await else {
+                return false;
+            };
+            for source in &self.follows {
+                let binding = veilway_approval::TemplateBinding {
+                    template_id: source.template_id.clone(),
+                    version: source.version,
+                    follow_latest: true,
+                };
+                if !store
+                    .resolve_template(&self.owner, &binding, self.family)
+                    .await
+                    .is_ok_and(|t| t.version == source.version)
+                {
+                    return false;
+                }
+            }
+            self.epoch.store(epoch, Ordering::Release);
+        }
+        true
+    }
+}
 
 const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -78,6 +144,8 @@ pub(crate) struct ConnectionAccess<'a> {
     app: &'a Application,
     share: Option<ApplicationShareId>,
     versions: &'a BTreeMap<String, String>,
+    #[cfg(feature = "experimental-approval")]
+    guard: Option<Arc<OnceLock<GuardSnapshot>>>,
 }
 
 impl<'a> ConnectionAccess<'a> {
@@ -98,7 +166,37 @@ impl<'a> ConnectionAccess<'a> {
             app,
             share,
             versions,
+            #[cfg(feature = "experimental-approval")]
+            guard: crate::experimental_approval::is_guarded_application(app)
+                .then(|| Arc::new(OnceLock::new())),
         }
+    }
+
+    #[cfg(feature = "experimental-approval")]
+    pub(crate) fn watch_guard(
+        &self,
+        groups: &[GroupGuardEntry],
+        epoch: u64,
+        session: &veilway_approval::GuardedSessionContext,
+        family: &'static str,
+    ) -> bool {
+        let Some(guard) = &self.guard else {
+            return false;
+        };
+        guard
+            .set(GuardSnapshot {
+                revisions: GuardSnapshot::revisions(groups),
+                follows: session
+                    .template_sources
+                    .iter()
+                    .filter(|s| s.follow_latest)
+                    .cloned()
+                    .collect(),
+                owner: session.app_owner.clone(),
+                family,
+                epoch: AtomicU64::new(epoch),
+            })
+            .is_ok()
     }
 
     pub(crate) async fn invalidated(&self) -> Option<&'static str> {
@@ -115,11 +213,13 @@ impl<'a> ConnectionAccess<'a> {
         let app = self.app.clone();
         let share = self.share;
         let versions = self.versions.clone();
+        let guard = self.guard.clone();
         std::sync::Arc::new(move || {
             let state = state.clone();
             let grants = grants.clone();
             let app = app.clone();
             let versions = versions.clone();
+            let guard = guard.clone();
             Box::pin(async move {
                 let grant = grants.borrow().clone();
                 if time::Instant::now() >= grant.expires_at {
@@ -131,6 +231,7 @@ impl<'a> ConnectionAccess<'a> {
                     app: &app,
                     share,
                     versions: &versions,
+                    guard,
                 };
                 access.invalidated().await
             })
@@ -178,6 +279,12 @@ impl<'a> ConnectionAccess<'a> {
         let current = authorized.application;
         if let Some(reason) = self.application_change(&current) {
             return Some(reason);
+        }
+        #[cfg(feature = "experimental-approval")]
+        if let Some(snapshot) = self.guard.as_ref().and_then(|g| g.get())
+            && !snapshot.valid(self.state, &current).await
+        {
+            return Some("application_changed");
         }
         match store
             .revalidate_existing_session(

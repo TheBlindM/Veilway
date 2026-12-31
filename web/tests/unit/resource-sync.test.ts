@@ -884,3 +884,262 @@ describe('Sync source deletion modes and ApplicationsPage synced badges', () => 
     ])
   })
 })
+
+describe('Folder mappings', () => {
+  const folders = [
+    { id: 'n-prod', name: 'Prod', parent_id: null, path: 'Prod' },
+    { id: 'n-a', name: 'API', parent_id: 'n-prod', path: 'Prod/API' },
+    { id: 'n-b', name: 'Web', parent_id: null, path: 'Web' },
+    { id: 'n-test', name: 'Test', parent_id: null, path: 'Test' },
+    { id: 'n-test-api', name: 'API', parent_id: 'n-test', path: 'Test/API' },
+  ]
+  const organization = { id: 'org-1', name: 'Production' }
+  const initial = { source_node_id: 'n-a', destination_group_id: 'g-1' }
+  const groups = [
+    { id: 'g-ops', name: 'Ops', parent_id: null, path: 'Ops', depth: 1 },
+    { id: 'g-1', name: 'Hosts', parent_id: 'g-ops', path: 'Ops/Hosts', depth: 2 },
+    { id: 'g-dev', name: 'Dev', parent_id: null, path: 'Dev', depth: 1 },
+    { id: 'g-2', name: 'Hosts', parent_id: 'g-dev', path: 'Dev/Hosts', depth: 2 },
+    { id: 'g-max', name: 'Limit', parent_id: 'g-2', path: 'Dev/Hosts/Limit', depth: 8 },
+  ]
+  const preview = {
+    organization,
+    matched_count: 7,
+    guarded_count: 3,
+    created_count: 3,
+    moved_count: 1,
+    groups_created_count: 2,
+    manual_override_count: 1,
+    out_of_scope_count: 2,
+    deactivated_count: 0,
+  }
+
+  function setup(
+    source: ResourceSyncSource,
+    handler: (action: string, body: Record<string, unknown>) => Response,
+  ) {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const action = String(input).split('/').at(-1)!
+      if (action === 'credentials') return json([sshCred, accessKeyCred])
+      if (action === 'application-groups') return json(groups)
+      if (action === 'resource-sync-sources' && init?.method === 'GET') return json([source])
+      return handler(action, JSON.parse(String(init?.body || '{}')))
+    })
+    return mount(ResourceSyncSourcesModal, {
+      props: { modelValue: true, workspace: personalSpace },
+      global: { stubs: { teleport: true } },
+    })
+  }
+
+  it('navigates both folder trees, filters with ancestors and submits IDs for duplicate leaf names', async () => {
+    const source = makeSource({ access_key_credential_id: accessKeyCred.id })
+    const calls: Array<[string, Record<string, unknown>]> = []
+    const modal = setup(source, (action, body) => {
+      calls.push([action, body])
+      if (action === 'folders') return json({ organization, folders })
+      if (action === 'preview') return json(preview)
+      if (action === 'sync') return json({ ...preview, source })
+      throw new Error(action)
+    })
+    await flushPromises()
+    await modal.get('[data-map-folders]').trigger('click')
+    async function submit() {
+      await modal.get('[data-run-sync-form]').trigger('submit')
+      await flushPromises()
+    }
+    await submit()
+    const item = (path: string) => `[role="treeitem"][aria-label="${path}"]`
+    const upstream = modal.get('[data-mapping-source]')
+    await upstream.get('button').trigger('click')
+    const tree = upstream.get('[role="tree"]')
+    expect(tree.get(item('Prod')).attributes('aria-expanded')).toBe('true')
+    expect(tree.get(item('Prod/API')).text()).toBe('API')
+    expect(tree.get(item('Test/API')).text()).toBe('API')
+    await tree.get(item('Prod')).get('[data-tree-toggle]').trigger('click')
+    expect(tree.get(item('Prod')).attributes('aria-expanded')).toBe('false')
+    expect(tree.find(item('Prod/API')).exists()).toBe(false)
+    expect(tree.find(item('Test/API')).exists()).toBe(true)
+    const search = upstream.get('input[type="search"]')
+    await search.setValue('api')
+    expect(tree.find(item('Web')).exists()).toBe(false)
+    expect(tree.find(item('Prod')).exists()).toBe(true)
+    expect(tree.find(item('Prod/API')).exists()).toBe(true)
+    await search.setValue('')
+    expect(tree.find(item('Prod/API')).exists()).toBe(false)
+    await search.setValue('test/api')
+    expect(tree.find(item('Prod')).exists()).toBe(false)
+    await tree.get(item('Test/API')).trigger('click')
+    expect(modal.find('[data-mapping-source] [role="tree"]').exists()).toBe(false)
+
+    const destination = modal.get('[data-mapping-destination]')
+    await destination.get('button').trigger('click')
+    const localTree = destination.get('[role="tree"]')
+    expect(localTree.get(item('Top level')).attributes('aria-selected')).toBe('true')
+    const disabled = localTree.get(item('Dev/Hosts/Limit'))
+    expect(disabled.attributes('aria-disabled')).toBe('true')
+    await disabled.trigger('click')
+    expect(modal.get('[data-mapping-destination] button').text()).toBe('Top level')
+    await localTree.get(item('Dev')).trigger('keydown', { key: 'ArrowLeft' })
+    expect(localTree.get(item('Dev')).attributes('aria-expanded')).toBe('false')
+    expect(localTree.find(item('Dev/Hosts')).exists()).toBe(false)
+    expect(localTree.get(item('Ops/Hosts')).text()).toBe('Hosts')
+    await localTree.get(item('Dev')).trigger('keydown', { key: 'ArrowRight' })
+    expect(localTree.get(item('Dev')).attributes('aria-expanded')).toBe('true')
+    await localTree.get(item('Dev/Hosts')).trigger('click')
+    expect(modal.get('[data-folder-mappings]').text()).toContain('Dev/Hosts/API')
+    await submit()
+    await submit()
+    expect(calls.map(([action]) => action)).toEqual(['folders', 'preview', 'sync'])
+    for (const [, body] of calls.slice(1)) {
+      expect(body.folder_mappings).toEqual([
+        { source_node_id: 'n-test-api', destination_group_id: 'g-2' },
+      ])
+    }
+  })
+
+  it('loads existing mappings and requires a fresh preview after edits, then saves only stable IDs', async () => {
+    const source = makeSource({ folder_mappings: [initial] })
+    const calls: Array<[string, Record<string, unknown>]> = []
+    const modal = setup(source, (action, body) => {
+      calls.push([action, body])
+      if (action === 'folders') return json({ organization, folders, continuation_token: 'first' })
+      if (action === 'preview')
+        return json({ ...preview, continuation_token: 'next-' + calls.length })
+      if (action === 'sync') return json({ ...preview, source })
+      throw new Error(action)
+    })
+    await flushPromises()
+    await modal.get('[data-map-folders]').trigger('click')
+    await modal.get('[data-sync-web-username]').setValue('alice')
+    await modal.get('[data-sync-web-password]').setValue('once')
+    async function submit() {
+      await modal.get('[data-run-sync-form]').trigger('submit')
+      await flushPromises()
+    }
+    await submit()
+    expect(modal.get('[data-folder-mappings]').text()).toContain('Ops/Hosts/API')
+    expect(modal.find('[data-sync-web-password]').exists()).toBe(false)
+    await submit()
+    expect(modal.get('[data-sync-preview]').text()).toContain('Outside selection')
+    expect(modal.get('[data-sync-preview]').text()).toContain('New hosts with SSH guards')
+    expect(calls[1]).toEqual([
+      'preview',
+      {
+        auth: { mode: 'continuation', token: 'first' },
+        organization_id: organization.id,
+        folder_mappings: [initial],
+      },
+    ])
+    await modal.get('[data-add-mapping]').trigger('click')
+    expect(modal.find('[data-sync-preview]').exists()).toBe(false)
+    await submit()
+    expect(calls).toHaveLength(2)
+    const second = modal.findAll('[data-mapping-source]')[1]
+    await second.get('button').trigger('click')
+    await second.get('[role="treeitem"][aria-label="Web"]').trigger('click')
+    await submit()
+    expect(calls[2][0]).toBe('preview')
+    await submit()
+    expect(calls[3]).toEqual([
+      'sync',
+      {
+        auth: { mode: 'continuation', token: 'next-3' },
+        organization_id: organization.id,
+        folder_mappings: [initial, { source_node_id: 'n-b', destination_group_id: null }],
+      },
+    ])
+    expect(modal.emitted('synced')).toHaveLength(1)
+  })
+
+  it('reauthenticates after a spent token, keeps the draft and requires a new preview to clear mappings', async () => {
+    const source = makeSource({ folder_mappings: [initial] })
+    const calls: Array<[string, Record<string, unknown>]> = []
+    const modal = setup(source, (action, body) => {
+      calls.push([action, body])
+      if (action === 'folders')
+        return json({ organization, folders, continuation_token: 'ticket-' + calls.length })
+      if (action === 'preview' && calls.length === 2)
+        return json({ error: { code: 'CONFLICT', message: 'The login expired.' } }, 409)
+      if (action === 'preview') return json({ ...preview, continuation_token: 'apply' })
+      if (action === 'sync') return json({ ...preview, source: { ...source, folder_mappings: [] } })
+      throw new Error(action)
+    })
+    await flushPromises()
+    await modal.get('[data-map-folders]').trigger('click')
+    async function submit() {
+      await modal.get('[data-run-sync-form]').trigger('submit')
+      await flushPromises()
+    }
+    await modal.get('[data-sync-web-username]').setValue('alice')
+    await modal.get('[data-sync-web-password]').setValue('once')
+    await submit()
+    await modal.get('[data-remove-mapping]').trigger('click')
+    expect(modal.text()).toContain('All authorized hosts')
+    await submit()
+    expect(modal.text()).toContain('Sign in again')
+    expect(modal.get('[data-sync-web-password]').element).toHaveProperty('value', '')
+    await modal.get('[data-sync-web-password]').setValue('retry')
+    await submit()
+    expect(modal.find('[data-mapping-source]').exists()).toBe(false)
+    await submit()
+    expect(calls[3][1]).toMatchObject({
+      auth: { mode: 'continuation', token: 'ticket-3' },
+      folder_mappings: [],
+    })
+    expect(modal.get('[data-run-sync-submit]').text()).toBe('Sync all authorized hosts')
+    await submit()
+    expect(calls[4]).toEqual([
+      'sync',
+      {
+        auth: { mode: 'continuation', token: 'apply' },
+        organization_id: organization.id,
+        folder_mappings: [],
+      },
+    ])
+  })
+
+  it('keeps schedules off until selection and never starts a full sync when creating a mapped source', async () => {
+    const source = makeSource({ access_key_credential_id: accessKeyCred.id })
+    const actions: string[] = []
+    let payload: Record<string, unknown> | undefined
+    const modal = setup(source, (action, body) => {
+      actions.push(action)
+      if (action === 'resource-sync-sources') {
+        payload = body
+        return json({ ...source, id: 'src-2' }, 201)
+      }
+      if (action === 'folders') return json({ organization, folders })
+      if (action === 'preview')
+        return json({ error: { code: 'CONFLICT', message: 'Folder name conflict' } }, 409)
+      throw new Error(action)
+    })
+    await flushPromises()
+    await modal.get('[data-new-sync-source]').trigger('click')
+    await modal.get('[data-sync-name]').setValue('Mapped')
+    await modal.get('[data-sync-api-url]').setValue('https://jms.example.test')
+    await modal.get('[data-toggle-existing-ssh]').trigger('click')
+    await modal.get('[data-toggle-existing-access-key]').trigger('click')
+    const selects = modal.findAllComponents(BaseSelect)
+    for (const select of selects) {
+      const id = select
+        .props('options')
+        .find((opt) => opt.value === sshCred.id || opt.value === accessKeyCred.id)
+      if (id) select.vm.$emit('update:modelValue', id.value)
+    }
+    await flushPromises()
+    await modal.get('[data-sync-schedule-enabled] button').trigger('click')
+    await modal.get('[data-map-before-sync] button').trigger('click')
+    await modal.get('[data-sync-source-form]').trigger('submit')
+    await flushPromises()
+    expect(payload?.schedule_enabled).toBe(false)
+    expect(actions).toEqual(['resource-sync-sources', 'folders'])
+    const select = modal.get('[data-mapping-source]')
+    await select.get('button').trigger('click')
+    await select.get('[role="treeitem"][aria-label="Prod/API"]').trigger('click')
+    await modal.get('[data-run-sync-form]').trigger('submit')
+    await flushPromises()
+    expect(modal.text()).toContain('Folder name conflict')
+    expect(actions).toEqual(['resource-sync-sources', 'folders', 'preview'])
+    expect(modal.find('[data-sync-preview]').exists()).toBe(false)
+  })
+})

@@ -1,8 +1,7 @@
 //! Application groups: workspace-scoped folders that organize the console list.
 //!
-//! Membership is independent of the access contract, so assigning an
-//! application to a group never changes its policy, operations or connection
-//! state. Editors and owners may organize the space's applications.
+//! Membership never grants access. Moving a guarded application can add
+//! inherited restrictions and must not silently remove a binding.
 use crate::{
     AppState,
     error::{ApiError, request_id_from},

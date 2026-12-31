@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use veilway_domain::{DomainError, ErrorCode, WorkspaceId};
-use veilway_persistence::resource_sync::{ResourceSyncSourceRecord, SyncedApplicationCandidate};
+use veilway_persistence::resource_sync::{
+    ResourceSyncSourceRecord, SourceFolder, SyncedApplicationCandidate,
+};
 
 use crate::{AppState, error::ApiError};
 
@@ -25,6 +27,7 @@ pub struct SyncedResourceCandidate {
     pub target_port: Option<u16>,
     pub ssh_user: String,
     pub primary_folder_segments: Vec<String>,
+    pub node_ids: Vec<String>,
     pub extra_paths: Vec<String>,
     pub description: Option<String>,
     pub metadata: serde_json::Value,
@@ -39,6 +42,7 @@ impl From<SyncedResourceCandidate> for SyncedApplicationCandidate {
             target_port: c.target_port,
             ssh_user: c.ssh_user,
             primary_folder_segments: c.primary_folder_segments,
+            node_ids: c.node_ids,
             extra_paths: c.extra_paths,
             description: c.description,
             metadata: c.metadata,
@@ -46,9 +50,14 @@ impl From<SyncedResourceCandidate> for SyncedApplicationCandidate {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ProviderSnapshot {
+pub struct ProviderDirectory {
     pub organization: ResourceSyncOrganization,
+    pub folders: Vec<SourceFolder>,
+    pub continuation_bearer: Option<zeroize::Zeroizing<String>>,
+}
+
+pub struct ProviderSnapshot {
+    pub directory: ProviderDirectory,
     pub candidates: Vec<SyncedResourceCandidate>,
     pub skipped_count: usize,
 }
@@ -171,6 +180,16 @@ impl ResourceSyncError {
                     domain: err,
                 }
             }
+            ErrorCode::Internal => Self::Classified {
+                code: SyncErrorCode::ProtocolError,
+                domain: err,
+            },
+            ErrorCode::Conflict if err.message.contains("Resource sync lease") => {
+                Self::Classified {
+                    code: SyncErrorCode::ProtocolError,
+                    domain: err,
+                }
+            }
             _ => Self::Validation(err),
         }
     }
@@ -240,6 +259,12 @@ pub trait ResourceSyncProvider: Send + Sync {
         &self,
         ctx: &ProviderContext<'_>,
     ) -> Result<Vec<ResourceSyncOrganization>, ResourceSyncError>;
+
+    async fn discover_folders(
+        &self,
+        ctx: &ProviderContext<'_>,
+        requested_organization_id: Option<&str>,
+    ) -> Result<ProviderDirectory, ResourceSyncError>;
 
     async fn fetch_snapshot(
         &self,

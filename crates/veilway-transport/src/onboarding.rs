@@ -360,6 +360,8 @@ pub struct CommitOnboardingItemInput {
     #[serde(default)]
     pub group_name: Option<String>,
     #[serde(default)]
+    pub group_id: Option<ApplicationGroupId>,
+    #[serde(default)]
     pub host: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
@@ -580,9 +582,9 @@ async fn execute_commit(
 
     // 4. Prepare Personal Scope Application Groups and existing application state.
     let existing_groups = state.store.list_application_groups(ws.id).await?;
-    let mut group_by_name: BTreeMap<String, ApplicationGroupId> = existing_groups
+    let mut group_by_path: BTreeMap<String, ApplicationGroupId> = existing_groups
         .into_iter()
-        .map(|g| (g.name, g.id))
+        .map(|g| (g.path, g.id))
         .collect();
 
     let existing_apps = state.store.list_applications(ws.id).await?;
@@ -897,7 +899,7 @@ async fn execute_commit(
                 );
             }
         }
-        let config = Value::Object(config_map);
+        let mut config = Value::Object(config_map);
         let network = ssh_def.network_endpoints(&config)?;
 
         let updating_id = if dec.decision == "update_existing" {
@@ -906,10 +908,43 @@ async fn execute_commit(
             None
         };
 
+        // Resolve existing folders by ID, legacy selectors by their full
+        // canonical path. Identical leaf names can have different guard policies.
+        let group_id = if let Some(id) = dec.group_id {
+            if dec.group_name.is_some() || !group_by_path.values().any(|&candidate| candidate == id)
+            {
+                return Err(DomainError::validation(
+                    "Select one existing personal application group",
+                ));
+            }
+            Some(id)
+        } else if let Some(name) = dec
+            .group_name
+            .as_deref()
+            .or(item.suggested_group.as_deref())
+            .or(item.source_group.as_deref())
+            .map(str::trim)
+            .filter(|g| !g.is_empty() && *g != "未分组")
+        {
+            if let Some(id) = group_by_path.get(name) {
+                Some(*id)
+            } else {
+                let created = state.store.create_application_group(ws.id, name).await?;
+                group_by_path.insert(created.path.clone(), created.id);
+                Some(created.id)
+            }
+        } else {
+            None
+        };
+
         let (app_id, final_name, updated_existing) = if let Some(existing_id) = updating_id
             && let Some(mut existing_app) = state.store.get_application(ws.id, existing_id).await?
         {
             let name = existing_app.name.clone();
+            // Replacing the SSH endpoint must not remove a previously enabled guard.
+            if let Some(guard) = existing_app.config.get("experimental_approval") {
+                config["experimental_approval"] = guard.clone();
+            }
             existing_app.config = config;
             existing_app.credential_bindings = credential_bindings;
             existing_app.network_bindings = network;
@@ -922,10 +957,16 @@ async fn execute_commit(
                     &existing_app,
                     &inline_records,
                     Some(user_id),
-                    None,
+                    Some(existing_app.config_version),
                     Some(&ev),
                 )
                 .await?;
+            if let Some(gid) = group_id {
+                state
+                    .store
+                    .set_application_group(ws.id, existing_id, Some(gid))
+                    .await?;
+            }
             (existing_id, name, true)
         } else {
             let unique_name =
@@ -958,8 +999,9 @@ async fn execute_commit(
             let ev = app_audit_event(context, ws.id, "application.created", new_id);
             state
                 .store
-                .create_application_with_inline_credentials(
+                .create_application_in_group(
                     &app,
+                    group_id,
                     &inline_records,
                     Some(user_id),
                     Some(&ev),
@@ -967,28 +1009,6 @@ async fn execute_commit(
                 .await?;
             (new_id, unique_name, false)
         };
-
-        // Assign Application Group if specified.
-        let group_name = dec
-            .group_name
-            .as_deref()
-            .or(item.suggested_group.as_deref())
-            .or(item.source_group.as_deref())
-            .map(str::trim)
-            .filter(|g| !g.is_empty() && *g != "未分组");
-        if let Some(gname) = group_name {
-            let gid = if let Some(existing_gid) = group_by_name.get(gname) {
-                *existing_gid
-            } else {
-                let created = state.store.create_application_group(ws.id, gname).await?;
-                group_by_name.insert(created.name.clone(), created.id);
-                created.id
-            };
-            state
-                .store
-                .set_application_group(ws.id, app_id, Some(gid))
-                .await?;
-        }
 
         to_probe.push(PreparedOnboardingExecution {
             item_id: item.item_id.clone(),

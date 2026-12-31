@@ -2253,6 +2253,58 @@ async fn anti_self_approval_online_queue_and_sse_across_local_and_oidc() {
         "OIDC templates must be isolated per (issuer, subject)"
     );
 
+    let oidc_scope = Workspace {
+        id: WorkspaceId::new(),
+        slug: "oidc-team".into(),
+        display_name: "OIDC team".into(),
+        created_at: OffsetDateTime::now_utc(),
+    };
+    oidc_harness
+        .store
+        .create_workspace(&oidc_scope)
+        .await
+        .unwrap();
+    let folder = oidc_harness
+        .store
+        .create_application_group(oidc_scope.id, "Data")
+        .await
+        .unwrap();
+    let folder_url = format!(
+        "/api/v1/experimental/approval/workspaces/oidc-team/application-groups/{}/templates",
+        folder.id
+    );
+    let (status, _) = admin_http(
+        &oidc_harness.router,
+        "PUT",
+        &folder_url,
+        &alice_oidc_cookie,
+        &alice_oidc_csrf,
+        Some(json!({
+            "expected_revision": 0,
+            "bindings": {"sql": {"template_id": alice_tpl_id, "version": 1}}
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    for (method, body) in [
+        ("GET", None),
+        ("PUT", Some(json!({"bindings":{}, "expected_revision":1}))),
+    ] {
+        let (status, _) = admin_http(
+            &oidc_harness.router,
+            method,
+            &folder_url,
+            &bob_oidc_cookie,
+            &bob_oidc_csrf,
+            body,
+        )
+        .await;
+        assert_eq!(
+            status, 403,
+            "A different OIDC administrator cannot read or reset the folder owner's settings"
+        );
+    }
+
     // OIDC online approval queue: `bob-oidc` initiates a shared-scope operation on `alice-oidc`'s guarded resource
     let oidc_ws_id = WorkspaceId::new();
     let oidc_shared_ws_id = WorkspaceId::new();
@@ -2344,4 +2396,350 @@ async fn anti_self_approval_online_queue_and_sse_across_local_and_oidc() {
         resolved_oidc.reviewer,
         Some(ApprovalPrincipal::new(oidc_issuer, "alice-oidc"))
     );
+}
+
+#[tokio::test]
+async fn folder_templates_require_owner_and_match_protocol_and_ssh_preset() {
+    let harness =
+        start_gateway_with_auth(AdminAuth::local(ADMIN_ORIGIN_HEADER, true).unwrap()).await;
+    let owner = agent_identity::seed_local_admin(&harness.store).await;
+    let (cookie, csrf) = seed_session_cookie(
+        &harness.store,
+        "veilway_admin",
+        "veilway:local",
+        &owner.id.to_string(),
+    )
+    .await;
+    let request = async |method: &str, path: &str, body: Option<Value>| {
+        admin_http(&harness.router, method, path, &cookie, &csrf, body).await
+    };
+    let ws = harness
+        .store
+        .get_workspace_by_slug(&format!("ws-{}", owner.id))
+        .await
+        .unwrap();
+    let root = harness
+        .store
+        .create_application_group(ws.id, "Prod")
+        .await
+        .unwrap();
+    let child = harness
+        .store
+        .create_application_group_with_parent(ws.id, "Orders", Some(root.id))
+        .await
+        .unwrap();
+    let path = |id| {
+        format!(
+            "/api/v1/experimental/approval/workspaces/{}/application-groups/{id}/templates",
+            ws.slug
+        )
+    };
+    let root_path = path(root.id);
+    let child_path = path(child.id);
+    assert_eq!(request("GET", &root_path, None).await.0, 403);
+    assert_eq!(
+        request(
+            "PUT",
+            "/api/v1/system-settings/experimental-approval",
+            Some(json!({"enabled":true}))
+        )
+        .await
+        .0,
+        200
+    );
+
+    let binding =
+        |template: &str| json!({"template_id":template,"version":1,"follow_latest":false});
+    let policy = json!({"mode":"controlled","controlled":{"template":"operations","services":["payments.service"]}});
+    for invalid in [
+        json!({"bindings":{"http":binding("shell-strict")},"expected_revision":0}),
+        json!({"bindings":{"sql":{"template_id":"sql-read","version":5}},"expected_revision":0}),
+        json!({"bindings":{"fixed":binding("ssh-fixed")},"ssh_policy":policy,"expected_revision":0}),
+        json!({"bindings":{"fixed":binding("ssh-fixed")},"ssh_policy":{"mode":"fixed","commands":[]},"expected_revision":0}),
+    ] {
+        assert_eq!(request("PUT", &root_path, Some(invalid)).await.0, 400);
+    }
+    let body = json!({"bindings":{"shell":binding("shell-operations"), "http":binding("http-review")},
+                      "ssh_policy":policy,"expected_revision":0});
+    let (status, saved) = request("PUT", &root_path, Some(body.clone())).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(request("PUT", &root_path, Some(body)).await.0, 409);
+    let (status, inherited) = request("GET", &child_path, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(inherited["bindings"], json!({}));
+    assert_eq!(
+        inherited["inherited_ssh_policy"]["controlled"]["template"],
+        "operations"
+    );
+    assert_eq!(
+        inherited["effective"]["shell"]["rules"]["approve"],
+        json!(["restart"])
+    );
+    // Presets always require a matching local binding even if the ancestor has one.
+    assert_eq!(
+        request(
+            "PUT",
+            &child_path,
+            Some(json!({"bindings":{}, "ssh_policy":policy, "expected_revision":0}))
+        )
+        .await
+        .0,
+        400
+    );
+    let (status, tightened) = request(
+        "PUT",
+        &child_path,
+        Some(json!({
+            "bindings":{"shell":binding("shell-diagnostic")},"expected_revision":0,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let shell = &tightened["effective"]["shell"];
+    assert_eq!(shell["rules"]["deny"], json!(["restart"]));
+    assert_eq!(shell["rules"]["approve"], json!([]));
+    assert_eq!(shell["sources"][0]["group_name"], "Prod");
+    assert_eq!(shell["sources"][1]["group_id"], child.id.to_string());
+    let (status, restored) = request(
+        "PUT",
+        &child_path,
+        Some(json!({"bindings":{},"expected_revision":1})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(restored["effective"], inherited["effective"]);
+    assert!(
+        harness
+            .store
+            .group_guard_chain(ws.id, child.id)
+            .await
+            .unwrap()[1]
+            .config
+            .is_none()
+    );
+
+    harness.store.set_registration_allowed(true).await.unwrap();
+    let other = harness
+        .store
+        .register_open_user("other", "Other", "$argon2id$v=19$m=19456,t=2,p=1$f$f")
+        .await
+        .unwrap();
+    let (other_cookie, other_csrf) = seed_session_cookie(
+        &harness.store,
+        "veilway_admin",
+        "veilway:local",
+        &other.id.to_string(),
+    )
+    .await;
+    for (method, body) in [
+        ("GET", None),
+        ("PUT", Some(json!({"bindings":{},"expected_revision":1}))),
+    ] {
+        assert_eq!(
+            admin_http(
+                &harness.router,
+                method,
+                &root_path,
+                &other_cookie,
+                &other_csrf,
+                body
+            )
+            .await
+            .0,
+            403
+        );
+    }
+}
+
+#[tokio::test]
+async fn folder_denials_reach_the_tunnel_and_folder_updates_revoke_existing_access() {
+    let harness =
+        start_gateway_with_auth(AdminAuth::local(ADMIN_ORIGIN_HEADER, true).unwrap()).await;
+    let owner = agent_identity::seed_local_admin(&harness.store).await;
+    let (cookie, csrf) = seed_session_cookie(
+        &harness.store,
+        "veilway_admin",
+        "veilway:local",
+        &owner.id.to_string(),
+    )
+    .await;
+    let request = async |method: &str, path: &str, body: Option<Value>| {
+        admin_http(&harness.router, method, path, &cookie, &csrf, body).await
+    };
+    assert_eq!(
+        request(
+            "PUT",
+            "/api/v1/system-settings/experimental-approval",
+            Some(json!({"enabled":true}))
+        )
+        .await
+        .0,
+        200
+    );
+    let ws = harness
+        .store
+        .get_workspace_by_slug(&format!("ws-{}", owner.id))
+        .await
+        .unwrap();
+    let root = harness
+        .store
+        .create_application_group(ws.id, "Root")
+        .await
+        .unwrap();
+    let child = harness
+        .store
+        .create_application_group_with_parent(ws.id, "Child", Some(root.id))
+        .await
+        .unwrap();
+    let base = format!("/api/v1/experimental/approval/workspaces/{}", ws.slug);
+    let group_url = format!("{base}/application-groups/{}/templates", root.id);
+    let app_url = format!("/api/v1/workspaces/{}/applications", ws.slug);
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits = upstream_hits.clone();
+    let upstream = Router::new().route(
+        "/v1/ping",
+        get(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async { Json(json!({"pong":true})) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+    let (status, app) = request("POST", &app_url, Some(json!({
+        "name":"Guarded API", "type_id":"http-tunnel",
+        "config":{"scheme":"http","host":"127.0.0.1","port":port,"allowed_path_prefix":"/v1",
+            "experimental_approval":{"enabled":true, "template_binding":{"template_id":"http-routes","version":1},
+            "policy":{"kind":"http_routes","routes":[{"method":"GET","path":"/v1/ping","response_fields":["pong"]}]}}},
+        "policy":{"enabled":true,"max_duration_seconds":30}
+    }))).await;
+    assert_eq!(status, 201, "{app}");
+    let id: ConnectorId = app["id"].as_str().unwrap().parse().unwrap();
+    harness
+        .store
+        .set_application_group(ws.id, id, Some(child.id))
+        .await
+        .unwrap();
+    assert_eq!(
+        request("POST", &format!("{app_url}/{id}/check"), None)
+            .await
+            .0,
+        200
+    );
+    let device = EnrolledDevice::enroll_local(&harness.store, &ws, owner.id).await;
+    let token = device.issue_token(&harness.router, true).await;
+    let verifier = tunnel_verifier_header(b"test-secret");
+    let connect = async || {
+        RawWsClient::try_connect(
+            harness.addr,
+            &device,
+            &token,
+            id,
+            None,
+            ("veilway-tunnel-verifier", &verifier),
+        )
+        .await
+        .unwrap()
+    };
+    let mut live = connect().await;
+    let http =
+        b"GET /v1/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret\r\n\r\n";
+    live.send_tunnel_data(http).await;
+    assert!(String::from_utf8_lossy(&live.recv_tunnel_data().await).contains("pong"));
+    let (status, template) = request(
+        "POST",
+        "/api/v1/experimental/approval/templates",
+        Some(json!({
+            "name":"Deny reads","family":"http","rules":{"deny":["read"]}
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let (status, saved) = request(
+        "PUT",
+        &group_url,
+        Some(json!({
+            "bindings":{"http":{"template_id":template["id"],"version":1,"follow_latest":true}},
+            "expected_revision":0
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while live.read_next_frame().await.0 != 8 {}
+    })
+    .await
+    .expect("a new inherited template must revoke the old tunnel");
+    let (status, view) = request(
+        "GET",
+        &format!("{base}/applications/{id}/effective-rules"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["effective"]["rules"]["deny"], json!(["read"]));
+    assert_eq!(
+        view["effective"]["sources"][0]["group_id"],
+        root.id.to_string()
+    );
+    assert_eq!(
+        view["effective"]["sources"][1]["template_id"],
+        "http-routes"
+    );
+    let mut restricted = connect().await;
+    restricted.send_tunnel_data(http).await;
+    let denied = String::from_utf8_lossy(&restricted.recv_tunnel_data().await).into_owned();
+    assert!(denied.contains("VW_TEMPLATE_DENIED"), "{denied}");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+    let (status, _) = request("POST","/api/v1/experimental/approval/templates",Some(json!({
+        "template_id":template["id"], "name":"Review reads","family":"http","rules":{"approve":["read"]}
+    }))).await;
+    assert_eq!(status, 201);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while restricted.read_next_frame().await.0 != 8 {}
+    })
+    .await
+    .expect("a followed template update must revoke the old tunnel");
+
+    // The new version requires review. Tightening a parent while the request is
+    // pending must end the session and discard the approval before it can be used.
+    let mut awaiting_review = connect().await;
+    let mut events = harness.store.live_feed_hub().subscribe();
+    awaiting_review.send_tunnel_data(http).await;
+    let approval = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.operation_kind == "experimental_approval_pending" {
+                break event.audit_event_id.unwrap();
+            }
+        }
+    })
+    .await
+    .expect("an inherited review rule must enqueue approval");
+    let (status, _) = request(
+        "PUT",
+        &group_url,
+        Some(json!({
+            "bindings":{"http":{"template_id":template["id"],"version":1,"follow_latest":false}},
+            "expected_revision":1
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while awaiting_review.read_next_frame().await.0 != 8 {}
+    })
+    .await
+    .expect("superseded approvals must not keep a tunnel open");
+    let (status, _) = request(
+        "POST",
+        &format!("/api/v1/experimental/approval/pending/{approval}/decide"),
+        Some(json!({"decision":"allow_once"})),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 }

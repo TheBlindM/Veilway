@@ -2877,7 +2877,11 @@ async fn scheduled_sync_lease_exclusivity_auto_pause_atomic_rollback_and_delete_
             organization_id: None,
             organization_name: None,
             save_organization: false,
+            folders: &[],
+            folder_mappings: None,
+            preview: false,
             candidates: &[SyncedApplicationCandidate {
+                node_ids: vec![],
                 external_id: "fake:root".into(),
                 display_name: "fake".into(),
                 target_host: None,
@@ -3415,4 +3419,895 @@ async fn oidc_ownerless_compatibility_name_disambiguation_and_org_forbidden_auto
         after_forbidden.last_error_code.as_deref(),
         Some("org_forbidden")
     );
+}
+
+// Explicit mappings must use the same snapshot and authentication paths as
+// legacy sources, including when running on the background scheduler.
+const MAPPING_ORG: &str = "00000000-0000-0000-0000-000000000002";
+
+struct MappingTest {
+    harness: GatewayHarness,
+    upstream: Arc<MockJumpServerState>,
+    workspace: Workspace,
+    source: ResourceSyncSourceId,
+    destination: String,
+}
+
+fn mapped_asset(id: &str, nodes: &[&str]) -> Value {
+    json!({
+        "id": id, "name": id, "address": "10.1.1.1", "nodes": nodes,
+        "permed_protocols": [{"name":"ssh", "port":22}],
+        "permed_accounts": [jms_account("root")],
+    })
+}
+
+impl MappingTest {
+    async fn start() -> Self {
+        let harness = start_gateway().await;
+        let user = agent_identity::seed_local_admin(&harness.store).await;
+        let slug = format!("ws-{}", user.id);
+        let workspace = harness.store.get_workspace_by_slug(&slug).await.unwrap();
+        let koko = spawn_mock_koko("koko-pw", false).await;
+        let key = "81ffe42f-3485-433b-a799-ad66133b0a20";
+        let upstream = MockJumpServerState::new("alice", key, "mapping-secret");
+        {
+            let mut state = upstream.data.lock().unwrap();
+            state.nodes_by_org.insert(
+                MAPPING_ORG.into(),
+                vec![
+                    json!({"id":"region", "key":"1", "value":"Region"}),
+                    json!({"id":"prod", "key":"1:2", "value":"Production"}),
+                    json!({"id":"web", "key":"1:2:4", "value":"Web"}),
+                    json!({"id":"empty", "key":"1:2:6", "value":"Empty"}),
+                    json!({"id":"backup", "full_value":"/Other/Backup"}),
+                    json!({"id":"dev", "key":"1:20", "value":"Development"}),
+                ],
+            );
+            state.assets_by_org.insert(
+                MAPPING_ORG.into(),
+                vec![
+                    mapped_asset("a", &["dev", "web"]),
+                    mapped_asset("b", &["backup"]),
+                    mapped_asset("c", &["dev"]),
+                ],
+            );
+        }
+        let port = spawn_mock_jumpserver(upstream.clone()).await;
+        let create = async |path: &str, body: Value| {
+            let (status, result) = json_body(
+                local_req(
+                    &harness.router,
+                    "POST",
+                    &format!("/api/v1/workspaces/{slug}/{path}"),
+                    agent_identity::ADMIN_SESSION_TOKEN,
+                    body,
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, 201, "create {path}: {result}");
+            result["id"].as_str().unwrap().to_owned()
+        };
+        let destination = create("application-groups", json!({"name":"Ops"})).await;
+        let ssh = create(
+            "credentials",
+            json!({
+                "name":"mapping-ssh", "kind":"password", "data":{"password":"koko-pw"}
+            }),
+        )
+        .await;
+        let ak = create(
+            "credentials",
+            json!({
+                "name":"mapping-ak", "kind":"access_key",
+                "data":{"access_key_id":key, "secret_access_key":"mapping-secret"}
+            }),
+        )
+        .await;
+        let source = create(
+            "resource-sync-sources",
+            json!({
+                "name":"Mapped", "api_base_url":format!("http://127.0.0.1:{port}"),
+                "allow_insecure_http":true, "confirm_insecure_http_risk":true,
+                "gateway_host":"127.0.0.1", "gateway_port":koko.port,
+                "ssh_credential_id":ssh, "access_key_credential_id":ak,
+                "schedule_enabled":true, "schedule_interval_minutes":5,
+                "root_group_name":"Legacy"
+            }),
+        )
+        .await
+        .parse()
+        .unwrap();
+        Self {
+            harness,
+            upstream,
+            workspace,
+            source,
+            destination,
+        }
+    }
+
+    async fn request(&self, method: &str, path: &str, body: Value, expected: u16) -> Value {
+        let (status, result) = json_body(
+            local_req(
+                &self.harness.router,
+                method,
+                path,
+                agent_identity::ADMIN_SESSION_TOKEN,
+                body,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, expected, "{method} {path}: {result}");
+        result
+    }
+
+    async fn run(&self, step: &str, body: Value, expected: u16) -> Value {
+        self.request(
+            "POST",
+            &format!(
+                "/api/v1/workspaces/{}/resource-sync-sources/{}/{step}",
+                self.workspace.slug, self.source
+            ),
+            body,
+            expected,
+        )
+        .await
+    }
+
+    async fn list(&self, what: &str) -> Vec<Value> {
+        self.request(
+            "GET",
+            &format!("/api/v1/workspaces/{}/{what}", self.workspace.slug),
+            Value::Null,
+            200,
+        )
+        .await
+        .as_array()
+        .unwrap()
+        .clone()
+    }
+
+    fn mapping(&self) -> Value {
+        json!({"source_node_id":"prod", "destination_group_id":self.destination})
+    }
+
+    async fn schedule(&self) {
+        let past = OffsetDateTime::now_utc().unix_timestamp() - 600;
+        let store = &self.harness.store;
+        let (_, lease) = store
+            .acquire_resource_sync_lease(self.workspace.id, self.source, past, 300)
+            .await
+            .unwrap();
+        store
+            .fail_resource_sync_lease(
+                self.workspace.id,
+                self.source,
+                &lease,
+                "upstream_unreachable",
+                "wind clock",
+                false,
+                true,
+                past,
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_due_resource_syncs_once(&self.harness.state).await, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_subtrees_preview_persist_rename_and_distinguish_scope_from_revocation() {
+    let f = MappingTest::start().await;
+    let directory = f
+        .run(
+            "folders",
+            json!({"auth":{
+                "mode":"bearer_token","token":"jms-personal-bearer-tok"
+            }}),
+            200,
+        )
+        .await;
+    assert_eq!(directory["organization"]["id"], MAPPING_ORG);
+    assert!(
+        directory["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["parent_id"] == "prod" && node["path"] == "Region/Production/Empty")
+    );
+    assert!(!directory.to_string().contains("jms-personal-bearer-tok"));
+    let mut request = json!({"folder_mappings":[f.mapping(),
+        {"source_node_id":"web","destination_group_id":f.destination},
+        {"source_node_id":"backup","destination_group_id":null}],
+        "auth":{"mode":"continuation","token":directory["continuation_token"]}
+    });
+    let preview = f.run("preview", request.clone(), 200).await;
+    assert_eq!(preview["matched_count"], 2);
+    assert_eq!(preview["groups_created_count"], 4);
+    assert_eq!(preview["created_count"], 2);
+    assert_eq!(f.list("application-groups").await.len(), 1);
+    assert!(f.list("applications").await.is_empty());
+    assert_eq!(
+        f.list("resource-sync-sources").await[0]["folder_mappings"],
+        json!([])
+    );
+    request["auth"]["token"] = preview["continuation_token"].clone();
+    let applied = f.run("sync", request.clone(), 200).await;
+    assert_eq!(
+        applied["source"]["folder_mappings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let groups = f.list("application-groups").await;
+    assert_eq!(groups.len(), 5);
+    let empty = groups
+        .iter()
+        .find(|g| g["path"] == "Ops/Production/Empty")
+        .unwrap();
+    let apps = f.list("applications").await;
+    let a = apps
+        .iter()
+        .find(|a| a["group_path"] == "Ops/Production/Web")
+        .unwrap();
+    let b = apps.iter().find(|a| a["group_path"] == "Backup").unwrap();
+    let b_id = b["id"].as_str().unwrap();
+    let policy = format!(
+        "/api/v1/workspaces/{}/applications/{b_id}/policy",
+        f.workspace.slug
+    );
+    let enable = json!({"enabled":true,"max_duration_seconds":300});
+    f.request("PUT", &policy, enable.clone(), 204).await;
+    {
+        let mut state = f.upstream.data.lock().unwrap();
+        state.nodes_by_org.get_mut(MAPPING_ORG).unwrap()[1]["value"] = json!("Live");
+    }
+    f.schedule().await;
+    assert!(
+        f.list("application-groups")
+            .await
+            .iter()
+            .any(|g| g["id"] == empty["id"] && g["path"] == "Ops/Live/Empty")
+    );
+    assert!(
+        f.list("applications")
+            .await
+            .iter()
+            .any(|app| app["id"] == a["id"] && app["group_path"] == "Ops/Live/Web")
+    );
+    // Moving the selected root preserves all existing group IDs and application IDs.
+    let remap = json!({"folder_mappings":[f.mapping(),
+        {"source_node_id":"backup","destination_group_id":f.destination}]});
+    let preview = f.run("preview", remap.clone(), 200).await;
+    assert_eq!(preview["moved_count"], 1);
+    assert_eq!(preview["groups_created_count"], 0);
+    assert!(
+        f.list("applications")
+            .await
+            .iter()
+            .any(|app| app["id"] == b_id && app["group_path"] == "Backup")
+    );
+    f.run("sync", remap, 200).await;
+    assert!(
+        f.list("applications")
+            .await
+            .iter()
+            .any(|app| app["id"] == b_id && app["group_path"] == "Ops/Backup")
+    );
+    f.request(
+        "PATCH",
+        &format!(
+            "/api/v1/workspaces/{}/resource-sync-sources/{}",
+            f.workspace.slug, f.source
+        ),
+        json!({"organization_id":"other"}),
+        409,
+    )
+    .await;
+    f.request(
+        "DELETE",
+        &format!(
+            "/api/v1/workspaces/{}/application-groups/{}",
+            f.workspace.slug, f.destination
+        ),
+        Value::Null,
+        409,
+    )
+    .await;
+    let narrowed = json!({"folder_mappings":[f.mapping()]});
+    let preview = f.run("preview", narrowed.clone(), 200).await;
+    assert_eq!(preview["out_of_scope_count"], 1);
+    assert_eq!(preview["deactivated_count"], 0);
+    assert!(
+        f.list("applications")
+            .await
+            .iter()
+            .any(|app| app["id"] == b_id && app["policy"]["enabled"] == true)
+    );
+    let applied = f.run("sync", narrowed.clone(), 200).await;
+    assert_eq!(applied["out_of_scope_count"], 1);
+    assert_eq!(applied["source"]["unavailable_application_count"], 0);
+    let apps = f.list("applications").await;
+    let excluded = apps.iter().find(|app| app["id"] == b_id).unwrap();
+    assert_eq!(excluded["out_of_scope"], true);
+    assert_eq!(excluded["policy"]["enabled"], false);
+    f.request("PUT", &policy, enable, 409).await;
+    let backup = groups
+        .iter()
+        .find(|group| group["path"] == "Backup")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let bulk = f
+        .request(
+            "POST",
+            &format!(
+                "/api/v1/workspaces/{}/application-groups/{backup}/policy",
+                f.workspace.slug
+            ),
+            json!({"enabled":true}),
+            200,
+        )
+        .await;
+    assert_eq!(bulk["updated_count"], 0);
+    let restored = f
+        .run(
+            "sync",
+            json!({"folder_mappings":request["folder_mappings"]}),
+            200,
+        )
+        .await;
+    assert_eq!(restored["restored_count"], 1);
+    assert!(
+        f.list("applications")
+            .await
+            .iter()
+            .any(|app| app["id"] == b_id
+                && app["policy"]["enabled"] == false
+                && app["out_of_scope"] != true)
+    );
+    f.run("sync", narrowed, 200).await;
+
+    // Upstream actually revokes the out-of-scope account. A future scope
+    // expansion must not clear the revocation or re-enable the application.
+    f.upstream
+        .data
+        .lock()
+        .unwrap()
+        .assets_by_org
+        .get_mut(MAPPING_ORG)
+        .unwrap()
+        .remove(1);
+    let result = f.run("sync", json!({}), 200).await;
+    assert_eq!(result["deactivated_count"], 1);
+    assert_eq!(result["source"]["unavailable_application_count"], 1);
+    let legacy = f.run("sync", json!({"folder_mappings":[]}), 200).await;
+    assert_eq!(legacy["source"]["folder_mappings"], json!([]));
+    assert_eq!(legacy["source"]["unavailable_application_count"], 1);
+    assert!(
+        f.list("applications")
+            .await
+            .iter()
+            .any(|app| app["group_path"] == "Legacy/Region/Development")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapping_conflicts_roll_back_and_pinned_applications_stay_in_place() {
+    let f = MappingTest::start().await;
+    f.run("preview",json!({"folder_mappings":[f.mapping(),{"source_node_id":"web","destination_group_id":null}]}),409).await;
+    f.run("preview",json!({"folder_mappings":[{"source_node_id":"prod","destination_group_id":uuid::Uuid::new_v4()}]}),400).await;
+    f.run(
+        "sync",
+        json!({"folder_mappings":[{"source_node_id":"missing","destination_group_id":null}]}),
+        409,
+    )
+    .await;
+    let request = json!({"folder_mappings":[f.mapping()]});
+    // Name collisions with manually owned folders cannot merge their policies.
+    let groups_path = format!("/api/v1/workspaces/{}/application-groups", f.workspace.slug);
+    let collision = f
+        .request(
+            "POST",
+            &groups_path,
+            json!({"name":"Production","parent_id":f.destination}),
+            201,
+        )
+        .await;
+    f.run("preview", request.clone(), 409).await;
+    f.request(
+        "DELETE",
+        &format!("{groups_path}/{}", collision["id"].as_str().unwrap()),
+        Value::Null,
+        204,
+    )
+    .await;
+    {
+        let mut state = f.upstream.data.lock().unwrap();
+        let tree = state.nodes_by_org.get_mut(MAPPING_ORG).unwrap();
+        tree.push(json!({"id":"duplicate","key":"1:2:5","value":"Web"}));
+    }
+    f.run("sync", request.clone(), 409).await;
+    {
+        let mut state = f.upstream.data.lock().unwrap();
+        let tree = state.nodes_by_org.get_mut(MAPPING_ORG).unwrap();
+        tree.pop();
+        for depth in 1..=7 {
+            tree.push(json!({"id":format!("deep{depth}"),"key":format!("1:2{}",":9".repeat(depth)),"value":"More"}));
+        }
+    }
+    f.run("sync", request.clone(), 409).await;
+    assert_eq!(f.list("application-groups").await.len(), 1);
+    assert!(f.list("applications").await.is_empty());
+    {
+        let mut state = f.upstream.data.lock().unwrap();
+        state.nodes_by_org.get_mut(MAPPING_ORG).unwrap().truncate(6);
+        state.assets_by_org.get_mut(MAPPING_ORG).unwrap()[0]["nodes"] = json!(["prod", "web"]);
+    }
+    f.run("sync", request, 200).await;
+    let apps = f.list("applications").await;
+    assert_eq!(apps.len(), 1);
+    let id = apps[0]["id"].as_str().unwrap();
+    f.request(
+        "PUT",
+        &format!(
+            "/api/v1/workspaces/{}/applications/{id}/group",
+            f.workspace.slug
+        ),
+        json!({"group_id":f.destination}),
+        204,
+    )
+    .await;
+    assert_eq!(
+        f.run("preview", json!({}), 200).await["manual_override_count"],
+        1
+    );
+    f.run("sync", json!({}), 200).await;
+    assert_eq!(f.list("applications").await[0]["group_path"], "Ops");
+    {
+        let mut state = f.upstream.data.lock().unwrap();
+        state.nodes_by_org.get_mut(MAPPING_ORG).unwrap().remove(1);
+        state.assets_by_org.get_mut(MAPPING_ORG).unwrap().remove(0);
+    }
+    f.schedule().await;
+    let source = &f.list("resource-sync-sources").await[0];
+    assert_eq!(source["schedule_enabled"], false);
+    assert_eq!(source["last_error_code"], "config_changed");
+    assert_eq!(source["unavailable_application_count"], 1);
+    assert_eq!(f.list("applications").await[0]["group_path"], "Ops");
+}
+
+#[cfg(feature = "experimental-approval")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_new_ssh_accounts_receive_guard_before_first_use_including_scheduled_sync() {
+    let f = MappingTest::start().await;
+    let base = format!(
+        "/api/v1/experimental/approval/workspaces/{}",
+        f.workspace.slug
+    );
+    f.request(
+        "PUT",
+        "/api/v1/system-settings/experimental-approval",
+        json!({"enabled":true}),
+        200,
+    )
+    .await;
+    let template=f.request("POST","/api/v1/experimental/approval/templates",json!({
+        "name":"Production exec", "family":"fixed", "rules":{"approve":["exec"],"deny":[],"ai":false}
+    }),201).await;
+    f.request("PUT",&format!("{base}/application-groups/{}/templates",f.destination),json!({
+        "expected_revision":0, "bindings":{"fixed":{"template_id":template["id"],"version":1,"follow_latest":false}},
+        "ssh_policy":{"mode":"fixed","commands":["uptime"]}
+    }),200).await;
+    let mapping = json!({"folder_mappings":[f.mapping()]});
+    assert_eq!(
+        f.run("preview", mapping.clone(), 200).await["guarded_count"],
+        1
+    );
+    f.run("sync", mapping, 200).await;
+    let applications = f.list("applications").await;
+    assert_eq!(applications.len(), 1);
+    let verify = async |app: &Value| {
+        let id = app["id"].as_str().unwrap();
+        assert_eq!(app["policy"]["enabled"], false);
+        let detail = f
+            .request(
+                "GET",
+                &format!("/api/v1/workspaces/{}/applications/{id}", f.workspace.slug),
+                Value::Null,
+                200,
+            )
+            .await;
+        assert_eq!(
+            detail["config"]["experimental_approval"]["policy"]["commands"],
+            json!(["uptime"])
+        );
+        let guard = f
+            .request(
+                "GET",
+                &format!("{base}/applications/{id}/effective-rules"),
+                Value::Null,
+                200,
+            )
+            .await;
+        assert_eq!(guard["enabled"], true);
+        assert_eq!(guard["effective"]["rules"]["approve"], json!(["exec"]));
+        assert_eq!(guard["effective"]["sources"][0]["group_id"], f.destination);
+    };
+    verify(&applications[0]).await;
+    // Reparenting this subtree would otherwise silently drop the Ops restrictions.
+    f.run(
+        "preview",
+        json!({"folder_mappings":[{"source_node_id":"prod","destination_group_id":null}]}),
+        409,
+    )
+    .await;
+    // A second path with no equivalent template must not select a weaker policy.
+    f.run("preview", json!({"folder_mappings":[f.mapping(), {"source_node_id":"dev","destination_group_id":null}]}),409).await;
+    f.upstream
+        .data
+        .lock()
+        .unwrap()
+        .assets_by_org
+        .get_mut(MAPPING_ORG)
+        .unwrap()
+        .push(mapped_asset("fresh", &["empty"]));
+    f.schedule().await;
+    let apps = f.list("applications").await;
+    assert_eq!(apps.len(), 2);
+    for app in &apps {
+        verify(app).await;
+    }
+}
+
+#[cfg(feature = "experimental-approval")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_ssh_uses_nearest_preset_fails_closed_and_preserves_opt_out() {
+    let f = MappingTest::start().await;
+    let api = format!("/api/v1/workspaces/{}", f.workspace.slug);
+    let beta = "/api/v1/system-settings/experimental-approval";
+    let approvals = "/api/v1/experimental/approval";
+    f.request(
+        "PATCH",
+        &format!("{api}/resource-sync-sources/{}", f.source),
+        json!({"default_enabled":true}),
+        200,
+    )
+    .await;
+    f.request("PUT", beta, json!({"enabled":true}), 200).await;
+    let template = f.request("POST", &format!("{approvals}/templates"), json!({
+        "name":"Ops SSH", "family":"fixed", "rules":{"approve":["exec"],"deny":[],"ai":false}
+    }), 201).await;
+    let child = f
+        .request(
+            "POST",
+            &format!("{api}/application-groups"),
+            json!({"name":"Child","parent_id":f.destination}),
+            201,
+        )
+        .await;
+    let child_id = child["id"].as_str().unwrap();
+    for (folder, command) in [(f.destination.as_str(), "uptime"), (child_id, "whoami")] {
+        f.request("PUT", &format!("{approvals}/workspaces/{}/application-groups/{folder}/templates", f.workspace.slug),
+            json!({
+                "expected_revision":0, "bindings":{"fixed":{"template_id":template["id"],"version":1,"follow_latest":false}},
+                "ssh_policy":{"mode":"fixed","commands":[command]}
+            }), 200).await;
+    }
+    // A scheduled import can run while the global switch is off. Its guard
+    // must be in place even when the source enables new applications.
+    f.request("PUT", beta, json!({"enabled":false}), 200).await;
+    let mapping =
+        json!({"folder_mappings":[{"source_node_id":"prod","destination_group_id":child_id}]});
+    f.run("sync", mapping, 200).await;
+    let apps = f.list("applications").await;
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["policy"]["enabled"], true);
+    let path = format!("{api}/applications/{}", apps[0]["id"].as_str().unwrap());
+    let mut config = f.request("GET", &path, Value::Null, 200).await["config"].clone();
+    assert_eq!(
+        config["experimental_approval"]["policy"]["commands"],
+        json!(["whoami"])
+    );
+    let denied = f
+        .request("POST", &format!("{path}/check"), Value::Null, 403)
+        .await;
+    assert!(denied.to_string().contains("experimental_feature_disabled"));
+
+    f.request("PUT", beta, json!({"enabled":true}), 200).await;
+    config["experimental_approval"]["enabled"] = json!(false);
+    f.request("PATCH", &path, json!({"config":config}), 200)
+        .await;
+    f.schedule().await;
+    let after = f.request("GET", &path, Value::Null, 200).await;
+    assert_eq!(after["config"]["experimental_approval"]["enabled"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_sync_fetches_membership_from_detail_and_refuses_incomplete_snapshots() {
+    let f = MappingTest::start().await;
+    {
+        let mut state = f.upstream.data.lock().unwrap();
+        let asset = &mut state.assets_by_org.get_mut(MAPPING_ORG).unwrap()[0];
+        asset.as_object_mut().unwrap().remove("nodes");
+        asset["detail"] = json!({"nodes":[{"id":"web"}]});
+    }
+    let result = f
+        .run("sync", json!({"folder_mappings":[f.mapping()]}), 200)
+        .await;
+    assert_eq!(result["created_count"], 1);
+    let app = &f.list("applications").await[0];
+    let id = app["id"].as_str().unwrap();
+    f.request(
+        "PUT",
+        &format!(
+            "/api/v1/workspaces/{}/applications/{id}/policy",
+            f.workspace.slug
+        ),
+        json!({"enabled":true,"max_duration_seconds":300}),
+        204,
+    )
+    .await;
+    for invalid in [
+        json!({}),
+        json!({"nodes":null}),
+        json!({"nodes":[{}]}),
+        json!({"nodes":["unknown"]}),
+    ] {
+        f.upstream
+            .data
+            .lock()
+            .unwrap()
+            .assets_by_org
+            .get_mut(MAPPING_ORG)
+            .unwrap()[0]["detail"] = invalid;
+        f.run("sync", json!({}), 502).await;
+        assert_eq!(f.list("applications").await[0]["policy"]["enabled"], true);
+    }
+    f.upstream
+        .data
+        .lock()
+        .unwrap()
+        .assets_by_org
+        .get_mut(MAPPING_ORG)
+        .unwrap()[0]["detail"] = json!({"nodes":[]});
+    assert_eq!(f.run("sync", json!({}), 200).await["out_of_scope_count"], 1);
+    assert_eq!(f.list("applications").await[0]["policy"]["enabled"], false);
+}
+
+#[cfg(feature = "experimental-approval")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_paths_do_not_cancel_a_verified_revocation_of_another_host() {
+    let f = MappingTest::start().await;
+    let mapping = json!({"folder_mappings":[f.mapping(),
+        {"source_node_id":"backup","destination_group_id":null}]});
+    f.run("sync", mapping, 200).await;
+    let apps = f.list("applications").await;
+    let backup = apps
+        .iter()
+        .find(|app| app["group_path"] == "Backup")
+        .unwrap();
+    let id = backup["id"].as_str().unwrap();
+    f.request(
+        "PUT",
+        &format!(
+            "/api/v1/workspaces/{}/applications/{id}/policy",
+            f.workspace.slug
+        ),
+        json!({"enabled":true,"max_duration_seconds":300}),
+        204,
+    )
+    .await;
+    f.request(
+        "PUT",
+        "/api/v1/system-settings/experimental-approval",
+        json!({"enabled":true}),
+        200,
+    )
+    .await;
+    let template = f
+        .request(
+            "POST",
+            "/api/v1/experimental/approval/templates",
+            json!({
+                "name":"Ops exec","family":"fixed","rules":{"approve":["exec"],"deny":[],"ai":false}
+            }),
+            201,
+        )
+        .await;
+    f.request("PUT", &format!("/api/v1/experimental/approval/workspaces/{}/application-groups/{}/templates", f.workspace.slug, f.destination), json!({
+        "expected_revision":0, "bindings":{"fixed":{"template_id":template["id"],"version":1,"follow_latest":false}}
+    }),200).await;
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        data.nodes_by_org.get_mut(MAPPING_ORG).unwrap()[1]["value"] = json!("Renamed");
+        let assets = data.assets_by_org.get_mut(MAPPING_ORG).unwrap();
+        assets.remove(1);
+        assets[0]["nodes"] = json!(["web", "backup"]);
+    }
+    f.run("preview", json!({}), 409).await;
+    let lookup = async || {
+        f.list("applications")
+            .await
+            .into_iter()
+            .find(|app| app["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(lookup().await["policy"]["enabled"], true);
+    f.schedule().await;
+    let revoked = lookup().await;
+    assert_eq!(revoked["upstream_unavailable"], true);
+    assert_eq!(revoked["policy"]["enabled"], false);
+    assert!(
+        f.list("application-groups")
+            .await
+            .iter()
+            .any(|group| group["path"] == "Ops/Production")
+    );
+    let events = f
+        .harness
+        .store
+        .list_admin_auth_events(None, None, 50)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev.action == "resource_sync_source.conflict_revoked"),
+        "fallback conflict revocation must record an admin_auth_events audit trail: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sibling_rename_swaps_org_switch_after_clearing_mappings_and_malformed_accounts_stay_safe()
+{
+    let f = MappingTest::start().await;
+    let initial_mapping = json!({"folder_mappings": [f.mapping()]});
+    f.run("sync", initial_mapping, 200).await;
+
+    let groups_before = f.list("application-groups").await;
+    let web_group_id = groups_before
+        .iter()
+        .find(|g| g["path"] == "Ops/Production/Web")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let empty_group_id = groups_before
+        .iter()
+        .find(|g| g["path"] == "Ops/Production/Empty")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let app_id = f.list("applications").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.request(
+        "PUT",
+        &format!(
+            "/api/v1/workspaces/{}/applications/{app_id}/policy",
+            f.workspace.slug
+        ),
+        json!({"enabled": true, "max_duration_seconds": 300}),
+        204,
+    )
+    .await;
+
+    // 1. Swap sibling folder names (`Web` <-> `Empty`) in a single snapshot:
+    // both local `ApplicationGroupId`s must survive without hitting a transient UNIQUE conflict.
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let nodes = data.nodes_by_org.get_mut(MAPPING_ORG).unwrap();
+        for node in nodes.iter_mut() {
+            if node["id"] == "web" {
+                node["value"] = json!("Empty");
+            } else if node["id"] == "empty" {
+                node["value"] = json!("Web");
+            }
+        }
+    }
+    f.run("sync", json!({}), 200).await;
+    let groups_swapped = f.list("application-groups").await;
+    assert_eq!(
+        groups_swapped
+            .iter()
+            .find(|g| g["id"] == web_group_id)
+            .unwrap()["path"],
+        "Ops/Production/Empty"
+    );
+    assert_eq!(
+        groups_swapped
+            .iter()
+            .find(|g| g["id"] == empty_group_id)
+            .unwrap()["path"],
+        "Ops/Production/Web"
+    );
+
+    // 1b. Move existing bound folder `web` (currently at `Ops/Production/Empty`) under a
+    // brand-new parent folder `new-sub` (`Ops/Production/NewSub/Empty`) while another
+    // brand-new folder `fresh-empty` takes `Ops/Production/Empty` in the SAME snapshot!
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let nodes = data.nodes_by_org.get_mut(MAPPING_ORG).unwrap();
+        for node in nodes.iter_mut() {
+            if node["id"] == "web" {
+                node["key"] = json!("1:2:9:4");
+                node["value"] = json!("Empty");
+            }
+        }
+        nodes.push(json!({"id": "new-sub", "key": "1:2:9", "value": "NewSub"}));
+        nodes.push(json!({"id": "fresh-empty", "key": "1:2:8", "value": "Empty"}));
+    }
+    f.run("sync", json!({}), 200).await;
+    let groups_reparented = f.list("application-groups").await;
+    assert_eq!(
+        groups_reparented
+            .iter()
+            .find(|g| g["id"] == web_group_id)
+            .unwrap()["path"],
+        "Ops/Production/NewSub/Empty"
+    );
+    assert!(
+        groups_reparented
+            .iter()
+            .any(|g| g["path"] == "Ops/Production/Empty" && g["id"] != web_group_id)
+    );
+
+    // 2. Malformed upstream asset with missing/null `permed_accounts` must fail with 502
+    // rather than silently skipping the asset and deactivating the bound application.
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let asset = &mut data.assets_by_org.get_mut(MAPPING_ORG).unwrap()[0];
+        asset.as_object_mut().unwrap().remove("permed_accounts");
+        asset["detail"] = json!({"id": "a", "nodes": [{"id": "web"}], "permed_accounts": null});
+    }
+    f.run("sync", json!({}), 502).await;
+    assert_eq!(f.list("applications").await[0]["policy"]["enabled"], true);
+
+    // Restore valid accounts, clear `folder_mappings: []`, and switch to a second organization.
+    let second_org = "00000000-0000-0000-0000-000000000099";
+    {
+        let mut data = f.upstream.data.lock().unwrap();
+        let asset = &mut data.assets_by_org.get_mut(MAPPING_ORG).unwrap()[0];
+        asset.as_object_mut().unwrap().remove("detail");
+        asset["permed_accounts"] = json!([jms_account("root")]);
+        data.orgs
+            .push(json!({"id": second_org, "name": "Second Org"}));
+        data.nodes_by_org.insert(
+            second_org.into(),
+            vec![json!({"id": "org2-prod", "key": "1", "value": "Org2Prod"})],
+        );
+        data.assets_by_org.insert(
+            second_org.into(),
+            vec![mapped_asset("org2-host", &["org2-prod"])],
+        );
+    }
+    f.run(
+        "sync",
+        json!({
+            "organization_id": MAPPING_ORG,
+            "save_organization": true,
+            "folder_mappings": []
+        }),
+        200,
+    )
+    .await;
+    let org2_sync = f
+        .run(
+            "sync",
+            json!({
+                "organization_id": second_org,
+                "organization_name": "Second Org",
+                "save_organization": true,
+                "folder_mappings": [{"source_node_id": "org2-prod", "destination_group_id": f.destination}]
+            }),
+            200,
+        )
+        .await;
+    assert_eq!(org2_sync["created_count"], 1);
 }

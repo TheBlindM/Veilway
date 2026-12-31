@@ -363,8 +363,16 @@ pub fn build_router_with_shutdown(
             post(resource_sync::discover_organizations),
         )
         .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}/folders",
+            post(resource_sync::sync).layer(axum::Extension(resource_sync::SyncMode::Folders)),
+        )
+        .route(
+            "/workspaces/{slug}/resource-sync-sources/{id}/preview",
+            post(resource_sync::sync).layer(axum::Extension(resource_sync::SyncMode::Preview)),
+        )
+        .route(
             "/workspaces/{slug}/resource-sync-sources/{id}/sync",
-            post(resource_sync::sync),
+            post(resource_sync::sync).layer(axum::Extension(resource_sync::SyncMode::Apply)),
         )
         .merge(ssh_challenges::routes())
         .merge(experimental_approval::routes())

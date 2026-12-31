@@ -130,6 +130,14 @@ describe('OnboardingConfirmPage', () => {
   it('promotes active candidates above collapsed skipped items and commits cleanly without native datalists', async () => {
     establishLocalSession('csrf-onboard-test')
     const sample = buildSampleDetail()
+    sample.groups.push({
+      ...sample.groups[0]!,
+      id: 'nested',
+      path: 'Orders/Production',
+      parent_id: 'orders',
+    })
+    sample.batch.items.find((i) => i.item_id === 'item-new-1')!.suggested_group =
+      'Orders/Production'
     let committedPayload: CommitOnboardingBatchRequest | null = null
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -205,6 +213,8 @@ describe('OnboardingConfirmPage', () => {
     expect(committedPayload).not.toBeNull()
     const newItemCommit = committedPayload!.items.find((i) => i.item_id === 'item-new-1')
     expect(newItemCommit?.decision).toBe('import')
+    expect(newItemCommit?.group_id).toBe('nested')
+    expect(newItemCommit?.group_name).toBeUndefined()
     expect(newItemCommit?.name).toBe('测试-wodFTPD')
     const skippedCommit = committedPayload!.items.find((i) => i.item_id === 'item-existing-1')
     expect(skippedCommit?.decision).toBe('skip')
