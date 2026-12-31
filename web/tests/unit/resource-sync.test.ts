@@ -896,6 +896,7 @@ describe('Folder mappings', () => {
   const preview = {
     organization,
     matched_count: 7,
+    guarded_count: 3,
     created_count: 3,
     moved_count: 1,
     groups_created_count: 2,
@@ -945,6 +946,7 @@ describe('Folder mappings', () => {
     expect(modal.find('[data-sync-web-password]').exists()).toBe(false)
     await submit()
     expect(modal.get('[data-sync-preview]').text()).toContain('Outside selection')
+    expect(modal.get('[data-sync-preview]').text()).toContain('New hosts with SSH guards')
     expect(calls[1]).toEqual([
       'preview',
       {

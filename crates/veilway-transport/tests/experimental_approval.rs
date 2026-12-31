@@ -2399,7 +2399,7 @@ async fn anti_self_approval_online_queue_and_sse_across_local_and_oidc() {
 }
 
 #[tokio::test]
-async fn folder_templates_require_owner_and_match_protocol() {
+async fn folder_templates_require_owner_and_match_protocol_and_ssh_preset() {
     let harness =
         start_gateway_with_auth(AdminAuth::local(ADMIN_ORIGIN_HEADER, true).unwrap()).await;
     let owner = agent_identity::seed_local_admin(&harness.store).await;
@@ -2450,14 +2450,17 @@ async fn folder_templates_require_owner_and_match_protocol() {
 
     let binding =
         |template: &str| json!({"template_id":template,"version":1,"follow_latest":false});
+    let policy = json!({"mode":"controlled","controlled":{"template":"operations","services":["payments.service"]}});
     for invalid in [
         json!({"bindings":{"http":binding("shell-strict")},"expected_revision":0}),
         json!({"bindings":{"sql":{"template_id":"sql-read","version":5}},"expected_revision":0}),
+        json!({"bindings":{"fixed":binding("ssh-fixed")},"ssh_policy":policy,"expected_revision":0}),
+        json!({"bindings":{"fixed":binding("ssh-fixed")},"ssh_policy":{"mode":"fixed","commands":[]},"expected_revision":0}),
     ] {
         assert_eq!(request("PUT", &root_path, Some(invalid)).await.0, 400);
     }
     let body = json!({"bindings":{"shell":binding("shell-operations"), "http":binding("http-review")},
-                      "expected_revision":0});
+                      "ssh_policy":policy,"expected_revision":0});
     let (status, saved) = request("PUT", &root_path, Some(body.clone())).await;
     assert_eq!(status, 200, "{saved}");
     assert_eq!(saved["revision"], 1);
@@ -2466,8 +2469,23 @@ async fn folder_templates_require_owner_and_match_protocol() {
     assert_eq!(status, 200);
     assert_eq!(inherited["bindings"], json!({}));
     assert_eq!(
+        inherited["inherited_ssh_policy"]["controlled"]["template"],
+        "operations"
+    );
+    assert_eq!(
         inherited["effective"]["shell"]["rules"]["approve"],
         json!(["restart"])
+    );
+    // Presets always require a matching local binding even if the ancestor has one.
+    assert_eq!(
+        request(
+            "PUT",
+            &child_path,
+            Some(json!({"bindings":{}, "ssh_policy":policy, "expected_revision":0}))
+        )
+        .await
+        .0,
+        400
     );
     let (status, tightened) = request(
         "PUT",

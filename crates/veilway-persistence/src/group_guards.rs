@@ -224,8 +224,8 @@ impl DatabaseStore {
         Ok(entries)
     }
 
-    /// Persist the validated template selection without doing sidecar I/O
-    /// while holding the control-plane writer.
+    /// Persist only a validated selection of templates and an optional SSH
+    /// preset. Never perform sidecar I/O while holding the control-plane writer.
     pub async fn update_group_guard(
         &self,
         workspace: WorkspaceId,
@@ -278,4 +278,58 @@ impl DatabaseStore {
         }
         Ok(())
     }
+}
+
+/// Only new SSH applications use the closest explicitly selected preset.
+/// Template rules stay live on the group. Copying the protocol limits makes
+/// subsequent re-syncs preserve the owner's edits and explicit opt-out.
+pub(crate) async fn sync_guard_tx(
+    tx: &mut Transaction<'_, Any>,
+    source: &crate::resource_sync::ResourceSyncSourceRecord,
+    group: Option<ApplicationGroupId>,
+) -> Result<Option<Value>, DomainError> {
+    let chain = chain_tx(tx, source.workspace_id, group).await?;
+    for binding in chain.iter().rev().filter_map(|e| e.config.as_ref()) {
+        let Some(policy) = binding.get("auto_ssh").filter(|p| !p.is_null()) else {
+            continue;
+        };
+        let invalid = || {
+            DomainError::conflict(
+                "Invalid automatic SSH guard. Review the folder policy before syncing.",
+            )
+        };
+        let family = match policy["mode"].as_str() {
+            Some("fixed") => "fixed",
+            Some("controlled") => "shell",
+            _ => return Err(invalid()),
+        };
+        let owner = binding.get("owner").ok_or_else(invalid)?;
+        if policy["kind"] != "ssh_restricted"
+            || !binding["templates"][family].is_object()
+            || !owner["issuer"].is_string()
+            || !owner["subject"].is_string()
+        {
+            return Err(invalid());
+        }
+        // Scheduled runs use a scheduler actor. Only the source creator may
+        // pre-authorize automatic adoption of a new host's guard.
+        let subject = owner["subject"].as_str().ok_or_else(invalid)?;
+        let same_owner = match source.owner_user_id {
+            Some(uid) => owner["issuer"] == "veilway:local" && uid.to_string() == subject,
+            None => {
+                owner["issuer"] != "veilway:local"
+                    && source.created_by.strip_prefix("user:") == Some(subject)
+            }
+        };
+        if !same_owner {
+            return Err(DomainError::capability_denied(
+                "Automatic SSH guard and sync source owners must match",
+            ));
+        }
+        return Ok(Some(json!({
+            "enabled": true, "policy": policy, "owner": owner,
+            "rules": {"deny":[], "approve":[], "ai":false}
+        })));
+    }
+    Ok(None)
 }

@@ -352,6 +352,8 @@ describe('Folder templates and inherited operation rules', () => {
     revision: 4,
     bindings: { shell: binding },
     effective: { shell: effective },
+    ssh_policy: null,
+    inherited_ssh_policy: null,
   }
   const url = '/api/v1/experimental/approval/workspaces/' + personalWs.slug
 
@@ -399,10 +401,58 @@ describe('Folder templates and inherited operation rules', () => {
     await flushPromises()
     await restore()
     expect(requests).toEqual(
-      [4, 5].map((expected_revision) => ({ bindings: {}, expected_revision })),
+      [4, 5].map((expected_revision) => ({ bindings: {}, ssh_policy: null, expected_revision })),
     )
     expect(modal.text()).toContain('Folder permissions saved.')
     expect(modal.get('[data-effective-rules]').text()).toContain('Inherited from Prod')
+  })
+
+  it('requires a matching local template and explicit confirmation to guard new SSH hosts', async () => {
+    const requests: unknown[] = []
+    const modal = setup((method, body) => {
+      if (method === 'GET')
+        return jsonResponse({
+          ...view,
+          bindings: {},
+          inherited_ssh_policy: { mode: 'fixed', commands: ['uptime'] },
+        })
+      requests.push(body)
+      return jsonResponse({ ...view, revision: 5, ssh_policy: body.ssh_policy })
+    })
+    await flushPromises()
+    expect(modal.get('[data-inherited-ssh]').text()).toContain('uptime')
+    await modal.get('[data-auto-ssh] button').trigger('click')
+    expect(modal.get('[data-fixed-commands]').element).toHaveProperty('value', 'uptime')
+    await modal.get('[data-ssh-guard-mode] button').trigger('click')
+    await modal.get('[data-ssh-guard-mode] [role="option"]').trigger('click')
+    expect(modal.text()).toContain('Select a Controlled shell template')
+    await modal.get('[data-confirm-folder-policy]').setValue(true)
+    expect(modal.get('[data-save-folder-policy]').attributes('disabled')).toBeDefined()
+    await modal.get('[data-folder-template] button').trigger('click')
+    await modal.findAll('[data-folder-template] [role="option"]')[1].trigger('click')
+    expect(modal.get('[data-confirm-folder-policy]').element).toHaveProperty('checked', false)
+    await modal.get('[data-confirm-folder-policy]').setValue(true)
+    await modal.get('[data-save-folder-policy]').trigger('click')
+    await flushPromises()
+    expect(requests).toEqual([
+      {
+        expected_revision: 4,
+        bindings: { shell: binding },
+        ssh_policy: {
+          mode: 'controlled',
+          commands: [],
+          controlled: {
+            template: 'diagnostic',
+            services: [],
+            allow_patterns: [],
+            deny: [],
+            approve: [],
+            ai: false,
+          },
+        },
+      },
+    ])
+    expect(modal.text()).toContain('Folder permissions saved.')
   })
 
   it('restores inherited restrictions without losing the SSH protocol policy or disabling the guard', async () => {

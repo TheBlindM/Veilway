@@ -211,7 +211,8 @@ async fn nested_folder_owners_cannot_be_mixed_even_before_first_sync() {
     let config = |subject: &str| {
         json!({
             "owner":{"issuer":"test","subject":subject},
-            "templates":{"shell":{"template_id":"shell-strict","version":1}}
+            "templates":{"shell":{"template_id":"shell-strict","version":1}},
+            "auto_ssh":{"kind":"ssh_restricted","mode":"controlled","controlled":{"template":"diagnostic"}}
         })
     };
     let second_actor = || AdminAuthEvent {

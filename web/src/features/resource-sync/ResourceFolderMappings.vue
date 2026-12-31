@@ -50,6 +50,7 @@ const metrics = computed(() => {
     ? [
         [t('Matched hosts'), p.matched_count],
         [t('New applications'), p.created_count],
+        ...(p.guarded_count ? [[t('New hosts with SSH guards'), p.guarded_count]] : []),
         [t('Applications moved'), p.moved_count],
         [t('Folders created'), p.groups_created_count],
         [t('Manual placements kept'), p.manual_override_count],

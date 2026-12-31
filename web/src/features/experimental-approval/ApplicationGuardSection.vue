@@ -7,6 +7,7 @@ import BaseSwitch from '../../components/base/BaseSwitch.vue'
 import BaseTag from '../../components/base/BaseTag.vue'
 import { authState } from '../../lib/auth-session'
 import { t } from '../../lib/i18n'
+import SshGuardFields from './SshGuardFields.vue'
 import EffectiveRulesSummary from './EffectiveRulesSummary.vue'
 import {
   REDIS_READ_COMMANDS,
@@ -15,6 +16,7 @@ import {
   familyForGuardPolicy,
   groupsForFamily,
   type EffectiveRules,
+  type SshGuardPolicy,
   type ExperimentalApprovalConfig,
   type PermissionTemplate,
 } from './api'
@@ -67,6 +69,7 @@ async function loadDatabaseCatalog() {
 }
 
 function ensureConfig(): ExperimentalApprovalConfig {
+  // Automatically guarded SSH hosts can have an empty rules object.
   const config = JSON.parse(
     JSON.stringify(props.modelValue ?? {}),
   ) as Partial<ExperimentalApprovalConfig>
@@ -214,6 +217,16 @@ const selectedTemplateKey = computed({
     publishChange()
   },
 })
+
+function updateSshPolicy(policy: SshGuardPolicy) {
+  if (local.value.policy?.kind !== 'ssh_restricted') return
+  if (local.value.policy.mode !== policy.mode) {
+    local.value.rules = { deny: [], approve: [], ai: local.value.rules.ai }
+    local.value.template_binding = null
+  }
+  local.value.policy = { kind: 'ssh_restricted', ...policy }
+  publishChange()
+}
 
 function splitCsv(raw: string): string[] {
   return raw
@@ -606,83 +619,11 @@ onMounted(async () => {
         </div>
       </template>
 
-      <!-- SSH -->
-      <template v-else-if="local.policy.kind === 'ssh_restricted'">
-        <BaseSelect
-          :model-value="local.policy.mode"
-          :label="t('SSH guard mode')"
-          :options="[
-            { value: 'controlled', label: t('Controlled interactive shell') },
-            { value: 'fixed', label: t('Fixed exec command allowlist') },
-          ]"
-          @update:model-value="
-            (v) => {
-              if (local.policy?.kind === 'ssh_restricted') {
-                local.policy.mode = v === 'fixed' ? 'fixed' : 'controlled'
-                if (local.policy.mode === 'controlled' && !local.policy.controlled) {
-                  local.policy.controlled = {
-                    template: 'diagnostic',
-                    services: [],
-                    allow_patterns: [],
-                    deny: [],
-                    approve: [],
-                    ai: false,
-                  }
-                }
-                local.rules = { deny: [], approve: [], ai: local.rules.ai }
-                local.template_binding = null
-                publishChange()
-              }
-            }
-          "
-        />
-        <BaseInput
-          v-if="local.policy.mode === 'fixed'"
-          :model-value="local.policy.commands.join(', ')"
-          :label="t('Allowed fixed commands (comma-separated)')"
-          placeholder="uptime, df -h"
-          @update:model-value="
-            (v) => {
-              if (local.policy?.kind === 'ssh_restricted') {
-                local.policy.commands = splitCsv(String(v ?? ''))
-                publishChange()
-              }
-            }
-          "
-        />
-        <div v-else-if="local.policy.controlled" class="grid gap-3 sm:grid-cols-2">
-          <BaseSelect
-            :model-value="local.policy.controlled.template"
-            :label="t('Shell preset')"
-            :options="[
-              { value: 'diagnostic', label: t('Read-only diagnostics') },
-              { value: 'operations', label: t('Service operations (restart requires approval)') },
-            ]"
-            @update:model-value="
-              (v) => {
-                if (local.policy?.kind === 'ssh_restricted' && local.policy.controlled) {
-                  local.policy.controlled.template =
-                    v === 'operations' ? 'operations' : 'diagnostic'
-                  publishChange()
-                }
-              }
-            "
-          />
-          <BaseInput
-            :model-value="local.policy.controlled.services.join(', ')"
-            :label="t('Allowed systemd services (comma-separated)')"
-            placeholder="orders.service, nginx.service"
-            @update:model-value="
-              (v) => {
-                if (local.policy?.kind === 'ssh_restricted' && local.policy.controlled) {
-                  local.policy.controlled.services = splitCsv(String(v ?? ''))
-                  publishChange()
-                }
-              }
-            "
-          />
-        </div>
-      </template>
+      <SshGuardFields
+        v-else-if="local.policy.kind === 'ssh_restricted'"
+        :model-value="local.policy"
+        @update:model-value="updateSshPolicy"
+      />
 
       <!-- Template Binding & Group Approval Overrides -->
       <div class="grid gap-3 border-t border-line pt-3">

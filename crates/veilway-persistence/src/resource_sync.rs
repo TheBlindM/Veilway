@@ -176,6 +176,7 @@ pub struct CommitResourceSyncInput<'a> {
 pub struct CommittedResourceSync {
     pub source: ResourceSyncSourceRecord,
     pub matched_count: usize,
+    pub guarded_count: usize,
     pub moved_count: usize,
     pub manual_override_count: usize,
     pub out_of_scope_count: usize,
@@ -1510,6 +1511,10 @@ impl DatabaseStore {
         let mut changed_active_revocations = HashSet::new();
         let mut moved = HashSet::new();
         let mut manual_override_count = 0;
+        let mut guarded_count = 0;
+        // Resolve the preset once per destination after the folder tree has
+        // been reconciled. This cache never survives the current merge.
+        let mut ssh_presets = HashMap::new();
         let mut excluded = HashSet::new();
         if let Some(mapping) = &mapped {
             for (&app_id, &(group, _)) in &group_memberships {
@@ -1764,6 +1769,15 @@ impl DatabaseStore {
                 obj.insert("ssh_reuse".into(), json!(true));
             }
 
+            let preset = match ssh_presets.entry(target_group_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry
+                    .insert(crate::group_guards::sync_guard_tx(tx, source, target_group_id).await?),
+            };
+            if let Some(guard) = preset {
+                config["experimental_approval"] = guard.clone();
+                guarded_count += 1;
+            }
             let new_app = Application {
                 id: app_id,
                 workspace_id: input.workspace_id,
@@ -1906,6 +1920,7 @@ impl DatabaseStore {
             result: CommittedResourceSync {
                 source: refreshed_source,
                 matched_count: seen_external_ids.len() - excluded.len(),
+                guarded_count,
                 moved_count: moved.len(),
                 manual_override_count,
                 out_of_scope_count,

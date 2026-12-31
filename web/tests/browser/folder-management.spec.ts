@@ -41,6 +41,7 @@ test('tighten inherited folder permissions and map a JumpServer subtree into tha
     organization,
     matched_count: 2,
     created_count: 2,
+    guarded_count: 2,
     moved_count: 0,
     groups_created_count: 2,
     manual_override_count: 0,
@@ -105,6 +106,8 @@ test('tighten inherited folder permissions and map a JumpServer subtree into tha
       body = {
         revision: saved ? 1 : 0,
         bindings: saved?.bindings ?? {},
+        ssh_policy: saved?.ssh_policy ?? null,
+        inherited_ssh_policy: null,
         effective: {
           shell: {
             family: 'shell',
@@ -141,6 +144,7 @@ test('tighten inherited folder permissions and map a JumpServer subtree into tha
   await expect(page.locator('[data-effective-rules]')).toContainText('Inherited from Ops')
   await page.locator('[data-folder-template] button').click()
   await page.getByRole('option', { name: /Read-only diagnostics/ }).click()
+  await page.locator('[data-auto-ssh] button').click()
   await expect(page.locator('[data-save-folder-policy]')).toBeDisabled()
   await page.locator('[data-confirm-folder-policy]').check()
   await page.locator('[data-save-folder-policy]').click()
@@ -149,6 +153,7 @@ test('tighten inherited folder permissions and map a JumpServer subtree into tha
   expect(requests.policy).toMatchObject({
     expected_revision: 0,
     bindings: { shell: { template_id: template.id, version: 1, follow_latest: false } },
+    ssh_policy: { mode: 'controlled', controlled: { template: 'diagnostic' } },
   })
   await page.getByRole('button', { name: 'Done', exact: true }).click()
 
@@ -163,6 +168,7 @@ test('tighten inherited folder permissions and map a JumpServer subtree into tha
   await expect(page.getByText('Ops/Hosts/Production', { exact: true })).toBeVisible()
   await submit.click()
   await expect(page.locator('[data-sync-preview]')).toContainText('Matched hosts')
+  await expect(page.locator('[data-sync-preview]')).toContainText('New hosts with SSH guards')
   expect(requests.sync).toBeUndefined()
   const mapping = {
     organization_id: 'org',

@@ -115,10 +115,12 @@ export interface EffectiveRules {
 
 export interface FolderGuardSettings {
   bindings: Record<string, TemplateBinding>
+  ssh_policy: SshGuardPolicy | null
 }
 
 export interface FolderGuardView extends FolderGuardSettings {
   revision: number
+  inherited_ssh_policy: SshGuardPolicy | null
   effective: Record<string, EffectiveRules>
 }
 
@@ -296,19 +298,22 @@ export function defaultGuardPolicyForType(typeId: string, databaseHint = ''): Gu
       }
     case 'ssh-tunnel':
     default:
-      return {
-        kind: 'ssh_restricted',
-        mode: 'controlled',
-        commands: [],
-        controlled: {
-          template: 'diagnostic',
-          services: [],
-          allow_patterns: [],
-          deny: [],
-          approve: [],
-          ai: false,
-        },
-      }
+      return { kind: 'ssh_restricted', ...defaultSshGuard() }
+  }
+}
+
+export function defaultSshGuard(): SshGuardPolicy {
+  return {
+    mode: 'controlled',
+    commands: [],
+    controlled: {
+      template: 'diagnostic',
+      services: [],
+      allow_patterns: [],
+      deny: [],
+      approve: [],
+      ai: false,
+    },
   }
 }
 

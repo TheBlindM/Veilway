@@ -8,11 +8,14 @@ import BaseSwitch from '../../components/base/BaseSwitch.vue'
 import { ApiError, type ApplicationGroupSummary } from '../../lib/api'
 import { t } from '../../lib/i18n'
 import EffectiveRulesSummary from './EffectiveRulesSummary.vue'
+import SshGuardFields from './SshGuardFields.vue'
 import {
+  defaultSshGuard,
   experimentalApprovalApi,
   type FolderGuardSettings,
   type FolderGuardView,
   type PermissionTemplate,
+  type SshGuardPolicy,
 } from './api'
 
 const open = defineModel<boolean>({ required: true })
@@ -24,7 +27,7 @@ const error = ref('')
 const conflict = ref(false)
 const confirmed = ref(false)
 const view = ref<FolderGuardView | null>(null)
-const draft = ref<FolderGuardSettings>({ bindings: {} })
+const draft = ref<FolderGuardSettings>({ bindings: {}, ssh_policy: null })
 const templates = ref<PermissionTemplate[]>([])
 const family = ref('shell')
 const families = computed(() =>
@@ -45,6 +48,31 @@ const families = computed(() =>
 )
 const binding = computed(() => draft.value.bindings[family.value])
 const effective = computed(() => view.value?.effective[family.value])
+const sshFamily = computed(() => (draft.value.ssh_policy?.mode === 'fixed' ? 'fixed' : 'shell'))
+const sshError = computed(() => {
+  const policy = draft.value.ssh_policy
+  if (!policy) return ''
+  if (!draft.value.bindings[sshFamily.value])
+    return t('Select a {protocol} template on this folder to guard new hosts.', {
+      protocol: t(sshFamily.value === 'shell' ? 'Controlled shell' : 'Fixed SSH'),
+    })
+  if (policy.mode === 'fixed' && !policy.commands.length)
+    return t('Enter at least one allowed command.')
+  return ''
+})
+function setSshPolicy(policy: SshGuardPolicy | null) {
+  const modeChanged = policy && draft.value.ssh_policy?.mode !== policy.mode
+  draft.value.ssh_policy = policy
+  if (modeChanged) family.value = sshFamily.value
+}
+function toggleSshPolicy(enabled: boolean) {
+  if (!enabled) return setSshPolicy(null)
+  setSshPolicy(
+    view.value?.ssh_policy ??
+      view.value?.inherited_ssh_policy ??
+      (family.value === 'fixed' ? { mode: 'fixed', commands: [] } : defaultSshGuard()),
+  )
+}
 const matching = computed(() => templates.value.filter((tpl) => tpl.family === family.value))
 const selected = computed(() =>
   binding.value ? binding.value.template_id + '@' + binding.value.version : '',
@@ -71,7 +99,10 @@ function selectTemplate(key: string) {
 }
 
 const changed = computed(
-  () => view.value && JSON.stringify(view.value.bindings) !== JSON.stringify(draft.value.bindings),
+  () =>
+    view.value &&
+    (JSON.stringify(view.value.bindings) !== JSON.stringify(draft.value.bindings) ||
+      JSON.stringify(view.value.ssh_policy) !== JSON.stringify(draft.value.ssh_policy)),
 )
 watch(
   draft,
@@ -84,7 +115,7 @@ watch(
 
 function setView(result: FolderGuardView) {
   view.value = result
-  draft.value = structuredClone({ bindings: result.bindings })
+  draft.value = structuredClone({ bindings: result.bindings, ssh_policy: result.ssh_policy })
 }
 
 async function load() {
@@ -109,7 +140,15 @@ async function load() {
 }
 
 async function save() {
-  if (!changed.value || !confirmed.value || !view.value || saving.value || conflict.value) return
+  if (
+    !changed.value ||
+    !confirmed.value ||
+    !view.value ||
+    saving.value ||
+    conflict.value ||
+    sshError.value
+  )
+    return
   error.value = ''
   saving.value = true
   try {
@@ -185,9 +224,48 @@ onMounted(load)
             {{ t('No folder template applies to this protocol.') }}
           </p>
         </section>
+        <section class="grid min-w-0 gap-3 border-t border-line pt-3">
+          <BaseSwitch
+            :model-value="Boolean(draft.ssh_policy)"
+            data-auto-ssh
+            :label="t('Set an SSH guard for newly synced hosts')"
+            :hint="
+              t(
+                'Applies to future hosts in this folder and its subfolders until a closer folder sets its own preset. Existing hosts keep their SSH configuration.',
+              )
+            "
+            @update:model-value="toggleSshPolicy"
+          />
+          <template v-if="draft.ssh_policy">
+            <SshGuardFields :model-value="draft.ssh_policy" @update:model-value="setSshPolicy" />
+            <p v-if="sshError" role="alert" class="text-xs text-warn">{{ sshError }}</p>
+          </template>
+          <div
+            v-else-if="view.inherited_ssh_policy"
+            class="grid gap-1 text-xs text-muted"
+            data-inherited-ssh
+          >
+            <strong class="font-medium text-ink">{{
+              t('New hosts inherit the parent SSH guard.')
+            }}</strong>
+            <span v-if="view.inherited_ssh_policy.mode === 'fixed'" class="break-all">
+              {{ t('Fixed SSH') }} · {{ view.inherited_ssh_policy.commands.join(', ') }}
+            </span>
+            <span v-else-if="view.inherited_ssh_policy.controlled" class="break-all">
+              {{ t('Controlled shell') }} · {{ view.inherited_ssh_policy.controlled.template }}
+              {{ view.inherited_ssh_policy.controlled.services.join(', ') }}
+            </span>
+          </div>
+          <p v-else class="text-xs text-muted">
+            {{ t('New hosts will use standard forwarding unless you enable a guard.') }}
+          </p>
+        </section>
         <label v-if="changed" class="flex items-start gap-2 text-xs text-ink">
           <input v-model="confirmed" type="checkbox" data-confirm-folder-policy class="mt-0.5" />
           <span>
+            <strong v-if="draft.ssh_policy" class="block font-medium">{{
+              t('I authorize automatic SSH guards for newly synced hosts.')
+            }}</strong>
             {{
               t(
                 'Apply to this folder and its subfolders. Replacing or removing a template can relax restrictions. Affected connections may close.',
@@ -211,7 +289,7 @@ onMounted(load)
         >
         <BaseButton
           v-else
-          :disabled="!changed || !confirmed"
+          :disabled="!changed || !confirmed || Boolean(sshError)"
           :loading="saving"
           data-save-folder-policy
           @click="save"

@@ -3880,6 +3880,152 @@ async fn mapping_conflicts_roll_back_and_pinned_applications_stay_in_place() {
     assert_eq!(f.list("applications").await[0]["group_path"], "Ops");
 }
 
+#[cfg(feature = "experimental-approval")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_new_ssh_accounts_receive_guard_before_first_use_including_scheduled_sync() {
+    let f = MappingTest::start().await;
+    let base = format!(
+        "/api/v1/experimental/approval/workspaces/{}",
+        f.workspace.slug
+    );
+    f.request(
+        "PUT",
+        "/api/v1/system-settings/experimental-approval",
+        json!({"enabled":true}),
+        200,
+    )
+    .await;
+    let template=f.request("POST","/api/v1/experimental/approval/templates",json!({
+        "name":"Production exec", "family":"fixed", "rules":{"approve":["exec"],"deny":[],"ai":false}
+    }),201).await;
+    f.request("PUT",&format!("{base}/application-groups/{}/templates",f.destination),json!({
+        "expected_revision":0, "bindings":{"fixed":{"template_id":template["id"],"version":1,"follow_latest":false}},
+        "ssh_policy":{"mode":"fixed","commands":["uptime"]}
+    }),200).await;
+    let mapping = json!({"folder_mappings":[f.mapping()]});
+    assert_eq!(
+        f.run("preview", mapping.clone(), 200).await["guarded_count"],
+        1
+    );
+    f.run("sync", mapping, 200).await;
+    let applications = f.list("applications").await;
+    assert_eq!(applications.len(), 1);
+    let verify = async |app: &Value| {
+        let id = app["id"].as_str().unwrap();
+        assert_eq!(app["policy"]["enabled"], false);
+        let detail = f
+            .request(
+                "GET",
+                &format!("/api/v1/workspaces/{}/applications/{id}", f.workspace.slug),
+                Value::Null,
+                200,
+            )
+            .await;
+        assert_eq!(
+            detail["config"]["experimental_approval"]["policy"]["commands"],
+            json!(["uptime"])
+        );
+        let guard = f
+            .request(
+                "GET",
+                &format!("{base}/applications/{id}/effective-rules"),
+                Value::Null,
+                200,
+            )
+            .await;
+        assert_eq!(guard["enabled"], true);
+        assert_eq!(guard["effective"]["rules"]["approve"], json!(["exec"]));
+        assert_eq!(guard["effective"]["sources"][0]["group_id"], f.destination);
+    };
+    verify(&applications[0]).await;
+    // Reparenting this subtree would otherwise silently drop the Ops restrictions.
+    f.run(
+        "preview",
+        json!({"folder_mappings":[{"source_node_id":"prod","destination_group_id":null}]}),
+        409,
+    )
+    .await;
+    // A second path with no equivalent template must not select a weaker policy.
+    f.run("preview", json!({"folder_mappings":[f.mapping(), {"source_node_id":"dev","destination_group_id":null}]}),409).await;
+    f.upstream
+        .data
+        .lock()
+        .unwrap()
+        .assets_by_org
+        .get_mut(MAPPING_ORG)
+        .unwrap()
+        .push(mapped_asset("fresh", &["empty"]));
+    f.schedule().await;
+    let apps = f.list("applications").await;
+    assert_eq!(apps.len(), 2);
+    for app in &apps {
+        verify(app).await;
+    }
+}
+
+#[cfg(feature = "experimental-approval")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mapped_ssh_uses_nearest_preset_fails_closed_and_preserves_opt_out() {
+    let f = MappingTest::start().await;
+    let api = format!("/api/v1/workspaces/{}", f.workspace.slug);
+    let beta = "/api/v1/system-settings/experimental-approval";
+    let approvals = "/api/v1/experimental/approval";
+    f.request(
+        "PATCH",
+        &format!("{api}/resource-sync-sources/{}", f.source),
+        json!({"default_enabled":true}),
+        200,
+    )
+    .await;
+    f.request("PUT", beta, json!({"enabled":true}), 200).await;
+    let template = f.request("POST", &format!("{approvals}/templates"), json!({
+        "name":"Ops SSH", "family":"fixed", "rules":{"approve":["exec"],"deny":[],"ai":false}
+    }), 201).await;
+    let child = f
+        .request(
+            "POST",
+            &format!("{api}/application-groups"),
+            json!({"name":"Child","parent_id":f.destination}),
+            201,
+        )
+        .await;
+    let child_id = child["id"].as_str().unwrap();
+    for (folder, command) in [(f.destination.as_str(), "uptime"), (child_id, "whoami")] {
+        f.request("PUT", &format!("{approvals}/workspaces/{}/application-groups/{folder}/templates", f.workspace.slug),
+            json!({
+                "expected_revision":0, "bindings":{"fixed":{"template_id":template["id"],"version":1,"follow_latest":false}},
+                "ssh_policy":{"mode":"fixed","commands":[command]}
+            }), 200).await;
+    }
+    // A scheduled import can run while the global switch is off. Its guard
+    // must be in place even when the source enables new applications.
+    f.request("PUT", beta, json!({"enabled":false}), 200).await;
+    let mapping =
+        json!({"folder_mappings":[{"source_node_id":"prod","destination_group_id":child_id}]});
+    f.run("sync", mapping, 200).await;
+    let apps = f.list("applications").await;
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["policy"]["enabled"], true);
+    let path = format!("{api}/applications/{}", apps[0]["id"].as_str().unwrap());
+    let mut config = f.request("GET", &path, Value::Null, 200).await["config"].clone();
+    assert_eq!(
+        config["experimental_approval"]["policy"]["commands"],
+        json!(["whoami"])
+    );
+    let denied = f
+        .request("POST", &format!("{path}/check"), Value::Null, 403)
+        .await;
+    assert!(denied.to_string().contains("experimental_feature_disabled"));
+
+    f.request("PUT", beta, json!({"enabled":true}), 200).await;
+    config["experimental_approval"]["enabled"] = json!(false);
+    f.request("PATCH", &path, json!({"config":config}), 200)
+        .await;
+    f.schedule().await;
+    let after = f.request("GET", &path, Value::Null, 200).await;
+    assert_eq!(after["config"]["experimental_approval"]["enabled"], false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mapped_sync_fetches_membership_from_detail_and_refuses_incomplete_snapshots() {
     let f = MappingTest::start().await;

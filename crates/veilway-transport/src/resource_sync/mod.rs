@@ -1007,6 +1007,7 @@ pub async fn sync(
                     Some(c) => json!({
                         "organization": org,
                         "matched_count": c.matched_count,
+                        "guarded_count": c.guarded_count,
                         "created_count": c.created_count,
                         "moved_count": c.moved_count,
                         "groups_created_count": c.groups_created_count,

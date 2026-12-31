@@ -961,6 +961,7 @@ export interface ResourceSyncFolders {
 export interface ResourceSyncPreview {
   organization: ResourceSyncOrganization
   matched_count: number
+  guarded_count?: number
   created_count: number
   moved_count: number
   groups_created_count: number

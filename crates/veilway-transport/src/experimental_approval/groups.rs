@@ -10,8 +10,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use veilway_approval::{
-    ApprovalPrincipal, GroupGuardConfig, GroupGuardView, TemplateBinding,
-    fail_closed_disabled_error, parse_application_guard,
+    ApprovalPrincipal, GroupGuardConfig, GroupGuardView, GuardPolicy, SshGuardPolicy,
+    TemplateBinding, fail_closed_disabled_error, parse_application_guard,
 };
 use veilway_domain::{ApplicationGroupId, ConnectorId, DomainError, Workspace, WorkspaceRole};
 use veilway_persistence::{AdminAuthEvent, AdminMutationContext};
@@ -82,6 +82,7 @@ pub(super) async fn get_templates(
 pub(super) struct UpdateFolderTemplates {
     expected_revision: u64,
     bindings: BTreeMap<String, TemplateBinding>,
+    ssh_policy: Option<SshGuardPolicy>,
 }
 
 pub(super) async fn update_templates(
@@ -110,16 +111,17 @@ pub(super) async fn update_templates(
             "Folder policy changed. Refresh before saving.",
         )));
     }
-    let config = if body.bindings.is_empty() {
+    let config = if body.bindings.is_empty() && body.ssh_policy.is_none() {
         None
     } else {
         let guard = GroupGuardConfig {
             owner: owner.clone(),
             templates: body.bindings,
+            auto_ssh: body.ssh_policy.map(GuardPolicy::SshRestricted),
         };
         Some(serde_json::to_value(guard).map_err(|_| fail(DomainError::internal()))?)
     };
-    // Resolve every proposed template and validate its family before
+    // Resolve every proposed template and validate its family and SSH preset before
     // handing off to the main transaction, which rechecks revision and ownership.
     leaf.config = config.clone();
     leaf.revision += 1;

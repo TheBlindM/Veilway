@@ -8,8 +8,8 @@ use veilway_domain::{ApplicationGroupId, DomainError};
 use veilway_persistence::group_guards::GroupGuardEntry;
 
 use crate::{
-    ApprovalPrincipal, ApprovalStore, ExperimentalApprovalConfig, PermissionRules,
-    PermissionTemplate, TemplateBinding, groups_for_family,
+    ApprovalPrincipal, ApprovalStore, ExperimentalApprovalConfig, GuardPolicy, PermissionRules,
+    PermissionTemplate, SshGuardPolicy, TemplateBinding, groups_for_family,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +17,7 @@ use crate::{
 pub struct GroupGuardConfig {
     pub owner: ApprovalPrincipal,
     pub templates: BTreeMap<String, TemplateBinding>,
+    pub auto_ssh: Option<GuardPolicy>,
 }
 
 impl GroupGuardConfig {
@@ -35,6 +36,27 @@ impl GroupGuardConfig {
             ));
         }
         Ok(Some(config))
+    }
+
+    fn ssh_policy(&self) -> Result<Option<SshGuardPolicy>, DomainError> {
+        match &self.auto_ssh {
+            None => Ok(None),
+            Some(GuardPolicy::SshRestricted(policy)) => {
+                policy.validate()?;
+                let family = if policy.mode == "fixed" {
+                    "fixed"
+                } else {
+                    "shell"
+                };
+                if !self.templates.contains_key(family) {
+                    return Err(DomainError::validation(
+                        "Automatic SSH guards require a matching template on this folder",
+                    ));
+                }
+                Ok(Some(policy.clone()))
+            }
+            Some(_) => Err(DomainError::validation("Expected an SSH guard policy")),
+        }
     }
 }
 
@@ -89,6 +111,8 @@ impl EffectiveRules {
 pub struct GroupGuardView {
     pub revision: u64,
     pub bindings: BTreeMap<String, TemplateBinding>,
+    pub ssh_policy: Option<SshGuardPolicy>,
+    pub inherited_ssh_policy: Option<SshGuardPolicy>,
     pub effective: BTreeMap<String, EffectiveRules>,
 }
 
@@ -106,6 +130,7 @@ impl ApprovalStore {
             let Some(config) = GroupGuardConfig::read(group, owner)? else {
                 continue;
             };
+            let ssh = config.ssh_policy()?;
             for (family, binding) in &config.templates {
                 if groups_for_family(family).is_empty() {
                     return Err(DomainError::validation("Unknown folder template family"));
@@ -122,6 +147,9 @@ impl ApprovalStore {
             }
             if index + 1 == chain.len() {
                 result.bindings = config.templates;
+                result.ssh_policy = ssh;
+            } else if let Some(ssh) = ssh {
+                result.inherited_ssh_policy = Some(ssh);
             }
         }
         Ok(result)
