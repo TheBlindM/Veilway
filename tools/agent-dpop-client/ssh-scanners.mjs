@@ -13,6 +13,19 @@ import {
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  decodeV8Envelope,
+  decryptTermiusEnvelope,
+  encryptTermiusEnvelope,
+  extractTermiusLocatorSecret as extractTermiusSecretImpl,
+  readTermiusLevelDbRecords,
+  readTermiusSqliteRecords,
+  scanTermius as scanTermiusImpl,
+  secretboxOpen,
+  secretboxSeal,
+  snappyCompress,
+  snappyUncompress,
+} from "./termius-scanner.mjs";
 
 const MAX_KEY_FILE_BYTES = 128 * 1024;
 const MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024;
@@ -1573,19 +1586,45 @@ export function scanWindTerm({ profileRoots = defaultWindTermDirs(), home = home
 }
 
 // ---------------------------------------------------------------------------
-// 8. Unified Multi-Source Scan Orchestrator
+// 8. Termius (`IndexedDB` LevelDB / Chromium 153+ SQLite + OS Keychain `localKey`)
+// ---------------------------------------------------------------------------
+
+const TERMIUS_HELPERS = {
+  inspectPrivateKeyText,
+  isLoopbackHost,
+  isValidEndpointHost,
+  parseKnownHostsText,
+};
+
+export async function scanTermius(options = {}) {
+  return await scanTermiusImpl(options, TERMIUS_HELPERS);
+}
+
+export async function extractTermiusLocatorSecret(locator, options = {}, stageCache) {
+  return await extractTermiusSecretImpl(locator, TERMIUS_HELPERS, options, stageCache);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Unified Multi-Source Scan Orchestrator
 // ---------------------------------------------------------------------------
 
 export async function scanAllLocalSshSources(options = {}) {
-  const openssh = scanOpenSsh(options.openssh);
+  const defaultHome = options.home || options.openssh?.home || homedir();
+  const openssh = scanOpenSsh({ home: defaultHome, ...options.openssh });
   const tshell = await scanTShell(options.tshell);
-  const tabby = scanTabby(options.tabby);
+  const tabby = scanTabby({ home: defaultHome, ...options.tabby });
   const finalshell = scanFinalShell(options.finalshell);
-  const windterm = scanWindTerm(options.windterm);
+  const windterm = scanWindTerm({ home: defaultHome, ...options.windterm });
+  const termius = await scanTermius({ home: defaultHome, ...options.termius });
 
-  const allKnownHosts = [...openssh.knownHostsEntries, ...tshell.knownHostsEntries];
+  const allKnownHosts = [
+    ...openssh.knownHostsEntries,
+    ...tshell.knownHostsEntries,
+    ...termius.knownHostsEntries,
+  ];
   const rawItems = [
     ...tshell.items,
+    ...termius.items,
     ...openssh.items,
     ...tabby.items,
     ...finalshell.items,
@@ -1599,4 +1638,15 @@ export async function scanAllLocalSshSources(options = {}) {
   };
 }
 
-export { safeReadText };
+export {
+  decodeV8Envelope,
+  decryptTermiusEnvelope,
+  encryptTermiusEnvelope,
+  readTermiusLevelDbRecords,
+  readTermiusSqliteRecords,
+  safeReadText,
+  secretboxOpen,
+  secretboxSeal,
+  snappyCompress,
+  snappyUncompress,
+};

@@ -1842,6 +1842,7 @@
   "Local loopback proxy detected ({url}). A containerized or remote gateway cannot dial your laptop loopback address.": "检测到本机回环代理（{url}）。部署在容器或远端服务器上的网关无法访问你本机的 127.0.0.1 代理。",
   "Strip local proxy and connect directly from gateway": "移除本机代理并由网关直连",
   "Source config uses an unsupported local ProxyCommand; gateway will dial target directly.": "源配置使用了不支持的本机 ProxyCommand，网关将直接拨号目标主机。",
+  "Source host uses a hardware or biometric SSH key (Touch ID / Windows Hello / FIDO2) whose private key cannot be exported. Bind a Veilway credential above or save as an Application Draft.": "源主机使用了绑定安全芯片的硬件或生物识别 SSH 密钥（Touch ID / Windows Hello / FIDO2），私钥无法导出。请在上方改绑网关凭据，或留空先保存为应用草稿。",
   "Hide connection endpoint": "收起连接地址",
   "Edit host / port / user": "修改主机 / 端口 / 用户名",
   "SFTP and port/Agent/X11 forwarding start disabled by default (ADR-0028). Gateway checks up to 8 hosts in parallel.": "默认关闭 SFTP 与各类端口/Agent/X11 转发（ADR-0028）。网关将按最高 8 并发执行握手测活。",

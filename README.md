@@ -17,7 +17,7 @@ Want Claude Code, Cursor, or Codex to query your databases and debug Linux serve
 
 **Veilway** locks your passwords and SSH keys inside a single Docker container and opens a local port on `127.0.0.1` for your agent. **Standard `psql`, `mysql`, `redis-cli`, `curl`, and `ssh` work as usual, while the AI never sees a secret.**
 
-- **Import servers in one prompt** — Migrate existing `OpenSSH`, `T-Shell`, `Tabby`, `FinalShell`, or `WindTerm` hosts without leaking a single password or key to the AI.
+- **Import servers in one prompt** — Migrate existing `OpenSSH`, `Termius`, `T-Shell`, `Tabby`, `FinalShell`, or `WindTerm` hosts without leaking a single password or key to the AI.
 - **Safe by default** — SFTP file transfers are blocked by default; when `sudo` is needed, a local terminal pops up so you type the password yourself.
 - **See everything, revoke in 1s** — Watch every SQL query and SSH command live; share access with teammates without sending passwords in chat.
 
@@ -111,7 +111,7 @@ See the **[Agent Client Guide](./tools/agent-dpop-client/README.md)** for `psql`
 | **Veilway** *(Rust + embedded SQLite)* | **Yes** | **Yes (`127.0.0.1` tunnels)** | **Yes (`veilway tty` + channel policy)** | **Yes** |
 
 - **Five Native Protocols** — Native wire proxying for **PostgreSQL**, **MySQL**, **Redis**, **HTTP/1.1**, and **SSH**; MCP is used only to discover apps and open local tunnels.
-- **Zero-Leak SSH Onboarding** — Locally scan **OpenSSH**, **T-Shell**, **Tabby**, **FinalShell**, and **WindTerm** via opaque handles; encrypted credentials upload directly to a staged batch and activate only after browser confirmation ([ADR-0030](./docs/adr/0030-zero-leakage-ssh-onboarding.md)).
+- **Zero-Leak SSH Onboarding** — Locally scan **OpenSSH**, **Termius**, **T-Shell**, **Tabby**, **FinalShell**, and **WindTerm** via opaque handles; encrypted credentials upload directly to a staged batch and activate only after browser confirmation ([ADR-0030](./docs/adr/0030-zero-leakage-ssh-onboarding.md)).
 - **Human `sudo` Popup (`veilway tty`) & Channel Guardrails** — SFTP and port/agent forwarding default to **off**. When `sudo` is required, `veilway tty` opens a local terminal window so you enter the password once out-of-band without exposing it to the model.
 - **Encrypted Vault & 5-Minute Ephemeral SSH CA** — Seal secrets with AES-256-GCM, or connect **HashiCorp Vault / OpenBao** for live `secret://` resolution and zero-private-key 5-minute SSH user certificates (`ssh_ca`).
 - **Team Shared Spaces & 1-Second Revocation** — Share databases or servers with teammates without copying passwords; revoking a member or device cuts active connections within **1 second**.

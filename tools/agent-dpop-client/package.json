@@ -29,6 +29,7 @@
     "runtime-update.mjs",
     "host-client.mjs",
     "ssh-scanners.mjs",
+    "termius-scanner.mjs",
     "onboard.mjs"
   ],
   "dependencies": {

@@ -908,8 +908,9 @@ async fn execute_commit(
             None
         };
 
-        // Resolve existing folders by ID, legacy selectors by their full
-        // canonical path. Identical leaf names can have different guard policies.
+        // Resolve existing folders by ID, legacy/new hierarchical paths by
+        // canonical `/`-separated segments (ADR-0030 + ADR-0033). Identical leaf
+        // names can have different guard policies.
         let group_id = if let Some(id) = dec.group_id {
             if dec.group_name.is_some() || !group_by_path.values().any(|&candidate| candidate == id)
             {
@@ -918,7 +919,7 @@ async fn execute_commit(
                 ));
             }
             Some(id)
-        } else if let Some(name) = dec
+        } else if let Some(raw_path) = dec
             .group_name
             .as_deref()
             .or(item.suggested_group.as_deref())
@@ -926,13 +927,26 @@ async fn execute_commit(
             .map(str::trim)
             .filter(|g| !g.is_empty() && *g != "未分组")
         {
-            if let Some(id) = group_by_path.get(name) {
-                Some(*id)
-            } else {
-                let created = state.store.create_application_group(ws.id, name).await?;
-                group_by_path.insert(created.path.clone(), created.id);
-                Some(created.id)
+            let segments = validate_application_group_path(raw_path)?;
+            let mut parent_id: Option<ApplicationGroupId> = None;
+            let mut current_path = String::new();
+            for seg in segments {
+                if !current_path.is_empty() {
+                    current_path.push('/');
+                }
+                current_path.push_str(&seg);
+                if let Some(&existing_gid) = group_by_path.get(&current_path) {
+                    parent_id = Some(existing_gid);
+                } else {
+                    let created = state
+                        .store
+                        .create_application_group_with_parent(ws.id, &seg, parent_id)
+                        .await?;
+                    group_by_path.insert(created.path.clone(), created.id);
+                    parent_id = Some(created.id);
+                }
             }
+            parent_id
         } else {
             None
         };

@@ -945,6 +945,26 @@ pub fn validate_application_group_name(value: &str) -> Result<String, DomainErro
     Ok(trimmed.to_string())
 }
 
+/// Validate a single-segment or `/`-delimited hierarchical application group
+/// path (`1..=APPLICATION_GROUP_MAX_DEPTH` segments, each a valid group name).
+pub fn validate_application_group_path(value: &str) -> Result<Vec<String>, DomainError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::validation("group path must not be empty"));
+    }
+    let raw_segments: Vec<&str> = trimmed.split('/').collect();
+    if raw_segments.len() > APPLICATION_GROUP_MAX_DEPTH as usize {
+        return Err(DomainError::validation(format!(
+            "group path depth must not exceed {APPLICATION_GROUP_MAX_DEPTH} levels"
+        )));
+    }
+    let mut out = Vec::with_capacity(raw_segments.len());
+    for seg in raw_segments {
+        out.push(validate_application_group_name(seg)?);
+    }
+    Ok(out)
+}
+
 fn validate_optional_text(value: Option<&str>, max: usize, label: &str) -> Result<(), DomainError> {
     if let Some(value) = value
         && (value.len() > max || value.chars().any(char::is_control))
@@ -2000,5 +2020,18 @@ mod tests {
         assert!(validate_application_group_name("Prod/Orders").is_err());
         assert!(validate_application_group_name("/root").is_err());
         assert!(validate_application_group_name("trailing/").is_err());
+    }
+
+    #[test]
+    fn group_paths_validate_multi_level_segments_and_depth_cap() {
+        assert_eq!(
+            validate_application_group_path(" 生产环境 / 订单域 / 核心节点 ").unwrap(),
+            vec!["生产环境", "订单域", "核心节点"]
+        );
+        assert!(validate_application_group_path("   ").is_err());
+        assert!(validate_application_group_path("/root").is_err());
+        assert!(validate_application_group_path("Prod//Orders").is_err());
+        assert!(validate_application_group_path("a/b/c/d/e/f/g/h").is_ok());
+        assert!(validate_application_group_path("a/b/c/d/e/f/g/h/i").is_err());
     }
 }

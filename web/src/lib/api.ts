@@ -1690,7 +1690,8 @@ export const api = {
 
 export type OnboardingBatchStatus = 'pending' | 'committing' | 'committed' | 'discarded' | 'expired'
 
-export type OnboardingRouteWarning = 'loopback_proxy' | 'unsupported_proxy_command'
+export type OnboardingRouteWarning =
+  'loopback_proxy' | 'unsupported_proxy_command' | 'hardware_key_unexportable'
 
 export interface OnboardingBatchSummary {
   id: string

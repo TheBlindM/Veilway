@@ -193,10 +193,16 @@ try {
   const memberSession=JSON.parse((await request(origin+'/api/v1/auth/session',{headers:{Cookie:memberCookie},ca:cert})).body);
   const memberAdmin=async(path,method='GET',data)=>{const result=await request(origin+'/api/v1'+path,{method,headers:{Cookie:memberCookie,Origin:origin,'X-CSRF-Token':memberSession.csrf_token,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data),ca:cert});assert.ok(result.status>=200&&result.status<300,`Member fixture failed at ${path}`);return result.body.length?JSON.parse(result.body):null;};
   const runtime=JSON.parse((await request(origin+'/api/v1/agent-runtime/settings',{ca:cert})).body);
+  assert.ok(runtime.launcher_package_url.endsWith('/launcher.tgz'));
   const launcherPackage = await request(runtime.launcher_package_url, { ca: cert });
   assert.equal(launcherPackage.status, 200);
-  assert.match(launcherPackage.headers['cache-control'], /immutable/);
-  assert.ok(runtime.launcher_package_url.endsWith(`/launcher-${createHash('sha256').update(launcherPackage.body).digest('hex')}.tgz`));
+  assert.match(launcherPackage.headers['cache-control'], /no-cache/);
+  const digestLauncher = await request(runtime.launcher_digest_package_url, { ca: cert });
+  assert.equal(digestLauncher.status, 200);
+  assert.match(digestLauncher.headers['cache-control'], /immutable/);
+  assert.ok(runtime.launcher_digest_package_url.endsWith(`/launcher-${createHash('sha256').update(launcherPackage.body).digest('hex')}.tgz`));
+  const legacyLauncher = await request(origin + '/api/v1/agent-runtime/launcher-95cbdee90123456789abcdef0123456789abcdef0123456789abcdef01a3de28.tgz', { ca: cert });
+  assert.equal(legacyLauncher.status, 200);
   const shared={VEILWAY_OPEN_BROWSER:'0',PATH:process.env.PATH,NODE_EXTRA_CA_CERTS:join(fixture,'localhost.crt'),VEILWAY_URL:origin,VEILWAY_USER_ID:ownerAccount.id,VEILWAY_CLIENT_TYPE:'codex',VEILWAY_STATE_DIR:join(directory,'computer-a')};
   stage='two concurrent new MCP hosts';
   const first=host(process.execPath,[cli,'connect'],shared),second=host(process.execPath,[cli,'connect'],shared);

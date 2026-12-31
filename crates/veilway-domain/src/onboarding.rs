@@ -8,7 +8,7 @@
 use crate::{
     AgentId, ConnectionStage, ConnectorId, CredentialData, CredentialKind, DomainError,
     NetworkEndpoint, OnboardingBatchId, SshAuthentication, UserId, WorkspaceId,
-    validate_application_group_name, validate_credential_name, validate_host_key_pin,
+    validate_application_group_path, validate_credential_name, validate_host_key_pin,
     validate_ssh_user,
 };
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,7 @@ impl std::str::FromStr for OnboardingBatchStatus {
 pub enum OnboardingRouteWarning {
     LoopbackProxy,
     UnsupportedProxyCommand,
+    HardwareKeyUnexportable,
 }
 
 /// Device-submitted credential entry. `data` is encrypted immediately at rest
@@ -272,6 +273,11 @@ impl OnboardingStagedItem {
         {
             return Err(DomainError::validation("invalid source session name"));
         }
+        if let Some(group) = &self.source_group
+            && !group.trim().is_empty()
+        {
+            validate_application_group_path(group.trim())?;
+        }
         let suggested = self.suggested_name.trim();
         if suggested.is_empty()
             || suggested.len() > crate::APPLICATION_NAME_MAX
@@ -284,7 +290,7 @@ impl OnboardingStagedItem {
         if let Some(group) = &self.suggested_group
             && !group.trim().is_empty()
         {
-            validate_application_group_name(group.trim())?;
+            validate_application_group_path(group.trim())?;
         }
         if let Some(desc) = &self.description
             && (desc.len() > 1024 || desc.chars().any(char::is_control))
@@ -630,5 +636,21 @@ mod tests {
             known_host_fingerprints: vec![],
         });
         assert!(loop_item.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_termius_hierarchical_group_paths_and_hardware_key_warning() {
+        let mut item = sample_item();
+        item.source = "termius".into();
+        item.source_group = Some("公司/生产环境/华东集群".into());
+        item.suggested_group = Some("公司/生产环境/华东集群".into());
+        item.cred_tag = None;
+        item.route_warnings = vec![OnboardingRouteWarning::HardwareKeyUnexportable];
+        assert!(item.validate().is_ok());
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(json.contains("\"hardware_key_unexportable\""));
+
+        item.suggested_group = Some("公司//华东".into());
+        assert!(item.validate().is_err());
     }
 }

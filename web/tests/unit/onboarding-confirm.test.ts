@@ -260,4 +260,56 @@ describe('OnboardingConfirmPage', () => {
     expect(wrapper.findAll('button').some((b) => b.text().includes('Confirm & verify'))).toBe(false)
     expect(wrapper.findAll('button').some((b) => b.text().includes('Discard batch'))).toBe(false)
   })
+
+  it('renders Termius badge, hierarchical folder paths, and hardware biometric key warning', async () => {
+    establishLocalSession('csrf-onboard-termius-test')
+    const sample = buildSampleDetail()
+    sample.groups = [
+      {
+        id: 'grp-nested',
+        name: 'East',
+        path: 'Production/East',
+        depth: 2,
+        application_count: 1,
+        created_at: '2026-12-26T00:00:00Z',
+        updated_at: '2026-12-26T00:00:00Z',
+      },
+    ]
+    sample.batch.items.push({
+      item_id: 'item-termius-hw',
+      source: 'termius',
+      source_name: 'Termius TouchID Bastion',
+      source_group: 'Production/East',
+      suggested_name: 'Termius TouchID Bastion',
+      suggested_group: 'Production/East',
+      host: '10.99.0.30',
+      port: 22,
+      user: 'secops',
+      authentication: 'private_key',
+      route_warnings: ['hardware_key_unexportable'],
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json(sample)),
+    )
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/onboard/:id', component: OnboardingConfirmPage, props: true }],
+    })
+    await router.push('/onboard/batch-1')
+    await router.isReady()
+
+    const wrapper = mount(OnboardingConfirmPage, {
+      props: { id: 'batch-1' },
+      global: { plugins: [router] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Termius')
+    expect(wrapper.text()).toContain('Production/East')
+    expect(wrapper.text()).toContain('Touch ID / Windows Hello / FIDO2')
+  })
 })

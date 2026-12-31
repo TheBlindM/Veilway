@@ -116,7 +116,8 @@ const defaultSshKeys = computed(() =>
 const knownGroupNames = computed(() => {
   const names = new Set<string>()
   for (const g of detail.value?.groups ?? []) {
-    names.add(g.path || g.name)
+    const label = (g.path || g.name).trim()
+    if (label) names.add(label)
   }
   for (const item of detail.value?.batch.items ?? []) {
     if (item.suggested_group?.trim()) names.add(item.suggested_group.trim())
@@ -208,6 +209,8 @@ function sourceBadgeLabel(source: string): string {
   switch (source) {
     case 'tshell':
       return 'T-Shell'
+    case 'termius':
+      return 'Termius'
     case 'openssh':
       return 'OpenSSH'
     case 'tabby':
@@ -952,7 +955,7 @@ async function discardBatch() {
                 <BaseInput
                   v-model="itemForms[item.item_id]!.customGroupName"
                   :label="t('New group name')"
-                  maxlength="64"
+                  maxlength="256"
                   :disabled="submitting"
                   :placeholder="t('Enter group name')"
                 >
@@ -1055,6 +1058,17 @@ async function discardBatch() {
                 item.proxy_command_hint ||
                 t(
                   'Source config uses an unsupported local ProxyCommand; gateway will dial target directly.',
+                )
+              }}
+            </div>
+
+            <div
+              v-if="item.route_warnings?.includes('hardware_key_unexportable')"
+              class="mt-4 rounded-lg border border-warn/35 bg-warn/5 p-3 text-xs text-warn"
+            >
+              {{
+                t(
+                  'Source host uses a hardware or biometric SSH key (Touch ID / Windows Hello / FIDO2) whose private key cannot be exported. Bind a Veilway credential above or save as an Application Draft.',
                 )
               }}
             </div>

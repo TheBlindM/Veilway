@@ -18,6 +18,7 @@ import {
   decryptFinalShellPassword,
   decryptTabbyVault,
   extractTShellLocatorSecret,
+  extractTermiusLocatorSecret,
   inspectPrivateKeyText,
   matchKnownHosts,
   parseSimpleYaml,
@@ -261,10 +262,13 @@ export async function runOnboardScan(settings, scanOptions = {}) {
 // Secret Extraction & Local Single-Prompt Unlock (Tier 1 + Tier 2)
 // ---------------------------------------------------------------------------
 
-async function extractImmediateSecret(locator) {
+async function extractImmediateSecret(locator, termiusOptions, termiusStageCache) {
   if (!locator) return null;
   if (locator.type === "tshell-db" || locator.type === "tshell-proxy") {
     return await extractTShellLocatorSecret(locator);
+  }
+  if (locator.type === "termius-credential" || locator.type === "termius-proxy") {
+    return await extractTermiusLocatorSecret(locator, termiusOptions, termiusStageCache);
   }
   if (locator.type === "ssh-key-file") {
     const pem = safeReadText(locator.keyPath, 128 * 1024);
@@ -528,7 +532,7 @@ function normalizeSelectionInput(rawInput, snapshotCandidates) {
           : undefined,
       suggested_group:
         typeof entry.suggested_group === "string" && entry.suggested_group.trim()
-          ? entry.suggested_group.trim().slice(0, 64)
+          ? entry.suggested_group.trim().slice(0, 256)
           : undefined,
       description:
         typeof entry.description === "string" && entry.description.trim()
@@ -623,6 +627,7 @@ export async function runOnboardStage(auth, settings, options = {}) {
 
   // Resolve and deduplicate credentials in memory.
   const credentialsByTag = new Map();
+  const termiusStageCache = new Map();
 
   function upsertCredential(tag, entry) {
     const existing = credentialsByTag.get(tag);
@@ -758,8 +763,8 @@ export async function runOnboardStage(auth, settings, options = {}) {
       return { credTag: null, authentication: "password" };
     }
 
-    // 4. Tier-1 direct silent extraction (T-Shell, FinalShell, Tabby inline).
-    const data = await extractImmediateSecret(loc);
+    // 4. Tier-1 direct silent extraction (T-Shell, Termius, FinalShell, Tabby inline).
+    const data = await extractImmediateSecret(loc, options.scanOptions?.termius, termiusStageCache);
     if (!data) return { credTag: null, authentication: slot.authentication || "password" };
     const isKey = data.type === "keypair";
     const inspected = isKey ? inspectPrivateKeyText(data.private_key) : null;

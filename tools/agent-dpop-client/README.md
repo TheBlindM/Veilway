@@ -86,7 +86,7 @@ copy the current configuration from the console.
   Set `VEILWAY_OPEN_TERMINAL=0` in headless environments to use the returned manual
   `tty attach` command instead.
 - `veilway onboard scan` and `veilway onboard stage (--all | --input <file> | --json <json> | --stdin) [--no-wait] [--no-unlock]`:
-  blind-scan local SSH clients (OpenSSH, T-Shell, Tabby, FinalShell, WindTerm)
+  blind-scan local SSH clients (OpenSSH, Termius, T-Shell, Tabby, FinalShell, WindTerm)
   returning only redacted topology, short-lived handles and salted credential
   deduplication tags to stdout, then stage selected handles and encrypted
   secrets over DPoP to the gateway for browser confirmation into Personal Scope.

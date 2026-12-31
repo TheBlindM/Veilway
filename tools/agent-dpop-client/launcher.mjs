@@ -9,11 +9,13 @@ try {
   const runtime = managedRuntime(origin);
   const [command, approvedDigest, ...extra] = process.argv.slice(2);
   if (command === "update" || command === "rollback") {
-    if (!process.stdin.isTTY || !process.stderr.isTTY) {
-      throw new MaintenanceError("Run this Agent maintenance command in an interactive terminal.");
-    }
-    if (extra.length || (command === "update" ? !isRuntimeDigest(approvedDigest) : approvedDigest !== undefined)) {
-      throw new MaintenanceError("Use update <release-digest> or rollback.");
+    if (
+      extra.length ||
+      (command === "update"
+        ? approvedDigest !== undefined && !isRuntimeDigest(approvedDigest)
+        : approvedDigest !== undefined)
+    ) {
+      throw new MaintenanceError("Use update [release-digest] or rollback.");
     }
     try {
       const result = command === "update" ? await runtime.update(approvedDigest) : await runtime.rollback();
@@ -26,7 +28,14 @@ try {
   } else {
     const { digest, entry } = await runtime.launch();
     process.env.VEILWAY_RUNNING_AGENT_DIGEST = digest;
-    await import(pathToFileURL(entry));
+    try {
+      await import(pathToFileURL(entry));
+    } catch (launchError) {
+      const fallback = await runtime.recoverFailedLaunch(digest).catch(() => undefined);
+      if (!fallback) throw launchError;
+      process.env.VEILWAY_RUNNING_AGENT_DIGEST = fallback.digest;
+      await import(pathToFileURL(fallback.entry));
+    }
   }
 } catch (error) {
   const message = error instanceof MaintenanceError ? error.message

@@ -42,7 +42,7 @@ async function pack(directory, version, broken = false) {
   return { bytes, version, digest: createHash("sha256").update(bytes).digest("hex") };
 }
 
-test("terminal Agent updates are verified, activated after restart and recoverable", {
+test("Agent runtime auto-updates on launch, pre-stages in background, falls back on corrupt downloads, and auto-recovers from broken releases", {
   timeout: 30000,
   skip: process.platform === "win32" && !process.env.npm_execpath,
 }, async t => {
@@ -57,7 +57,8 @@ test("terminal Agent updates are verified, activated after restart and recoverab
   });
   const first = await pack(dir, "1.0.0");
   const second = await pack(dir, "1.0.1");
-  const broken = await pack(dir, "1.0.2", true);
+  const third = await pack(dir, "1.0.2");
+  const broken = await pack(dir, "1.0.3", true);
   let latest = first, corrupt = false, downloads = 0;
   server = createServer((request, response) => {
     const packagePath = api + latest.digest + ".tgz";
@@ -65,6 +66,7 @@ test("terminal Agent updates are verified, activated after restart and recoverab
       response.end(JSON.stringify({
         public_origin: origin, runtime_version: latest.version, export_ready: true,
         runtime_package_url: origin + packagePath,
+        launcher_package_url: origin + api + "launcher.tgz",
       }));
     } else if (request.url === packagePath) {
       downloads++;
@@ -77,17 +79,21 @@ test("terminal Agent updates are verified, activated after restart and recoverab
   const env = { ...process.env, VEILWAY_URL: origin, VEILWAY_STATE_DIR: join(dir, "state"),
     npm_config_cache: join(dir, "npm"), npm_config_offline: "true" };
   const inspect = async () => (await execute(process.execPath, [launcher, "inspect"], { env })).stdout.trim();
-  const maintain = async (method, ...args) => JSON.parse((await execute(process.execPath, [
-    "--input-type=module", "-e",
-    `import { managedRuntime } from ${JSON.stringify(updates)};
-     const runtime = managedRuntime(process.env.VEILWAY_URL, ${JSON.stringify(first.digest)});
-     console.log(JSON.stringify(await runtime[${JSON.stringify(method)}](...${JSON.stringify(args)})));`,
-  ], { env })).stdout);
-  assert.equal(await inspect(), first.version);
-  latest = second;
-  assert.equal(await inspect(), first.version);
-  assert.equal(downloads, 1, "launch must wait for approval before downloading an update");
 
+  // 1. Initial launch installs 1.0.0.
+  assert.equal(await inspect(), first.version);
+  assert.equal(downloads, 1);
+
+  // 2. Corrupt remote update is rejected and gracefully falls back to cached 1.0.0.
+  latest = second;
+  corrupt = true;
+  assert.equal(await inspect(), first.version);
+
+  // 3. Valid remote update is downloaded and activated automatically on launch (zero manual commands).
+  corrupt = false;
+  assert.equal(await inspect(), second.version);
+
+  // 4. Start MCP session on 1.0.1 (which records 1.0.1 as `last-good`), then publish 1.0.2.
   child = spawn(process.execPath, [launcher, "connect"], { env, stdio: ["pipe", "pipe", "pipe"] });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   function send(message) { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n"); }
@@ -107,26 +113,26 @@ test("terminal Agent updates are verified, activated after restart and recoverab
   send({ id: 1, method: "initialize" });
   assert.deepEqual((await next(message => message.id === 1)).result.capabilities.logging, {});
   send({ method: "notifications/initialized" });
-  const notice = await next(message => message.method === "notifications/message");
-  assert.equal(notice.params.data.digest, second.digest);
-  assert.equal(notice.params.data.state, "available");
-  assert.equal((await call(2, "veilway_status", {})).data.update.digest, second.digest);
-  assert.equal((await call(3, "veilway_update", { confirmed_digest: second.digest })).isError, true);
-  await assert.rejects(execute(process.execPath, [launcher, "update", second.digest], { env }), /interactive terminal/);
-  await assert.rejects(maintain("update", first.digest), /available release changed/);
-  assert.equal(downloads, 1);
-  corrupt = true;
-  await assert.rejects(maintain("update", second.digest), /could not be verified/);
-  assert.equal(await inspect(), first.version);
-  corrupt = false;
-  assert.equal((await maintain("update", second.digest)).state, "restart_required");
-  assert.equal((await call(6, "veilway_status", {})).data.update.state, "restart_required");
-  assert.equal(await inspect(), second.version);
+
+  latest = third;
+  const statusUpdate = (await call(2, "veilway_status", {})).data.update;
+  assert.equal(statusUpdate.digest, third.digest);
+  assert.equal(statusUpdate.state, "restart_required");
+
+  // Non-TTY `veilway-launcher update` (without or with digest) succeeds cleanly for scripts & Agents.
+  const cliUpdated = JSON.parse((await execute(process.execPath, [launcher, "update"], { env })).stdout);
+  assert.equal(cliUpdated.digest, third.digest);
+  assert.equal(await inspect(), third.version);
+
+  // 5. Broken release (1.0.3 throws on startup) auto-recovers back to `last-good` (1.0.1) and blocks 1.0.3.
   latest = broken;
-  assert.equal((await maintain("update", broken.digest)).state, "restart_required");
-  await assert.rejects(inspect(), /rollback command/);
-  assert.equal((await maintain("rollback")).digest, first.digest);
-  assert.equal(await inspect(), first.version);
+  const downloadsBeforeBroken = downloads;
+  assert.equal(await inspect(), second.version);
+  assert.equal(downloads, downloadsBeforeBroken + 1);
+  // Subsequent launch sees `broken.digest` is blocked and skips re-downloading it!
+  assert.equal(await inspect(), second.version);
+  assert.equal(downloads, downloadsBeforeBroken + 1);
+
   child.stdin.end();
   assert.equal((await once(child, "close"))[0], 0);
   child = undefined;

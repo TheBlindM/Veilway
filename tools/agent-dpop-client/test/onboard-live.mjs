@@ -285,6 +285,7 @@ try {
       tabby: { configPath: join(directory, "none.yaml") },
       finalshell: { connDirs: [] },
       windterm: { profileRoots: [] },
+      termius: { dataDirs: [] },
     },
   );
   assert.equal(scanRes.candidate_count, 3);
@@ -296,7 +297,7 @@ try {
   const stagePayload = JSON.stringify({
     items: [
       { handle: "cand_01", suggested_name: "核心节点 A", suggested_group: "运维核心" },
-      { handle: "cand_02", suggested_name: "核心节点 B", suggested_group: "运维核心" },
+      { handle: "cand_02", suggested_name: "核心节点 B", suggested_group: "运维核心/华东生产" },
       { handle: "cand_03", suggested_name: "重复跳板" },
     ],
     credentials: {
@@ -326,7 +327,7 @@ try {
   await admin(`/onboarding/batches/${batchId}/commit`, "POST", {
     items: [
       { item_id: "cand_01", decision: "import", name: "核心节点 A", group_name: "运维核心" },
-      { item_id: "cand_02", decision: "import", name: "核心节点 B", group_name: "运维核心" },
+      { item_id: "cand_02", decision: "import", name: "核心节点 B", group_name: "运维核心/华东生产" },
       { item_id: "cand_03", decision: "skip" },
     ],
     credentials: {
@@ -349,7 +350,8 @@ try {
   assert.equal(creds.length, 1);
   assert.equal(creds[0].name, "核心集群通用密码");
   const groups = await admin(personal + "/application-groups");
-  assert.ok(groups.some((g) => g.name === "运维核心"));
+  assert.ok(groups.some((g) => g.path === "运维核心" && g.depth === 1));
+  assert.ok(groups.some((g) => g.path === "运维核心/华东生产" && g.depth === 2));
   const createdApp = await admin(`${personal}/applications/${finalJson.outcomes[0].application_id}`);
   assert.equal(createdApp.config.allow_sftp, false);
   assert.equal(createdApp.config.allow_agent_forwarding, false);

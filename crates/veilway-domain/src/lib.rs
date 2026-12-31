@@ -36,8 +36,8 @@ pub use application::{
     ApplicationOperationDeclaration, ApplicationPolicy, ApplicationShare, ApplicationSummary,
     ApplicationType, ApplicationUi, AuthorizedConnection, ConnectionSource, NetworkBinding,
     NetworkTransport, SshApplicationPolicy, resolve_json_pointer, schema_pointer_exists,
-    validate_application_group_name, validate_application_type_id, validate_config_schema,
-    validate_instance, validate_json_pointer, validate_operation_schema,
+    validate_application_group_name, validate_application_group_path, validate_application_type_id,
+    validate_config_schema, validate_instance, validate_json_pointer, validate_operation_schema,
 };
 pub use audit::{
     AuditContext, AuditEvent, AuditResource, AuditSink, AuditStatus, ConnectionAuditContext,

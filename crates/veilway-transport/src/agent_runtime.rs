@@ -12,6 +12,7 @@ use std::{fs::OpenOptions, io::Read, path::Path as FsPath, sync::LazyLock};
 
 const PACKAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/veilway-agent.tgz"));
 const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/veilway-launcher.tgz"));
+const STABLE_LAUNCHER_NAME: &str = "launcher.tgz";
 const PUBLIC_CA_CERT_ENV: &str = "VEILWAY_PUBLIC_CA_CERT_PATH";
 const PUBLIC_CA_CERT_LIMIT: usize = 32 * 1024;
 
@@ -19,6 +20,19 @@ static RUNTIME_NAME: LazyLock<String> =
     LazyLock::new(|| format!("{:x}.tgz", Sha256::digest(PACKAGE)));
 static LAUNCHER_NAME: LazyLock<String> =
     LazyLock::new(|| format!("launcher-{:x}.tgz", Sha256::digest(LAUNCHER)));
+
+fn is_legacy_launcher_digest_name(id: &str) -> bool {
+    let Some(hex) = id
+        .strip_prefix("launcher-")
+        .and_then(|rest| rest.strip_suffix(".tgz"))
+    else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
 
 struct PublicCaCert {
     pem: String,
@@ -102,10 +116,14 @@ pub async fn ca_cert() -> axum::response::Response {
 }
 
 pub async fn package(Path(id): Path<String>) -> axum::response::Response {
-    let content = if id == *LAUNCHER_NAME {
-        LAUNCHER
+    let (content, cache_control) = if id == *LAUNCHER_NAME {
+        (LAUNCHER, "public, max-age=31536000, immutable")
+    } else if id == STABLE_LAUNCHER_NAME || is_legacy_launcher_digest_name(&id) {
+        // Stable `launcher.tgz` and any historical `launcher-<sha256>.tgz` pinned in existing
+        // `mcp_config.json` files always resolve to the current launcher without 404 breakage.
+        (LAUNCHER, "no-cache")
     } else if id == *RUNTIME_NAME {
-        PACKAGE
+        (PACKAGE, "public, max-age=31536000, immutable")
     } else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -113,7 +131,7 @@ pub async fn package(Path(id): Path<String>) -> axum::response::Response {
         [
             ("content-type", "application/gzip"),
             ("x-content-type-options", "nosniff"),
-            ("cache-control", "public, max-age=31536000, immutable"),
+            ("cache-control", cache_control),
         ],
         content,
     )
@@ -134,7 +152,8 @@ pub async fn settings(
         "public_origin": origin,
         "audience": state.agent_auth.issuer_policy().audience(),
         "runtime_package_url": format!("{origin}/api/v1/agent-runtime/{}", *RUNTIME_NAME),
-        "launcher_package_url": format!("{origin}/api/v1/agent-runtime/{}", *LAUNCHER_NAME),
+        "launcher_package_url": format!("{origin}/api/v1/agent-runtime/{STABLE_LAUNCHER_NAME}"),
+        "launcher_digest_package_url": format!("{origin}/api/v1/agent-runtime/{}", *LAUNCHER_NAME),
         "runtime_version": env!("VEILWAY_RUNTIME_VERSION"),
         "export_ready": ready,
     });
@@ -176,5 +195,19 @@ mod tests {
         .expect("write key");
         assert!(load_public_ca_cert_from_path(key_path.to_str().expect("utf8")).is_none());
         assert!(load_public_ca_cert_from_path("relative/root.crt").is_none());
+    }
+
+    #[test]
+    fn matches_legacy_launcher_digest_names_strictly() {
+        assert!(is_legacy_launcher_digest_name(
+            "launcher-95cbdee90123456789abcdef0123456789abcdef0123456789abcdef01a3de28.tgz"
+        ));
+        assert!(!is_legacy_launcher_digest_name(
+            "launcher-95CBDEE90123456789abcdef0123456789abcdef0123456789abcdef01a3de28.tgz"
+        ));
+        assert!(!is_legacy_launcher_digest_name("launcher-short.tgz"));
+        assert!(!is_legacy_launcher_digest_name(
+            "95cbdee90123456789abcdef0123456789abcdef0123456789abcdef01a3de28.tgz"
+        ));
     }
 }

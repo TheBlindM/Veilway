@@ -168,7 +168,17 @@ async function prepareRuntime(directory, release) {
   }
 }
 
-async function selectRuntime(directory, digest, pointer = "current") {
+async function readPointerDigest(directory, pointer) {
+  const digest = await readFile(join(directory, pointer), "utf8").catch(error => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (digest === undefined) return undefined;
+  const trimmed = digest.trim();
+  return SHA256.test(trimmed) ? trimmed : undefined;
+}
+
+async function writePointerDigest(directory, pointer, digest) {
   const temporary = join(directory, randomUUID() + ".tmp");
   try {
     await writeFile(temporary, digest, { flag: "wx", mode: 0o600 });
@@ -176,6 +186,10 @@ async function selectRuntime(directory, digest, pointer = "current") {
   } finally {
     await rm(temporary, { force: true });
   }
+}
+
+async function selectRuntime(directory, digest, pointer = "current") {
+  await writePointerDigest(directory, pointer, digest);
   return { digest, entry: runtimeEntry(directory, digest) };
 }
 
@@ -185,18 +199,47 @@ export function managedRuntime(origin, runningDigest) {
   return {
     async launch() {
       return store.locked(async ({ directory }) => {
-        const current = await selectedRuntime(directory);
+        const current = await selectedRuntime(directory).catch(() => undefined);
+        const blocked = await readPointerDigest(directory, "blocked");
+        try {
+          const release = await latestRelease(origin);
+          if (release.digest !== blocked && current?.digest !== release.digest) {
+            await prepareRuntime(directory, release);
+            return await selectRuntime(directory, release.digest);
+          }
+        } catch (error) {
+          // Offline or corrupt remote update: fall back to verified cached release if present.
+          if (!current) throw error;
+        }
         if (current) return current;
         const release = await latestRelease(origin);
         await prepareRuntime(directory, release);
-        return selectRuntime(directory, release.digest);
+        return await selectRuntime(directory, release.digest);
+      });
+    },
+    async recoverFailedLaunch(failedDigest) {
+      if (!isRuntimeDigest(failedDigest)) return undefined;
+      return store.locked(async ({ directory }) => {
+        await writePointerDigest(directory, "blocked", failedDigest);
+        const previous = await selectedRuntime(directory, "last-good").catch(() => undefined);
+        if (!previous || previous.digest === failedDigest) return undefined;
+        return await selectRuntime(directory, previous.digest);
       });
     },
     async check() {
       if (!isRuntimeDigest(runningDigest)) return undefined;
       const release = await latestRelease(origin);
       if (release.digest === runningDigest) return undefined;
-      const selected = await store.inspect(selectedRuntime);
+      const blocked = await store.inspect(dir => readPointerDigest(dir, "blocked"));
+      if (release.digest === blocked) return undefined;
+      let selected = await store.inspect(dir => selectedRuntime(dir).catch(() => undefined));
+      if (selected?.digest !== release.digest) {
+        // Pre-stage the new release automatically so a single MCP restart activates it immediately.
+        selected = await store.locked(async ({ directory }) => {
+          await prepareRuntime(directory, release);
+          return await selectRuntime(directory, release.digest);
+        }).catch(() => selected);
+      }
       return {
         version: release.version,
         digest: release.digest,
@@ -204,12 +247,17 @@ export function managedRuntime(origin, runningDigest) {
       };
     },
     async update(approvedDigest) {
-      if (!isRuntimeDigest(approvedDigest)) throw new Error(RELEASE_CHANGED);
+      if (approvedDigest !== undefined && !isRuntimeDigest(approvedDigest)) {
+        throw new Error(RELEASE_CHANGED);
+      }
       return store.locked(async ({ directory }) => {
         const release = await latestRelease(origin);
-        if (release.digest !== approvedDigest) throw new Error(RELEASE_CHANGED);
+        if (approvedDigest !== undefined && release.digest !== approvedDigest) {
+          throw new Error(RELEASE_CHANGED);
+        }
         await prepareRuntime(directory, release);
         if ((await latestRelease(origin)).digest !== release.digest) throw new Error(RELEASE_CHANGED);
+        await rm(join(directory, "blocked"), { force: true });
         await selectRuntime(directory, release.digest);
         return {
           version: release.version,
@@ -221,19 +269,27 @@ export function managedRuntime(origin, runningDigest) {
     async markStarted() {
       if (!isRuntimeDigest(runningDigest)) return;
       await store.locked(async ({ directory }) => {
-        const knownGood = await selectedRuntime(directory, "last-good");
+        const blocked = await readPointerDigest(directory, "blocked");
+        if (blocked === runningDigest) {
+          await rm(join(directory, "blocked"), { force: true });
+        }
+        const knownGood = await selectedRuntime(directory, "last-good").catch(() => undefined);
         if (knownGood?.digest === runningDigest) return;
         // A host using an older package can finish initializing after a newer
         // one was selected. It can supply a fallback until the new one starts.
-        if (!knownGood || (await selectedRuntime(directory))?.digest === runningDigest) {
+        if (!knownGood || (await selectedRuntime(directory).catch(() => undefined))?.digest === runningDigest) {
           await selectRuntime(directory, runningDigest, "last-good");
         }
       });
     },
     async rollback() {
       return store.locked(async ({ directory }) => {
+        const current = await selectedRuntime(directory).catch(() => undefined);
         const previous = await selectedRuntime(directory, "last-good");
         if (!previous) throw new Error("No previously started Agent release is available.");
+        if (current && current.digest !== previous.digest) {
+          await writePointerDigest(directory, "blocked", current.digest);
+        }
         await selectRuntime(directory, previous.digest);
         return { digest: previous.digest, state: "restart_required" };
       });

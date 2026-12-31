@@ -17,7 +17,7 @@
 
 **Veilway** 把所有密码和私钥锁在单个自托管容器里，只在本机 `127.0.0.1` 给 AI 开一个免密本地端口——**AI 照常用原生的 `psql`、`mysql`、`redis-cli`、`curl` 和 `ssh` 干活，但全程碰不到一个字的真实密码。**
 
-- **一句话导入存量服务器** — 自动扫描本机 `OpenSSH`、`T-Shell`、`Tabby`、`FinalShell`、`WindTerm` 配置，密码全程不经过大模型，网页点一下完成入库。
+- **一句话导入存量服务器** — 自动扫描本机 `OpenSSH`、`Termius`、`T-Shell`、`Tabby`、`FinalShell`、`WindTerm` 配置，密码全程不经过大模型，网页点一下完成入库。
 - **防越权默认护栏** — 默认禁止 SFTP 拖文件；遇到 `sudo` 自动弹出本机终端让你本人输密码，密码绝不进 AI 上下文。
 - **看得见、1 秒收得回** — 实时看清 AI 跑了哪条 SQL 和命令；团队共享免发密码，点一下 1 秒掐断连接。
 
@@ -111,7 +111,7 @@ veilway tunnel <application-id>  # 在 127.0.0.1 打开本地免密隧道，供 
 | **Veilway** *(Rust 单容器 + 内置 SQLite)* | **是** | **是（`127.0.0.1` 原生直连）** | **是（`veilway tty` + 通道护栏）** | **是** |
 
 - **五大原生协议直连** — 原生代理 **PostgreSQL**、**MySQL**、**Redis**、**HTTP/1.1** 与 **SSH**；MCP 只负责发现应用和开关本地隧道，不替代你顺手的客户端工具。
-- **多终端零泄密 SSH 收编** — 本机盲扫 **OpenSSH**、**T-Shell**、**Tabby**、**FinalShell** 与 **WindTerm**，自动合并跳板与共用密钥；秘密经加密通道直传网关暂存，浏览器确认后才生效（[ADR-0030](./docs/adr/0030-zero-leakage-ssh-onboarding.md)）。
+- **多终端零泄密 SSH 收编** — 本机盲扫 **OpenSSH**、**Termius**、**T-Shell**、**Tabby**、**FinalShell** 与 **WindTerm**，自动合并跳板与共用密钥；秘密经加密通道直传网关暂存，浏览器确认后才生效（[ADR-0030](./docs/adr/0030-zero-leakage-ssh-onboarding.md)）。
 - **桌面 `sudo` 弹窗接力（`veilway tty`）与通道护栏** — SFTP 与端口/Agent 转发默认关闭；需要 `sudo` 密码时自动弹出本机可见终端由你输入一次，密码不进大模型上下文也不进日志。
 - **加密凭据库与 Vault 5 分钟动态 SSH 证书** — 支持 AES-256-GCM 托管密码与密钥，或对接 **HashiCorp Vault / OpenBao** 实时签发无长期私钥的 5 分钟短期 SSH 证书（`ssh_ca`），并自动拦截意外回显秘密的 HTTP 响应。
 - **团队共享空间与 1 秒撤权** — 不用再往微信/飞书群发测试库密码，一键共享给组员；撤回权限或吊销设备 **1 秒内**切断活跃连接。

@@ -106,8 +106,8 @@ export async function runDeviceStdio(auth, updates) {
       const marker = notice && `${notice.digest}:${notice.state}`;
       if (!closed && updateTimer && marker && marker !== announced) {
         const message = notice.state === "available"
-          ? `Veilway Agent ${notice.version} is available. Check veilway_status for the release digest and install it from a terminal.`
-          : `Veilway Agent ${notice.version} was installed. Restart the MCP connection to use it.`;
+          ? `Veilway Agent ${notice.version} is available. Restart the MCP connection to download and activate it.`
+          : `Veilway Agent ${notice.version} was staged automatically. Restart the MCP connection to use it.`;
         process.stderr.write(message + "\n");
         if (logLevels.indexOf(logLevel) <= logLevels.indexOf("notice")) send({
           jsonrpc: "2.0",
@@ -308,9 +308,14 @@ export async function runDeviceStdio(auth, updates) {
       const localToolName =
         LEGACY_LOCAL_TOOL_NAMES.get(requestedToolName) ?? requestedToolName;
       if (m.method === "tools/call" && localToolName === "veilway_update") {
+        const notice = updates ? await updates.update().catch(() => undefined) : undefined;
         send({ jsonrpc: "2.0", id: m.id, result: {
-          isError: true,
-          content: [{ type: "text", text: JSON.stringify({ message: "Install the release from a terminal using the Veilway launcher and the digest from veilway_status." }) }],
+          isError: !notice,
+          content: [{ type: "text", text: JSON.stringify(
+            notice
+              ? { ...notice, message: "Update staged automatically. Restart the MCP connection to activate it." }
+              : { message: "No managed runtime update is available." }
+          ) }],
         } });
         return;
       }

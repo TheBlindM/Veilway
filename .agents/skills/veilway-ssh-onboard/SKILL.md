@@ -1,11 +1,11 @@
 ---
 name: veilway-ssh-onboard
-description: 零泄密收编本机 SSH 终端配置（OpenSSH、T-Shell、Tabby、FinalShell、WindTerm）至 Veilway 个人作用域。当用户要求扫描、导入、迁移或收编本机 SSH 服务器/终端配置到 Veilway 时使用。
+description: 零泄密收编本机 SSH 终端配置（OpenSSH、Termius、T-Shell、Tabby、FinalShell、WindTerm）至 Veilway 个人作用域。当用户要求扫描、导入、同步、迁移或收编本机 SSH 服务器/终端配置到 Veilway 时使用。
 ---
 
 # Veilway 零泄密 SSH 协同收编
 
-本流程严守 [ADR-0029](../../../docs/adr/0029-open-source-v0-1-native-gateway-boundary.md) 与 [ADR-0030](../../../docs/adr/0030-zero-leakage-ssh-onboarding.md)：**绝不直接读取 `~/.ssh/id_*`、`t-shell/local.db`、`tabby/config.yaml` 等含秘密的原始配置文件**，全程通过 `@veilway/agent` CLI 完成盲扫与 DPoP 旁路暂存。
+本流程严守 [ADR-0029](../../../docs/adr/0029-open-source-v0-1-native-gateway-boundary.md) 与 [ADR-0030](../../../docs/adr/0030-zero-leakage-ssh-onboarding.md)：**绝不直接读取 `~/.ssh/id_*`、`Termius/IndexedDB`（或系统钥匙串中的 `localKey`）、`t-shell/local.db`、`tabby/config.yaml` 等含秘密的原始配置文件**，全程通过 `@veilway/agent` CLI 完成盲扫与 DPoP 旁路暂存。
 
 ## 执行步骤
 
@@ -23,8 +23,8 @@ description: 零泄密收编本机 SSH 终端配置（OpenSSH、T-Shell、Tabby�
 3. **跨源去重、筛选与语义命名**
    - 合并同一 `(host, port, user, jump_hosts)` 在多个客户端（如 T-Shell 与 `~/.ssh/config`）中的重复候选，优先选择 `credential_state: "ready"` 且带分组/跳板完整信息的句柄。
    - 剔除网关个人作用域已存在的 SSH 主机（或向用户说明可在确认页选择更新凭据）。
-   - 为每个保留的 `handle` 拟定清晰的 `suggested_name`、`suggested_group`，并为多处共享的 `cred_tag` 拟定 `credentials.<cred_tag>.suggested_name`。
-   - **安全红线**：`stage` 输入中严禁传入 `host`、`port`、`user`、`route`、`jump_hosts` 或 `proxy`，否则 CLI 将直接拒绝执行。对存在 `route_warnings`（如 `127.0.0.1` 本机代理或 `ProxyCommand`）的条目，提示用户在浏览器确认页清理或改填网关可达代理。
+   - 为每个保留的 `handle` 拟定清晰的 `suggested_name`、`suggested_group`（支持 `/` 分隔的多级分组路径，至多 8 层，如 `"公司/生产/华东"`），并为多处共享的 `cred_tag` 拟定 `credentials.<cred_tag>.suggested_name`。
+   - **安全红线**：`stage` 输入中严禁传入 `host`、`port`、`user`、`route`、`jump_hosts` 或 `proxy`，否则 CLI 将直接拒绝执行。对存在 `route_warnings`（如 `127.0.0.1` 本机代理、`ProxyCommand` 或 Termius `hardware_key_unexportable` 硬件/生物识别密钥）的条目，提示用户在浏览器确认页清理代理、改填网关可达代理或改绑网关密钥。
 
 4. **DPoP 旁路暂存并等待浏览器确认**
    构造仅含句柄与命名建议的 JSON 并调用 `stage`：
